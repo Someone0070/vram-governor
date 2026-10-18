@@ -174,6 +174,7 @@ func main() {
 	comfyAdapter.SetArtifactStore(artifactStore)
 	workloadMgr.RegisterAdapter(comfyAdapter)
 	workloadMgr.RegisterAdapter(workloads.NewHTTPAdapter("openrouter", "openrouter", nil))
+	workloadMgr.RegisterAdapter(workloads.NewSpeechAdapter(artifactStore))
 	workloadMgr.RegisterAdapter(workloads.NewMockAdapter())
 	for _, configured := range cfg.Workloads.Targets {
 		enabled := true

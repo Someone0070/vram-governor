@@ -785,6 +785,25 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Speech-server models (transcription and OCR on a rig) come first, so a
+	// workflow of the same name does not hide them.
+	if allowsAdapter(p, "speech") {
+		for _, target := range s.workloads.Targets() {
+			if target.Adapter != "speech" || !target.Enabled || target.Quarantined {
+				continue
+			}
+			for _, model := range target.Models {
+				if _, taken := byModel[model]; taken {
+					continue
+				}
+				entry := &modelEntry{ID: model, Object: "model", OwnedBy: "vram-governor-speech", Workflow: &workflowModel{Title: "Speech to text", Operation: "audio.transcribe", Endpoint: "POST /v1/audio/transcriptions"}}
+				if model == "pp-ocrv5" {
+					entry.Workflow = &workflowModel{Title: "Read text from an image", Operation: "image.ocr", Endpoint: "POST /v1/ocr"}
+				}
+				byModel[model] = entry
+			}
+		}
+	}
 	// ComfyUI workflows (speech, transcription, OCR, images, video) are models
 	// too: the id goes in "model" on the endpoint listed with it.
 	if allowsAdapter(p, "comfy") {

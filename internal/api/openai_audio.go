@@ -12,6 +12,7 @@ import (
 
 	"vram-governor/internal/domain"
 	"vram-governor/internal/workflowtpl"
+	"vram-governor/internal/workloads"
 )
 
 const (
@@ -202,10 +203,17 @@ func (s *Server) transcribe(w http.ResponseWriter, r *http.Request, task string)
 		writeOpenAIError(w, http.StatusBadRequest, "response_format must be json, verbose_json or text", "invalid_request_error")
 		return
 	}
-	template, err := s.audioWorkflow(r.FormValue("model"), defaultTranscribeWorkflow, "audio.transcribe")
-	if err != nil {
-		writeOpenAIError(w, http.StatusNotFound, err.Error(), "invalid_request_error")
-		return
+	// A rig's speech server runs the model directly; ComfyUI workflows are
+	// the fallback (and the only route for Qwen2.5-Omni).
+	viaSpeech := s.speechTargetServes(p, speechModel(r.FormValue("model")))
+	var template *workflowtpl.Template
+	if !viaSpeech {
+		var err error
+		template, err = s.audioWorkflow(r.FormValue("model"), defaultTranscribeWorkflow, "audio.transcribe")
+		if err != nil {
+			writeOpenAIError(w, http.StatusNotFound, err.Error(), "invalid_request_error")
+			return
+		}
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -224,6 +232,15 @@ func (s *Server) transcribe(w http.ResponseWriter, r *http.Request, task string)
 	artifact, err := s.artifacts.Put(r.Context(), p.OwnerID, "", filepath.Base(header.Filename), strings.SplitN(mediaType, ";", 2)[0], file)
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "store upload: "+err.Error(), "server_error")
+		return
+	}
+	if viaSpeech {
+		out, status, err := s.runSpeech(r, p, workloads.SpeechRequest{Operation: task, Model: speechModel(r.FormValue("model")), Artifact: artifact.ID, Filename: filepath.Base(header.Filename), Language: strings.TrimSpace(r.FormValue("language")), Prompt: strings.TrimSpace(r.FormValue("prompt"))})
+		if err != nil {
+			writeOpenAIError(w, status, err.Error(), "server_error")
+			return
+		}
+		writeTranscription(w, out, responseFormat, task)
 		return
 	}
 	if task == "translate" && !template.HasParam("task") {

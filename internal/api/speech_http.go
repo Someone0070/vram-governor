@@ -1,0 +1,156 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"mime"
+	"net/http"
+	"path/filepath"
+	"strings"
+
+	"vram-governor/internal/domain"
+	"vram-governor/internal/workloads"
+)
+
+// speechModelAliases maps OpenAI's transcription model names onto the speech
+// server's Whisper.
+var speechModelAliases = map[string]string{"": "whisper-large-v3", "whisper-1": "whisper-large-v3", "gpt-4o-transcribe": "whisper-large-v3", "gpt-4o-mini-transcribe": "whisper-large-v3", "ocr": "pp-ocrv5"}
+
+func speechModel(requested string) string {
+	if alias, ok := speechModelAliases[strings.TrimSpace(requested)]; ok {
+		return alias
+	}
+	return strings.TrimSpace(requested)
+}
+
+// speechTargetServes reports whether an enabled speech server route serves
+// model for this principal.
+func (s *Server) speechTargetServes(p Principal, model string) bool {
+	if !allowsAdapter(p, "speech") {
+		return false
+	}
+	for _, target := range s.workloads.Targets() {
+		if target.Adapter == "speech" && target.Enabled && !target.Quarantined && containsModel(target.Models, model) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsModel(models []string, model string) bool {
+	for _, candidate := range models {
+		if candidate == model {
+			return true
+		}
+	}
+	return false
+}
+
+// runSpeech queues one speech job and waits for the server's JSON reply.
+func (s *Server) runSpeech(r *http.Request, p Principal, body workloads.SpeechRequest) (map[string]any, int, error) {
+	payload, _ := json.Marshal(body)
+	priority, queuePolicy, maxWait := openAISchedulingControls(r, p, nil, "wait", 0, "wait", 1800)
+	req := domain.WorkloadRequest{Plane: domain.PlaneOpenAI, Adapter: "speech", WorkloadType: workloads.WorkloadTypeSpeech, Payload: payload, QoS: domain.QoSInteractive, Priority: priority, QueuePolicy: queuePolicy, Disruption: domain.DisruptionLocked, Egress: domain.EgressLocalOnly}
+	if err := s.prepareRequest(r, p, &req); err != nil {
+		return nil, http.StatusForbidden, err
+	}
+	row, _, err := s.workloads.Submit(r.Context(), req)
+	if err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+	if row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadQueued {
+		if _, waitErr := s.waitForOpenAIAdmission(r.Context(), row.Request.ID, maxWait, nil); waitErr != nil {
+			_ = s.workloads.Cancel(r.Context(), row.Request.ID, row.Request.OwnerID, false)
+			return nil, http.StatusServiceUnavailable, waitErr
+		}
+	}
+	row, err = s.workloads.Wait(r.Context(), row.Request.ID)
+	if err != nil {
+		if r.Context().Err() != nil {
+			_ = s.workloads.Cancel(r.Context(), row.Request.ID, row.Request.OwnerID, false)
+		}
+		return nil, http.StatusServiceUnavailable, err
+	}
+	if row.Status != domain.WorkloadSucceeded {
+		reason := row.Error
+		if reason == "" {
+			reason = row.Decision.Blocker
+		}
+		return nil, http.StatusServiceUnavailable, fmt.Errorf("speech job %s: %s", row.Status, reason)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(row.InlineOutput, &out); err != nil {
+		return nil, http.StatusInternalServerError, fmt.Errorf("speech output: %w", err)
+	}
+	return out, http.StatusOK, nil
+}
+
+// writeTranscription answers in the OpenAI response_format.
+func writeTranscription(w http.ResponseWriter, out map[string]any, format, task string) {
+	text, _ := out["text"].(string)
+	switch format {
+	case "text":
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(text))
+	case "verbose_json":
+		verbose := map[string]any{"task": task, "text": text, "duration": out["duration"], "segments": out["segments"], "model": out["model"]}
+		writeJSON(w, http.StatusOK, verbose)
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"text": text})
+	}
+}
+
+// handleOCR is POST /v1/ocr: multipart "file" (an image) -> {"text", "lines"}.
+// Not an OpenAI route; PP-OCRv5 on the speech server reads it.
+func (s *Server) handleOCR(w http.ResponseWriter, r *http.Request) {
+	if s.workloadsUnavailable(w) {
+		return
+	}
+	p, ok := s.requirePrincipal(w, r, "inference:submit")
+	if !ok {
+		return
+	}
+	if s.artifacts == nil {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "artifact store is unavailable", "server_error")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "expected multipart/form-data with an image of at most 64 MB", "invalid_request_error")
+		return
+	}
+	model := speechModel(r.FormValue("model"))
+	if model == "whisper-large-v3" {
+		model = "pp-ocrv5"
+	}
+	if !s.speechTargetServes(p, model) {
+		writeOpenAIErrorCode(w, http.StatusNotFound, fmt.Sprintf("no speech server serves %q", model), "invalid_request_error", "model_not_found")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "file is required", "invalid_request_error")
+		return
+	}
+	defer file.Close()
+	mediaType := header.Header.Get("Content-Type")
+	if mediaType == "" || mediaType == "application/octet-stream" {
+		mediaType = mime.TypeByExtension(strings.ToLower(filepath.Ext(header.Filename)))
+	}
+	if !strings.HasPrefix(mediaType, "image/") {
+		writeOpenAIError(w, http.StatusBadRequest, "file must be an image", "invalid_request_error")
+		return
+	}
+	artifact, err := s.artifacts.Put(r.Context(), p.OwnerID, "", filepath.Base(header.Filename), strings.SplitN(mediaType, ";", 2)[0], file)
+	if err != nil {
+		writeOpenAIError(w, http.StatusInternalServerError, "store upload: "+err.Error(), "server_error")
+		return
+	}
+	out, status, err := s.runSpeech(r, p, workloads.SpeechRequest{Operation: "ocr", Model: model, Artifact: artifact.ID, Filename: filepath.Base(header.Filename)})
+	if err != nil {
+		writeOpenAIError(w, status, err.Error(), "server_error")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}

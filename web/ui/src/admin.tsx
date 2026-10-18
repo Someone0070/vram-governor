@@ -128,7 +128,7 @@ function SettingsPage({data,integrations,enrollments,refreshEnrollments,refresh}
   const base=`${location.origin}/v1`;
   async function revoke(id:string){if(!window.confirm(`Revoke ${id}'s node credential and disconnect it?`))return;try{await api(`/admin/api/node-enrollments/${encodeURIComponent(id)}/revoke`,{method:"POST"});setError("");refreshEnrollments()}catch(e){setError((e as Error).message)}}
   const copy=(text:string)=>navigator.clipboard?.writeText(text).catch(()=>{});
-  const endpoints:[string,string][]=[["Chat","POST /v1/chat/completions"],["Responses","POST /v1/responses"],["Completions","POST /v1/completions"],["Embeddings","POST /v1/embeddings"],["Images","POST /v1/images/generations"],["Speech to text","POST /v1/audio/transcriptions"],["Translate speech","POST /v1/audio/translations"],["Text to speech","POST /v1/audio/speech"],["Workflows (OCR, video)","POST /api/v1/workloads"],["Model list","GET /v1/models"]];
+  const endpoints:[string,string][]=[["Chat","POST /v1/chat/completions"],["Responses","POST /v1/responses"],["Completions","POST /v1/completions"],["Embeddings","POST /v1/embeddings"],["Images","POST /v1/images/generations"],["Speech to text","POST /v1/audio/transcriptions"],["Translate speech","POST /v1/audio/translations"],["Text to speech","POST /v1/audio/speech"],["Read text (OCR)","POST /v1/ocr"],["Workflows (video, music)","POST /api/v1/workloads"],["Model list","GET /v1/models"]];
   const r=integrations.residency;
   return <>
     <div className="c-head"><div><h1>Settings</h1><div className="c-sub">How clients connect, how the scheduler behaves, and what is plugged in. Secrets are never shown here.</div></div></div>

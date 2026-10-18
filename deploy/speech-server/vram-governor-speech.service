@@ -1,0 +1,16 @@
+[Unit]
+Description=VRAM Governor speech-to-text and OCR server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# ComfyUI's environment already has torch, transformers >= 5.4 and PyAV;
+# Parakeet and PaddleOCR run in their own venvs through speech_worker.py.
+ExecStart=/opt/ComfyUI/venv/bin/python3 /opt/vram-governor/speech-server/vg_speech_server.py --host 127.0.0.1 --port 8091 --warm whisper-large-v3,parakeet-tdt-0.6b-v3,pp-ocrv5
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=6
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

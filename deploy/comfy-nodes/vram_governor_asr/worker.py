@@ -46,7 +46,9 @@ def ppocr(det_dir, rec_dir, image_path):
     ocr = PaddleOCR(text_detection_model_name="PP-OCRv5_server_det", text_detection_model_dir=det_dir,
                     text_recognition_model_name="PP-OCRv5_server_rec", text_recognition_model_dir=rec_dir,
                     use_doc_orientation_classify=False, use_doc_unwarping=False, use_textline_orientation=False,
-                    device="cpu")
+                    # PaddlePaddle 3.3's OneDNN path fails on these models
+                    # (ConvertPirAttribute2RuntimeAttribute not supported).
+                    device="cpu", enable_mkldnn=False)
     lines = []
     for page in ocr.predict(image_path):
         data = page.json.get("res", page.json) if hasattr(page, "json") else page
