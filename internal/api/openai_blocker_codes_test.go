@@ -213,7 +213,7 @@ func TestOpenAIQueueDefaultsConfigValidation(t *testing.T) {
 	if err != nil || config.Workloads.OpenAIDefaultQueuePolicy != "wait" || config.Workloads.OpenAIDefaultMaxWaitSeconds != 900 {
 		t.Fatalf("valid queue defaults rejected: %+v err=%v", config, err)
 	}
-	for _, bad := range []string{"  openai_default_queue_policy: forever\n", "  openai_default_max_wait_seconds: 901\n", "  openai_default_max_wait_seconds: -1\n"} {
+	for _, bad := range []string{"  openai_default_queue_policy: forever\n", "  openai_default_max_wait_seconds: 3601\n", "  openai_default_max_wait_seconds: -1\n"} {
 		if _, err := LoadConfig(writeConfig(t, base+bad)); err == nil || !strings.Contains(err.Error(), "openai_default") {
 			t.Fatalf("invalid queue default %q accepted: %v", bad, err)
 		}

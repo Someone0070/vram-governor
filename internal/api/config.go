@@ -152,8 +152,8 @@ func (c *Config) validateOpenAIQueueDefaults() error {
 	if c.Workloads.OpenAIDefaultMaxWaitSeconds == 0 {
 		c.Workloads.OpenAIDefaultMaxWaitSeconds = 120
 	}
-	if c.Workloads.OpenAIDefaultMaxWaitSeconds < 1 || c.Workloads.OpenAIDefaultMaxWaitSeconds > 900 {
-		return fmt.Errorf("workloads.openai_default_max_wait_seconds must be between 1 and 900")
+	if c.Workloads.OpenAIDefaultMaxWaitSeconds < 1 || c.Workloads.OpenAIDefaultMaxWaitSeconds > 3600 {
+		return fmt.Errorf("workloads.openai_default_max_wait_seconds must be between 1 and 3600")
 	}
 	return nil
 }
