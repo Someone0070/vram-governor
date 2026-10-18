@@ -4575,6 +4575,7 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		}
 		return rows[i].CreatedAt.Before(rows[j].CreatedAt)
 	})
+	rows = groupByModelAffinity(rows, m.residentModelSet(), modelAffinityWindow)
 	evaluated := false
 	for _, w := range rows {
 		if w.CancellationOwner != "" {
