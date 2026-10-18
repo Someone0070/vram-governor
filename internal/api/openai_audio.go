@@ -16,7 +16,7 @@ import (
 
 const (
 	defaultSpeechWorkflow     = "audio-speak"
-	defaultTranscribeWorkflow = "audio-transcribe"
+	defaultTranscribeWorkflow = "whisper-large-v3"
 	maxTranscriptionUpload    = 25 << 20
 )
 
@@ -168,6 +168,16 @@ func openAISpeechParams(template *workflowtpl.Template, input, requested, instru
 }
 
 func (s *Server) handleOpenAITranscriptions(w http.ResponseWriter, r *http.Request) {
+	s.transcribe(w, r, "transcribe")
+}
+
+// handleOpenAITranslations is /v1/audio/translations: speech in any language
+// to English text, on a workflow with a task parameter (Whisper).
+func (s *Server) handleOpenAITranslations(w http.ResponseWriter, r *http.Request) {
+	s.transcribe(w, r, "translate")
+}
+
+func (s *Server) transcribe(w http.ResponseWriter, r *http.Request, task string) {
 	if s.workloadsUnavailable(w) {
 		return
 	}
@@ -216,12 +226,20 @@ func (s *Server) handleOpenAITranscriptions(w http.ResponseWriter, r *http.Reque
 		writeOpenAIError(w, http.StatusInternalServerError, "store upload: "+err.Error(), "server_error")
 		return
 	}
+	if task == "translate" && !template.HasParam("task") {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("model %q cannot translate; use whisper-1", template.ID), "invalid_request_error")
+		return
+	}
+	// Only what the workflow takes: Parakeet detects the language itself.
 	params := map[string]any{"audio": artifact.ID}
-	if language := strings.TrimSpace(r.FormValue("language")); language != "" {
+	if language := strings.TrimSpace(r.FormValue("language")); language != "" && template.HasParam("language") {
 		params["language"] = language
 	}
-	if prompt := strings.TrimSpace(r.FormValue("prompt")); prompt != "" {
+	if prompt := strings.TrimSpace(r.FormValue("prompt")); prompt != "" && template.HasParam("context") {
 		params["context"] = prompt
+	}
+	if template.HasParam("task") {
+		params["task"] = task
 	}
 	_, response, status, err := s.runWorkflowAndWait(r, p, template, params, "")
 	if err != nil {

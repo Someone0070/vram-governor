@@ -1,0 +1,53 @@
+{
+  "id": "parakeet-tdt-0.6b-v3",
+  "version": 1,
+  "title": "Speech to text (Parakeet TDT v3)",
+  "description": "NVIDIA Parakeet TDT 0.6B v3: 25 European languages, punctuation and casing, very fast (hundreds of times real time).",
+  "operation": "audio.transcribe",
+  "profile": "audio-asr@1",
+  "outputs": [
+    "text/plain"
+  ],
+  "typical_seconds": 5,
+  "params": [
+    {
+      "name": "audio",
+      "type": "audio",
+      "required": true,
+      "description": "Audio or video file (artifact id from POST /upload/image or an earlier job).",
+      "bind": [
+        {
+          "node": "1",
+          "input": "audio"
+        }
+      ]
+    }
+  ],
+  "graph": {
+    "1": {
+      "class_type": "LoadAudio",
+      "inputs": {
+        "audio": ""
+      }
+    },
+    "2": {
+      "class_type": "VGParakeetTranscribe",
+      "inputs": {
+        "audio": [
+          "1",
+          0
+        ]
+      }
+    },
+    "3": {
+      "class_type": "VGSaveText",
+      "inputs": {
+        "text": [
+          "2",
+          0
+        ],
+        "filename_prefix": "lb/transcript"
+      }
+    }
+  }
+}

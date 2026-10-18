@@ -1,0 +1,67 @@
+{
+  "id": "cohere-transcribe",
+  "version": 1,
+  "title": "Speech to text (Cohere Transcribe)",
+  "description": "Cohere Transcribe 2B (03-2026): top open-weight English accuracy, 14 languages; set language.",
+  "operation": "audio.transcribe",
+  "profile": "audio-asr@1",
+  "outputs": [
+    "text/plain"
+  ],
+  "typical_seconds": 15,
+  "params": [
+    {
+      "name": "audio",
+      "type": "audio",
+      "required": true,
+      "description": "Audio or video file (artifact id from POST /upload/image or an earlier job).",
+      "bind": [
+        {
+          "node": "1",
+          "input": "audio"
+        }
+      ]
+    },
+    {
+      "name": "language",
+      "type": "string",
+      "default": "en",
+      "max_length": 40,
+      "description": "Spoken language code, e.g. en, de, fr, es, ja.",
+      "bind": [
+        {
+          "node": "2",
+          "input": "language"
+        }
+      ]
+    }
+  ],
+  "graph": {
+    "1": {
+      "class_type": "LoadAudio",
+      "inputs": {
+        "audio": ""
+      }
+    },
+    "2": {
+      "class_type": "VGCohereTranscribe",
+      "inputs": {
+        "audio": [
+          "1",
+          0
+        ],
+        "language": "en"
+      }
+    },
+    "3": {
+      "class_type": "VGSaveText",
+      "inputs": {
+        "text": [
+          "2",
+          0
+        ],
+        "filename_prefix": "lb/transcript"
+      }
+    }
+  }
+}

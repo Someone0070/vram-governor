@@ -71,6 +71,7 @@ func (s *Server) routes(dashboardFS http.FileSystem) {
 	s.mux.HandleFunc("POST /v1/images/generations", s.handleOpenAIImages)
 	s.mux.HandleFunc("POST /v1/audio/speech", s.handleOpenAISpeech)
 	s.mux.HandleFunc("POST /v1/audio/transcriptions", s.handleOpenAITranscriptions)
+	s.mux.HandleFunc("POST /v1/audio/translations", s.handleOpenAITranslations)
 	s.mux.HandleFunc("GET /v1/models", s.handleOpenAIModels)
 	s.mux.HandleFunc("GET /v1/models/{model...}", s.handleOpenAIModels)
 	s.mux.HandleFunc("/comfy/", s.handleComfyUI)

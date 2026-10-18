@@ -90,6 +90,9 @@ func formatTokenRefs(format string) []string {
 	return refs
 }
 
+// HasParam reports whether the template takes a parameter of that name.
+func (t *Template) HasParam(name string) bool { return t.param(name) != nil }
+
 func (t *Template) param(name string) *Param {
 	for i := range t.Params {
 		if t.Params[i].Name == name {

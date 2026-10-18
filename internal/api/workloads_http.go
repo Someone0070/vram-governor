@@ -665,6 +665,7 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 		Created  int              `json:"created"`
 		OwnedBy  string           `json:"owned_by"`
 		Governor governorMetadata `json:"governor"`
+		Workflow *workflowModel   `json:"workflow,omitempty"`
 	}
 	byModel := make(map[string]*modelEntry)
 	currentSlots := make(map[string]map[string]int)
@@ -743,6 +744,17 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// ComfyUI workflows (speech, transcription, OCR, images, video) are models
+	// too: the id goes in "model" on the endpoint listed with it.
+	if allowsAdapter(p, "comfy") {
+		for _, template := range s.workflowRegistry().All() {
+			if _, taken := byModel[template.ID]; taken {
+				continue
+			}
+			byModel[template.ID] = &modelEntry{ID: template.ID, Object: "model", OwnedBy: "vram-governor-workflow",
+				Workflow: &workflowModel{Title: template.Title, Operation: template.Operation, Endpoint: workflowEndpoint(template.Operation)}}
+		}
+	}
 	models := make([]modelEntry, 0, len(byModel))
 	for _, entry := range byModel {
 		sort.Ints(entry.Governor.AvailableContextLimits)
@@ -770,6 +782,25 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": models})
+}
+
+type workflowModel struct {
+	Title     string `json:"title"`
+	Operation string `json:"operation"`
+	Endpoint  string `json:"endpoint"`
+}
+
+// workflowEndpoint is the route a workflow of that operation is used through.
+func workflowEndpoint(operation string) string {
+	switch operation {
+	case "audio.transcribe":
+		return "POST /v1/audio/transcriptions"
+	case "audio.speech":
+		return "POST /v1/audio/speech"
+	case "image.generate":
+		return "POST /v1/images/generations"
+	}
+	return "POST /api/v1/workloads"
 }
 
 // openAIModelExists reports whether any route this principal may use serves
