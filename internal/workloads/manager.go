@@ -4953,6 +4953,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	for _, target := range targets {
 		speedViews[target.ID] = m.withLearnedSpeeds(target, req.Model)
 	}
+	occupied := m.gpuOccupiedByOthers(targets)
 	sort.SliceStable(targets, func(i, j int) bool {
 		if boundTarget != "" && (targets[i].ID == boundTarget) != (targets[j].ID == boundTarget) {
 			return targets[i].ID == boundTarget
@@ -4974,6 +4975,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		// cost remain tie-breakers. If that route is busy or otherwise
 		// incompatible, admission naturally spills to the next candidate.
 		if ranker, ok := adapter.(SpeedRanker); ok {
+			// A route whose GPU nothing else is using beats one that would
+			// first evict another runtime's model; then learned speed decides.
+			if occupied[targets[i].ID] != occupied[targets[j].ID] {
+				return !occupied[targets[i].ID]
+			}
 			if preference := speechSpeedPreference(ranker, targets[i], targets[j], req.Model); preference != 0 {
 				return preference < 0
 			}

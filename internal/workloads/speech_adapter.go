@@ -351,3 +351,26 @@ func (a *SpeechAdapter) Checkpoint(context.Context, *domain.ExecutionHandle, Tar
 func (a *SpeechAdapter) Resume(context.Context, domain.WorkloadRequest, *domain.ExecutionPlan, string, Target) (*domain.ExecutionHandle, error) {
 	return nil, ErrUnsupported
 }
+
+// gpuOccupiedByOthers reports, per candidate, whether another runtime on one
+// of its GPUs has a model loaded or work running (using that route first
+// means evicting it).
+func (m *Manager) gpuOccupiedByOthers(candidates []Target) map[string]bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]bool, len(candidates))
+	for _, candidate := range candidates {
+		gpus := targetAccelerators(candidate)
+		for _, other := range m.targets {
+			if other.ID == candidate.ID || (len(other.ResidentModels) == 0 && other.Active == 0) {
+				continue
+			}
+			for _, gpu := range targetAccelerators(other) {
+				if containsString(gpus, gpu) && gpu != "" {
+					out[candidate.ID] = true
+				}
+			}
+		}
+	}
+	return out
+}
