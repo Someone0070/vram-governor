@@ -657,8 +657,15 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		}
 		return
 	}
-	row, err = s.workloads.Wait(r.Context(), row.Request.ID)
+	id, owner := row.Request.ID, row.Request.OwnerID
+	row, err = s.workloads.Wait(r.Context(), id)
 	if err != nil {
+		if r.Context().Err() != nil {
+			// The client left: nobody can collect this answer, so stop the
+			// generation and free its slot and pool tokens now.
+			_ = s.workloads.Cancel(context.Background(), id, owner, false)
+			return
+		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{"message": err.Error(), "type": "execution_error"}})
 		return
 	}
