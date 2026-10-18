@@ -35,6 +35,7 @@ RATE = 16000
 
 _lock = threading.Lock()
 _whisper = {"pipe": None}
+_cohere = {"model": None, "processor": None}
 
 
 def _mono16k(audio):
@@ -149,35 +150,37 @@ class VGCohereTranscribe:
         samples = _mono16k(audio)
         if not os.path.isdir(COHERE_DIR):
             raise RuntimeError("Cohere Transcribe weights are not installed at " + COHERE_DIR)
+        language = (language or "en").strip().lower()
         failure = None
         with _lock:
             try:
                 _free_gpu()
-                from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+                # Native in transformers >= 5.4 (the repo's remote code is older).
+                from transformers import AutoProcessor, CohereAsrForConditionalGeneration
                 device = mm.get_torch_device()
-                processor = AutoProcessor.from_pretrained(COHERE_DIR, trust_remote_code=True)
-                model = AutoModelForSpeechSeq2Seq.from_pretrained(COHERE_DIR, trust_remote_code=True, dtype=torch.bfloat16).to(device).eval()
-                texts, segments, window = [], [], 30 * RATE
-                for start in range(0, max(len(samples), 1), window):
-                    chunk = samples[start:start + window]
-                    if len(chunk) < RATE // 4:
-                        continue
-                    inputs = processor(chunk, sampling_rate=RATE, return_tensors="pt", language=language or None)
-                    inputs = {k: (v.to(device, dtype=torch.bfloat16) if torch.is_tensor(v) and v.dtype == torch.float32 else v.to(device) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-                    with torch.inference_mode():
-                        ids = model.generate(**inputs, max_new_tokens=448)
-                    piece = processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
-                    texts.append(piece)
-                    segments.append({"start": start / RATE, "end": (start + len(chunk)) / RATE, "text": piece})
-                del model
+                if _cohere["model"] is None:
+                    _cohere["processor"] = AutoProcessor.from_pretrained(COHERE_DIR)
+                    _cohere["model"] = CohereAsrForConditionalGeneration.from_pretrained(COHERE_DIR, dtype=torch.bfloat16).eval()
+                processor, model = _cohere["processor"], _cohere["model"].to(device)
+                # The processor splits long audio itself and decode() joins the chunks.
+                inputs = processor(audio=samples, sampling_rate=RATE, return_tensors="pt", language=language)
+                chunk_index = inputs.get("audio_chunk_index")
+                inputs.to(device, dtype=model.dtype)
+                with torch.inference_mode():
+                    ids = model.generate(**inputs, max_new_tokens=256)
+                text = processor.decode(ids, skip_special_tokens=True, audio_chunk_index=chunk_index, language=language)
+                text = (text[0] if isinstance(text, list) else text).strip()
+                segments = [{"start": 0.0, "end": round(len(samples) / RATE, 2), "text": text}]
             except Exception as error:  # noqa: BLE001 - re-raised after cleanup
                 failure = (type(error) if isinstance(error, torch.OutOfMemoryError) else RuntimeError, str(error))
             finally:
+                if _cohere["model"] is not None:
+                    _cohere["model"].to("cpu")
                 gc.collect()
                 mm.soft_empty_cache()
         if failure:
             raise failure[0](failure[1])
-        return (" ".join(t for t in texts if t), json.dumps(segments))
+        return (text, json.dumps(segments))
 
 
 class VGPaddleOCR:
