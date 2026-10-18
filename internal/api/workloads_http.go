@@ -1,6 +1,7 @@
 package api
 
 import (
+	"math"
 	"bytes"
 	"context"
 	"encoding/hex"
@@ -793,12 +794,23 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			for _, model := range target.Models {
-				if _, taken := byModel[model]; taken {
+				if entry, taken := byModel[model]; taken {
+					if entry.Workflow != nil && entry.OwnedBy == "vram-governor-speech" {
+						if speed, samples, ok := s.workloads.LearnedSpeed("speech", target.ID, model); ok && samples > 0 {
+							if entry.Workflow.RealtimeByRoute == nil {
+								entry.Workflow.RealtimeByRoute = map[string]float64{}
+							}
+							entry.Workflow.RealtimeByRoute[target.ID] = math.Round(speed*10) / 10
+						}
+					}
 					continue
 				}
 				entry := &modelEntry{ID: model, Object: "model", OwnedBy: "vram-governor-speech", Workflow: &workflowModel{Title: "Speech to text", Operation: "audio.transcribe", Endpoint: "POST /v1/audio/transcriptions"}}
 				if model == "pp-ocrv5" {
 					entry.Workflow = &workflowModel{Title: "Read text from an image", Operation: "image.ocr", Endpoint: "POST /v1/ocr"}
+				}
+				if speed, samples, ok := s.workloads.LearnedSpeed("speech", target.ID, model); ok && samples > 0 {
+					entry.Workflow.RealtimeByRoute = map[string]float64{target.ID: math.Round(speed*10) / 10}
 				}
 				byModel[model] = entry
 			}
@@ -848,6 +860,9 @@ type workflowModel struct {
 	Title     string `json:"title"`
 	Operation string `json:"operation"`
 	Endpoint  string `json:"endpoint"`
+	// RealtimeByRoute is media seconds handled per second on each route,
+	// learned from finished jobs (speech server models only).
+	RealtimeByRoute map[string]float64 `json:"realtime_by_route,omitempty"`
 }
 
 // workflowEndpoint is the route a workflow of that operation is used through.

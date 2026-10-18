@@ -4973,6 +4973,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		// context as the primary best-fit dimension; residency and transition
 		// cost remain tie-breakers. If that route is busy or otherwise
 		// incompatible, admission naturally spills to the next candidate.
+		if ranker, ok := adapter.(SpeedRanker); ok {
+			if preference := speechSpeedPreference(ranker, targets[i], targets[j], req.Model); preference != 0 {
+				return preference < 0
+			}
+		}
 		if preference := poolSpeedPreference(speedViews[targets[i].ID], speedViews[targets[j].ID], w.Request, req); preference != 0 {
 			return preference < 0
 		}

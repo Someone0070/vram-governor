@@ -37,6 +37,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.environ.get("VG_ASR_MODELS", "/models/asr")
 OCR_DIR = os.environ.get("VG_OCR_MODELS", "/models/ocr")
 ASR_PYTHON = os.environ.get("VG_ASR_PYTHON", "/opt/vg-asr-venv/bin/python")
+# whisper.cpp built with Vulkan runs Whisper on GPUs without CUDA (the 6900 XT):
+# requests under /gpuN/ use Vulkan device N's index in VG_VULKAN_DEVICES.
+WHISPER_CPP = os.environ.get("VG_WHISPER_CPP", "/root/whisper.cpp/build/bin/whisper-cli")
+WHISPER_GGML = os.environ.get("VG_WHISPER_GGML", "/models/asr/whisper-ggml/ggml-large-v3.bin")
+VULKAN_DEVICES = dict(item.split("=") for item in os.environ.get("VG_VULKAN_DEVICES", "gpu1=1").split(",") if "=" in item)
 OCR_PYTHON = os.environ.get("VG_OCR_PYTHON", "/opt/vg-ocr-venv/bin/python")
 
 # Public model ids -> engine. OpenAI names map to Whisper.
@@ -48,7 +53,8 @@ MODELS = {
     "pp-ocrv5": {"engine": "ocr"},
 }
 
-gpu_lock = threading.Lock()  # one GPU job at a time; the LB gives this target one slot
+gpu_lock = threading.Lock()  # one CUDA job at a time; the LB gives this target one slot
+vulkan_locks = {}
 state = {"whisper": None, "cohere": None, "workers": {}, "last_used": {}}
 
 
@@ -185,7 +191,30 @@ def worker(name):
     return state["workers"][name]
 
 
-def transcribe(model_id, data, language, prompt, task):
+def whisper_cpp(samples, language, prompt, task, vulkan_index):
+    """One whisper.cpp run on a Vulkan GPU; the weights load per job (about
+    2 s from page cache) so the card holds no VRAM between jobs."""
+    import tempfile
+    import soundfile as sf
+    with tempfile.TemporaryDirectory() as tmp:
+        wav, out = os.path.join(tmp, "in.wav"), os.path.join(tmp, "out")
+        sf.write(wav, samples, RATE, subtype="PCM_16")
+        cmd = [WHISPER_CPP, "-m", WHISPER_GGML, "-f", wav, "-l", (language or "auto").lower(), "-oj", "-of", out, "-np", "-t", "6"]
+        if task == "translate":
+            cmd.append("-tr")
+        if prompt:
+            cmd += ["--prompt", prompt]
+        env = dict(os.environ, GGML_VK_VISIBLE_DEVICES=str(vulkan_index))
+        done = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3600)
+        if done.returncode != 0:
+            raise RuntimeError((done.stderr or "whisper.cpp failed").strip()[-800:])
+        with open(out + ".json", encoding="utf-8") as handle:
+            result = json.load(handle)
+    segments = [{"start": round(c["offsets"]["from"] / 1000, 2), "end": round(c["offsets"]["to"] / 1000, 2), "text": c["text"].strip()} for c in result.get("transcription", [])]
+    return " ".join(seg["text"] for seg in segments).strip(), segments
+
+
+def transcribe(model_id, data, language, prompt, task, gpu=""):
     model_id = ALIASES.get(model_id or "whisper-1", model_id)
     spec = MODELS.get(model_id)
     if spec is None or spec["engine"] == "ocr":
@@ -205,6 +234,11 @@ def transcribe(model_id, data, language, prompt, task):
         finally:
             os.unlink(path)
         text, segments = reply["text"], reply["segments"]
+    elif gpu:
+        if spec["engine"] != "whisper" or gpu not in VULKAN_DEVICES:
+            raise KeyError(f"{model_id} does not run on {gpu}")
+        with vulkan_locks.setdefault(gpu, threading.Lock()):
+            text, segments = whisper_cpp(samples, language, prompt, task, VULKAN_DEVICES[gpu])
     else:
         with gpu_lock:
             try:
@@ -214,7 +248,7 @@ def transcribe(model_id, data, language, prompt, task):
     seconds = len(samples) / RATE
     state["last_used"][model_id] = time.time()
     took = time.time() - started
-    log(f"{model_id} {task}: {seconds:.1f} s audio in {took:.1f} s")
+    log(f"{model_id} {task}{' on ' + gpu if gpu else ''}: {seconds:.1f} s audio in {took:.1f} s")
     return {"text": text, "segments": segments, "duration": round(seconds, 2), "model": model_id, "processing_seconds": round(took, 2)}
 
 
@@ -301,6 +335,11 @@ class Handler(BaseHTTPRequestHandler):
         self.error(404, "not found")
 
     def do_POST(self):
+        # /gpuN/v1/... runs on that Vulkan GPU (the LB has a route per GPU).
+        gpu = ""
+        if self.path.startswith("/gpu"):
+            gpu, _, rest = self.path[1:].partition("/")
+            self.path = "/" + rest
         try:
             if self.path.startswith("/unload"):
                 with gpu_lock:
@@ -314,7 +353,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.startswith("/v1/audio/transcriptions") or self.path.startswith("/v1/audio/translations"):
                 fields, data = parse_multipart(self)
                 task = "translate" if "translations" in self.path else "transcribe"
-                out = transcribe(fields.get("model"), data, fields.get("language", ""), fields.get("prompt", ""), task)
+                out = transcribe(fields.get("model"), data, fields.get("language", ""), fields.get("prompt", ""), task, gpu)
                 if fields.get("response_format") == "text":
                     return self.reply(200, out["text"], "text/plain; charset=utf-8")
                 if fields.get("response_format") == "verbose_json":

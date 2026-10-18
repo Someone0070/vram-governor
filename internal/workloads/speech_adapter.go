@@ -49,11 +49,90 @@ type SpeechAdapter struct {
 	artifacts artifacts.Store
 	mu        sync.Mutex
 	runs      map[string]*speechRun
+	speeds    map[string]*speechSpeed // target + model -> learned speed
+}
+
+// speechSpeed is a moving average of seconds of media handled per second of
+// wall time, measured from the LB (so it includes model loads and the
+// transfer), per route and model.
+type speechSpeed struct {
+	realtime float64
+	samples  int
+}
+
+// SpeedRanker is implemented by adapters whose routes for the same model
+// differ in speed in ways the LLM pool calibration does not describe.
+type SpeedRanker interface {
+	// LearnedSpeed is how fast target runs model (higher is faster) and how
+	// many finished jobs the figure rests on.
+	LearnedSpeed(targetID, model string) (float64, int)
+}
+
+const speechSpeedMinSamples = 2
+
+// LearnedSpeed reports an adapter's learned speed for a route and model, for
+// adapters that track one (speech); ok is false otherwise.
+func (m *Manager) LearnedSpeed(adapterName, targetID, model string) (float64, int, bool) {
+	m.mu.RLock()
+	adapter := m.adapters[adapterName]
+	m.mu.RUnlock()
+	ranker, ok := adapter.(SpeedRanker)
+	if !ok {
+		return 0, 0, false
+	}
+	speed, samples := ranker.LearnedSpeed(targetID, model)
+	return speed, samples, true
+}
+
+func (a *SpeechAdapter) LearnedSpeed(targetID, model string) (float64, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if entry := a.speeds[targetID+"|"+model]; entry != nil {
+		return entry.realtime, entry.samples
+	}
+	return 0, 0
+}
+
+func (a *SpeechAdapter) observeSpeed(targetID, model string, output json.RawMessage, wall time.Duration) {
+	var reply struct {
+		Duration float64 `json:"duration"`
+	}
+	if json.Unmarshal(output, &reply) != nil || reply.Duration <= 0 || wall <= 0 {
+		return
+	}
+	sample := reply.Duration / wall.Seconds()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	key := targetID + "|" + model
+	entry := a.speeds[key]
+	if entry == nil {
+		a.speeds[key] = &speechSpeed{realtime: sample, samples: 1}
+		return
+	}
+	entry.realtime += 0.3 * (sample - entry.realtime)
+	entry.samples++
+}
+
+// speechSpeedPreference orders two routes for the same model by learned speed
+// once both have enough samples: -1 when left is clearly faster.
+func speechSpeedPreference(ranker SpeedRanker, left, right Target, model string) int {
+	leftSpeed, leftSamples := ranker.LearnedSpeed(left.ID, model)
+	rightSpeed, rightSamples := ranker.LearnedSpeed(right.ID, model)
+	if leftSamples < speechSpeedMinSamples || rightSamples < speechSpeedMinSamples {
+		return 0
+	}
+	switch {
+	case leftSpeed > rightSpeed*1.15:
+		return -1
+	case rightSpeed > leftSpeed*1.15:
+		return 1
+	}
+	return 0
 }
 
 func NewSpeechAdapter(store artifacts.Store) *SpeechAdapter {
 	// No whole-request timeout: an hour of audio takes minutes. Cancel stops it.
-	return &SpeechAdapter{client: &http.Client{}, artifacts: store, runs: make(map[string]*speechRun)}
+	return &SpeechAdapter{client: &http.Client{}, artifacts: store, runs: make(map[string]*speechRun), speeds: make(map[string]*speechSpeed)}
 }
 
 func (a *SpeechAdapter) Name() string    { return "speech" }
@@ -119,6 +198,9 @@ func (a *SpeechAdapter) StartAsync(ctx context.Context, req domain.WorkloadReque
 	a.mu.Unlock()
 	go func() {
 		output, runErr := a.execute(runCtx, body, target)
+		if runErr == nil {
+			a.observeSpeed(target.ID, body.Model, output, time.Since(run.started))
+		}
 		a.mu.Lock()
 		run.done, run.output, run.err, run.finished = true, output, runErr, time.Now()
 		a.mu.Unlock()

@@ -5,7 +5,7 @@ import { IncidentDesk, ResidencyRow, TargetPolicyCard, TransitionRow } from "./c
 import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTargets, routeName, sum, targetGPUs, tps, waitingStatuses, when } from "./helpers";
 import { describeJob, JobTable, typicalByModel } from "./jobs";
 import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
-import type { FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug } from "./types";
+import type { FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target } from "./types";
 import "./residency.css";
 import "./console.css";
 
@@ -94,7 +94,7 @@ function JobsPage({data,typical,now,filter,go}:{data:Overview;typical:ReturnType
   </>;
 }
 
-type ModelCatalog={data:{id:string;owned_by?:string;workflow?:{title:string;operation:string;endpoint:string}}[]};
+type ModelCatalog={data:{id:string;owned_by?:string;workflow?:{title:string;operation:string;endpoint:string;realtime_by_route?:Record<string,number>}}[]};
 function ModelsPage({data,go,refresh}:{data:Overview;go:(h:string)=>void;refresh:()=>void}){
   const {data:catalog}=usePoll<ModelCatalog>("/v1/models",{data:[]},30000);
   const llm=data.targets.filter(t=>t.adapter==="llamacpp");
@@ -115,9 +115,9 @@ function ModelsPage({data,go,refresh}:{data:Overview;go:(h:string)=>void;refresh
             <td className="c-mono">{load?`~${clock(load)}`:"–"}</td></tr>})}
       </tbody></table></div>
       <div className="c-card-f"><span>New model in a models folder? It is calibrated at the next idle window (nightly 04:30) and then shows its speeds here.</span></div></section>
-    {workflows.length>0&&<section className="c-card"><div className="c-card-h"><h2>Workflows</h2><span className="c-sub">speech, images, video and OCR run as ComfyUI workflows</span></div>
-      <div className="c-scroll"><table className="c-tbl"><thead><tr><th>Workflow</th><th>Does</th><th>Use with</th></tr></thead><tbody>
-        {workflows.map(w=><tr key={w.id}><td><b>{w.id}</b><div className="c-step">{w.workflow!.title}</div></td><td className="c-mono">{w.workflow!.operation}</td><td className="c-mono">{w.workflow!.endpoint}</td></tr>)}</tbody></table></div></section>}
+    {workflows.length>0&&<section className="c-card"><div className="c-card-h"><h2>Speech, OCR and workflows</h2><span className="c-sub">transcription and OCR run on each rig's speech server; images, video and music are ComfyUI workflows</span></div>
+      <div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model or workflow</th><th>Does</th><th>Use with</th><th>Speed</th></tr></thead><tbody>
+        {workflows.map(w=><tr key={w.id}><td><b>{w.id}</b><div className="c-step">{w.workflow!.title}</div></td><td className="c-mono">{w.workflow!.operation}</td><td className="c-mono">{w.workflow!.endpoint}</td><td>{w.workflow!.realtime_by_route?Object.entries(w.workflow!.realtime_by_route).map(([route,x])=><span className="c-chip" key={route} title={route}>{routeName({id:route} as Target)} · {x}× real time</span>):<span className="c-mono">{w.owned_by==="vram-governor-speech"?"learns from jobs":"–"}</span>}</td></tr>)}</tbody></table></div></section>}
     <section className="c-card"><div className="c-card-h"><h2>Load and unload history</h2><span className="c-sub">{operations.filter(o=>["planned","running"].includes(o.status)).length} in progress</span></div><div className="vg-operation-list c-pad">{operations.slice(0,10).map(row=><TransitionRow row={row} history={operations} key={row.id}/>)}{!operations.length&&<div className="c-empty">No model loads recorded yet.</div>}</div></section>
     {data.model_residencies.length>0&&<section className="c-card"><div className="c-card-h"><h2>Residency rules</h2><span className="c-sub">pin a model in VRAM or let the scheduler decide</span></div><div className="vg-residency-grid c-pad">{data.model_residencies.map(row=><ResidencyRow row={row} refresh={refresh} key={row.id}/>)}</div></section>}
   </>;

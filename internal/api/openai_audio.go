@@ -17,7 +17,7 @@ import (
 
 const (
 	defaultSpeechWorkflow     = "audio-speak"
-	defaultTranscribeWorkflow = "whisper-large-v3"
+	defaultTranscribeWorkflow = "audio-transcribe"
 	maxTranscriptionUpload    = 25 << 20
 )
 

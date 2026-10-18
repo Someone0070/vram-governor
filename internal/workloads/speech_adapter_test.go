@@ -88,3 +88,25 @@ func TestSpeechAdapterReportsServerErrors(t *testing.T) {
 		t.Fatal("unknown operation accepted")
 	}
 }
+
+func TestSpeechSpeedPreferenceNeedsSamplesThenPicksFaster(t *testing.T) {
+	adapter := NewSpeechAdapter(nil)
+	fast, slow := Target{ID: "gpu1"}, Target{ID: "gpu0"}
+	reply := json.RawMessage(`{"duration":10}`)
+	adapter.observeSpeed("gpu1", "whisper", reply, 2*time.Second) // 5x
+	adapter.observeSpeed("gpu0", "whisper", reply, 5*time.Second) // 2x
+	if got := speechSpeedPreference(adapter, fast, slow, "whisper"); got != 0 {
+		t.Fatalf("one sample each should not decide, got %d", got)
+	}
+	adapter.observeSpeed("gpu1", "whisper", reply, 2*time.Second)
+	adapter.observeSpeed("gpu0", "whisper", reply, 5*time.Second)
+	if got := speechSpeedPreference(adapter, fast, slow, "whisper"); got != -1 {
+		t.Fatalf("faster route should go first, got %d", got)
+	}
+	if got := speechSpeedPreference(adapter, slow, fast, "whisper"); got != 1 {
+		t.Fatalf("got %d", got)
+	}
+	if speed, samples := adapter.LearnedSpeed("gpu1", "whisper"); samples != 2 || speed < 4.9 || speed > 5.1 {
+		t.Fatalf("speed %v samples %d", speed, samples)
+	}
+}
