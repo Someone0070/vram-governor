@@ -564,11 +564,45 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		writeOpenAIErrorCode(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_request")
 		return
 	}
+	// A queued stream gets its 200 and SSE comments while it waits, so the
+	// client and proxies in between do not time out a long queue. Once the
+	// headers are out, failures are reported in the stream.
+	headersSent := false
+	var keepalive func(*domain.Workload)
+	if flusher, ok := w.(http.Flusher); ok && envelope.Stream {
+		keepalive = func(waiting *domain.Workload) {
+			if !headersSent {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("X-Accel-Buffering", "no")
+				w.WriteHeader(http.StatusOK)
+				headersSent = true
+			}
+			note := "queued"
+			if waiting != nil && waiting.Decision.EstimatedStart != nil {
+				note += fmt.Sprintf("; estimated start %s", waiting.Decision.EstimatedStart.UTC().Format(time.RFC3339))
+			}
+			_, _ = fmt.Fprintf(w, ": %s\n\n", note)
+			flusher.Flush()
+		}
+	}
+	busy := func(row *domain.Workload) {
+		if !headersSent {
+			writeOpenAIBusy(w, row)
+			return
+		}
+		message := "the request could not be scheduled"
+		if row != nil && row.Decision.Blocker != "" {
+			message = row.Decision.Blocker
+		}
+		encoded, _ := json.Marshal(map[string]any{"error": map[string]any{"message": message, "type": "server_busy", "code": "capacity"}})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", encoded)
+	}
 	if (row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadQueued) && queuePolicy == domain.QueueWait && disruption != domain.DisruptionCheckpointable {
 		// Hold the HTTP request in the priority queue until admitted, the
 		// client disconnects, or the wait bound expires (then it is withdrawn
 		// and the client gets the usual busy response with Retry-After).
-		if admitted, waitErr := s.waitForOpenAIAdmission(r.Context(), row.Request.ID, maxWait); waitErr == nil {
+		if admitted, waitErr := s.waitForOpenAIAdmission(r.Context(), row.Request.ID, maxWait, keepalive); waitErr == nil {
 			row = admitted
 		} else {
 			_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
@@ -580,12 +614,12 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 			if row.Decision.Admitted || row.Decision.Blocker == "" {
 				row.Decision = domain.AdmissionDecision{Blocker: waitErr.Error(), BlockerCode: domain.BlockerCapacity, EstimatedStart: row.Decision.EstimatedStart, Confidence: row.Decision.Confidence}
 			}
-			writeOpenAIBusy(w, row)
+			busy(row)
 			return
 		}
 	}
 	if row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadRejected {
-		writeOpenAIBusy(w, row)
+		busy(row)
 		return
 	}
 	if envelope.Stream {
@@ -598,7 +632,7 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
-		started := false
+		started := headersSent
 		_, streamErr := s.workloads.RunStream(r.Context(), row.Request.ID, func(chunk []byte) error {
 			if !started {
 				w.WriteHeader(http.StatusOK)
@@ -1617,8 +1651,10 @@ func openAISchedulingControls(r *http.Request, p Principal, bodyPriority *int, b
 	if limit := p.MaxQueueWaitSeconds; limit > 0 && waitSeconds > limit {
 		waitSeconds = limit
 	}
-	if waitSeconds > 900 {
-		waitSeconds = 900
+	// Long reasoning jobs can hold a big model for many minutes, so a queue
+	// slot may be worth waiting an hour for.
+	if waitSeconds > 3600 {
+		waitSeconds = 3600
 	}
 	policy := domain.QueueFailFast
 	if strings.EqualFold(queue, string(domain.QueueWait)) {
@@ -1629,11 +1665,14 @@ func openAISchedulingControls(r *http.Request, p Principal, bodyPriority *int, b
 
 // waitForOpenAIAdmission polls a queued workload until the scheduler admits
 // it (any non-waiting state), the request context ends, or maxWait elapses.
-func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait time.Duration) (*domain.Workload, error) {
+// keepalive, when set, is called about every openAIQueueKeepalive with the
+// waiting row.
+func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait time.Duration, keepalive func(*domain.Workload)) (*domain.Workload, error) {
 	deadline := time.NewTimer(maxWait)
 	defer deadline.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	nextKeepalive := time.Now().Add(openAIQueueKeepalive)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1649,5 +1688,12 @@ func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait 
 		if row.Status != domain.WorkloadWaiting && row.Status != domain.WorkloadQueued {
 			return row, nil
 		}
+		if keepalive != nil && time.Now().After(nextKeepalive) {
+			keepalive(row)
+			nextKeepalive = time.Now().Add(openAIQueueKeepalive)
+		}
 	}
 }
+
+// openAIQueueKeepalive is how often a queued stream gets an SSE comment.
+var openAIQueueKeepalive = 15 * time.Second

@@ -378,8 +378,10 @@ func TestLLMAdapterUsesBoundedContextAndStripsGovernorMetadata(t *testing.T) {
 	if _, exists := forwarded["governor"]; exists {
 		t.Fatalf("private governor metadata leaked to backend: %+v", forwarded)
 	}
-	if stream, ok := forwarded["stream"].(bool); !ok || stream {
-		t.Fatalf("backend execution should be non-streaming: %+v", forwarded)
+	// Streamed upstream even for a non-streaming client, so a client that
+	// leaves stops the generation at the next token.
+	if stream, ok := forwarded["stream"].(bool); !ok || !stream {
+		t.Fatalf("backend execution should stream upstream: %+v", forwarded)
 	}
 }
 

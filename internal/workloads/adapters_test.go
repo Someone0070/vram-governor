@@ -131,19 +131,21 @@ func TestLocalLLMInjectedClockReceivesRawTokensAcrossAllPaths(t *testing.T) {
 		finish := clockSample{wall: finishWall, token: 101}
 		first := clockSample{wall: startWall.Add(time.Minute), token: 102}
 
+		// Sync and async chat now stream upstream too, so they sample the
+		// first token like the stream path.
 		runSync := func() {
-			clock := &rawClockFixture{times: []clockSample{start, finish}}
+			clock := &rawClockFixture{times: []clockSample{start, first, finish}}
 			adapter := NewHTTPAdapter("llamacpp", "llama", backend.Client())
 			adapter.setClockForTest(clock.now, clock.elapsed)
 			handle, err := adapter.Start(context.Background(), request, nil, Target{ID: "clocked", Endpoint: backend.URL})
-			if err != nil || !exactLLMPerformance(handle.Performance, "gateway_wall_clock", false) || !clock.valid(1, 2) {
+			if err != nil || !exactLLMPerformance(handle.Performance, "gateway_wall_clock", true) || !clock.valid(2, 3) {
 				t.Fatalf("sync path transformed raw clock tokens or measured wall time: handle=%+v err=%v", handle, err)
 			}
 		}
 		runSync()
 
 		runAsync := func() {
-			clock := &rawClockFixture{times: []clockSample{start, finish}}
+			clock := &rawClockFixture{times: []clockSample{start, first, finish}}
 			adapter := NewHTTPAdapter("llamacpp", "llama", backend.Client())
 			adapter.setClockForTest(clock.now, clock.elapsed)
 			handle, err := adapter.StartAsync(context.Background(), request, nil, Target{ID: "clocked", Endpoint: backend.URL})
@@ -164,7 +166,7 @@ func TestLocalLLMInjectedClockReceivesRawTokensAcrossAllPaths(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
-			if !exactLLMPerformance(handle.Performance, "gateway_wall_clock_async", false) || !clock.valid(1, 2) {
+			if !exactLLMPerformance(handle.Performance, "gateway_wall_clock_async", true) || !clock.valid(2, 3) {
 				t.Fatalf("async path transformed raw clock tokens or measured wall time: handle=%+v", handle)
 			}
 		}

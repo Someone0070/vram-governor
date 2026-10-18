@@ -211,11 +211,20 @@ func (b *nativeLlamaBackend) handleCompletion(w http.ResponseWriter, r *http.Req
 	b.mu.Lock()
 	b.requests = append(b.requests, nativeBackendRequest{Body: body, Conversation: conversation, Stream: stream, Resumed: resumed})
 	b.mu.Unlock()
-	if !stream {
+	// The urgent request is non-streaming for its client, but the gateway
+	// streams every chat request upstream (so a disconnect stops it), so it
+	// may arrive here with stream=true. Either way it completes at once.
+	if !stream || isNativeUrgentBody(body) {
 		b.mu.Lock()
 		b.slotProcessing = true
 		b.mu.Unlock()
 		defer func() { b.mu.Lock(); b.slotProcessing = false; b.mu.Unlock() }()
+		if stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, `data: {"id":"urgent-completion","choices":[{"index":0,"delta":{"role":"assistant","content":"URGENT_DONE"}}]}`+"\n\n")
+			_, _ = fmt.Fprint(w, `data: {"id":"urgent-completion","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`+"\n\ndata: [DONE]\n\n")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "urgent-completion", "choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": "URGENT_DONE"}}}, "usage": map[string]any{"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}})
 		return
@@ -823,7 +832,8 @@ func TestHTTPAdapterNodeCommandCheckpointContinuationE2E(t *testing.T) {
 		request := &requests[i]
 		if request.Resumed {
 			resumed = request
-		} else if !request.Stream {
+		} else if isNativeUrgentBody(request.Body) {
+			// Non-streaming for its client, streamed upstream by the gateway.
 			urgentBackend = request
 		} else {
 			initial = request
@@ -1148,4 +1158,15 @@ func TestNativeNodeCheckpointResumedDisconnectSignsCancelAndRelease(t *testing.T
 		}
 		return false
 	})
+}
+
+// isNativeUrgentBody reports whether body is nativeSubmitUrgent's request.
+func isNativeUrgentBody(body map[string]any) bool {
+	messages, _ := body["messages"].([]any)
+	for _, raw := range messages {
+		if message, ok := raw.(map[string]any); ok && message["content"] == "urgent" {
+			return true
+		}
+	}
+	return false
 }

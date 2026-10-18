@@ -77,6 +77,7 @@ type httpRun struct {
 	backendID      string
 	performance    *domain.ExecutionPerformance
 	cancel         context.CancelFunc
+	progress       *streamProgress
 	stitchBase     *PartialOutput
 	stitchSuffix   []byte
 	unsafeToolCall bool
@@ -765,7 +766,23 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 			}
 		}
 	}
-	result, status, headers, err := a.request(ctx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
+	var (
+		result  []byte
+		status  int
+		headers http.Header
+		err     error
+		stream  *streamProgress
+	)
+	if streamedLLMPath(a.kind, req.WorkloadType) {
+		var body map[string]any
+		if err = json.Unmarshal(payload, &body); err != nil {
+			return nil, err
+		}
+		stream = &streamProgress{maxTokens: requestMaxTokens(body)}
+		result, status, headers, err = a.requestAggregated(ctx, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, body, req.WorkloadType == WorkloadTypeCompletion, stream)
+	} else {
+		result, status, headers, err = a.request(ctx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
+	}
 	if err != nil {
 		return nil, &BackendError{TargetID: target.ID, Retryable: true, RetryAfter: 5 * time.Second, Message: a.kind + " transport failed: " + err.Error(), Cause: err}
 	}
@@ -795,7 +812,7 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 		}
 	} else {
 		h.Opaque = append(json.RawMessage(nil), result...)
-		h.Performance = a.measuredPerformance(startedAt, a.clockNow(), clockSample{}, result, "gateway_wall_clock")
+		h.Performance = a.measuredPerformance(startedAt, a.clockNow(), stream.firstTokenSample(), result, "gateway_wall_clock")
 		var accepted struct {
 			ID string `json:"id"`
 		}
@@ -836,11 +853,24 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 	id := newID("http-run")
 	path := llmPath(req)
 	runCtx, cancel := context.WithCancel(ctx)
+	var stream *streamProgress
+	if streamedLLMPath(a.kind, req.WorkloadType) {
+		stream = &streamProgress{maxTokens: requestMaxTokens(body)}
+	}
 	a.runMu.Lock()
-	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel}
+	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel, progress: stream}
 	a.runMu.Unlock()
 	go func() {
-		result, status, _, requestErr := a.request(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
+		var (
+			result     []byte
+			status     int
+			requestErr error
+		)
+		if stream != nil {
+			result, status, _, requestErr = a.requestAggregated(runCtx, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, body, req.WorkloadType == WorkloadTypeCompletion, stream)
+		} else {
+			result, status, _, requestErr = a.request(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
+		}
 		finishedAt := a.clockNow()
 		backendID := ""
 		if requestErr == nil && status >= 200 && status < 300 {
@@ -857,7 +887,7 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 		}
 		a.runMu.Lock()
 		if run := a.runs[id]; run != nil {
-			run.performance = a.measuredPerformance(startedAt, finishedAt, clockSample{}, result, "gateway_wall_clock_async")
+			run.performance = a.measuredPerformance(startedAt, finishedAt, stream.firstTokenSample(), result, "gateway_wall_clock_async")
 			// Publish completion only after the measured performance is attached;
 			// observers must never observe a successful run without its metrics.
 			run.done = true
@@ -1744,9 +1774,25 @@ func (a *HTTPAdapter) Observe(ctx context.Context, req domain.WorkloadRequest, p
 		done, runErr := run.done, run.err
 		output := append(json.RawMessage(nil), run.output...)
 		performance := run.performance
+		progress := run.progress
 		a.runMu.Unlock()
 		if !done {
-			return Observation{Status: domain.WorkloadRunning}, nil
+			observation := Observation{Status: domain.WorkloadRunning}
+			if progress != nil {
+				// Tokens written so far against the request's output limit: an
+				// upper bound, so the bar fills early when the answer is short.
+				tokens := progress.tokens.Load()
+				observation.ProgressStage = "generating"
+				observation.ProgressCurrent = int(tokens)
+				observation.ProgressTotal = int(progress.maxTokens)
+				if progress.maxTokens > 0 {
+					observation.Progress = min(0.99, float64(tokens)/float64(progress.maxTokens))
+				}
+				if tokens == 0 {
+					observation.ProgressStage = "reading prompt"
+				}
+			}
+			return observation, nil
 		}
 		if runErr != nil {
 			// A cancelled live segment is resolved by the manager: a preemption
