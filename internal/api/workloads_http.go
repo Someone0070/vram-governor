@@ -1,7 +1,6 @@
 package api
 
 import (
-	"math"
 	"bytes"
 	"context"
 	"encoding/hex"
@@ -9,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -647,6 +647,10 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 			return err
 		})
 		if streamErr != nil {
+			if r.Context().Err() != nil {
+				// An attachment wait can end before admission creates a segment.
+				_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
+			}
 			if !started && r.Context().Err() == nil {
 				w.Header().Set("Content-Type", "application/json")
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{"message": streamErr.Error(), "type": "backend_stream_error"}})

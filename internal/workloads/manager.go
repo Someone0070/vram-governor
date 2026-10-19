@@ -24,15 +24,16 @@ import (
 )
 
 type Manager struct {
-	liveProgress liveProgressTable
-	slowWatch    slowWatchdog
-	asyncRuns    sync.Map // workload id -> asyncRunRef of its background run
-	parkWatch    parkWatch
-	parkHolds    map[string]parkHold // target id -> last pause; guarded by placementMu
-	log          *slog.Logger
-	store        store.WorkloadStore
-	nodes        store.NodeStore
-	leaseTTL     time.Duration
+	liveProgress  liveProgressTable
+	slowWatch     slowWatchdog
+	asyncRuns     sync.Map // workload id -> asyncRunRef of its background run
+	streamClients sync.Map // workload id -> *streamClient waiting for attachment
+	parkWatch     parkWatch
+	parkHolds     map[string]parkHold // target id -> last pause; guarded by placementMu
+	log           *slog.Logger
+	store         store.WorkloadStore
+	nodes         store.NodeStore
+	leaseTTL      time.Duration
 
 	mu       sync.RWMutex
 	adapters map[string]Adapter
@@ -3962,6 +3963,7 @@ func (m *Manager) Close() {
 	m.recoveryWG.Wait()
 	m.loopWG.Wait()
 	m.asyncWG.Wait()
+	m.streamClients.Clear()
 }
 
 // trackAsync reserves a manager-owned goroutine/timer slot before Close can
@@ -4273,7 +4275,18 @@ func (m *Manager) Submit(ctx context.Context, req domain.WorkloadRequest) (*doma
 		return nil, false, err
 	}
 	w := &domain.Workload{Request: req, Revision: 1, Status: domain.WorkloadQueued, CreatedAt: now, UpdatedAt: now}
+	// Publish the client before the queued row can be picked up by reconciliation.
+	var client *streamClient
+	if req.InteractiveStream {
+		client = &streamClient{ctx: ctx}
+		if _, loaded := m.streamClients.LoadOrStore(req.ID, client); !loaded {
+			context.AfterFunc(ctx, func() { m.streamClients.CompareAndDelete(req.ID, client) })
+		}
+	}
 	stored, created, err := m.store.CreateWorkload(ctx, w)
+	if client != nil && (err != nil || !created) {
+		m.streamClients.CompareAndDelete(req.ID, client)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -5783,11 +5796,17 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 					m.lifecycleMu.Unlock()
 					return admitCandidateAdmitted
 				}
-				pending := &pendingStream{ctx: execCtx, cancel: cancel, target: target, reservation: reservation}
+				pending := &pendingStream{ctx: execCtx, cancel: cancel, target: target, reservation: reservation, attached: make(chan struct{})}
+				if client, ok := m.streamClients.Load(w.Request.ID); ok {
+					pending.clientCtx = client.(*streamClient).ctx
+				}
 				m.pendingStreams[w.Request.ID] = pending
 				m.asyncWG.Add(1)
-				pending.timer = time.AfterFunc(5*time.Second, func() {
+				pending.timer = time.AfterFunc(0, func() {
 					defer pending.timerDone.Do(m.untrackAsync)
+					if !pending.waitForAbandonedClient() {
+						return
+					}
 					m.expirePendingStream(w.Request.ID, pending)
 				})
 				m.mu.Unlock()
@@ -7276,6 +7295,10 @@ type activePlacement struct {
 	requestIncrementVerified bool
 }
 
+type streamClient struct {
+	ctx context.Context
+}
+
 type pendingStream struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -7283,6 +7306,32 @@ type pendingStream struct {
 	reservation *targetReservation
 	timer       *time.Timer
 	timerDone   sync.Once
+	clientCtx   context.Context
+	attached    chan struct{}
+	attachDone  sync.Once
+}
+
+func (p *pendingStream) waitForAbandonedClient() bool {
+	// Admission can finish long before Submit or the HTTP admission poll returns.
+	if p.clientCtx != nil {
+		select {
+		case <-p.clientCtx.Done():
+		case <-p.attached:
+			return false
+		case <-p.ctx.Done():
+			return false
+		}
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-p.attached:
+		return false
+	case <-p.ctx.Done():
+		return false
+	}
 }
 
 // errStreamPreempted is an internal segment result.  It is deliberately not
@@ -7362,7 +7411,13 @@ func (s *streamSession) isDisconnected() bool {
 // proves that the callback will not run. If Stop returns false, the callback
 // owns the slot and releases it in its defer after all expiration work ends.
 func (m *Manager) stopPendingStreamTimer(pending *pendingStream) {
-	if pending == nil || pending.timer == nil {
+	if pending == nil {
+		return
+	}
+	if pending.attached != nil {
+		pending.attachDone.Do(func() { close(pending.attached) })
+	}
+	if pending.timer == nil {
 		return
 	}
 	if pending.timer.Stop() {
@@ -9002,31 +9057,62 @@ func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) er
 		return nil, fmt.Errorf("manager is closed")
 	}
 	defer m.untrackAsync()
-	m.mu.Lock()
-	pending := m.pendingStreams[id]
-	if pending != nil {
-		delete(m.pendingStreams, id)
-		m.stopPendingStreamTimer(pending)
-	}
-	m.mu.Unlock()
-	if pending == nil {
-		return nil, fmt.Errorf("workload %s has no attachable stream", id)
-	}
-	if row, getErr := m.store.GetWorkload(ctx, id); getErr == nil {
-		var stopTracking func()
-		emit, stopTracking = m.trackLiveProgress(id, row.Request.Payload, emit)
-		defer stopTracking()
-	}
+	// Register before taking mu so a contended attachment still owns its deadline.
+	client := &streamClient{ctx: ctx}
+	m.streamClients.LoadOrStore(id, client)
+	defer m.streamClients.CompareAndDelete(id, client)
 	session := newStreamSession(emit)
-	m.mu.Lock()
-	// The pending entry is consumed exactly once. A second HTTP attachment is
-	// never accepted while the first response still owns the session.
-	if prior := m.streamSessions[id]; prior != nil {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	var pending *pendingStream
+	var checkedAt time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.lifecycleMu.Lock()
+		closed := m.lifecycleClosed
+		m.lifecycleMu.Unlock()
+		if closed {
+			return nil, fmt.Errorf("manager is closed")
+		}
+		m.mu.Lock()
+		if m.streamSessions[id] != nil {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("workload %s already has an attached stream", id)
+		}
+		pending = m.pendingStreams[id]
+		if pending != nil {
+			delete(m.pendingStreams, id)
+			m.stopPendingStreamTimer(pending)
+			// Publish the session with the claim so re-admission cannot lose it.
+			m.streamSessions[id] = session
+			m.streamClients.Delete(id)
+		}
 		m.mu.Unlock()
-		return nil, fmt.Errorf("workload %s already has an attached stream", id)
+		if pending != nil {
+			break
+		}
+		// The pending stream is checked in memory every tick; the durable row
+		// only once a second, since a requeued stream can wait for minutes.
+		if time.Since(checkedAt) >= time.Second {
+			checkedAt = time.Now()
+			row, err := m.store.GetWorkload(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if !row.Request.InteractiveStream || isTerminalWorkloadStatus(row.Status) {
+				return row, fmt.Errorf("workload %s has no attachable stream (%s)", id, row.Status)
+			}
+		}
+		// Running is durable before its pending stream is published. Requeues
+		// also retain this caller until a later admission supplies the segment.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
 	}
-	m.streamSessions[id] = session
-	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
 		if m.streamSessions[id] == session {
@@ -9034,6 +9120,12 @@ func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) er
 		}
 		m.mu.Unlock()
 	}()
+
+	if row, getErr := m.store.GetWorkload(ctx, id); getErr == nil {
+		var stopTracking func()
+		session.emit, stopTracking = m.trackLiveProgress(id, row.Request.Payload, emit)
+		defer stopTracking()
+	}
 
 	// Client disconnect is a session event, not a backend-segment event. The
 	// callback cancels only the currently running segment; if the victim is
