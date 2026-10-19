@@ -501,11 +501,10 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 			InterruptionConsent bool `json:"interruption_consent"`
 			Recoverable         bool `json:"recoverable"`
 			PreemptionBudget    int  `json:"preemption_budget"`
-			// Scheduling controls. Zero values fall back to the credential's
-			// defaults, then to priority 0 / fail_fast.
+			// Omitted controls inherit the credential and controller defaults.
 			Priority       *int   `json:"priority"`
 			QueuePolicy    string `json:"queue_policy"`
-			MaxWaitSeconds int    `json:"max_wait_seconds"`
+			MaxWaitSeconds *int   `json:"max_wait_seconds"`
 		} `json:"governor"`
 	}
 	_ = json.Unmarshal(body, &envelope)
@@ -1658,7 +1657,7 @@ func (s *Server) openAIQueueDefaults() (string, int) {
 // an OpenAI-compatible request: governor body fields, then X-VRAM-* headers,
 // then the credential defaults, then workloads.openai_default_*. Priority is
 // clamped later by prepareRequest.
-func openAISchedulingControls(r *http.Request, p Principal, bodyPriority *int, bodyQueue string, bodyWait int, defaultQueue string, defaultWait int) (int, domain.QueuePolicy, time.Duration) {
+func openAISchedulingControls(r *http.Request, p Principal, bodyPriority *int, bodyQueue string, bodyWait *int, defaultQueue string, defaultWait int) (int, domain.QueuePolicy, time.Duration) {
 	priority := p.DefaultPriority
 	if header := strings.TrimSpace(r.Header.Get("X-VRAM-Priority")); header != "" {
 		if value, err := strconv.Atoi(header); err == nil {
@@ -1679,7 +1678,7 @@ func openAISchedulingControls(r *http.Request, p Principal, bodyPriority *int, b
 		queue = strings.TrimSpace(bodyQueue)
 	}
 	waitSeconds := defaultWait
-	if p.MaxQueueWaitSeconds > 0 {
+	if p.MaxQueueWaitSeconds != 0 {
 		waitSeconds = p.MaxQueueWaitSeconds
 	}
 	if header := strings.TrimSpace(r.Header.Get("X-VRAM-Max-Wait-Seconds")); header != "" {
@@ -1687,19 +1686,14 @@ func openAISchedulingControls(r *http.Request, p Principal, bodyPriority *int, b
 			waitSeconds = value
 		}
 	}
-	if bodyWait > 0 {
-		waitSeconds = bodyWait
+	if bodyWait != nil {
+		waitSeconds = *bodyWait
 	}
 	if waitSeconds <= 0 {
-		waitSeconds = 120
+		waitSeconds = 0
 	}
-	if limit := p.MaxQueueWaitSeconds; limit > 0 && waitSeconds > limit {
+	if limit := p.MaxQueueWaitSeconds; limit > 0 && (waitSeconds == 0 || waitSeconds > limit) {
 		waitSeconds = limit
-	}
-	// Long reasoning jobs can hold a big model for many minutes, so a queue
-	// slot may be worth waiting an hour for.
-	if waitSeconds > 3600 {
-		waitSeconds = 3600
 	}
 	policy := domain.QueueFailFast
 	if strings.EqualFold(queue, string(domain.QueueWait)) {
@@ -1713,8 +1707,13 @@ func openAISchedulingControls(r *http.Request, p Principal, bodyPriority *int, b
 // keepalive, when set, is called about every openAIQueueKeepalive with the
 // waiting row.
 func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait time.Duration, keepalive func(*domain.Workload)) (*domain.Workload, error) {
-	deadline := time.NewTimer(maxWait)
-	defer deadline.Stop()
+	// A nil deadline keeps unbounded waits tied to the client connection.
+	var deadline <-chan time.Time
+	if maxWait > 0 {
+		timer := time.NewTimer(maxWait)
+		defer timer.Stop()
+		deadline = timer.C
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	nextKeepalive := time.Now().Add(openAIQueueKeepalive)
@@ -1722,7 +1721,7 @@ func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-deadline.C:
+		case <-deadline:
 			return nil, fmt.Errorf("queue wait exceeded %s", maxWait)
 		case <-ticker.C:
 		}

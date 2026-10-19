@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -50,7 +51,8 @@ func containsModel(models []string, model string) bool {
 // runSpeech queues one speech job and waits for the server's JSON reply.
 func (s *Server) runSpeech(r *http.Request, p Principal, body workloads.SpeechRequest) (map[string]any, int, error) {
 	payload, _ := json.Marshal(body)
-	priority, queuePolicy, maxWait := openAISchedulingControls(r, p, nil, "wait", 0, "wait", 1800)
+	_, defaultWait := s.openAIQueueDefaults()
+	priority, queuePolicy, maxWait := openAISchedulingControls(r, p, nil, "", nil, "wait", defaultWait)
 	req := domain.WorkloadRequest{Plane: domain.PlaneOpenAI, Adapter: "speech", WorkloadType: workloads.WorkloadTypeSpeech, Payload: payload, QoS: domain.QoSInteractive, Priority: priority, QueuePolicy: queuePolicy, Disruption: domain.DisruptionLocked, Egress: domain.EgressLocalOnly}
 	if err := s.prepareRequest(r, p, &req); err != nil {
 		return nil, http.StatusForbidden, err
@@ -61,14 +63,14 @@ func (s *Server) runSpeech(r *http.Request, p Principal, body workloads.SpeechRe
 	}
 	if row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadQueued {
 		if _, waitErr := s.waitForOpenAIAdmission(r.Context(), row.Request.ID, maxWait, nil); waitErr != nil {
-			_ = s.workloads.Cancel(r.Context(), row.Request.ID, row.Request.OwnerID, false)
+			_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
 			return nil, http.StatusServiceUnavailable, waitErr
 		}
 	}
 	row, err = s.workloads.Wait(r.Context(), row.Request.ID)
 	if err != nil {
 		if r.Context().Err() != nil {
-			_ = s.workloads.Cancel(r.Context(), row.Request.ID, row.Request.OwnerID, false)
+			_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
 		}
 		return nil, http.StatusServiceUnavailable, err
 	}

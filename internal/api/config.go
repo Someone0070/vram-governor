@@ -149,11 +149,8 @@ func (c *Config) validateOpenAIQueueDefaults() error {
 		return fmt.Errorf("workloads.openai_default_queue_policy must be fail_fast or wait")
 	}
 	c.Workloads.OpenAIDefaultQueuePolicy = policy
-	if c.Workloads.OpenAIDefaultMaxWaitSeconds == 0 {
-		c.Workloads.OpenAIDefaultMaxWaitSeconds = 120
-	}
-	if c.Workloads.OpenAIDefaultMaxWaitSeconds < 1 || c.Workloads.OpenAIDefaultMaxWaitSeconds > 3600 {
-		return fmt.Errorf("workloads.openai_default_max_wait_seconds must be between 1 and 3600")
+	if c.Workloads.OpenAIDefaultMaxWaitSeconds < 0 {
+		return fmt.Errorf("workloads.openai_default_max_wait_seconds must be non-negative (0 means no limit)")
 	}
 	return nil
 }
@@ -692,7 +689,7 @@ type WorkloadTargetConfig struct {
 	MaxSlowdown                float64                      `yaml:"max_slowdown"`
 	SafetyCritical             bool                         `yaml:"safety_critical"`
 	// ComfyUI marks the native ComfyUI behind the LB-hosted web UI (/comfy/).
-	ComfyUI bool `yaml:"comfy_ui"`
-	Provider                   string                       `yaml:"provider"`
-	Quarantined                bool                         `yaml:"quarantined"`
+	ComfyUI     bool   `yaml:"comfy_ui"`
+	Provider    string `yaml:"provider"`
+	Quarantined bool   `yaml:"quarantined"`
 }
