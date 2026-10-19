@@ -198,3 +198,82 @@ func TestParkedRunIsRequeuedNotFailed(t *testing.T) {
 		t.Fatalf("workload %+v err=%v", latest, err)
 	}
 }
+
+// feedCurve records n jobs writing at total tok/s for several clean ticks.
+func feedCurve(mgr *Manager, targetID string, n int, total float64, start time.Time) time.Time {
+	w := &mgr.parkWatch
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.initLocked()
+	jobs := make([]curveJob, n)
+	at := start
+	for tick := 0; tick <= curveMinSamples+1; tick++ {
+		for i := range jobs {
+			jobs[i] = curveJob{id: "curve-" + string(rune('a'+i)), written: int64(float64(tick) * total / float64(n)), writing: true}
+		}
+		w.sampleCurveLocked(targetID, jobs, at)
+		at = at.Add(time.Second)
+	}
+	return at
+}
+
+func TestThroughputCurveLearnsCombinedSpeedFromCleanTicks(t *testing.T) {
+	mgr, _, target, _ := overcommitFixture(t)
+	now := feedCurve(mgr, target.ID, 4, 62, time.Now().Add(-time.Minute))
+	stat := mgr.parkWatch.curves[target.ID][4]
+	if stat == nil || stat.count < curveMinSamples || stat.mean < 55 || stat.mean > 70 {
+		t.Fatalf("curve point for 4 jobs: %+v", stat)
+	}
+	// a job still reading its prompt makes the tick unclean
+	mgr.parkWatch.mu.Lock()
+	before := stat.count
+	mgr.parkWatch.sampleCurveLocked(target.ID, []curveJob{{id: "curve-a", written: 9999, writing: true}, {id: "new", writing: false}}, now)
+	mgr.parkWatch.mu.Unlock()
+	if mgr.parkWatch.curves[target.ID][2] != nil || stat.count != before {
+		t.Fatal("a tick with a job reading its prompt was sampled")
+	}
+}
+
+func TestThroughputGovernorStopsAdmittingWhenMoreJobsAreSlower(t *testing.T) {
+	mgr, adapter, target, pool := overcommitFixture(t)
+	start := time.Now().Add(-time.Minute)
+	feedCurve(mgr, target.ID, 4, 62, start)
+	feedCurve(mgr, target.ID, 5, 50, start)
+	for _, id := range []string{"a", "b", "c", "d"} {
+		place(mgr, adapter, target, id, 2000, 2000, 500, true)
+	}
+	mgr.placementMu.Lock()
+	_, reason := mgr.poolAdmitLocked(target.ID, pool, 4000, 2000, true)
+	mgr.placementMu.Unlock()
+	if !strings.Contains(reason, "tok/s") {
+		t.Fatalf("a fifth job was admitted although 5 jobs write slower than 4: %q", reason)
+	}
+	// an unknown point is explored
+	mgr2, adapter2, target2, pool2 := overcommitFixture(t)
+	feedCurve(mgr2, target2.ID, 4, 62, start)
+	for _, id := range []string{"a", "b", "c", "d"} {
+		place(mgr2, adapter2, target2, id, 2000, 2000, 500, true)
+	}
+	mgr2.placementMu.Lock()
+	_, reason = mgr2.poolAdmitLocked(target2.ID, pool2, 4000, 2000, true)
+	mgr2.placementMu.Unlock()
+	if reason != "" {
+		t.Fatalf("an untried job count was not explored: %q", reason)
+	}
+}
+
+func TestThroughputGovernorPausesWhenFewerJobsWereFaster(t *testing.T) {
+	mgr, adapter, target, _ := overcommitFixture(t)
+	start := time.Now().Add(-time.Minute)
+	feedCurve(mgr, target.ID, 4, 62, start)
+	feedCurve(mgr, target.ID, 5, 50, start)
+	place(mgr, adapter, target, "a", 2000, 2000, 900, true)
+	place(mgr, adapter, target, "b", 2000, 2000, 800, true)
+	place(mgr, adapter, target, "c", 2000, 2000, 700, true)
+	place(mgr, adapter, target, "d", 2000, 2000, 600, true)
+	place(mgr, adapter, target, "e", 2000, 2000, 100, true)
+	mgr.checkOvercommittedPools(context.Background(), time.Now())
+	if len(adapter.parked) != 1 || adapter.parked[0] != "run-e" {
+		t.Fatalf("paused %v; want the least-invested job paused because 5 jobs are slower than 4", adapter.parked)
+	}
+}

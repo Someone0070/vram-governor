@@ -74,6 +74,11 @@ type parkWatch struct {
 	at      map[string]time.Time
 	latency map[string]time.Duration // target -> measured pause-to-freed time
 	parks   map[string]parkRecord    // workload -> its pauses
+	// throughput curve (throughput.go)
+	curves     map[string]map[int]*tpsStat // target -> job count -> combined tok/s
+	prevTokens map[string]int64            // workload -> tokens written at the last tick
+	prevSet    map[string]string           // target -> its jobs at the last tick
+	prevAt     map[string]time.Time
 }
 
 type parkRecord struct {
@@ -179,6 +184,9 @@ func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt 
 			pausable++
 		}
 	}
+	if reason := m.throughputAllowsLocked(targetID, running); reason != "" {
+		return false, reason
+	}
 	if reserved == 0 || reserved+need <= pool.PoolTokens {
 		return false, ""
 	}
@@ -240,10 +248,12 @@ func (m *Manager) parkWatchdogLoop(ctx context.Context) {
 type parkCandidate struct {
 	placement activePlacement
 	written   int64
+	writing   bool // past its prompt
 }
 
 // checkOvercommittedPools pauses a job on every route whose pool would fill
-// before a pause could free room.
+// before a pause could free room, or that runs measurably slower than it did
+// with one job fewer.
 func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 	type routeState struct {
 		reserved, used int
@@ -266,7 +276,7 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 		state.reserved += active.contextTokens
 		state.used += used
 		state.written += written
-		state.jobs = append(state.jobs, parkCandidate{placement: active, written: written})
+		state.jobs = append(state.jobs, parkCandidate{placement: active, written: written, writing: written > 0})
 	}
 	for targetID, hold := range m.parkHolds {
 		if !hold.victimGone {
@@ -290,7 +300,9 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 		victim activePlacement
 		free   int
 		rate   float64
+		reason string
 	}
+	running := make(map[string]bool)
 	var orders []parkOrder
 	for targetID, state := range routes {
 		target := m.targetByID(targetID)
@@ -304,11 +316,27 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 			w.rate[targetID] = pool.DecodeTPS * float64(len(state.jobs))
 		}
 		w.total[targetID], w.at[targetID] = state.written, now
-		if !pooled || state.reserved <= pool.PoolTokens || len(state.jobs) < 2 || pausing[targetID] {
-			continue // reservations fit (nothing can overflow), or a pause is under way
+		jobs := make([]curveJob, 0, len(state.jobs))
+		writing := 0
+		for _, job := range state.jobs {
+			jobs = append(jobs, curveJob{id: job.placement.workloadID, written: job.written, writing: job.writing})
+			running[job.placement.workloadID] = true
+			if job.writing {
+				writing++
+			}
+		}
+		w.sampleCurveLocked(targetID, jobs, now)
+		if !pooled || len(state.jobs) < 2 || pausing[targetID] {
+			continue // nothing to choose from, or a pause is under way
 		}
 		free := pool.PoolTokens - state.used
-		if need := int(w.rateLocked(targetID, pool, len(state.jobs)) * w.reactionLocked(targetID).Seconds()); free > need {
+		reason := ""
+		if need := int(w.rateLocked(targetID, pool, len(state.jobs)) * w.reactionLocked(targetID).Seconds()); state.reserved > pool.PoolTokens && free <= need {
+			reason = "context pool nearly full"
+		} else if faster, current, fewer := w.fewerJobsFasterLocked(targetID, writing, now); faster {
+			reason = fmt.Sprintf("%d jobs write %.0f tok/s together, %d wrote %.0f", writing, current, writing-1, fewer)
+		}
+		if reason == "" {
 			continue
 		}
 		// The job with the least invested work: what it has written now plus
@@ -336,13 +364,14 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 		record.written += victim.written + 1
 		record.last = now
 		w.parks[victim.placement.workloadID] = record
-		orders = append(orders, parkOrder{target: target, victim: victim.placement, free: free, rate: w.rate[targetID]})
+		orders = append(orders, parkOrder{target: target, victim: victim.placement, free: free, rate: w.rate[targetID], reason: reason})
 	}
 	for id, record := range w.parks {
 		if now.Sub(record.last) > 24*time.Hour {
 			delete(w.parks, id)
 		}
 	}
+	w.forgetJobsLocked(running)
 	w.mu.Unlock()
 
 	for _, order := range orders {
@@ -369,9 +398,9 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 			m.placementMu.Unlock()
 			continue
 		}
-		m.log.Info("context pool nearly full; pausing the job with the least invested work (its KV goes to RAM)",
+		m.log.Info("pausing the job with the least invested work (its KV goes to RAM)", "reason", order.reason,
 			"target_id", order.target.ID, "workload_id", order.victim.workloadID, "free_tokens", order.free, "tokens_per_s", int(order.rate))
-		m.audit(ctx, "", order.victim.workloadID, "workload.parked", "info", map[string]any{"target_id": order.target.ID, "free_tokens": order.free, "tokens_per_s": order.rate})
+		m.audit(ctx, "", order.victim.workloadID, "workload.parked", "info", map[string]any{"target_id": order.target.ID, "reason": order.reason, "free_tokens": order.free, "tokens_per_s": order.rate})
 	}
 }
 
