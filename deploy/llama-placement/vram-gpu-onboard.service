@@ -1,0 +1,12 @@
+[Unit]
+Description=Give every GPU a llama.cpp router (vram-gpu-onboard)
+After=local-fs.target nvidia-persistenced.service
+Before=vram-governor-node-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vram-gpu-onboard
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
