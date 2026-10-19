@@ -2,6 +2,7 @@ package workloads
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -296,5 +297,35 @@ func TestTransientFailureIsRetriedWhenNothingWasDelivered(t *testing.T) {
 			t.Fatalf("stream=%v: retried=%v", stream, retried)
 		}
 		mgr.Close()
+	}
+}
+
+// A controller restart ends a llama.cpp or speech run (an HTTP request held
+// by the old process). With nothing delivered to a client that does not
+// stream, the job runs again instead of failing; a streaming client's job
+// still fails (its connection went with the controller).
+func TestControllerRestartRerunsRequestBoundJobs(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		backing := store.NewMemoryStore()
+		now := time.Now().UTC()
+		request := domain.WorkloadRequest{ID: "restart-rerun", OwnerID: "owner", Adapter: "llamacpp", InteractiveStream: stream,
+			Payload: json.RawMessage(`{"model":"m","messages":[{"role":"user","content":"hello"}]}`)}
+		if _, _, err := backing.CreateWorkload(ctx, &domain.Workload{Request: request, Status: domain.WorkloadRunning,
+			Plan:      &domain.ExecutionPlan{ID: "plan", WorkloadID: request.ID, TargetID: "llm", AcceleratorID: "gpu-0"},
+			Execution: &domain.ExecutionHandle{ExternalID: "http-run-from-dead-controller", StartedAt: now},
+			CreatedAt: now, UpdatedAt: now, StartedAt: &now, ExecutionAttempts: 1}); err != nil {
+			t.Fatal(err)
+		}
+		manager := NewManager(quietLogger(), backing, time.Second)
+		manager.RegisterAdapter(NewHTTPAdapter("llamacpp", "llama", nil))
+		manager.Start(ctx)
+		recovered, err := manager.Get(ctx, request.ID)
+		failed := err == nil && recovered.Status == domain.WorkloadFailed
+		if failed != stream {
+			t.Fatalf("stream=%v: %+v err=%v", stream, recovered, err)
+		}
+		cancel()
+		manager.Close()
 	}
 }

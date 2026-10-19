@@ -3031,7 +3031,17 @@ func (m *Manager) Start(ctx context.Context) {
 				continue
 			}
 			releaseBudget := false
-			if w.Request.Recoverable && w.Execution == nil {
+			if !w.Request.Recoverable && m.runEndsWithController(w) {
+				// The run was an HTTP request from the old controller process
+				// (llama.cpp, speech): it ended with it and delivered nothing
+				// to a client that does not stream, so it simply runs again.
+				releaseBudget = true
+				w.Status = domain.WorkloadQueued
+				w.StartedAt = nil
+				w.Execution = nil
+				w.Plan = nil
+				w.Error = "controller restarted; running the job again"
+			} else if w.Request.Recoverable && w.Execution == nil {
 				releaseBudget = true
 				w.Status = domain.WorkloadQueued
 				w.StartedAt = nil
@@ -8810,6 +8820,26 @@ func (m *Manager) finishReleasedReservationLocked(reservation *targetReservation
 		delete(m.targetActive, reservation.targetID)
 		delete(m.targetLeases, reservation.targetID)
 	}
+}
+
+// runEndsWithController reports a running workload whose execution is an
+// HTTP request held by this controller process (local llama.cpp, speech) and
+// whose client does not stream: a controller restart ended the run and
+// nothing reached the client. ComfyUI prompts keep running on their own.
+func (m *Manager) runEndsWithController(w *domain.Workload) bool {
+	if w.Request.InteractiveStream {
+		return false
+	}
+	m.mu.RLock()
+	adapter := m.adapters[w.Request.Adapter]
+	m.mu.RUnlock()
+	switch a := adapter.(type) {
+	case *SpeechAdapter:
+		return true
+	case *HTTPAdapter:
+		return a.kind == "llama"
+	}
+	return false
 }
 
 // lifecycleContext returns the manager-owned cancellation context without
