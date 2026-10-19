@@ -2351,3 +2351,40 @@ func TestManagedComfyReclaimUsesTheHarnessObservation(t *testing.T) {
 		t.Fatalf("harness saw fences %v", fences)
 	}
 }
+
+// A request for a model already loaded on a multi-GPU route that shares cards
+// with the faster route it was sent to must be able to move it: its own queued
+// demand used to protect the loaded copy, so the request waited on itself
+// until its deadline (Gemma 4 26B on the 3-card route vs 4070+2080 Ti, 429
+// after 330 s). Work running on that copy still protects it.
+func TestSameModelOnSharedGPUsIsProtectedOnlyByRunningWork(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		ctx := context.Background()
+		backing := store.NewMemoryStore()
+		mgr := NewManager(quietLogger(), backing, time.Second)
+		adapter := newAdmissionLifecycleAdapter("llm")
+		mgr.RegisterAdapter(adapter)
+		selected := Target{ID: "pair", Adapter: "llm", AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu2"}, SupportsModelLifecycle: true, Enabled: true}
+		foreign := Target{ID: "triple", Adapter: "llm", AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1", "gpu2"}, SupportsModelLifecycle: true, Enabled: true}
+		mgr.RegisterTarget(selected)
+		mgr.RegisterTarget(foreign)
+		adapter.SetLoaded("gemma", true)
+		if _, err := backing.UpsertModelResidency(ctx, &domain.ModelResidency{TargetID: foreign.ID, Model: "gemma", AcceleratorID: "gpu0", Policy: domain.ResidencyAuto, DesiredTier: domain.ResidencyHotVRAM, ObservedTier: domain.ResidencyHotVRAM}); err != nil {
+			t.Fatal(err)
+		}
+		work := &domain.Workload{Request: domain.WorkloadRequest{ID: "chat", OwnerID: "o", Adapter: "llm", Payload: json.RawMessage(`{"model":"gemma"}`)}, Status: domain.WorkloadQueued}
+		if _, _, err := backing.CreateWorkload(ctx, work); err != nil {
+			t.Fatal(err)
+		}
+		if running {
+			mgr.placementMu.Lock()
+			mgr.activePlacements["other"] = activePlacement{workloadID: "other", targetID: foreign.ID, model: "gemma"}
+			mgr.placementMu.Unlock()
+		}
+		_, err := mgr.reclaimForeignTargets(ctx, selected, work, nil)
+		protected := err != nil && (strings.Contains(err.Error(), "protected") || strings.Contains(err.Error(), "running work"))
+		if protected != running {
+			t.Fatalf("running=%v: err=%v", running, err)
+		}
+	}
+}

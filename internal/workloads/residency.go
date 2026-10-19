@@ -1603,6 +1603,36 @@ func residencyTime(row *domain.ModelResidency) time.Time {
 	return latest
 }
 
+// modelActiveOnTarget reports whether model is running work on targetID.
+func (m *Manager) modelActiveOnTarget(model, targetID string) bool {
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
+	for _, placement := range m.activePlacements {
+		if placement.model == model && placement.targetID == targetID {
+			return true
+		}
+	}
+	return false
+}
+
+// workloadModel is the model a workload needs, or "" when unknown.
+func (m *Manager) workloadModel(ctx context.Context, workload *domain.Workload) string {
+	if workload == nil {
+		return ""
+	}
+	m.mu.RLock()
+	adapter := m.adapters[workload.Request.Adapter]
+	m.mu.RUnlock()
+	if adapter == nil {
+		return ""
+	}
+	requirements, err := adapter.Requirements(ctx, workload.Request)
+	if err != nil {
+		return ""
+	}
+	return requirements.Model
+}
+
 func (m *Manager) modelHasQueuedDemand(ctx context.Context, model string) bool {
 	rows, err := m.store.ListWorkloads(ctx)
 	if err != nil {
@@ -2109,7 +2139,16 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 				if residency.Policy == domain.ResidencyPinned || residency.Policy == domain.ResidencyManual || residency.Policy == domain.ResidencyOff {
 					return transitionIDs, fmt.Errorf("foreign resident %s on %s is protected by %s policy", model, foreign.ID, residency.Policy)
 				}
-				if m.modelHasActiveDemand(model) || m.modelHasQueuedDemand(ctx, model) {
+				if model == m.workloadModel(ctx, workload) {
+					// The same model loaded on a target sharing these GPUs (a
+					// multi-GPU route beside a faster pair): queued demand for
+					// it, this request included, is served by the copy being
+					// loaded, so only work running on that copy protects it.
+					// Counting the queue deadlocked the request on itself.
+					if m.modelActiveOnTarget(model, foreign.ID) {
+						return transitionIDs, fmt.Errorf("foreign resident %s on %s is running work", model, foreign.ID)
+					}
+				} else if m.modelHasActiveDemand(model) || m.modelHasQueuedDemand(ctx, model) {
 					return transitionIDs, fmt.Errorf("foreign resident %s on %s is protected by active or queued demand", model, foreign.ID)
 				}
 				fence := m.reclaimLease(selected, foreign, lease)
