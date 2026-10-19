@@ -50,6 +50,18 @@ for m in models:
 sys.exit(0)
 PY
 }
+router_empty() {
+    python3 - "$1" <<'PY'
+import json, sys, urllib.request
+try:
+    models = json.load(urllib.request.urlopen(sys.argv[1] + "/models", timeout=5))["data"]
+except Exception:
+    sys.exit(1)  # unknown: leave it alone
+busy = [m for m in models if (m.get("status") or {}).get("value") in ("loaded", "loading")]
+sys.exit(1 if busy else 0)
+PY
+}
+
 # Slots follow the job sizes each model has served: restart an idle router
 # whose generated pools (slots, pool) differ from what it runs with.
 resize_idle_routers() {
@@ -66,7 +78,10 @@ new = json.loads(text[text.rindex("\n{") + 1:]) if "\n{" in text else {}
 old = json.load(open(sys.argv[1]))
 pick = lambda d: {m: (v.get("slots"), v.get("pool_tokens")) for m, v in d.items()}
 sys.exit(0 if pick(new) != pick(old) else 1)' "$pools"; then
-            if router_idle "http://127.0.0.1:$port"; then
+            # Only a router with no model loaded: one that looks idle may be
+            # between jobs of a running pipeline (a restart at 23:00 killed
+            # them). New sizing otherwise applies at the router's next start.
+            if router_empty "http://127.0.0.1:$port"; then
                 echo "resizing slots: restarting $unit"
                 systemctl restart "$unit"
             fi
