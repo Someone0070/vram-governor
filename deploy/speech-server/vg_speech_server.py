@@ -65,6 +65,11 @@ MODELS = {
 
 gpu_lock = threading.Lock()  # one CUDA job at a time; the LB gives this target one slot
 vulkan_locks = {}
+# Jobs waiting for each GPU route here: the LB sends the next job while one
+# runs (its upload and decode overlap the GPU work), and the GPU worker stays
+# loaded for it, stopping only when no job is left for that card.
+gpu_waiting = {}
+gpu_waiting_lock = threading.Lock()
 state = {"whisper": None, "cohere": None, "workers": {}, "last_used": {}}
 
 
@@ -288,7 +293,9 @@ def worker(name, cuda=None):
     if key not in state["workers"]:
         if name == "parakeet":
             args = ["parakeet", os.path.join(MODELS_DIR, "parakeet-tdt-0.6b-v3-onnx")] + (["cuda"] if cuda is not None else [])
-            state["workers"][key] = Worker(key, ASR_PYTHON, args, {"CUDA_VISIBLE_DEVICES": str(cuda)} if cuda is not None else None)
+            # VG_CUDA_LIBS: where onnxruntime finds cuDNN (ComfyUI's venv has it)
+            env = {"CUDA_VISIBLE_DEVICES": str(cuda), "LD_LIBRARY_PATH": ":".join(filter(None, [os.environ.get("VG_CUDA_LIBS", ""), os.environ.get("LD_LIBRARY_PATH", "")]))}
+            state["workers"][key] = Worker(key, ASR_PYTHON, args, env if cuda is not None else None)
         else:
             state["workers"][key] = Worker(key, OCR_PYTHON, ["ocr", os.path.join(OCR_DIR, "PP-OCRv5_server_det"), os.path.join(OCR_DIR, "PP-OCRv5_server_rec")])
     return state["workers"][key]
@@ -357,13 +364,20 @@ def transcribe(model_id, data, language, prompt, task, gpu=""):
             if cuda is None:
                 reply = worker("parakeet").call({"audio": path})
             else:
-                # on the GPU only for this job: the LB hands the card on after it
-                with vulkan_locks.setdefault(gpu, threading.Lock()):
-                    held = worker("parakeet", cuda)
-                    try:
+                # on the GPU only while jobs are here: the LB hands the card on
+                with gpu_waiting_lock:
+                    gpu_waiting[gpu] = gpu_waiting.get(gpu, 0) + 1
+                held = None
+                try:
+                    with vulkan_locks.setdefault(gpu, threading.Lock()):
+                        held = worker("parakeet", cuda)
                         reply = held.call({"audio": path})
-                    finally:
-                        held.stop()
+                finally:
+                    with gpu_waiting_lock:
+                        gpu_waiting[gpu] -= 1
+                        last = gpu_waiting[gpu] == 0
+                    if last and held is not None:
+                        held.stop()  # no job left for this card: free its VRAM
         finally:
             os.unlink(path)
         text, segments, words = reply["text"], reply["segments"], reply.get("words")

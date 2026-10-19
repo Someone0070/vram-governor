@@ -13,6 +13,8 @@ Environment=OMP_NUM_THREADS=6
 # Vulkan index per GPU (whisper.cpp)
 Environment=VG_CUDA_DEVICES=gpu0=0,gpu2=1
 Environment=VG_VULKAN_DEVICES=gpu1=1,gpu2=2
+# cuDNN for onnxruntime-gpu (CUDA 12 build) in the Parakeet GPU workers
+Environment=VG_CUDA_LIBS=/opt/ComfyUI/venv/lib/python3.12/site-packages/nvidia/cudnn/lib
 Restart=on-failure
 RestartSec=5
 
