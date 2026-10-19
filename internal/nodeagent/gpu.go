@@ -23,7 +23,7 @@ func QueryGPUTelemetry(ctx context.Context) ([]wsproto.AcceleratorTelemetry, err
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "nvidia-smi",
-		"--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,driver_version,power.draw,power.limit,fan.speed,clocks.gr,clocks.mem,pcie.link.gen.current,pcie.link.width.current,pstate",
+		"--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,driver_version,power.draw,power.limit,fan.speed,clocks.gr,clocks.mem,pcie.link.gen.current,pcie.link.width.current,pstate,pci.bus_id",
 		"--format=csv,noheader,nounits",
 	)
 	var out, errBuf bytes.Buffer
@@ -43,6 +43,7 @@ func QueryGPUTelemetry(ctx context.Context) ([]wsproto.AcceleratorTelemetry, err
 					}
 					rows = append(rows, amd...)
 				}
+				assignStableIndexes(rows, gpuIndexFile)
 			}
 			return rows, err
 		}
@@ -51,6 +52,7 @@ func QueryGPUTelemetry(ctx context.Context) ([]wsproto.AcceleratorTelemetry, err
 	// counters rather than treating the machine as GPU-less.
 	amd, amdErr := queryAMDGPUTelemetry(ctx, "/sys/class/drm")
 	if amdErr == nil && len(amd) > 0 {
+		assignStableIndexes(amd, gpuIndexFile)
 		return amd, nil
 	}
 	if nvidiaErr != nil && !errors.Is(nvidiaErr, exec.ErrNotFound) {
@@ -68,7 +70,7 @@ func parseNvidiaSMICSV(csv string) ([]wsproto.AcceleratorTelemetry, error) {
 			continue
 		}
 		fields := strings.Split(line, ",")
-		if len(fields) != 7 && len(fields) != 16 {
+		if len(fields) != 7 && len(fields) != 16 && len(fields) != 17 {
 			return result, fmt.Errorf("unexpected nvidia-smi csv row (%d fields): %q", len(fields), line)
 		}
 		for i := range fields {
@@ -109,7 +111,7 @@ func parseNvidiaSMICSV(csv string) ([]wsproto.AcceleratorTelemetry, error) {
 			UtilizationPct: util,
 			TemperatureC:   temp,
 		}
-		if len(fields) == 16 {
+		if len(fields) >= 16 {
 			row.Driver = fields[7]
 			row.PowerDrawW = optionalFloat(fields[8])
 			row.PowerLimitW = optionalFloat(fields[9])
@@ -119,6 +121,9 @@ func parseNvidiaSMICSV(csv string) ([]wsproto.AcceleratorTelemetry, error) {
 			row.PCIeGeneration = int(optionalFloat(fields[13]))
 			row.PCIeWidth = int(optionalFloat(fields[14]))
 			row.PerformanceState = fields[15]
+		}
+		if len(fields) == 17 {
+			row.PCIBusID = normalizePCIBusID(fields[16])
 		}
 		result = append(result, row)
 	}

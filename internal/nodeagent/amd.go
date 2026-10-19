@@ -59,7 +59,7 @@ func queryAMDGPUTelemetry(ctx context.Context, drmRoot string) ([]wsproto.Accele
 			kind = "unified"
 		} // Phoenix3 APU.
 		row := wsproto.AcceleratorTelemetry{
-			Index: index, Name: name, Vendor: "amd", MemoryKind: kind, Driver: "amdgpu",
+			Index: index, Name: name, Vendor: "amd", MemoryKind: kind, Driver: "amdgpu", PCIBusID: amdPCIBusID(device),
 			VRAMTotalMB: total / mib, VRAMUsedMB: used / mib, VRAMFreeMB: (total - used) / mib,
 		}
 		if busy, err := readSysfsInt(filepath.Join(device, "gpu_busy_percent")); err == nil && busy >= 0 && busy <= 100 {
@@ -117,4 +117,13 @@ func amdMarketingName(pciID, revision string) string {
 		}
 	}
 	return "AMD Radeon (" + pciID + ")"
+}
+
+// amdPCIBusID is the PCI address a DRM card's device link points at.
+func amdPCIBusID(device string) string {
+	resolved, err := filepath.EvalSymlinks(device)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(filepath.Base(resolved))
 }
