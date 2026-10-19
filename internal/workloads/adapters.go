@@ -1018,10 +1018,11 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 		backendRequest.Header.Set("Authorization", target.Authorization)
 	}
 	startedAt := a.clockNow()
-	response, err := a.client.Do(backendRequest)
+	response, err := a.streamClient().Do(backendRequest)
 	if err != nil {
 		return nil, &BackendError{TargetID: target.ID, Retryable: true, RetryAfter: 5 * time.Second, Message: a.kind + " transport failed: " + err.Error(), Cause: err}
 	}
+	response.Body = withIdleTimeout(response.Body, upstreamIdleTimeout)
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
@@ -1298,7 +1299,10 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 		}
 		var response *http.Response
 		if requestErr == nil {
-			response, requestErr = a.client.Do(backendRequest)
+			response, requestErr = a.streamClient().Do(backendRequest)
+			if requestErr == nil {
+				response.Body = withIdleTimeout(response.Body, upstreamIdleTimeout)
+			}
 		}
 		finishedAt := a.clockNow()
 		var performance *domain.ExecutionPerformance

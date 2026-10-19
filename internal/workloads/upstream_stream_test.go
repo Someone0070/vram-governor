@@ -3,6 +3,7 @@ package workloads
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -131,5 +132,23 @@ func TestStreamedLLMPath(t *testing.T) {
 	}
 	if streamedLLMPath("openrouter", "llm.chat") {
 		t.Error("cloud routes keep their non-streaming path")
+	}
+}
+
+func TestStreamClientHasNoTotalLimitAndIdleBodyCloses(t *testing.T) {
+	adapter := NewHTTPAdapter("llamacpp", "llama", nil)
+	if adapter.streamClient().Timeout != 0 || adapter.client.Timeout == 0 {
+		t.Fatalf("stream client timeout %s, regular %s", adapter.streamClient().Timeout, adapter.client.Timeout)
+	}
+	reader, writer := io.Pipe()
+	body := withIdleTimeout(reader, 50*time.Millisecond)
+	go func() { _, _ = writer.Write([]byte("data: x\n\n")) }()
+	buf := make([]byte, 64)
+	if n, err := body.Read(buf); err != nil || n == 0 {
+		t.Fatalf("first read n=%d err=%v", n, err)
+	}
+	started := time.Now()
+	if _, err := body.Read(buf); err == nil || time.Since(started) > 2*time.Second {
+		t.Fatalf("silent body was not closed: err=%v after %s", err, time.Since(started))
 	}
 }

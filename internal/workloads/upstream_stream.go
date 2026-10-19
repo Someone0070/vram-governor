@@ -340,3 +340,39 @@ func (s *streamAggregate) result() ([]byte, error) {
 	}
 	return json.Marshal(out)
 }
+
+// streamClient is the adapter's client without a whole-request time limit:
+// a long answer streams for many minutes. withIdleTimeout bounds silence
+// instead.
+func (a *HTTPAdapter) streamClient() *http.Client {
+	client := *a.client
+	client.Timeout = 0
+	return &client
+}
+
+// idleTimeoutBody closes a response body that sends nothing for d, which
+// makes the blocked Read return an error.
+type idleTimeoutBody struct {
+	io.ReadCloser
+	timer *time.Timer
+	d     time.Duration
+}
+
+func withIdleTimeout(body io.ReadCloser, d time.Duration) io.ReadCloser {
+	wrapped := &idleTimeoutBody{ReadCloser: body, d: d}
+	wrapped.timer = time.AfterFunc(d, func() { _ = body.Close() })
+	return wrapped
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.timer.Reset(b.d)
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.timer.Stop()
+	return b.ReadCloser.Close()
+}
