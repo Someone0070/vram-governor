@@ -23,12 +23,6 @@ LOCK=/run/vram-llama-autocal.lock
 exec 9>"$LOCK"
 flock -n 9 || { echo "another calibration is running"; exit 0; }
 
-# Anything to do? (quickcal --check lists the routes --missing would measure
-# and exits 3 when every route is current; it needs no GPU.)
-if ! "$QUICKCAL" --check; then
-    exit 0
-fi
-
 # Wait until no loaded model is processing a request.
 idle() {
     for entry in $ROUTERS; do
@@ -56,6 +50,37 @@ for m in models:
 sys.exit(0)
 PY
 }
+# Slots follow the job sizes each model has served: restart an idle router
+# whose generated pools (slots, pool) differ from what it runs with.
+resize_idle_routers() {
+    for entry in $ROUTERS; do
+        unit=${entry%%:*} port=${entry##*:}
+        env=$(systemctl show -p Environment --value "$unit")
+        pools=$(echo "$env" | tr ' ' '\n' | sed -n 's/^VG_LLAMA_POOLS=//p')
+        [ -n "$pools" ] && [ -f "$pools" ] || continue
+        # shellcheck disable=SC2086
+        if env $env "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --dry-run 2>/dev/null | python3 -c '
+import json, sys
+text = sys.stdin.read()
+new = json.loads(text[text.rindex("\n{") + 1:]) if "\n{" in text else {}
+old = json.load(open(sys.argv[1]))
+pick = lambda d: {m: (v.get("slots"), v.get("pool_tokens")) for m, v in d.items()}
+sys.exit(0 if pick(new) != pick(old) else 1)' "$pools"; then
+            if router_idle "http://127.0.0.1:$port"; then
+                echo "resizing slots: restarting $unit"
+                systemctl restart "$unit"
+            fi
+        fi
+    done
+}
+
+# Anything to do? (quickcal --check lists the routes --missing would measure
+# and exits 3 when every route is current; it needs no GPU.)
+if ! "$QUICKCAL" --check; then
+    resize_idle_routers
+    exit 0
+fi
+
 waited=0
 while ! idle; do
     [ "$waited" -ge "$MAX_WAIT" ] && { echo "router stayed busy for ${MAX_WAIT}s; trying again next time"; exit 0; }

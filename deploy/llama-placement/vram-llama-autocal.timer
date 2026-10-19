@@ -1,9 +1,9 @@
 [Unit]
-Description=Calibrate uncalibrated router models at boot and nightly
+Description=Calibrate uncalibrated router models, and size idle routers' slots to the jobs they serve, at boot and hourly
 
 [Timer]
 OnBootSec=5min
-OnCalendar=*-*-* 04:30:00
+OnCalendar=hourly
 Persistent=true
 
 [Install]

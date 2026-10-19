@@ -785,6 +785,74 @@ def loads_on_gpus(path, preset, options):
     return healthy and bool(offloaded) and all(a == b for a, b in offloaded)
 
 
+# --- slots ------------------------------------------------------------------
+#
+# llama.cpp fixes a model's parallel slots when it loads. With the unified KV
+# cache a slot costs no context by itself, except on hybrid models (Qwen3.8
+# 27B), where each slot carries its own recurrent state in VRAM: measured in
+# tokens of pool it would have held (slotcost records, from vram-llama-quickcal).
+# The slot count is the one that runs the most jobs at once for the job sizes
+# this node has actually served for the model (each finished job's final
+# context, from the routers' journals), so a model serving short jobs gets
+# many slots and one serving long jobs keeps its memory for context.
+
+MAX_SEQ = 256  # llama.cpp's LLAMA_MAX_SEQ
+
+
+def slotcost_key(model, path):
+    stat = os.stat(path)
+    return f"slotcost|{model}|{stat.st_size}|{int(stat.st_mtime)}"
+
+
+_job_sizes = None
+
+
+def job_sizes():
+    """{model file realpath: [final context of each finished job]} from the
+    router journals of the last week."""
+    global _job_sizes
+    if _job_sizes is not None:
+        return _job_sizes
+    _job_sizes = {}
+    try:
+        out = subprocess.run(["journalctl", "-u", "llama-*", "--since", "-7d", "-o", "cat", "--no-pager"], capture_output=True, text=True, timeout=60).stdout
+    except Exception:
+        return _job_sizes
+    loaded = {}
+    for line in out.splitlines():
+        match = re.match(r"\[(\d+)\].*load_model: loading model '([^']+)'", line)
+        if match:
+            loaded[match.group(1)] = os.path.realpath(match.group(2))
+            continue
+        match = re.match(r"\[(\d+)\].*stop processing: n_tokens = (\d+)", line)
+        if match and match.group(1) in loaded:
+            _job_sizes.setdefault(loaded[match.group(1)], []).append(int(match.group(2)))
+    return _job_sizes
+
+
+def sized_slots(model, path, pool, slots, max_request):
+    """(pool, slots) for the jobs this model serves, from a calibrated
+    (pool, slots) and the model's measured per-slot cost."""
+    cost = load_calibration().get(slotcost_key(model, path))
+    if not cost:
+        return pool, slots  # not measured yet: keep the calibrated point
+    per_slot = cost.get("slot_tokens", 0)
+    sizes = sorted(job_sizes().get(os.path.realpath(path), [])[-500:])
+    # the typical job: median of what was served; before any, the calibrated
+    # point's share of the pool
+    job = sizes[len(sizes) // 2] if len(sizes) >= 20 else max(1, pool // max(1, slots))
+    job = max(job, 256)
+    best = (0.0, slots, pool)
+    for n in range(1, MAX_SEQ + 1):
+        room = pool - (n - slots) * per_slot
+        if room < min(max_request, 4096):
+            break
+        jobs = min(n, room / job)
+        if jobs > best[0] + 1e-9:
+            best = (jobs, n, int(room))
+    return best[2], best[1]
+
+
 def main():
     dry_run = "--dry-run" in sys.argv
     base = configparser.ConfigParser(interpolation=None, strict=False)
@@ -831,7 +899,8 @@ def main():
                 meta = read_gguf_metadata(path)
                 trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
                 mtp = mtp_settings(meta, os.path.getsize(path), base[model] if base.has_section(model) else {})
-                pool, slots, max_request, extra = swept["pool"], swept["slots"], min(trained, swept["pool"]), dict(mtp)
+                pool, slots = sized_slots(model, path, swept["pool"], swept["slots"], min(trained, swept["pool"]))
+                max_request, extra = min(trained, pool), dict(mtp)
                 mtp_note = "; MTP" if mtp else ""
             else:
                 pool, slots, max_request, extra = context_pool(model, path, placed, base, cards)
