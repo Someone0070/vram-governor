@@ -48,6 +48,10 @@ ASR_PYTHON = os.environ.get("VG_ASR_PYTHON", "/opt/vg-asr-venv/bin/python")
 WHISPER_CPP = os.environ.get("VG_WHISPER_CPP", "/root/whisper.cpp/build/bin/whisper-cli")
 WHISPER_GGML = os.environ.get("VG_WHISPER_GGML", "/models/asr/whisper-ggml/ggml-large-v3.bin")
 VULKAN_DEVICES = dict(item.split("=") for item in os.environ.get("VG_VULKAN_DEVICES", "gpu1=1").split(",") if "=" in item)
+# CUDA GPUs by route: Parakeet runs there in a worker started for the job and
+# stopped after it, so the card holds no VRAM between jobs. CUDA index 0 is
+# also where Whisper and Cohere run in this process.
+CUDA_DEVICES = dict(item.split("=") for item in os.environ.get("VG_CUDA_DEVICES", "gpu0=0").split(",") if "=" in item)
 OCR_PYTHON = os.environ.get("VG_OCR_PYTHON", "/opt/vg-ocr-venv/bin/python")
 
 # Public model ids -> engine. OpenAI names map to Whisper.
@@ -246,8 +250,8 @@ def cohere(samples, language):
 class Worker:
     """A persistent helper process speaking JSON lines (worker.py serve)."""
 
-    def __init__(self, name, python, args):
-        self.name, self.python, self.args = name, python, args
+    def __init__(self, name, python, args, env=None):
+        self.name, self.python, self.args, self.env = name, python, args, env
         self.proc = None
         self.lock = threading.Lock()
 
@@ -255,7 +259,8 @@ class Worker:
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
                 log("starting worker", self.name)
-                self.proc = subprocess.Popen([self.python, os.path.join(HERE, "speech_worker.py")] + self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, text=True, bufsize=1)
+                self.proc = subprocess.Popen([self.python, os.path.join(HERE, "speech_worker.py")] + self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, text=True, bufsize=1,
+                                             env=dict(os.environ, **self.env) if self.env else None)
             self.proc.stdin.write(json.dumps(request) + "\n")
             self.proc.stdin.flush()
             line = self.proc.stdout.readline()
@@ -271,16 +276,22 @@ class Worker:
         with self.lock:
             if self.proc is not None and self.proc.poll() is None:
                 self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=30)  # its VRAM is free only once it has exited
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
             self.proc = None
 
 
-def worker(name):
-    if name not in state["workers"]:
+def worker(name, cuda=None):
+    key = name if cuda is None else f"{name}-cuda{cuda}"
+    if key not in state["workers"]:
         if name == "parakeet":
-            state["workers"][name] = Worker(name, ASR_PYTHON, ["parakeet", os.path.join(MODELS_DIR, "parakeet-tdt-0.6b-v3-onnx")])
+            args = ["parakeet", os.path.join(MODELS_DIR, "parakeet-tdt-0.6b-v3-onnx")] + (["cuda"] if cuda is not None else [])
+            state["workers"][key] = Worker(key, ASR_PYTHON, args, {"CUDA_VISIBLE_DEVICES": str(cuda)} if cuda is not None else None)
         else:
-            state["workers"][name] = Worker(name, OCR_PYTHON, ["ocr", os.path.join(OCR_DIR, "PP-OCRv5_server_det"), os.path.join(OCR_DIR, "PP-OCRv5_server_rec")])
-    return state["workers"][name]
+            state["workers"][key] = Worker(key, OCR_PYTHON, ["ocr", os.path.join(OCR_DIR, "PP-OCRv5_server_det"), os.path.join(OCR_DIR, "PP-OCRv5_server_rec")])
+    return state["workers"][key]
 
 
 def whisper_cpp(samples, language, prompt, task, vulkan_index):
@@ -338,12 +349,31 @@ def transcribe(model_id, data, language, prompt, task, gpu=""):
         import soundfile as sf
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
             path = handle.name
+        cuda = CUDA_DEVICES.get(gpu) if gpu else None
+        if gpu and cuda is None:
+            raise KeyError(f"{model_id} does not run on {gpu}")
         try:
             sf.write(path, samples, RATE, subtype="PCM_16")
-            reply = worker("parakeet").call({"audio": path})
+            if cuda is None:
+                reply = worker("parakeet").call({"audio": path})
+            else:
+                # on the GPU only for this job: the LB hands the card on after it
+                with vulkan_locks.setdefault(gpu, threading.Lock()):
+                    held = worker("parakeet", cuda)
+                    try:
+                        reply = held.call({"audio": path})
+                    finally:
+                        held.stop()
         finally:
             os.unlink(path)
         text, segments, words = reply["text"], reply["segments"], reply.get("words")
+    elif gpu and CUDA_DEVICES.get(gpu) == "0":
+        # the in-process CUDA device: as without a prefix
+        with gpu_lock:
+            try:
+                text, segments, words = whisper(samples, language, prompt, task) if spec["engine"] == "whisper" else cohere(samples, language)
+            finally:
+                release_gpu()
     elif gpu:
         if spec["engine"] != "whisper" or gpu not in VULKAN_DEVICES:
             raise KeyError(f"{model_id} does not run on {gpu}")

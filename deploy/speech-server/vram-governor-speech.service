@@ -9,6 +9,10 @@ Wants=network-online.target
 ExecStart=/opt/ComfyUI/venv/bin/python3 /opt/vram-governor/speech-server/vg_speech_server.py --host 127.0.0.1 --port 8091 --warm whisper-large-v3,parakeet-tdt-0.6b-v3,pp-ocrv5
 Environment=PYTHONUNBUFFERED=1
 Environment=OMP_NUM_THREADS=6
+# routes: CUDA index per GPU (llama.cpp's CUDA0 = 4070, CUDA1 = 2080 Ti) and
+# Vulkan index per GPU (whisper.cpp)
+Environment=VG_CUDA_DEVICES=gpu0=0,gpu2=1
+Environment=VG_VULKAN_DEVICES=gpu1=1,gpu2=2
 Restart=on-failure
 RestartSec=5
 

@@ -1,6 +1,6 @@
 """Persistent CPU worker for the speech server; one JSON request per line.
 
-  speech_worker.py parakeet MODEL_DIR       {"audio": path} -> {"text", "segments", "words"}
+  speech_worker.py parakeet MODEL_DIR [cuda] {"audio": path} -> {"text", "segments", "words"}
   speech_worker.py ocr DET_DIR REC_DIR      {"image": path} -> {"lines": [...]}
 
 {"ping": true} loads the model and answers {"ok": true}. The model loads once
@@ -13,11 +13,19 @@ import sys
 import traceback
 
 
-def parakeet_engine(model_dir):
+def parakeet_engine(model_dir, cuda=False):
     import numpy as np
     import onnx_asr
     import soundfile as sf
-    model = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", model_dir, providers=["CPUExecutionProvider"]).with_timestamps()
+    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if cuda else ["CPUExecutionProvider"]
+    model = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", model_dir, providers=providers).with_timestamps()
+    if cuda:
+        # onnxruntime falls back to the CPU when CUDA cannot start (missing
+        # CUDA/cuDNN libraries); a GPU route must fail instead, so the LB
+        # runs the job elsewhere rather than on a slow hidden CPU path.
+        import onnxruntime
+        if "CUDAExecutionProvider" not in onnxruntime.get_available_providers() or not _uses_cuda(model):
+            raise RuntimeError("CUDA is unavailable to onnxruntime (CUDA/cuDNN libraries missing?)")
 
     def run(request):
         samples, rate = sf.read(request["audio"], dtype="float32")
@@ -75,6 +83,28 @@ def sentences(words, duration):
     return segments
 
 
+def _uses_cuda(model):
+    """Whether any onnxruntime session inside the onnx-asr model runs on CUDA."""
+    seen, stack = set(), [model]
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        providers = getattr(obj, "get_providers", None)
+        if callable(providers):
+            try:
+                if "CUDAExecutionProvider" in providers():
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+        for value in getattr(obj, "__dict__", {}).values():
+            if hasattr(value, "__dict__") or callable(getattr(value, "get_providers", None)):
+                stack.append(value)
+    return False
+
+
 def ocr_engine(det_dir, rec_dir):
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
     from paddleocr import PaddleOCR
@@ -103,7 +133,7 @@ def ocr_engine(det_dir, rec_dir):
 
 def main():
     kind = sys.argv[1]
-    run = parakeet_engine(sys.argv[2]) if kind == "parakeet" else ocr_engine(sys.argv[2], sys.argv[3])
+    run = parakeet_engine(sys.argv[2], "cuda" in sys.argv[3:]) if kind == "parakeet" else ocr_engine(sys.argv[2], sys.argv[3])
     for line in sys.stdin:
         try:
             request = json.loads(line)
