@@ -182,11 +182,17 @@ def devices():
         match = re.match(r"\s+(\w+): (.+?) \((\d+) MiB, \d+ MiB free\)", line)
         if match:
             found.append((match.group(1), match.group(2), int(match.group(3))))
-    cards = []
+    # An NVIDIA card shows up twice (CUDA and Vulkan): drop one Vulkan entry
+    # per CUDA device of the same name, so identical cards all stay.
+    cards, shadowed = [], {}
     for name, label, total in sorted(found, key=lambda d: not d[0].startswith("CUDA")):
         card = re.sub(r"\s*\(.*\)$", "", label)
-        if card not in [c[1] for c in cards]:
-            cards.append((name, card, total))
+        if name.startswith("CUDA"):
+            shadowed[card] = shadowed.get(card, 0) + 1
+        elif shadowed.get(card):
+            shadowed[card] -= 1
+            continue
+        cards.append((name, card, total))
     return [(name, total) for name, _, total in cards]
 
 
@@ -298,16 +304,17 @@ def load_roles(cards):
     return roles
 
 
-def role_cards(role, cards):
+def role_cards(role, cards, devices=None):
     """The cards a role uses, so adding a card elsewhere keeps its records."""
-    devices = load_roles(cards).get(role)
+    devices = devices or load_roles(cards).get(role)
     return cards if devices is None else [c for c in cards if c[0] in devices]
 
 
-def role_key(role, model, path, cards):
-    """Calibrated placement of a model for one router role (gpu0, gpu1, gpu2,
-    split...), keyed by that role's own cards only."""
-    return f"role|{role}|" + calibration_key(model, path, role_cards(role, cards))
+def role_key(role, model, path, cards, devices=None):
+    """Calibrated placement of a model for one router role (gpu0, gpu1,
+    split, gpus0-2...), keyed by that role's own cards only. devices names
+    the cards of a role not (yet) in the roles file."""
+    return f"role|{role}|" + calibration_key(model, path, role_cards(role, cards, devices))
 
 
 def sweep_placed(record):

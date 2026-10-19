@@ -71,7 +71,13 @@ echo "stopping$units for calibration"
 systemctl stop $units
 "$QUICKCAL" --missing
 status=$?
-systemctl start $units
-echo "calibration exit $status;$units started"
+# Card sets that gained or lost models get or lose their routers.
+${ONBOARD:-/usr/local/sbin/vram-gpu-onboard} || echo "vram-gpu-onboard failed"
+started=""
+for unit in $units; do
+    systemctl cat "$unit" >/dev/null 2>&1 || continue  # removed: no models left
+    systemctl start "$unit" && started="$started $unit"
+done
+echo "calibration exit $status;$started started"
 [ "$status" = 3 ] && exit 0
 exit "$status"

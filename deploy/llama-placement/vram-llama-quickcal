@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Calibrate every router model on every router route in minutes.
 
-Each route (a GPU alone, or two or three GPUs together, as listed in
-llama-roles.json) is measured with ~10 s runs: load, one 1024-token job,
+Each route (a GPU alone, or a set of GPUs splitting the model; the sets are
+chosen here per model, see candidate_sets) is measured with ~10 s runs: load, one 1024-token job,
 four parallel jobs, then the per-device buffer sizes llama.cpp logs. The pool
 of a placement comes from its own run's buffers, so the same rule holds for
-any number of cards. Pairs that a model needs get a ratio scan with
+any number of cards. Multi-GPU routes that end up holding a model are
+written to llama-roles.json for vram-gpu-onboard to give them routers. Pairs that a model needs get a ratio scan with
 refinement (layer boundaries make some ratios collapse); three cards try the
 proportional ratio and each card given more layers. A multi-GPU route keeps
 a model only when the model fits no single card, or the split holds >=1.3x
@@ -26,6 +27,7 @@ import configparser
 import ctypes
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -270,15 +272,51 @@ def single_configs(path, cards, options):
     return configs[:1] if options.get("placement") == "single" else configs
 
 
+# Routes searched per model: the best pairs as long-context copies of a model
+# that fits one card; for one that does not, the best smallest card sets that
+# hold it and the best set one card larger. "Best" is the most memory, so the
+# search stays a handful of runs per model whatever the number of cards.
+MAX_SETS = 3
+
+
+def candidate_sets(path, devices, capacities, fits_single):
+    """Card sets (tuples of llama.cpp device names) worth measuring."""
+    weights = weights_mib(path)
+    total = lambda combo: sum(capacities[d] for d in combo)
+    fits = lambda combo: weights + 2048 <= total(combo)
+    if len(devices) < 2:
+        return []
+    if fits_single:
+        return sorted(itertools.combinations(devices, 2), key=total, reverse=True)[:MAX_SETS]
+    for size in range(2, len(devices) + 1):
+        fitting = [c for c in itertools.combinations(devices, size) if fits(c)]
+        if fitting:
+            sets = sorted(fitting, key=total, reverse=True)[:MAX_SETS]
+            if size < len(devices):
+                sets += sorted(itertools.combinations(devices, size + 1), key=total, reverse=True)[:1]
+            return sets
+    return []
+
+
+def route_for(devices, roles, index_of):
+    """(role, devices) for a card set: an existing role on exactly those
+    cards (the hand-made "split"), else gpusA-B[-C...] by GPU index."""
+    for role, existing in roles.items():
+        if len(existing) >= 2 and sorted(existing) == sorted(devices):
+            return role, list(existing)
+    ordered = sorted(devices, key=lambda d: index_of[d])
+    return "gpus" + "-".join(str(index_of[d]) for d in ordered), ordered
+
+
 def multi_configs(path, cards, devices, fits_single, options):
-    """Split configs over a multi-GPU role's cards (two or three).
+    """Split configs over a card set (two or more cards).
 
     Pairs: a model that fits one card splits only for long context (one point,
     proportional to the cards' memory); one that needs both gets a 5-point
     scan, refined later, because collapses at single layer boundaries are
-    narrow and no formula predicts them. Three cards: only models that fit no
-    single card, at the proportional ratio and with each card given 15 points
-    more of the layers.
+    narrow and no formula predicts them. Three or more cards: only models that
+    fit no single card, at the proportional ratio and with each card given 15
+    points more of the layers.
     """
     capacities = capacity_mib(cards)
     if options.get("placement") == "single" or any(d not in capacities for d in devices):
@@ -343,7 +381,8 @@ def build_id():
 
 
 def plan(missing_only, only):
-    """(work, cards, roles): the runs each model needs on each route."""
+    """(work, cards, roles, routes): the runs each model needs on each route;
+    routes maps every multi-GPU role measured to its cards."""
     base = configparser.ConfigParser(interpolation=None, strict=False)
     base.optionxform = str
     base.read(P.BASE)
@@ -353,9 +392,12 @@ def plan(missing_only, only):
     roles = P.load_roles(cards)
     names = {n for n, _ in cards}
     single_roles = {devices[0]: role for role, devices in roles.items() if len(devices) == 1}
-    multi_roles = {role: devices for role, devices in roles.items() if len(devices) >= 2 and set(devices) <= names}
+    index_of = {d: int(r[3:]) for d, r in single_roles.items() if re.fullmatch(r"gpu\d+", r) and d in names}
+    known = {role: devices for role, devices in roles.items() if len(devices) >= 2 and set(devices) <= names}
+    capacities = capacity_mib(cards)
     build = build_id()
     existing = P.load_calibration()
+    routes = {}
     work = []
     for model, path in P.models().items():
         options = base[model] if base.has_section(model) else {}
@@ -363,35 +405,63 @@ def plan(missing_only, only):
             continue
         mtp = P.mtp_settings(P.read_gguf_metadata(path), os.path.getsize(path), options)
         single = single_configs(path, cards, options)
-        multi = {role: multi_configs(path, cards, devices, bool(single), options) for role, devices in multi_roles.items()}
+        sets = dict(route_for(c, roles, index_of) for c in candidate_sets(path, sorted(index_of, key=index_of.get), capacities, bool(single)))
+        sets.update(known)  # routes that exist keep being judged
+        multi = {role: multi_configs(path, cards, devices, bool(single), options) for role, devices in sets.items()}
         multi = {role: configs for role, configs in multi.items() if configs}
+        routes.update((role, sets[role]) for role in multi)
         if missing_only:
             # Only what has no record for this build: a newly added card or
             # route measures just its own runs, not every model everywhere.
             # A route judged and refused keeps a {"skip": true} record.
-            current = lambda role: (existing.get(P.role_key(role, model, path, cards)) or {}).get("build") == build
+            current = lambda role: (existing.get(P.role_key(role, model, path, cards, sets.get(role))) or {}).get("build") == build
             single = [c for c in single if c["device"] not in single_roles or not current(single_roles[c["device"]])]
             multi = {role: configs for role, configs in multi.items() if not current(role)}
             if not single and not multi:
                 continue
         work.append((model, path, options, mtp, single, multi))
-    return work, cards, roles
+    return work, cards, roles, routes
+
+
+def save_routes(cards, routes, results):
+    """Put every multi-GPU route holding a model into the roles file, and
+    drop generated ones (gpus...) that hold none; vram-gpu-onboard then
+    creates or removes their routers."""
+    roles = P.load_roles(cards)
+    holds = lambda role: any(k.startswith(f"role|{role}|") and v.get("tg1") for k, v in results.items() if isinstance(v, dict))
+    changed = False
+    for role, devices in routes.items():
+        if holds(role) and roles.get(role) != devices:
+            roles[role], changed = devices, True
+    for role in [r for r in roles if r.startswith("gpus") and not holds(r)]:
+        del roles[role]
+        changed = True
+    if changed:
+        tmp = P.ROLES + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(roles, f, indent=2)
+            f.write("\n")
+        if os.path.exists(P.ROLES):
+            st = os.stat(P.ROLES)
+            os.chown(tmp, st.st_uid, st.st_gid)
+            os.chmod(tmp, st.st_mode & 0o7777)
+        os.replace(tmp, P.ROLES)
+    print("routes:", ", ".join(f"{r} ({','.join(d)})" for r, d in roles.items()), flush=True)
 
 
 def main():
     missing_only = "--missing" in sys.argv or "--check" in sys.argv
     only = [a for a in sys.argv[1:] if not a.startswith("--")]
-    work, cards, roles = plan(missing_only, only)
+    work, cards, roles, routes = plan(missing_only, only)
     if "--check" in sys.argv:
         # what --missing would run, without touching a GPU
         print("uncalibrated:", " ".join(f"{model} ({', '.join([c['device'] for c in single] + list(multi))})" for model, _, _, _, single, multi in work) or "none", flush=True)
         sys.exit(0 if work else 3)
     if missing_only and not work:
+        save_routes(cards, routes, P.load_calibration())
         print("nothing to calibrate", flush=True)
         sys.exit(3)
-    names = {n for n, _ in cards}
     single_roles = {devices[0]: role for role, devices in roles.items() if len(devices) == 1}
-    multi_roles = {role: devices for role, devices in roles.items() if len(devices) >= 2 and set(devices) <= names}
     capacities = capacity_mib(cards)
     build = build_id()
     started = time.time()
@@ -430,22 +500,45 @@ def main():
     threads = [threading.Thread(target=lane, args=(device, queue, 8191 + i)) for i, (device, queue) in enumerate(lanes.items())]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    # phase 2: multi-GPU runs, one at a time
+    # phase 2: multi-GPU runs; runs on card sets that share no GPU run together
     split_queue = [(model, path, options, mtp, config) for model, path, options, mtp, _, multi in work for configs in multi.values() for config in configs]
-    for index, (model, path, options, mtp, config) in enumerate(split_queue):
-        prefetch.ahead([q[1] for q in split_queue[index:index + 2]])
-        measured = run_config(model, path, config, options, mtp, 8199)
-        runs[model].append((config, measured))
-        report(model, config, measured)
-        prefetch.done(path)
+    busy = set()
+    turn = threading.Condition()
+
+    def split_lane(port):
+        while True:
+            with turn:
+                while True:
+                    job = next((q for q in split_queue if not busy & set(q[4]["device"].split(","))), None)
+                    if job or not split_queue:
+                        break
+                    turn.wait()
+                if not job:
+                    return
+                split_queue.remove(job)
+                busy.update(job[4]["device"].split(","))
+                upcoming = [q[1] for q in split_queue[:1]]
+            model, path, options, mtp, config = job
+            prefetch.ahead([path] + upcoming)
+            measured = run_config(model, path, config, options, mtp, port)
+            runs[model].append((config, measured))
+            report(model, config, measured)
+            prefetch.done(path)
+            with turn:
+                busy.difference_update(config["device"].split(","))
+                turn.notify_all()
+
+    threads = [threading.Thread(target=split_lane, args=(8211 + i,)) for i in range(max(1, len(cards) // 2))]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
     # phase 3: refine pair scans of models that need two GPUs. A coarse grid
     # can step over a narrow good window (Gemma 4 26B: 52:48 read prompts at
     # 180 tok/s, 56:44 at 2180, 62:38 did not load); probe halfway between
     # the best ratio and each neighbour, failed loads included.
     for model, path, options, mtp, single, multi in work:
         for role, configs in multi.items():
-            device = ",".join(multi_roles[role])
-            if single or len(multi_roles[role]) != 2 or len(configs) < 3:
+            device = ",".join(routes[role])
+            if single or len(routes[role]) != 2 or len(configs) < 3:
                 continue
             for _ in range(3):
                 scanned = sorted(((first_share(c), m) for c, m in runs[model] if c["device"] == device), key=lambda sm: sm[0])
@@ -539,21 +632,22 @@ def main():
         largest_pool = max((r["pool"] for r in singles.values()), default=0)
         fastest = max((r["tg1"] for r in singles.values()), default=0)
         for role in multi:
-            device = ",".join(multi_roles[role])
+            device = ",".join(routes[role])
             ranked = sorted((cme for cme in candidates if cme[0]["device"] == device), key=lambda cme: (cme[2]["jobs_per_min"], cme[2]["pool"]), reverse=True)
             record = next((r for r in (confirm(c, m, e, role) for c, m, e in ranked[:3]) if r), None)
-            key = P.role_key(role, model, path, cards)
+            key = P.role_key(role, model, path, cards, routes[role])
             if record and (not singles or record["pool"] >= largest_pool * 1.3 or record["tg1"] >= fastest * 1.15):
                 results[key] = record
             else:
                 # judged and not worth a copy: remember that for this build,
                 # so --missing does not measure it again
                 results[key] = {"build": build, "skip": True}
-        best = [results.get(P.role_key(role, model, path, cards)) for role in roles]
+        best = [results.get(P.role_key(role, model, path, cards, routes.get(role))) for role in list(roles) + list(routes)]
         best = max((r for r in best if r and not r.get("skip")), key=lambda r: r.get("jobs", 0), default=None)
         if best:
             results[P.sweep_key(model, path, cards)] = best
         P.save_calibration(results)
+    save_routes(cards, routes, results)
     prefetch.release_all()
     print(f"\ncalibrated {len(work)} models in {time.time() - started:.0f}s", flush=True)
 
