@@ -81,6 +81,7 @@ type httpRun struct {
 	stitchBase     *PartialOutput
 	stitchSuffix   []byte
 	unsafeToolCall bool
+	parked         bool // paused by the LB to free context; ends as a parkedError
 }
 
 // streamSSEState owns the protocol boundary for a live OpenAI-compatible
@@ -617,6 +618,7 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		RequiredModels:      requiredModels,
 		CustomNodes:         requiredNodes,
 		ContextTokens:       contextTokens + maxOutput,
+		OutputTokens:        maxOutput,
 		RuntimeProtocol:     runtimeProtocol,
 		AcceleratorRequired: a.kind != "openrouter",
 	}, nil
@@ -887,6 +889,9 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 		}
 		a.runMu.Lock()
 		if run := a.runs[id]; run != nil {
+			if run.parked && requestErr != nil {
+				requestErr = &BackendError{TargetID: target.ID, Retryable: true, Message: parkedMessage}
+			}
 			run.performance = a.measuredPerformance(startedAt, finishedAt, stream.firstTokenSample(), result, "gateway_wall_clock_async")
 			// Publish completion only after the measured performance is attached;
 			// observers must never observe a successful run without its metrics.

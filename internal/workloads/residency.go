@@ -1615,24 +1615,6 @@ func (m *Manager) modelActiveOnTarget(model, targetID string) bool {
 	return false
 }
 
-// workloadModel is the model a workload needs, or "" when unknown.
-func (m *Manager) workloadModel(ctx context.Context, workload *domain.Workload) string {
-	if workload == nil {
-		return ""
-	}
-	m.mu.RLock()
-	adapter := m.adapters[workload.Request.Adapter]
-	m.mu.RUnlock()
-	if adapter == nil {
-		return ""
-	}
-	requirements, err := adapter.Requirements(ctx, workload.Request)
-	if err != nil {
-		return ""
-	}
-	return requirements.Model
-}
-
 func (m *Manager) modelHasQueuedDemand(ctx context.Context, model string) bool {
 	rows, err := m.store.ListWorkloads(ctx)
 	if err != nil {
@@ -2139,7 +2121,7 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 				if residency.Policy == domain.ResidencyPinned || residency.Policy == domain.ResidencyManual || residency.Policy == domain.ResidencyOff {
 					return transitionIDs, fmt.Errorf("foreign resident %s on %s is protected by %s policy", model, foreign.ID, residency.Policy)
 				}
-				if model == m.workloadModel(ctx, workload) {
+				if workload != nil && model == workloadModel(workload) {
 					// The same model loaded on a target sharing these GPUs (a
 					// multi-GPU route beside a faster pair): queued demand for
 					// it, this request included, is served by the copy being

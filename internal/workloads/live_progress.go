@@ -90,11 +90,12 @@ func (p *liveProgress) takePromptProgress(chunk []byte) []byte {
 	return out.Bytes()
 }
 
-// LiveProgress reports a running streaming request's progress.
+// LiveProgress reports a running request's progress.
 func (m *Manager) LiveProgress(id string) (LiveProgressSnapshot, bool) {
 	value, found := m.liveProgress.byID.Load(id)
 	if !found {
-		return LiveProgressSnapshot{}, false
+		// a request whose client does not stream runs in the background
+		return m.asyncProgress(id)
 	}
 	progress := value.(*liveProgress)
 	return LiveProgressSnapshot{Tokens: progress.tokens.Load(), MaxTokens: progress.maxTokens, PromptProcessed: progress.prompt.promptProcessed.Load(), PromptTotal: progress.prompt.promptTotal.Load()}, true

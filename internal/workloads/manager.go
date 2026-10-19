@@ -26,6 +26,9 @@ import (
 type Manager struct {
 	liveProgress liveProgressTable
 	slowWatch    slowWatchdog
+	asyncRuns    sync.Map // workload id -> asyncRunRef of its background run
+	parkWatch    parkWatch
+	parkHolds    map[string]parkHold // target id -> last pause; guarded by placementMu
 	log          *slog.Logger
 	store        store.WorkloadStore
 	nodes        store.NodeStore
@@ -3082,6 +3085,7 @@ func (m *Manager) Start(ctx context.Context) {
 	go func() { defer m.loopWG.Done(); m.notificationLoop(recoveryCtx) }()
 	go m.residencyRecoveryLoop(recoveryCtx)
 	go m.slowWatchdogLoop(recoveryCtx)
+	go m.parkWatchdogLoop(recoveryCtx)
 }
 
 // recoverCheckpointRecoveryIntents resolves an outer-CAS compensation that
@@ -6709,22 +6713,6 @@ func modelPool(target Target, model string) (ModelPool, bool) {
 	return pool, ok && model != "" && pool.PoolTokens > 0 && pool.Slots > 0 && pool.MaxRequestTokens > 0
 }
 
-// poolFullLocked explains why tokens more context would overfill the pool
-// (the context reserved by requests already placed on the target), or "".
-// Callers hold placementMu.
-func (m *Manager) poolFullLocked(targetID string, pool ModelPool, tokens int) string {
-	reserved := 0
-	for _, active := range m.activePlacements {
-		if active.targetID == targetID {
-			reserved += active.contextTokens
-		}
-	}
-	if reserved > 0 && reserved+tokens > pool.PoolTokens {
-		return fmt.Sprintf("context pool is full: %d of %d tokens reserved, %d more needed", reserved, pool.PoolTokens, tokens)
-	}
-	return ""
-}
-
 func (m *Manager) principalActiveCount(ctx context.Context, principalID, excludeWorkloadID string) int {
 	if principalID == "" {
 		return 0
@@ -6981,6 +6969,13 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 		// retry with twice the reservation so admission leaves more room.
 		retryAt, retryable = time.Now().UTC(), true
 	}
+	parked := backendParked(failure)
+	if parked {
+		// Paused by the context-pool watchdog: nothing was delivered (the
+		// client does not stream), so the job simply runs again; its prompt
+		// is restored from llama.cpp's RAM cache.
+		retryAt, retryable = time.Now().UTC(), true
+	}
 	if notLoaded {
 		// The runtime dropped a model the LB recorded as resident (unloaded or
 		// crashed outside the LB). Nothing ran, so any request may retry at
@@ -6988,7 +6983,7 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 		m.markModelNotResident(ctx, target, workloadModel(workload))
 		retryAt, retryable = time.Now().UTC(), true
 	}
-	if !retryable || !workload.Request.Recoverable && !notLoaded && !overflow || workload.ExecutionAttempts >= 4 {
+	if !retryable || !workload.Request.Recoverable && !notLoaded && !overflow && !parked || workload.ExecutionAttempts >= 4 && !parked {
 		return false
 	}
 	latest, err := m.store.GetWorkload(ctx, workload.Request.ID)
@@ -7008,6 +7003,12 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 	}
 	latest.Status = domain.WorkloadQueued
 	latest.Decision = domain.AdmissionDecision{Admitted: false, Blocker: target.ID + ": transient provider failure; selecting fallback", Confidence: .8, Alternatives: []string{failure.Error()}}
+	if parked {
+		latest.Decision.Blocker = target.ID + ": " + parkedMessage
+		if latest.ExecutionAttempts > 0 {
+			latest.ExecutionAttempts-- // a pause is not a failed attempt
+		}
+	}
 	latest.Plan = nil
 	latest.Execution = nil
 	latest.Error = failure.Error()
@@ -7209,6 +7210,8 @@ type activePlacement struct {
 	sharedObserved     bool
 	model              string
 	contextTokens      int
+	outputTokens       int  // part of contextTokens reserved for the answer
+	parkable           bool // the client does not stream: the job can be paused and rerun
 	targetGeneration   uint64
 	profileID          string
 	runtimeIdentity    string
@@ -7425,6 +7428,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		guardedExploration: target.GuardedExploration, predictedSlowdown: target.PredictedSlowdown,
 		maxSlowdown: target.MaxSlowdown, safetyCritical: target.SafetyCritical,
 		model: requirements.Model, contextTokens: requirements.ContextTokens,
+		outputTokens: requirements.OutputTokens, parkable: !workload.Request.InteractiveStream,
 		targetGeneration: targetGeneration, profileID: target.ActiveRuntimeProfile,
 		runtimeIdentity: residencyCapacityIdentity(target),
 	}
@@ -7482,7 +7486,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			return nil, false, "all execution slots are busy", nil
 		}
 		if pooled {
-			if reason := m.poolFullLocked(target.ID, pool, requirements.ContextTokens); reason != "" {
+			if _, reason := m.poolAdmitLocked(target.ID, pool, requirements.ContextTokens, requirements.ContextTokens-requirements.OutputTokens, !workload.Request.InteractiveStream); reason != "" {
 				m.placementMu.Unlock()
 				targetFence.RUnlock()
 				m.residencyAdmissionMu.Unlock()
@@ -7596,7 +7600,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		m.placementMu.Lock()
 		poolReason := ""
 		if pooled {
-			poolReason = m.poolFullLocked(target.ID, pool, requirements.ContextTokens)
+			_, poolReason = m.poolAdmitLocked(target.ID, pool, requirements.ContextTokens, requirements.ContextTokens-requirements.OutputTokens, !workload.Request.InteractiveStream)
 		}
 		if poolReason != "" {
 			m.placementMu.Unlock()
@@ -8641,6 +8645,8 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 		// prevents two concurrent finalizers from both issuing Release.
 		reservation.released = true
 		delete(m.activePlacements, reservation.workloadID)
+		m.asyncRuns.Delete(reservation.workloadID)
+		m.clearParkHoldLocked(reservation.targetID, reservation.workloadID)
 		m.targetReleasedAt[reservation.targetID] = time.Now()
 		active := m.targetActive[reservation.targetID]
 		if active > 1 {
@@ -8752,6 +8758,8 @@ func (m *Manager) finishReleasedReservationLocked(reservation *targetReservation
 	reservation.backendCleanupMessage = ""
 	reservation.backendCleanupTerminal = ""
 	delete(m.activePlacements, reservation.workloadID)
+	m.asyncRuns.Delete(reservation.workloadID)
+	m.clearParkHoldLocked(reservation.targetID, reservation.workloadID)
 	m.targetReleasedAt[reservation.targetID] = time.Now()
 	m.capacityReleases.Add(1)
 	active := m.targetActive[reservation.targetID]
@@ -9721,6 +9729,7 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 	}
 	if handle != nil {
 		m.rememberReservationBackend(reservation, adapter, target, handle)
+		m.rememberAsyncRun(id, adapter, handle)
 		if resumingCheckpoint {
 			if _, journalErr := m.recordCheckpointCleanupState(context.WithoutCancel(ctx), reservation.checkpointOperationID, "owned", handle, target, reservation.lease, "", ""); journalErr != nil {
 				backendStopUnconfirmed = true

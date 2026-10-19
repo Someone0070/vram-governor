@@ -44,6 +44,9 @@ type Requirements struct {
 	CustomNodes               []string `json:"custom_nodes,omitempty"`
 	EstimatedVRAMMB           int64    `json:"estimated_vram_mb,omitempty"`
 	ContextTokens             int      `json:"context_tokens,omitempty"`
+	// OutputTokens is the part of ContextTokens reserved for the answer
+	// (max_tokens); the rest is the prompt.
+	OutputTokens              int      `json:"output_tokens,omitempty"`
 	RuntimeProtocol           string   `json:"runtime_protocol,omitempty"`
 	AcceleratorRequired       bool     `json:"accelerator_required"`
 	WarmModelBytesRequired    bool     `json:"warm_model_bytes_required,omitempty"`
