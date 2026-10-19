@@ -21,6 +21,7 @@ usage: vram-llama-quickcal [--missing | --check] [model ...]
   --missing  only routes without a result for the current files, GPUs and
              llama.cpp build (exit 3 when nothing is missing)
   --check    list what --missing would measure, without running anything
+  --slot-costs  only measure missing per-slot costs (CPU only, routers may run)
 """
 
 import configparser
@@ -435,6 +436,8 @@ def slot_costs(models, results):
             continue
         options = base[model] if base.has_section(model) else {}
         tokens = measure_slot_cost(model, path, options, 8250)
+        if tokens is None and options.get("embeddings") in ("1", "true", "on"):
+            tokens = 0  # embedding models hold no recurrent state per slot
         if tokens is not None:
             results[key] = {"slot_tokens": tokens}
             print(f"slot cost {model}: {tokens} tokens of pool per slot", flush=True)
@@ -523,15 +526,15 @@ def main():
     work, cards, roles, routes = plan(missing_only, only)
     if "--check" in sys.argv:
         # what --missing would run, without touching a GPU
-        results = P.load_calibration()
-        costless = [m for m, p in P.models().items() if P.slotcost_key(m, p) not in results]
-        print("uncalibrated:", " ".join(f"{model} ({', '.join([c['device'] for c in single] + list(multi))})" for model, _, _, _, single, multi in work) or "none",
-              ("; slot cost unmeasured: " + " ".join(costless)) if costless else "", flush=True)
-        sys.exit(0 if work or costless else 3)
-    if "--check" not in sys.argv:
-        results = P.load_calibration()
-        if slot_costs({m: p for m, p in P.models().items() if not only or m in only}, results):
-            P.save_calibration(results)
+        print("uncalibrated:", " ".join(f"{model} ({', '.join([c['device'] for c in single] + list(multi))})" for model, _, _, _, single, multi in work) or "none", flush=True)
+        sys.exit(0 if work else 3)
+    # slot costs: CPU-only loads, measured whenever a model has none
+    # (--slot-costs does only this, beside running routers)
+    results = P.load_calibration()
+    if slot_costs({m: p for m, p in P.models().items() if not only or m in only}, results):
+        P.save_calibration(results)
+    if "--slot-costs" in sys.argv:
+        sys.exit(0)
     if missing_only and not work:
         save_routes(cards, routes, P.load_calibration())
         print("nothing to calibrate", flush=True)

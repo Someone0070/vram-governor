@@ -1,16 +1,16 @@
 """Speech-to-text and OCR server for one rig (OpenAI-style HTTP).
 
 The LB schedules it like any GPU runtime: it holds a lease on one GPU while a
-job runs. Models stay loaded in host RAM between jobs and sit on the GPU only
-while they work, so the card is free for llama.cpp and ComfyUI otherwise.
+job runs. CUDA models run in child workers that exit when no jobs remain for
+the card, so the card is free for llama.cpp and ComfyUI otherwise.
 
   GET  /health
-  GET  /v1/models                  -> {"data": [{"id", "loaded": "gpu"|"ram"|"disk"|"worker"}]}
+  GET  /v1/models                  -> {"data": [{"id", "loaded": "disk"|"worker"}]}
   POST /v1/audio/transcriptions    multipart: file, model, language, prompt, response_format
                                    (json, verbose_json, text, srt, vtt)
   POST /v1/audio/translations      same, translated to English (Whisper)
   POST /v1/ocr                     multipart: file (image) -> {"text", "lines"}
-  POST /unload                     drop every model from the GPU (and RAM with ?ram=1)
+  POST /unload                     stop every worker
   GET  /progress/<job>             {"stage", "audio_seconds", "done_seconds", "estimated"}
                                    for a request sent with X-VG-Job: <job>
 
@@ -19,9 +19,9 @@ where the model can time them (Whisper, Parakeet). Cohere Transcribe has no
 timestamp output, so its audio is split at pauses and each piece is
 transcribed on its own: segment times, no word times.
 
-Whisper and Cohere Transcribe run in this process (torch, transformers >= 5.4).
-Parakeet (onnx-asr) and PP-OCRv5 (PaddleOCR) need their own Python packages,
-so each runs in a persistent worker process in its own venv, on the CPU.
+Whisper and Cohere workers use this server's Python (torch, transformers >= 5.4).
+Parakeet (onnx-asr) and PP-OCRv5 (PaddleOCR) use their own venvs. CPU
+workers persist; CUDA workers live only while jobs remain for their card.
 """
 
 import argparse
@@ -50,9 +50,8 @@ ASR_PYTHON = os.environ.get("VG_ASR_PYTHON", "/opt/vg-asr-venv/bin/python")
 WHISPER_CPP = os.environ.get("VG_WHISPER_CPP", "/root/whisper.cpp/build/bin/whisper-cli")
 WHISPER_GGML = os.environ.get("VG_WHISPER_GGML", "/models/asr/whisper-ggml/ggml-large-v3.bin")
 VULKAN_DEVICES = dict(item.split("=") for item in os.environ.get("VG_VULKAN_DEVICES", "gpu1=1").split(",") if "=" in item)
-# CUDA GPUs by route: Parakeet runs there in a worker started for the job and
-# stopped after it, so the card holds no VRAM between jobs. CUDA index 0 is
-# also where Whisper and Cohere run in this process.
+# CUDA workers exit after the last job for a card to release its context.
+# Unprefixed Whisper and Cohere requests use CUDA index 0.
 CUDA_DEVICES = dict(item.split("=") for item in os.environ.get("VG_CUDA_DEVICES", "gpu0=0").split(",") if "=" in item)
 OCR_PYTHON = os.environ.get("VG_OCR_PYTHON", "/opt/vg-ocr-venv/bin/python")
 
@@ -65,16 +64,16 @@ MODELS = {
     "pp-ocrv5": {"engine": "ocr"},
 }
 
-gpu_lock = threading.Lock()  # one CUDA job at a time; the LB gives this target one slot
 vulkan_locks = {}
-# Jobs waiting for each GPU route here: the LB sends the next job while one
+# Jobs waiting for each CUDA card here: the LB sends the next job while one
 # runs (its upload and decode overlap the GPU work), and the GPU worker stays
 # loaded for it, stopping only when no job is left for that card.
+cuda_locks = {}
 gpu_waiting = {}
 gpu_waiting_lock = threading.Lock()
 
 # Progress of running jobs, by the X-VG-Job header the LB sends. Parakeet,
-# Cohere and whisper.cpp report real progress; Whisper in this process does
+# Cohere and whisper.cpp report real progress; the Whisper pipeline does
 # not, so its progress is estimated from the route's last measured speed.
 progress = {}
 progress_lock = threading.Lock()
@@ -126,19 +125,7 @@ def decode_audio(data):
 
 
 def device():
-    import torch
-    return "cuda" if torch.cuda.is_available() else "cpu"
-
-
-def release_gpu():
-    import torch
-    for key in ("whisper", "cohere"):
-        held = state[key]
-        if held is not None:
-            held["model"].to("cpu")
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    return "cuda"  # only called inside CUDA workers
 
 
 def load_whisper():
@@ -300,6 +287,7 @@ class Worker:
             while True:
                 line = self.proc.stdout.readline()
                 if not line:
+                    self.proc.wait()
                     self.proc = None
                     raise RuntimeError(f"{self.name} worker exited")
                 reply = json.loads(line)
@@ -320,6 +308,7 @@ class Worker:
                     self.proc.wait(timeout=30)  # its VRAM is free only once it has exited
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
+                    self.proc.wait()
             self.proc = None
 
 
@@ -331,9 +320,34 @@ def worker(name, cuda=None):
             # VG_CUDA_LIBS: where onnxruntime finds cuDNN (ComfyUI's venv has it)
             env = {"CUDA_VISIBLE_DEVICES": str(cuda), "LD_LIBRARY_PATH": ":".join(filter(None, [os.environ.get("VG_CUDA_LIBS", ""), os.environ.get("LD_LIBRARY_PATH", "")]))}
             state["workers"][key] = Worker(key, ASR_PYTHON, args, env if cuda is not None else None)
+        elif name in ("whisper", "cohere"):
+            state["workers"][key] = Worker(key, sys.executable, [name], {"CUDA_VISIBLE_DEVICES": str(cuda)})
         else:
             state["workers"][key] = Worker(key, OCR_PYTHON, ["ocr", os.path.join(OCR_DIR, "PP-OCRv5_server_det"), os.path.join(OCR_DIR, "PP-OCRv5_server_rec")])
     return state["workers"][key]
+
+
+def cuda_call(engine, cuda, request, on_progress=None):
+    # Count by card so aliases and the default route share a worker lifetime.
+    cuda = str(cuda)
+    with gpu_waiting_lock:
+        gpu_waiting[cuda] = gpu_waiting.get(cuda, 0) + 1
+        lock = cuda_locks.setdefault(cuda, threading.Lock())
+    with lock:
+        held = None
+        try:
+            held = worker(engine, cuda)
+            # Different engines must not keep weights on the same card.
+            for key, other in list(state["workers"].items()):
+                if key.endswith(f"-cuda{cuda}") and other is not held:
+                    other.stop()
+            return held.call(request, on_progress=on_progress)
+        finally:
+            with gpu_waiting_lock:
+                gpu_waiting[cuda] -= 1
+                last = gpu_waiting[cuda] == 0
+            if last and held is not None:
+                held.stop()  # exit before the LB hands the card on
 
 
 def whisper_cpp(samples, language, prompt, task, vulkan_index, on_progress=None):
@@ -399,7 +413,8 @@ def transcribe(model_id, data, language, prompt, task, gpu="", job=""):
     route = gpu or "cpu"
     report(job, stage="transcribing", audio_seconds=round(audio, 2))
     advance = lambda done: report(job, done_seconds=round(min(done, audio), 2))
-    if spec["engine"] == "whisper" and (not gpu or CUDA_DEVICES.get(gpu) == "0"):
+    cuda = CUDA_DEVICES.get(gpu) if gpu else "0"
+    if spec["engine"] == "whisper" and cuda is not None:
         # no progress from the pipeline: estimated from the last job's speed
         report(job, estimated=True, speed=realtime.get((model_id, route), 0), since=time.time())
     if spec["engine"] == "parakeet":
@@ -415,41 +430,22 @@ def transcribe(model_id, data, language, prompt, task, gpu="", job=""):
             if cuda is None:
                 reply = worker("parakeet").call({"audio": path}, on_progress=advance)
             else:
-                # on the GPU only while jobs are here: the LB hands the card on
-                with gpu_waiting_lock:
-                    gpu_waiting[gpu] = gpu_waiting.get(gpu, 0) + 1
-                held = None
-                try:
-                    with vulkan_locks.setdefault(gpu, threading.Lock()):
-                        held = worker("parakeet", cuda)
-                        reply = held.call({"audio": path}, on_progress=advance)
-                finally:
-                    with gpu_waiting_lock:
-                        gpu_waiting[gpu] -= 1
-                        last = gpu_waiting[gpu] == 0
-                    if last and held is not None:
-                        held.stop()  # no job left for this card: free its VRAM
+                reply = cuda_call("parakeet", cuda, {"audio": path}, advance)
         finally:
             os.unlink(path)
         text, segments, words = reply["text"], reply["segments"], reply.get("words")
-    elif gpu and CUDA_DEVICES.get(gpu) == "0":
-        # the in-process CUDA device: as without a prefix
-        with gpu_lock:
-            try:
-                text, segments, words = whisper(samples, language, prompt, task) if spec["engine"] == "whisper" else cohere(samples, language, advance)
-            finally:
-                release_gpu()
-    elif gpu:
+    elif cuda is not None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "samples.npy")
+            np.save(path, samples)
+            reply = cuda_call(spec["engine"], cuda, {"samples": path, "language": language, "prompt": prompt, "task": task}, advance)
+        text, segments, words = reply["text"], reply["segments"], reply.get("words")
+    else:
         if spec["engine"] != "whisper" or gpu not in VULKAN_DEVICES:
             raise KeyError(f"{model_id} does not run on {gpu}")
         with vulkan_locks.setdefault(gpu, threading.Lock()):
             text, segments, words = whisper_cpp(samples, language, prompt, task, VULKAN_DEVICES[gpu], advance)
-    else:
-        with gpu_lock:
-            try:
-                text, segments, words = whisper(samples, language, prompt, task) if spec["engine"] == "whisper" else cohere(samples, language, advance)
-            finally:
-                release_gpu()
     seconds = len(samples) / RATE
     state["last_used"][model_id] = time.time()
     took = time.time() - started
@@ -511,12 +507,8 @@ def model_list():
     rows = []
     for model_id, spec in MODELS.items():
         engine = spec["engine"]
-        if engine in ("whisper", "cohere"):
-            held = state[engine]
-            loaded = "disk" if held is None else ("gpu" if next(held["model"].parameters()).is_cuda else "ram")
-        else:
-            w = state["workers"].get("parakeet" if engine == "parakeet" else "ocr")
-            loaded = "worker" if w and w.proc and w.proc.poll() is None else "disk"
+        loaded = "worker" if any((key == engine or key.startswith(engine + "-cuda")) and w.proc is not None and w.proc.poll() is None
+                                 for key, w in list(state["workers"].items())) else "disk"
         present = engine == "ocr" and os.path.isdir(OCR_DIR) or engine != "ocr" and os.path.isdir(os.path.join(MODELS_DIR, spec["dir"]))
         if present:
             rows.append({"id": model_id, "object": "model", "owned_by": "vram-governor-speech", "loaded": loaded})
@@ -572,20 +564,15 @@ class Handler(BaseHTTPRequestHandler):
         self.error(404, "not found")
 
     def do_POST(self):
-        # /gpuN/v1/... runs on that Vulkan GPU (the LB has a route per GPU).
+        # The LB has a route per GPU, selected through CUDA_DEVICES or VULKAN_DEVICES.
         gpu = ""
         if self.path.startswith("/gpu"):
             gpu, _, rest = self.path[1:].partition("/")
             self.path = "/" + rest
         try:
             if self.path.startswith("/unload"):
-                with gpu_lock:
-                    release_gpu()
-                    if "ram=1" in self.path:
-                        state["whisper"] = state["cohere"] = None
-                        for w in state["workers"].values():
-                            w.stop()
-                        gc.collect()
+                for w in list(state["workers"].values()):
+                    w.stop()
                 return self.reply(200, {"status": "unloaded"})
             if self.path.startswith("/v1/audio/transcriptions") or self.path.startswith("/v1/audio/translations"):
                 fields, data = parse_multipart(self)
@@ -624,21 +611,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8091)
-    parser.add_argument("--warm", default="whisper-large-v3", help="comma-separated models to load into RAM at start")
+    parser.add_argument("--warm", default="whisper-large-v3", help="comma-separated CPU models to warm at start (Parakeet, OCR)")
     args = parser.parse_args()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     log(f"speech server on {args.host}:{args.port}")
 
     def warm():
-        # Into host RAM and CPU workers only: the GPU is used only while the
-        # LB holds a lease for a job.
+        # CUDA workers start only while the LB holds a lease for a job.
         for model_id in filter(None, args.warm.split(",")):
             try:
-                if model_id == "whisper-large-v3":
-                    load_whisper()
-                elif model_id == "cohere-transcribe":
-                    load_cohere()
-                elif model_id == "parakeet-tdt-0.6b-v3":
+                if model_id == "parakeet-tdt-0.6b-v3":
                     worker("parakeet").call({"ping": True})
                 elif model_id == "pp-ocrv5":
                     worker("ocr").call({"ping": True})

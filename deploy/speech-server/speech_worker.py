@@ -1,12 +1,14 @@
-"""Persistent CPU worker for the speech server; one JSON request per line.
+"""Speech and OCR worker for the speech server; one JSON request per line.
 
   speech_worker.py parakeet MODEL_DIR [cuda] {"audio": path} -> {"text", "segments", "words"}
+  speech_worker.py whisper|cohere         {"samples": npy_path, "language", "prompt", "task"}
   speech_worker.py ocr DET_DIR REC_DIR      {"image": path} -> {"lines": [...]}
 
 {"ping": true} loads the model and answers {"ok": true}. The model loads once
-and stays in memory; both run on the CPU so they never compete for VRAM.
+and stays in memory until the server stops the worker to release its VRAM.
 """
 
+from contextlib import redirect_stdout
 import json
 import os
 import sys
@@ -133,9 +135,45 @@ def ocr_engine(det_dir, rec_dir):
     return run
 
 
+def transformers_engine(kind):
+    import numpy as np
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is unavailable to torch")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import vg_speech_server as speech
+    output = sys.stdout
+
+    def advance(done):
+        output.write(json.dumps({"progress": done}) + "\n")
+        output.flush()
+
+    # Model loading and inference logs must not enter the JSON protocol.
+    with redirect_stdout(sys.stderr):
+        if kind == "whisper":
+            speech.load_whisper()
+        else:
+            speech.load_cohere()
+
+    def run(request):
+        samples = np.load(request["samples"], allow_pickle=False)
+        with redirect_stdout(sys.stderr):
+            if kind == "whisper":
+                text, segments, words = speech.whisper(samples, request.get("language", ""), request.get("prompt", ""), request.get("task", "transcribe"))
+            else:
+                text, segments, words = speech.cohere(samples, request.get("language", ""), advance)
+        return {"text": text, "segments": segments, "words": words}
+    return run
+
+
 def main():
     kind = sys.argv[1]
-    run = parakeet_engine(sys.argv[2], "cuda" in sys.argv[3:]) if kind == "parakeet" else ocr_engine(sys.argv[2], sys.argv[3])
+    if kind in ("whisper", "cohere"):
+        run = transformers_engine(kind)
+    elif kind == "parakeet":
+        run = parakeet_engine(sys.argv[2], "cuda" in sys.argv[3:])
+    else:
+        run = ocr_engine(sys.argv[2], sys.argv[3])
     for line in sys.stdin:
         try:
             request = json.loads(line)

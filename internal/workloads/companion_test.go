@@ -183,6 +183,7 @@ func TestCrossGPUReclaimUsesSharedGPULease(t *testing.T) {
 // slower route sharing the fastest route's GPUs is not used, a route on
 // other GPUs is.
 func TestSlowerRouteOnTheFastestRoutesGPUsIsNotUsed(t *testing.T) {
+	mgr := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
 	pool := func(decode float64) map[string]ModelPool {
 		return map[string]ModelPool{"27b": {PoolTokens: 100000, Slots: 8, MaxRequestTokens: 100000, DecodeTPS: decode, PromptTPS: 400}}
 	}
@@ -192,7 +193,7 @@ func TestSlowerRouteOnTheFastestRoutesGPUsIsNotUsed(t *testing.T) {
 	views := map[string]Target{"triple": triple, "split": split, "other-node": elsewhere}
 	w := &domain.Workload{Request: domain.WorkloadRequest{Adapter: "llm", Bounds: domain.WorkloadBounds{MaxOutput: 1000}}}
 	req := Requirements{Model: "27b", ContextTokens: 9000}
-	fastest := fastestPooledRoute([]Target{triple, split, elsewhere}, w, req)
+	fastest := mgr.fastestPooledRoute([]Target{triple, split, elsewhere}, w, req)
 	if fastest == nil || fastest.ID != "triple" {
 		t.Fatalf("fastest route %v", fastest)
 	}
@@ -202,9 +203,28 @@ func TestSlowerRouteOnTheFastestRoutesGPUsIsNotUsed(t *testing.T) {
 	if slowerRouteOnFastestGPUs(fastest, elsewhere, views, w.Request, req) {
 		t.Fatal("a route on other GPUs was refused")
 	}
+	// A fenced load must leave the overlapping route available.
+	mgr.recordModelLoadFailure(triple, req.Model, "unable to allocate CUDA0 buffer")
+	fastest = mgr.fastestPooledRoute([]Target{triple, split, elsewhere}, w, req)
+	if fastest == nil || fastest.ID != "split" {
+		t.Fatalf("fastest route while the 3-card route is fenced: %v", fastest)
+	}
+	if slowerRouteOnFastestGPUs(fastest, split, views, w.Request, req) {
+		t.Fatal("the 2-card route was refused while the 3-card route is fenced")
+	}
+	// Retry the faster route once its load fence expires.
+	mgr.mu.Lock()
+	key := modelLoadFailureKey(triple.ID, req.Model)
+	failure := mgr.modelLoadFailures[key]
+	failure.until = time.Now().Add(-time.Second)
+	mgr.modelLoadFailures[key] = failure
+	mgr.mu.Unlock()
+	if fastest := mgr.fastestPooledRoute([]Target{triple, split, elsewhere}, w, req); fastest == nil || fastest.ID != "triple" {
+		t.Fatalf("fastest route after the load fence expires: %v", fastest)
+	}
 	// a fastest route cooling down after a failure does not hold the others back
 	w.TargetRetryAfter = map[string]time.Time{"triple": time.Now().Add(time.Minute)}
-	if fastest := fastestPooledRoute([]Target{triple, split, elsewhere}, w, req); fastest == nil || fastest.ID != "split" {
+	if fastest := mgr.fastestPooledRoute([]Target{triple, split, elsewhere}, w, req); fastest == nil || fastest.ID != "split" {
 		t.Fatalf("fastest route while the 3-card route cools down: %v", fastest)
 	}
 }

@@ -5013,7 +5013,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		return targets[i].ID < targets[j].ID
 	})
 
-	fastest := fastestPooledRoute(targets, w, req)
+	fastest := m.fastestPooledRoute(targets, w, req)
 	var blockers []string
 	loadFailures := 0
 	loadFailureBlocker := ""
@@ -5912,8 +5912,8 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 }
 
 // fastestPooledRoute is the first route, in speed order, that holds the
-// model in a pool large enough for the request and is not cooling down.
-func fastestPooledRoute(sorted []Target, w *domain.Workload, req Requirements) *Target {
+// model in a pool large enough for the request and is not cooling down or fenced.
+func (m *Manager) fastestPooledRoute(sorted []Target, w *domain.Workload, req Requirements) *Target {
 	if req.Model == "" {
 		return nil
 	}
@@ -5924,6 +5924,10 @@ func fastestPooledRoute(sorted []Target, w *domain.Workload, req Requirements) *
 		}
 		pool, pooled := modelPool(candidate, req.Model)
 		if !pooled || req.ContextTokens > pool.MaxRequestTokens || w.TargetRetryAfter[candidate.ID].After(time.Now()) {
+			continue
+		}
+		// A failed load must not hold back routes that can serve the model.
+		if _, _, fenced := m.modelLoadFenced(candidate, req.Model); fenced {
 			continue
 		}
 		return &sorted[i]

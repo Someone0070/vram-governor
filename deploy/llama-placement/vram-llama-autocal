@@ -76,6 +76,7 @@ sys.exit(0 if pick(new) != pick(old) else 1)' "$pools"; then
 
 # Anything to do? (quickcal --check lists the routes --missing would measure
 # and exits 3 when every route is current; it needs no GPU.)
+"$QUICKCAL" --slot-costs || echo "slot cost measurement failed"
 if ! "$QUICKCAL" --check; then
     resize_idle_routers
     exit 0

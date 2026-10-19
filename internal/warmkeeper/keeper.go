@@ -5,8 +5,8 @@
 // LLM files out of the cache between uses.
 //
 // The keeper is node-local and advisory: it never loads or unloads models and
-// gives memory back (least recently used first) as soon as MemAvailable drops
-// below the configured floor.
+// gives memory back as soon as MemAvailable drops below the configured floor,
+// keeping always-warm and queued models until other pins are gone.
 package warmkeeper
 
 import (
@@ -81,6 +81,12 @@ type pinned struct {
 	since time.Time
 }
 
+type pressureBackoff struct {
+	lastRelease time.Time
+	delay       time.Duration
+	until       time.Time
+}
+
 type Keeper struct {
 	cfg      Config
 	log      *slog.Logger
@@ -90,12 +96,12 @@ type Keeper struct {
 	stat     func(string) (FileID, error)
 	now      func() time.Time
 
-	models        map[string]*model
-	pins          map[string]*pinned
-	cooldownUntil time.Time
-	lastPoll      time.Time
-	lastEvent     string
-	dirty         bool
+	models    map[string]*model
+	pins      map[string]*pinned
+	pressure  map[string]pressureBackoff
+	lastPoll  time.Time
+	lastEvent string
+	dirty     bool
 }
 
 func New(cfg Config, log *slog.Logger, pin Pinner) *Keeper {
@@ -109,7 +115,7 @@ func New(cfg Config, log *slog.Logger, pin Pinner) *Keeper {
 		cfg.Cooldown = 2 * time.Minute
 	}
 	k := &Keeper{cfg: cfg, log: log, pin: pin, memAvail: MemAvailable, stat: statFile, now: time.Now,
-		models: map[string]*model{}, pins: map[string]*pinned{}}
+		models: map[string]*model{}, pins: map[string]*pinned{}, pressure: map[string]pressureBackoff{}}
 	client := &http.Client{Timeout: 3 * time.Second}
 	k.router = func(ctx context.Context) ([]RouterModel, error) {
 		return fetchAllRouterModels(ctx, client, cfg.RouterURL)
@@ -150,7 +156,7 @@ func (k *Keeper) Tick(ctx context.Context) {
 	if avail < k.cfg.FloorBytes {
 		if victim := k.lowestPriorityPin(); victim != "" {
 			k.release(victim, fmt.Sprintf("memory pressure: MemAvailable %s below floor %s", human(avail), human(k.cfg.FloorBytes)))
-			k.cooldownUntil = now.Add(k.cfg.Cooldown)
+			k.recordPressure(victim, now)
 		}
 		return
 	}
@@ -168,11 +174,11 @@ func (k *Keeper) Tick(ctx context.Context) {
 			k.release(id, "model file changed on disk")
 		}
 	}
-	if now.Before(k.cooldownUntil) {
-		return
-	}
 	for _, id := range desired {
 		if _, ok := k.pins[id]; ok {
+			continue
+		}
+		if now.Before(k.pressure[id].until) {
 			continue
 		}
 		m := k.models[id]
@@ -272,25 +278,63 @@ func (k *Keeper) desired() []string {
 }
 
 func (k *Keeper) lowestPriorityPin() string {
-	desired := k.desired()
-	pos := map[string]int{}
-	for i, id := range desired {
-		pos[id] = i
-	}
-	victim, worst := "", -1
-	for id := range k.pins {
-		p, ok := pos[id]
-		if !ok {
-			return id
+	// Rank independently of the budget: even a queued model outside it needs protection.
+	rank := map[string]int{}
+	for i, id := range append(append([]string{}, k.cfg.Always...), k.hinted()...) {
+		if rank[id] == 0 {
+			rank[id] = i + 1
 		}
-		if p > worst {
-			victim, worst = id, p
+	}
+	victim := ""
+	for id := range k.pins {
+		if victim == "" {
+			victim = id
+			continue
+		}
+		ri, rv := rank[id], rank[victim]
+		if (ri == 0) != (rv == 0) {
+			if ri == 0 {
+				victim = id
+			}
+			continue
+		}
+		if ri != rv {
+			if ri > rv {
+				victim = id
+			}
+			continue
+		}
+		var used, victimUsed time.Time
+		if m := k.models[id]; m != nil {
+			used = m.LastUsed
+		}
+		if m := k.models[victim]; m != nil {
+			victimUsed = m.LastUsed
+		}
+		if used.Before(victimUsed) || (used.Equal(victimUsed) && id > victim) {
+			victim = id
 		}
 	}
 	return victim
 }
 
+func (k *Keeper) recordPressure(id string, now time.Time) {
+	p, ok := k.pressure[id]
+	delay := k.cfg.Cooldown
+	if ok && now.Sub(p.lastRelease) < time.Hour {
+		// Cap before doubling to avoid overflow with a large configured cooldown.
+		delay = min(p.delay, 15*time.Minute) * 2
+	}
+	delay = min(delay, 30*time.Minute)
+	k.pressure[id] = pressureBackoff{lastRelease: now, delay: delay, until: now.Add(delay)}
+}
+
 func (k *Keeper) pinModel(m *model, now time.Time) {
+	// Recheck just before I/O; memory may have changed since the tick began.
+	avail, err := k.memAvail()
+	if err != nil || avail-m.bytes < k.cfg.FloorBytes+k.cfg.HeadroomBytes {
+		return
+	}
 	start := k.now()
 	abort := func() bool {
 		avail, err := k.memAvail()
@@ -304,7 +348,7 @@ func (k *Keeper) pinModel(m *model, now time.Time) {
 				_ = done.Close()
 			}
 			if errors.Is(err, ErrAborted) {
-				k.cooldownUntil = k.now().Add(k.cfg.Cooldown)
+				k.recordPressure(m.ID, k.now())
 			}
 			k.event(fmt.Sprintf("pin %s failed: %v", m.ID, err))
 			k.log.Warn("pin model failed", "model", m.ID, "err", err)
@@ -417,9 +461,11 @@ type ModelStatus struct {
 func (k *Keeper) Status() Status {
 	avail, _ := k.memAvail()
 	st := Status{Updated: k.now().UTC(), BudgetBytes: k.cfg.BudgetBytes, FloorBytes: k.cfg.FloorBytes, MemAvailable: avail, LastEvent: k.lastEvent}
-	if k.now().Before(k.cooldownUntil) {
-		c := k.cooldownUntil.UTC()
-		st.CooldownUntil = &c
+	for _, p := range k.pressure {
+		if k.now().Before(p.until) && (st.CooldownUntil == nil || p.until.After(*st.CooldownUntil)) {
+			c := p.until.UTC()
+			st.CooldownUntil = &c
+		}
 	}
 	want := map[string]bool{}
 	for _, id := range k.desired() {
