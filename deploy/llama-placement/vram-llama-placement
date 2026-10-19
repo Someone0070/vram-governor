@@ -69,6 +69,10 @@ POOLS = os.environ.get("VG_LLAMA_POOLS", "/etc/vram-governor/llama-model-pools.j
 # VRAM left on the chosen GPUs.
 MIN_CONTEXT = int(os.environ.get("VG_LLAMA_MIN_CONTEXT", "8192"))
 CALIBRATION = os.environ.get("VG_LLAMA_CALIBRATION", "/var/lib/vram-governor/llama-placement-calibration.json")
+# Which llama.cpp devices each router role uses, e.g. {"gpu0": ["CUDA0"],
+# "gpu1": ["Vulkan1"], "gpu2": ["CUDA1"], "split": ["CUDA0", "Vulkan1"]}.
+# Without it: gpu0 = first card, gpu1 = second, split = both.
+ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
 CACHE_BYTES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32, "q4_1": 20 / 32, "q4_0": 18 / 32, "iq4_nl": 18 / 32}
 GIB = 1 << 30
 # This tool's own keys; llama-server would reject them.
@@ -278,9 +282,32 @@ def sweep_key(model, path, cards):
     return "sweep|" + calibration_key(model, path, cards)
 
 
+def load_roles(cards):
+    """{role: [device names]} from ROLES, or the two-card default."""
+    try:
+        with open(ROLES) as f:
+            roles = json.load(f)
+        if roles:
+            return roles
+    except (OSError, ValueError):
+        pass
+    names = [n for n, _ in cards]
+    roles = {"gpu0": names[:1]}
+    if len(names) > 1:
+        roles.update(gpu1=names[1:2], split=names[:2])
+    return roles
+
+
+def role_cards(role, cards):
+    """The cards a role uses, so adding a card elsewhere keeps its records."""
+    devices = load_roles(cards).get(role)
+    return cards if devices is None else [c for c in cards if c[0] in devices]
+
+
 def role_key(role, model, path, cards):
-    """Calibrated placement of a model for one router role: gpu0, gpu1, split."""
-    return f"role|{role}|" + calibration_key(model, path, cards)
+    """Calibrated placement of a model for one router role (gpu0, gpu1, gpu2,
+    split...), keyed by that role's own cards only."""
+    return f"role|{role}|" + calibration_key(model, path, role_cards(role, cards))
 
 
 def sweep_placed(record):

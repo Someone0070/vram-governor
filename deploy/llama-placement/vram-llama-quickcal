@@ -327,16 +327,19 @@ def predict(model_fit, share, capacities, primary, second, split):
 
 # --- orchestration ------------------------------------------------------------
 
-def configs_for(path, cards, options):
+def configs_for(path, cards, options, pair=None):
+    """Single-card configs on every card, and split configs on pair (the
+    split role's two devices)."""
     names = [n for n, _ in cards]
     capacities = {n: (t - P.RESERVE_MIB) << 20 for n, t in cards}
     weights = os.path.getsize(path) + P.mmproj_bytes(path)
     single = [{"device": n} for n in names if weights + 2 * GIB <= capacities[n]]
     if options.get("placement") == "single":
         return single[:1], []
-    if len(names) < 2 or weights + 2 * GIB > sum(capacities.values()):
+    names = list(pair) if pair and len(pair) == 2 and all(n in capacities for n in pair) else names[:2]
+    if len(names) < 2 or weights + 2 * GIB > capacities[names[0]] + capacities[names[1]]:
         return single, []
-    proportional = capacities[names[0]] / sum(capacities.values())
+    proportional = capacities[names[0]] / (capacities[names[0]] + capacities[names[1]])
     # A model that fits one GPU only splits for very long contexts: one
     # point suffices. One that needs both GPUs gets a scan, because collapses
     # at single layer boundaries are narrow and no formula predicts them.
@@ -362,8 +365,11 @@ def main():
     cards = P.devices()
     if len(cards) < 1:
         sys.exit("no GPUs found")
-    primary = cards[0][0]
-    second = cards[1][0] if len(cards) > 1 else None
+    roles = P.load_roles(cards)
+    pair = roles.get("split") if len(roles.get("split") or []) == 2 else [n for n, _ in cards[:2]]
+    primary = pair[0]
+    second = pair[1] if len(pair) > 1 else None
+    single_roles = {devices[0]: role for role, devices in roles.items() if len(devices) == 1}
     capacities = {n: ((t - P.RESERVE_MIB) << 20) / (1 << 20) for n, t in cards}
     missing_only = "--missing" in sys.argv
     only = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -374,12 +380,17 @@ def main():
         options = base[model] if base.has_section(model) else {}
         if only and model not in only or options.get("embeddings") in ("1", "true", "on"):
             continue
-        if missing_only:
-            record = existing.get(P.sweep_key(model, path, cards))
-            if record and record.get("build") == build:
-                continue
         mtp = P.mtp_settings(P.read_gguf_metadata(path), os.path.getsize(path), options)
-        single, splits = configs_for(path, cards, options)
+        single, splits = configs_for(path, cards, options, pair)
+        if missing_only:
+            # Only what has no record for this build: a newly added card
+            # measures just its own runs, not every model on every card.
+            current = lambda role: (existing.get(P.role_key(role, model, path, cards)) or {}).get("build") == build
+            single = [c for c in single if c["device"] not in single_roles or not current(single_roles[c["device"]])]
+            if splits and current("split"):
+                splits = []
+            if not single and not splits:
+                continue
         work.append((model, path, options, mtp, single, splits))
     if missing_only and not work:
         print("nothing to calibrate", flush=True)
@@ -544,20 +555,23 @@ def main():
         # and a split when the model needs both GPUs or a split holds much
         # more context than either GPU (a long-context copy).
         singles = {}
-        for role, device in (("gpu0", primary), ("gpu1", second)):
+        measured_devices = {c["device"] for c, _ in measured_runs if not c.get("tensor-split")}
+        for device, role in single_roles.items():
             option = next(((c, p) for c, p in candidates if c["device"] == device and not c.get("tensor-split")), None)
             record = confirm(*option) if option else None
             if record:
                 singles[role] = record
                 results[P.role_key(role, model, path, cards)] = record
-            else:
+            elif device in measured_devices:
                 results.pop(P.role_key(role, model, path, cards), None)
+            elif results.get(P.role_key(role, model, path, cards)):
+                singles[role] = results[P.role_key(role, model, path, cards)]  # not re-measured: keep it
         split_ranked = [cp for cp in sorted(candidates, key=lambda cp: (cp[1]["jobs_per_min"], cp[1]["pool"]), reverse=True) if cp[0].get("tensor-split")]
         split = next((r for r in (confirm(c, p) for c, p in split_ranked[:4]) if r), None)
         largest_single = max((r["pool"] for r in singles.values()), default=0)
         if split and (not singles or split["pool"] >= largest_single * 1.3):
             results[P.role_key("split", model, path, cards)] = split
-        else:
+        elif measured_splits:
             results.pop(P.role_key("split", model, path, cards), None)
         P.save_calibration(results)
     prefetch.release_all()
