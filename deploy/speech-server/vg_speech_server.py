@@ -7,9 +7,15 @@ while they work, so the card is free for llama.cpp and ComfyUI otherwise.
   GET  /health
   GET  /v1/models                  -> {"data": [{"id", "loaded": "gpu"|"ram"|"disk"|"worker"}]}
   POST /v1/audio/transcriptions    multipart: file, model, language, prompt, response_format
+                                   (json, verbose_json, text, srt, vtt)
   POST /v1/audio/translations      same, translated to English (Whisper)
   POST /v1/ocr                     multipart: file (image) -> {"text", "lines"}
   POST /unload                     drop every model from the GPU (and RAM with ?ram=1)
+
+Every transcript has timestamps: segments (sentences) always, and words
+where the model can time them (Whisper, Parakeet). Cohere Transcribe has no
+timestamp output, so its audio is split at pauses and each piece is
+transcribed on its own: segment times, no word times.
 
 Whisper and Cohere Transcribe run in this process (torch, transformers >= 5.4).
 Parakeet (onnx-asr) and PP-OCRv5 (PaddleOCR) need their own Python packages,
@@ -119,6 +125,34 @@ def load_cohere():
     return state["cohere"]
 
 
+def words_to_segments(words, duration):
+    """Sentence-like segments from timed words ({"word" with its leading
+    space, "start", "end"}): a new segment at a sentence end, after a pause,
+    or before one grows past 15 s."""
+    segments, current = [], []
+
+    def close():
+        if current:
+            segments.append({"start": current[0]["start"], "end": current[-1]["end"], "text": "".join(w["word"] for w in current).strip()})
+
+    for word in words:
+        if current:
+            span = current[-1]["end"] - current[0]["start"]
+            ended = current[-1]["word"].rstrip()[-1:] in ".?!"
+            if ended or word["start"] - current[-1]["end"] > 0.8 or span > 15:
+                close()
+                current = []
+        current.append(word)
+    close()
+    for segment in segments:
+        segment["end"] = round(min(segment["end"], duration), 2)
+    return segments
+
+
+def public_words(words):
+    return [{"word": w["word"].strip(), "start": round(w["start"], 2), "end": round(w["end"], 2)} for w in words if w["word"].strip()]
+
+
 def whisper(samples, language, prompt, task):
     import torch
     pipe = load_whisper()
@@ -130,10 +164,49 @@ def whisper(samples, language, prompt, task):
         generate["language"] = language.lower()
     if prompt:
         generate["prompt_ids"] = pipe.tokenizer.get_prompt_ids(prompt, return_tensors="pt").to(dev)
+    duration = len(samples) / RATE
     with torch.inference_mode():
-        result = pipe(samples.copy(), chunk_length_s=30, batch_size=8, return_timestamps=True, generate_kwargs=generate)
-    segments = [{"start": c["timestamp"][0], "end": c["timestamp"][1], "text": c["text"].strip()} for c in result.get("chunks", [])]
-    return result["text"].strip(), segments
+        result = pipe(samples.copy(), chunk_length_s=30, batch_size=8, return_timestamps="word", generate_kwargs=generate)
+    words = []
+    for chunk in result.get("chunks", []):
+        start, end = chunk["timestamp"]
+        start = start if start is not None else (words[-1]["end"] if words else 0.0)
+        end = end if end is not None else min(duration, start + 1.0)
+        text = chunk["text"]
+        words.append({"word": text if text.startswith(" ") or not words else " " + text, "start": start, "end": end})
+    return result["text"].strip(), words_to_segments(words, duration), public_words(words)
+
+
+def speech_pieces(samples, longest=25.0):
+    """(start, end) seconds of the speech between pauses: a piece ends in a
+    pause of at least 0.3 s once it is 1 s long, and before it passes longest
+    (in its longest pause then, a hard cut only without one). A pause is a run
+    of 30 ms frames under a tenth of the loud level."""
+    frame = int(0.03 * RATE)
+    count = len(samples) // frame
+    duration = len(samples) / RATE
+    if count == 0:
+        return [(0.0, round(duration, 2))]
+    rms = np.sqrt(np.mean(samples[:count * frame].reshape(count, frame) ** 2, axis=1))
+    quiet = rms < 0.1 * max(float(np.percentile(rms, 95)), 1e-6)
+    limit, shortest, pause = int(longest / 0.03), int(1 / 0.03), 10
+    cuts, start, run, best, best_len = [], 0, 0, None, 0
+    for i in range(count):
+        run = run + 1 if quiet[i] else 0
+        if run > best_len:
+            best, best_len = i - run // 2, run
+        if run == pause and i - start >= shortest:
+            cuts.append(i - pause // 2)
+            start, best, best_len = cuts[-1], None, 0
+        elif i - start >= limit:
+            cuts.append(best if best is not None and best > start else i)
+            start, best, best_len = cuts[-1], None, 0
+    bounds = [0] + cuts + [count]
+    out = []
+    for a, b in zip(bounds, bounds[1:]):
+        if b > a and not quiet[a:b].all():  # silence alone is not a piece
+            out.append((round(a * 0.03, 2), round(min(b * 0.03, duration), 2)))
+    return out or [(0.0, round(duration, 2))]
 
 
 def cohere(samples, language):
@@ -141,14 +214,19 @@ def cohere(samples, language):
     held = load_cohere()
     processor, model = held["processor"], held["model"].to(device())
     language = (language or "en").lower()
-    inputs = processor(audio=samples, sampling_rate=RATE, return_tensors="pt", language=language)
-    chunk_index = inputs.get("audio_chunk_index")
-    inputs.to(model.device, dtype=model.dtype)
-    with torch.inference_mode():
-        ids = model.generate(**inputs, max_new_tokens=256)
-    text = processor.decode(ids, skip_special_tokens=True, audio_chunk_index=chunk_index, language=language)
-    text = (text[0] if isinstance(text, list) else text).strip()
-    return text, [{"start": 0.0, "end": round(len(samples) / RATE, 2), "text": text}]
+    segments = []
+    for start, end in speech_pieces(samples):
+        piece = samples[int(start * RATE):int(end * RATE)]
+        inputs = processor(audio=piece, sampling_rate=RATE, return_tensors="pt", language=language)
+        chunk_index = inputs.get("audio_chunk_index")
+        inputs.to(model.device, dtype=model.dtype)
+        with torch.inference_mode():
+            ids = model.generate(**inputs, max_new_tokens=256)
+        text = processor.decode(ids, skip_special_tokens=True, audio_chunk_index=chunk_index, language=language)
+        text = (text[0] if isinstance(text, list) else text).strip()
+        if text:
+            segments.append({"start": start, "end": end, "text": text})
+    return " ".join(seg["text"] for seg in segments), segments, None
 
 
 class Worker:
@@ -199,7 +277,8 @@ def whisper_cpp(samples, language, prompt, task, vulkan_index):
     with tempfile.TemporaryDirectory() as tmp:
         wav, out = os.path.join(tmp, "in.wav"), os.path.join(tmp, "out")
         sf.write(wav, samples, RATE, subtype="PCM_16")
-        cmd = [WHISPER_CPP, "-m", WHISPER_GGML, "-f", wav, "-l", (language or "auto").lower(), "-oj", "-of", out, "-np", "-t", "6"]
+        # -ojf: tokens with times; -dtw: token times aligned on the audio
+        cmd = [WHISPER_CPP, "-m", WHISPER_GGML, "-f", wav, "-l", (language or "auto").lower(), "-ojf", "-dtw", "large.v3", "-nfa", "-of", out, "-np", "-t", "6"]
         if task == "translate":
             cmd.append("-tr")
         if prompt:
@@ -210,8 +289,25 @@ def whisper_cpp(samples, language, prompt, task, vulkan_index):
             raise RuntimeError((done.stderr or "whisper.cpp failed").strip()[-800:])
         with open(out + ".json", encoding="utf-8") as handle:
             result = json.load(handle)
-    segments = [{"start": round(c["offsets"]["from"] / 1000, 2), "end": round(c["offsets"]["to"] / 1000, 2), "text": c["text"].strip()} for c in result.get("transcription", [])]
-    return " ".join(seg["text"] for seg in segments).strip(), segments
+    duration = len(samples) / RATE
+    words = []
+    for segment in result.get("transcription", []):
+        for token in segment.get("tokens", []):
+            text = token.get("text", "")
+            if not text or text.startswith("[_") or text.startswith("<|"):
+                continue  # timestamp and control tokens
+            offsets = token.get("offsets", {})
+            start = token["t_dtw"] / 100 if token.get("t_dtw", -1) >= 0 else offsets.get("from", 0) / 1000
+            end = offsets.get("to", 0) / 1000
+            if words and not text.startswith(" "):
+                words[-1]["word"] += text  # the rest of a word
+                words[-1]["end"] = max(words[-1]["end"], end)
+                continue
+            if words:
+                words[-1]["end"] = max(words[-1]["start"], min(words[-1]["end"], start))
+            words.append({"word": text, "start": start, "end": max(start, end)})
+    text = " ".join(c["text"].strip() for c in result.get("transcription", [])).strip()
+    return text, words_to_segments(words, duration), public_words(words)
 
 
 def transcribe(model_id, data, language, prompt, task, gpu=""):
@@ -233,23 +329,45 @@ def transcribe(model_id, data, language, prompt, task, gpu=""):
             reply = worker("parakeet").call({"audio": path})
         finally:
             os.unlink(path)
-        text, segments = reply["text"], reply["segments"]
+        text, segments, words = reply["text"], reply["segments"], reply.get("words")
     elif gpu:
         if spec["engine"] != "whisper" or gpu not in VULKAN_DEVICES:
             raise KeyError(f"{model_id} does not run on {gpu}")
         with vulkan_locks.setdefault(gpu, threading.Lock()):
-            text, segments = whisper_cpp(samples, language, prompt, task, VULKAN_DEVICES[gpu])
+            text, segments, words = whisper_cpp(samples, language, prompt, task, VULKAN_DEVICES[gpu])
     else:
         with gpu_lock:
             try:
-                text, segments = whisper(samples, language, prompt, task) if spec["engine"] == "whisper" else cohere(samples, language)
+                text, segments, words = whisper(samples, language, prompt, task) if spec["engine"] == "whisper" else cohere(samples, language)
             finally:
                 release_gpu()
     seconds = len(samples) / RATE
     state["last_used"][model_id] = time.time()
     took = time.time() - started
     log(f"{model_id} {task}{' on ' + gpu if gpu else ''}: {seconds:.1f} s audio in {took:.1f} s")
-    return {"text": text, "segments": segments, "duration": round(seconds, 2), "model": model_id, "processing_seconds": round(took, 2)}
+    for index, segment in enumerate(segments):
+        segment["id"] = index
+    out = {"text": text, "segments": segments, "duration": round(seconds, 2), "model": model_id, "processing_seconds": round(took, 2)}
+    if words:
+        out["words"] = words
+    return out
+
+
+def subtitle_time(seconds, separator):
+    ms = int(round(seconds * 1000))
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d}{separator}{ms % 1000:03d}"
+
+
+def subtitles(segments, kind):
+    """SRT or WebVTT from segments."""
+    lines = ["WEBVTT", ""] if kind == "vtt" else []
+    separator = "." if kind == "vtt" else ","
+    for index, segment in enumerate(segments, 1):
+        if kind == "srt":
+            lines.append(str(index))
+        lines.append(f"{subtitle_time(segment['start'], separator)} --> {subtitle_time(segment['end'], separator)}")
+        lines += [segment["text"], ""]
+    return "\n".join(lines)
 
 
 def ocr(data):
@@ -354,12 +472,16 @@ class Handler(BaseHTTPRequestHandler):
                 fields, data = parse_multipart(self)
                 task = "translate" if "translations" in self.path else "transcribe"
                 out = transcribe(fields.get("model"), data, fields.get("language", ""), fields.get("prompt", ""), task, gpu)
-                if fields.get("response_format") == "text":
+                kind = fields.get("response_format") or "json"
+                if kind == "text":
                     return self.reply(200, out["text"], "text/plain; charset=utf-8")
-                if fields.get("response_format") == "verbose_json":
-                    out["task"] = task
+                if kind in ("srt", "vtt"):
+                    return self.reply(200, subtitles(out["segments"], kind), "text/vtt; charset=utf-8" if kind == "vtt" else "application/x-subrip; charset=utf-8")
+                out["task"] = task
+                if kind == "verbose_json":
                     return self.reply(200, out)
-                return self.reply(200, {"text": out["text"]})
+                # json: OpenAI's {"text"}, with the timestamps beside it
+                return self.reply(200, {key: out[key] for key in ("text", "segments", "words", "duration") if key in out})
             if self.path.startswith("/v1/ocr"):
                 fields, data = parse_multipart(self)
                 return self.reply(200, ocr(data))

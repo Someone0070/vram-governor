@@ -1,6 +1,6 @@
 """Persistent CPU worker for the speech server; one JSON request per line.
 
-  speech_worker.py parakeet MODEL_DIR       {"audio": path} -> {"text", "segments"}
+  speech_worker.py parakeet MODEL_DIR       {"audio": path} -> {"text", "segments", "words"}
   speech_worker.py ocr DET_DIR REC_DIR      {"image": path} -> {"lines": [...]}
 
 {"ping": true} loads the model and answers {"ok": true}. The model loads once
@@ -22,21 +22,57 @@ def parakeet_engine(model_dir):
     def run(request):
         samples, rate = sf.read(request["audio"], dtype="float32")
         window = 60 * rate  # one pass over hours of audio would not fit memory
-        texts, segments = [], []
+        texts, words = [], []
         for start in range(0, max(len(samples), 1), window):
             chunk = samples[start:start + window]
             if len(chunk) < rate // 4:
                 continue
             result = model.recognize(np.ascontiguousarray(chunk), sample_rate=rate)
             text = (result.text or "").strip()
-            if text:
-                texts.append(text)
-                offset = start / rate
-                times = list(getattr(result, "timestamps", None) or [])
-                segments.append({"start": round(offset + (times[0] if times else 0.0), 2),
-                                 "end": round(offset + (times[-1] if times else len(chunk) / rate), 2), "text": text})
-        return {"text": " ".join(texts), "segments": segments}
+            if not text:
+                continue
+            texts.append(text)
+            offset, end_of_chunk = start / rate, (start + len(chunk)) / rate
+            tokens = list(getattr(result, "tokens", None) or [])
+            times = list(getattr(result, "timestamps", None) or [])
+            first = len(words)
+            for token, at in zip(tokens, times):
+                at = offset + float(at)
+                if words and len(words) > first and not token.startswith(" "):
+                    words[-1]["word"] += token  # the rest of a word
+                    continue
+                if len(words) > first:
+                    words[-1]["end"] = at
+                words.append({"word": token if token.startswith(" ") else " " + token, "start": at, "end": at})
+            if len(words) > first:
+                last = words[-1]
+                last["end"] = min(end_of_chunk, last["start"] + 0.6)
+        segments = sentences(words, len(samples) / rate)
+        return {"text": " ".join(texts), "segments": segments,
+                "words": [{"word": w["word"].strip(), "start": round(w["start"], 2), "end": round(w["end"], 2)} for w in words if w["word"].strip()]}
     return run
+
+
+def sentences(words, duration):
+    """Sentence-like segments from timed words (as the speech server's
+    words_to_segments)."""
+    segments, current = [], []
+
+    def close():
+        if current:
+            segments.append({"start": round(current[0]["start"], 2), "end": round(min(current[-1]["end"], duration), 2),
+                             "text": "".join(w["word"] for w in current).strip()})
+
+    for word in words:
+        if current:
+            span = current[-1]["end"] - current[0]["start"]
+            ended = current[-1]["word"].rstrip()[-1:] in ".?!"
+            if ended or word["start"] - current[-1]["end"] > 0.8 or span > 15:
+                close()
+                current = []
+        current.append(word)
+    close()
+    return segments
 
 
 def ocr_engine(det_dir, rec_dir):

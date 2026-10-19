@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"mime"
 	"net/http"
 	"path/filepath"
@@ -85,7 +86,9 @@ func (s *Server) runSpeech(r *http.Request, p Principal, body workloads.SpeechRe
 	return out, http.StatusOK, nil
 }
 
-// writeTranscription answers in the OpenAI response_format.
+// writeTranscription answers in the OpenAI response_format. Every format
+// but text carries timestamps: segments always, words where the model times
+// them (json keeps OpenAI's "text" and adds them beside it).
 func writeTranscription(w http.ResponseWriter, out map[string]any, format, task string) {
 	text, _ := out["text"].(string)
 	switch format {
@@ -93,12 +96,58 @@ func writeTranscription(w http.ResponseWriter, out map[string]any, format, task 
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(text))
+	case "srt", "vtt":
+		contentType := "application/x-subrip; charset=utf-8"
+		if format == "vtt" {
+			contentType = "text/vtt; charset=utf-8"
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(subtitles(out["segments"], format)))
 	case "verbose_json":
 		verbose := map[string]any{"task": task, "text": text, "duration": out["duration"], "segments": out["segments"], "model": out["model"]}
+		if words, ok := out["words"]; ok {
+			verbose["words"] = words
+		}
 		writeJSON(w, http.StatusOK, verbose)
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{"text": text})
+		plain := map[string]any{"text": text, "duration": out["duration"], "segments": out["segments"]}
+		if words, ok := out["words"]; ok {
+			plain["words"] = words
+		}
+		writeJSON(w, http.StatusOK, plain)
 	}
+}
+
+// subtitles renders segments ([{start, end, text}]) as SRT or WebVTT.
+func subtitles(segments any, format string) string {
+	rows, _ := segments.([]any)
+	var b strings.Builder
+	separator := ","
+	if format == "vtt" {
+		b.WriteString("WEBVTT\n\n")
+		separator = "."
+	}
+	stamp := func(seconds float64) string {
+		ms := int64(math.Round(seconds * 1000))
+		return fmt.Sprintf("%02d:%02d:%02d%s%03d", ms/3600000, ms/60000%60, ms/1000%60, separator, ms%1000)
+	}
+	cue := 0
+	for _, row := range rows {
+		segment, _ := row.(map[string]any)
+		start, _ := segment["start"].(float64)
+		end, _ := segment["end"].(float64)
+		text, _ := segment["text"].(string)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		cue++
+		if format == "srt" {
+			fmt.Fprintf(&b, "%d\n", cue)
+		}
+		fmt.Fprintf(&b, "%s --> %s\n%s\n\n", stamp(start), stamp(end), strings.TrimSpace(text))
+	}
+	return b.String()
 }
 
 // handleOCR is POST /v1/ocr: multipart "file" (an image) -> {"text", "lines"}.

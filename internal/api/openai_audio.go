@@ -199,14 +199,20 @@ func (s *Server) transcribe(w http.ResponseWriter, r *http.Request, task string)
 	if responseFormat == "" {
 		responseFormat = "json"
 	}
-	if responseFormat != "json" && responseFormat != "text" && responseFormat != "verbose_json" {
-		writeOpenAIError(w, http.StatusBadRequest, "response_format must be json, verbose_json or text", "invalid_request_error")
+	switch responseFormat {
+	case "json", "text", "verbose_json", "srt", "vtt":
+	default:
+		writeOpenAIError(w, http.StatusBadRequest, "response_format must be json, verbose_json, text, srt or vtt", "invalid_request_error")
 		return
 	}
 	// A rig's speech server runs the model directly; ComfyUI workflows are
 	// the fallback (and the only route for Qwen2.5-Omni).
 	viaSpeech := s.speechTargetServes(p, speechModel(r.FormValue("model")))
 	var template *workflowtpl.Template
+	if !viaSpeech && (responseFormat == "srt" || responseFormat == "vtt") {
+		writeOpenAIError(w, http.StatusBadRequest, "subtitles need timestamps, which "+r.FormValue("model")+" does not give; use whisper-1, parakeet-tdt-0.6b-v3 or cohere-transcribe", "invalid_request_error")
+		return
+	}
 	if !viaSpeech {
 		var err error
 		template, err = s.audioWorkflow(r.FormValue("model"), defaultTranscribeWorkflow, "audio.transcribe")
