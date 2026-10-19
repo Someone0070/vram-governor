@@ -79,6 +79,7 @@ gpu_waiting_lock = threading.Lock()
 progress = {}
 progress_lock = threading.Lock()
 realtime = {}  # (model, route) -> seconds of audio per second, last job
+state = {"whisper": None, "cohere": None, "workers": {}, "last_used": {}}
 
 
 def report(job, **fields):
