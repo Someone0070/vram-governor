@@ -249,13 +249,23 @@ def units_by_role():
         if not (entry.startswith("llama-") and entry.endswith(".service")):
             continue
         try:
-            text = open(os.path.join(UNIT_DIR, entry)).read()
+            own = open(os.path.join(UNIT_DIR, entry)).read()
         except OSError:
             continue
-        role = re.search(r"^Environment=VG_LLAMA_ROLE=(\S+)", text, re.M)
-        port = re.search(r"--port (\d+)", text)
-        if role and port:
-            found[role.group(1)] = (entry, int(port.group(1)), MARK in text)
+        # drop-ins count: the hand-made llama-server gets its role from one
+        text = own
+        dropins = os.path.join(UNIT_DIR, entry + ".d")
+        if os.path.isdir(dropins):
+            for conf in sorted(os.listdir(dropins)):
+                if conf.endswith(".conf"):
+                    try:
+                        text += "\n" + open(os.path.join(dropins, conf)).read()
+                    except OSError:
+                        pass
+        roles = re.findall(r"^Environment=VG_LLAMA_ROLE=(\S+)", text, re.M)
+        ports = re.findall(r"--port (\d+)", text)
+        if roles and ports:
+            found[roles[-1]] = (entry, int(ports[-1]), MARK in own)
     return found
 
 
