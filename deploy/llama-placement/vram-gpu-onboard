@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Give every GPU on this node its own llama.cpp router, so a newly added card
-serves models without manual setup.
+"""Give every GPU on this node its own llama.cpp router, and every combination
+of GPUs a router that splits models across them, so a newly added card serves
+models without manual setup and no model is tied to a card: calibration
+decides which routes are worth a copy of each model, the LB picks per job.
 
 Runs at boot (vram-gpu-onboard.service) before the node agent. For each GPU:
   1. a stable index from its PCI address (same table and rule as the node
@@ -12,6 +14,11 @@ Runs at boot (vram-gpu-onboard.service) before the node agent. For each GPU:
   4. a node-agent llamacpp server entry (public port 9450+N through the
      runtime tunnel; the LB's tunnel key allows 9450-9465),
   5. a tunnel forward.
+Every combination of two or more GPUs gets a role gpusA-B[-C] (unless a
+role already covers those cards, like the hand-made "split"), a router on
+port 8200+mask and public port 9470+mask (mask = sum of 1<<index), and an
+agent entry on its lowest GPU with the others as companions, so the LB holds
+every card it uses.
 Changed services are restarted and quickcal measures the new routes
 (vram-llama-autocal waits for the routers to be idle first).
 
@@ -34,7 +41,7 @@ UNIT_DIR = "/etc/systemd/system"
 DRY = "--dry-run" in sys.argv
 
 UNIT = """[Unit]
-Description=llama.cpp router: {label} only (gpu{index}, created by vram-gpu-onboard)
+Description=llama.cpp router: {label} ({role}, created by vram-gpu-onboard)
 After=network.target mnt-models.mount
 RequiresMountsFor=/mnt/models
 
@@ -42,12 +49,12 @@ RequiresMountsFor=/mnt/models
 Type=simple
 WorkingDirectory=/root/llama.cpp-mixed
 Environment=LD_LIBRARY_PATH=/root/llama.cpp-mixed/build/bin
-Environment=VG_LLAMA_ROLE=gpu{index}
-Environment=VG_LLAMA_ROLE_MODELS_DIR=/etc/vram-governor/llama-models-gpu{index}
-Environment=VG_LLAMA_PRESETS=/etc/vram-governor/llama-presets-gpu{index}.ini
-Environment=VG_LLAMA_POOLS=/etc/vram-governor/llama-model-pools-gpu{index}.json
+Environment=VG_LLAMA_ROLE={role}
+Environment=VG_LLAMA_ROLE_MODELS_DIR=/etc/vram-governor/llama-models-{role}
+Environment=VG_LLAMA_PRESETS=/etc/vram-governor/llama-presets-{role}.ini
+Environment=VG_LLAMA_POOLS=/etc/vram-governor/llama-model-pools-{role}.json
 ExecStartPre=/usr/local/sbin/vram-llama-placement
-ExecStart={env}/root/llama.cpp-mixed/build/bin/llama-server --host 127.0.0.1 --port {port} --no-webui --models-dir /etc/vram-governor/llama-models-gpu{index} --models-preset /etc/vram-governor/llama-presets-gpu{index}.ini --models-max 1 --no-models-autoload --metrics
+ExecStart={env}/root/llama.cpp-mixed/build/bin/llama-server --host 127.0.0.1 --port {port} --no-webui --models-dir /etc/vram-governor/llama-models-{role} --models-preset /etc/vram-governor/llama-presets-{role}.ini --models-max 1 --no-models-autoload --metrics
 Restart=on-failure
 
 [Install]
@@ -159,6 +166,30 @@ def device_for(name, vendor, devices, taken):
     return None
 
 
+def routes(roles, table, gpus):
+    """[(role, indexes, devices, port, public)] for every router: one per GPU
+    (gpu0 and gpu1 keep their hand-made units) and one per GPU combination."""
+    import itertools
+    singles = {}
+    for role, devices in roles.items():
+        match = re.fullmatch(r"gpu(\d+)", role)
+        if match and len(devices) == 1:
+            singles[int(match.group(1))] = devices[0]
+    out = []
+    for index in sorted(singles):
+        if index >= 2:
+            out.append((f"gpu{index}", [index], [singles[index]], 8100 + index, 9450 + index))
+    covered = {frozenset(devices) for devices in roles.values() if len(devices) > 1}
+    for size in range(2, len(singles) + 1):
+        for combo in itertools.combinations(sorted(singles), size):
+            devices = [singles[i] for i in combo]
+            if frozenset(devices) in covered and f"gpus{'-'.join(map(str, combo))}" not in roles:
+                continue  # a hand-made route (split) already uses these cards
+            mask = sum(1 << i for i in combo)
+            out.append((f"gpus{'-'.join(map(str, combo))}", list(combo), devices, 8200 + mask, 9470 + mask))
+    return out
+
+
 def main():
     gpus = physical_gpus()
     if not gpus:
@@ -185,8 +216,6 @@ def main():
         taken.add(device)
         new_routes.append((index, vendor, name, device))
         log(f"{name} at {pci} -> {role} ({device})")
-    if changed_roles:
-        write(ROLES, json.dumps(roles, indent=2) + "\n")
 
     import yaml
     agent_text = open(AGENT).read()
@@ -196,25 +225,29 @@ def main():
     tunnel_text = open(TUNNEL).read() if os.path.exists(TUNNEL) else ""
     restart_agent = restart_tunnel = False
     units = []
-    for role, devices_of_role in sorted(roles.items()):
-        match = re.fullmatch(r"gpu(\d+)", role)
-        if not match or int(match.group(1)) < 2:
-            continue  # gpu0 and gpu1 have their hand-made units
-        index = int(match.group(1))
-        port, public = 8100 + index, 9450 + index
-        unit = f"llama-gpu{index}.service"
-        vulkan_only = devices_of_role[0].startswith("Vulkan")
-        label = next((n for p, v, n in gpus if table.get(p) == index), role)
+    for role, indexes, devices_of_role, port, public in routes(roles, table, gpus):
+        if roles.get(role) != devices_of_role:
+            roles[role], changed_roles = devices_of_role, True
+            if len(indexes) > 1:
+                new_routes.append((indexes[0], "", role, ",".join(devices_of_role)))
+        unit = f"llama-{role}.service"
+        vulkan_only = all(d.startswith("Vulkan") for d in devices_of_role)
+        names = [next((n for p, v, n in gpus if table.get(p) == i), f"gpu{i}") for i in indexes]
+        label = (names[0] + " only") if len(names) == 1 else " + ".join(names) + " (models split across cards)"
         if not os.path.exists(os.path.join(UNIT_DIR, unit)):
-            write(os.path.join(UNIT_DIR, unit), UNIT.format(label=label, index=index, port=port, env="/usr/bin/env CUDA_VISIBLE_DEVICES= " if vulkan_only else ""))
+            write(os.path.join(UNIT_DIR, unit), UNIT.format(label=label, role=role, port=port, env="/usr/bin/env CUDA_VISIBLE_DEVICES= " if vulkan_only else ""))
             units.append(unit)
-        server_id = f"{prefix}-gpu{index}"
+        server_id = f"{prefix}-{role}"
         if not any(s.get("id") == server_id for s in servers):
-            block = "\n".join([
+            block = [
                 f"  - id: {server_id}",
                 f"    endpoint: http://127.0.0.1:{port}",
                 f"    public_endpoint: http://127.0.0.1:{public}",
-                f"    accelerator_index: {index}",
+                f"    accelerator_index: {indexes[0]}",
+            ]
+            if len(indexes) > 1:
+                block += ["    companion_accelerator_indexes:"] + [f"    - {i}" for i in indexes[1:]]
+            block += [
                 "    router_managed: true",
                 "    max_resident_models: 1",
                 "    context_limit: 8192",
@@ -222,13 +255,13 @@ def main():
                 "    runtime_args:",
                 "    - llama.cpp-router",
                 "    - models-max=1",
-                f"    model_pools_file: /etc/vram-governor/llama-model-pools-gpu{index}.json",
-            ])
+                f"    model_pools_file: /etc/vram-governor/llama-model-pools-{role}.json",
+            ]
             # Insert after the last llamacpp server: before the next top-level key.
             lines = agent_text.split("\n")
             start = next(i for i, l in enumerate(lines) if l.startswith("llamacpp:"))
             end = next((i for i in range(start + 1, len(lines)) if lines[i] and not lines[i].startswith(" ") and not lines[i].startswith("-") and not lines[i].startswith("#")), len(lines))
-            lines[end:end] = block.split("\n")
+            lines[end:end] = block
             agent_text = "\n".join(lines)
             yaml.safe_load(agent_text)  # still valid
             restart_agent = True
@@ -236,6 +269,8 @@ def main():
         if tunnel_text and forward not in tunnel_text:
             tunnel_text = re.sub(r"(\S+@\S+)\s*$", forward + r" \1", tunnel_text.rstrip("\n"), count=1, flags=re.M) + "\n"
             restart_tunnel = True
+    if changed_roles:
+        write(ROLES, json.dumps(roles, indent=2) + "\n")
     if restart_agent:
         write(AGENT, agent_text, 0o640)
     if restart_tunnel:
@@ -251,9 +286,10 @@ def main():
     if restart_agent:
         subprocess.run(["systemctl", "restart", "vram-governor-node-agent"], check=False)
     if new_routes:
-        # Measure the new routes when the routers are idle (only what is missing).
+        # Measure the new routes when the routers are idle (only what is
+        # missing). Existing routers reread their roles at their next start.
         subprocess.run(["systemctl", "start", "--no-block", "vram-llama-autocal.service"], check=False)
-    log("onboarded:", ", ".join(f"gpu{i} {n} ({d})" for i, _, n, d in new_routes) or "routes refreshed")
+    log("onboarded:", ", ".join(f"{n} ({d})" if not v else f"gpu{i} {n} ({d})" for i, v, n, d in new_routes) or "routes refreshed")
 
 
 if __name__ == "__main__":

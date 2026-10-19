@@ -808,6 +808,8 @@ def main():
         if role:
             options = base[model] if base.has_section(model) else {}
             record = load_calibration().get(role_key(role, model, path, cards))
+            if record and record.get("skip"):
+                continue  # judged for this route and not worth a copy
             if record:
                 placed = sweep_placed(record)
                 note = f"role {role}: calibrated {record['tg1']:.0f} tok/s single, {record['pp']:.0f} tok/s prompt"

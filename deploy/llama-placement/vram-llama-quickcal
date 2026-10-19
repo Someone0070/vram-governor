@@ -1,29 +1,25 @@
 #!/usr/bin/env python3
-"""Calibrate every router model on every GPU placement in minutes.
+"""Calibrate every router model on every router route in minutes.
 
-The slow way measures each split ratio by trial loads. This tool measures
-three placements per model (each GPU alone, one split; two splits for a model
-that fits no single GPU), each a ~10 s run: load, one 1024-token job, four
-parallel jobs, then the per-device buffer sizes llama.cpp logs. A per-model
-fit then predicts any ratio:
-
-  time per generated token = share * a + (1 - share) * b (+ c when split)
-  time per prompt token    = share * a' + (1 - share) * b'
-  pool tokens              = min over GPUs of free bytes / KV bytes per token
-
-(InternVL3.5-8B on a 4070 SUPER + 6900 XT: generation within 1.3%, prompt
-within 6%, pool within 5% of measured.) The best predicted placement is
-confirmed with one more run; a ratio running >20% under prediction (layer
-boundaries make some ratios collapse) is marked bad and the next best is
-taken. Single-GPU runs on different cards run in parallel, and the next
-models are locked into RAM while the current ones run, so loads come from
-memory. Results are written where vram-llama-placement reads its placements.
+Each route (a GPU alone, or two or three GPUs together, as listed in
+llama-roles.json) is measured with ~10 s runs: load, one 1024-token job,
+four parallel jobs, then the per-device buffer sizes llama.cpp logs. The pool
+of a placement comes from its own run's buffers, so the same rule holds for
+any number of cards. Pairs that a model needs get a ratio scan with
+refinement (layer boundaries make some ratios collapse); three cards try the
+proportional ratio and each card given more layers. A multi-GPU route keeps
+a model only when the model fits no single card, or the split holds >=1.3x
+the context or runs >=1.15x faster; among the routes a model has, the LB
+chooses per job. Single-GPU runs on different cards run in parallel, and the
+next models are locked into RAM while the current ones run, so loads come
+from memory. Results are written where vram-llama-placement reads them.
 
 Run with llama-server stopped.
 
-usage: vram-llama-quickcal [--missing] [model ...]
-  --missing  only models without a result for the current files, GPUs and
+usage: vram-llama-quickcal [--missing | --check] [model ...]
+  --missing  only routes without a result for the current files, GPUs and
              llama.cpp build (exit 3 when nothing is missing)
+  --check    list what --missing would measure, without running anything
 """
 
 import configparser
@@ -245,14 +241,7 @@ def run_config(model, path, config, options, mtp, port):
             "tg_parallel": aggregate, "load_s": round(load_seconds, 1), "run_s": round(time.time() - started, 1), "memory": memory}
 
 
-# --- model of one model -------------------------------------------------------
-
-def share_of(config, primary):
-    if not config.get("tensor-split"):
-        return 1.0 if config["device"] == primary else 0.0
-    parts = [float(x) for x in config["tensor-split"].split(",")]
-    return parts[0] / sum(parts)
-
+# --- choosing ------------------------------------------------------------------
 
 def cliff(measured, runs):
     """A split far below the best measured split: a layer-boundary collapse
@@ -264,92 +253,87 @@ def cliff(measured, runs):
     return measured["pp"] < best_pp * 0.5 or measured["tg1"] < best_tg * 0.6
 
 
-def fit(runs, primary, second):
-    """Per-model coefficients from the measured runs."""
-    singles = {share_of(c, primary): m for c, m in runs if m and not c.get("tensor-split")}
-    splits = [(share_of(c, primary), m) for c, m in runs if m and c.get("tensor-split") and not cliff(m, runs)]
-
-    def line(points):
-        if len(points) == 1:
-            return 0.0, points[0][1]
-        n = len(points)
-        sx = sum(x for x, _ in points); sy = sum(y for _, y in points)
-        sxx = sum(x * x for x, _ in points); sxy = sum(x * y for x, y in points)
-        slope = (n * sxy - sx * sy) / (n * sxx - sx * sx) if n * sxx - sx * sx else 0.0
-        return slope, (sy - slope * sx) / n
-
-    out = {}
-    for key in ("tg1", "pp", "tg_parallel"):
-        if 1.0 in singles and 0.0 in singles:
-            a, b = 1 / singles[1.0][key], 1 / singles[0.0][key]
-            c = sum(1 / m[key] - (s * a + (1 - s) * b) for s, m in splits) / len(splits) if splits else 0.0
-            out[key] = {"a": a, "b": b, "c": max(0.0, c)}
-        else:
-            points = [(s, 1 / m[key]) for s, m in splits] + [(s, 1 / m[key]) for s, m in singles.items()]
-            slope, intercept = line(points)
-            out[key] = {"a": intercept + slope, "b": intercept, "c": 0.0}
-    # memory: weights and KV per token split by share; other buffers fixed per GPU
-    weights = kv = 0.0
-    fixed = {}
-    for config, measured in runs:
-        if not measured:
-            continue
-        for device, kinds in measured["memory"].items():
-            if device not in (primary, second):
-                continue
-            fixed[device] = max(fixed.get(device, 0.0), kinds.get("compute", 0) + kinds.get("output", 0) + kinds.get("RS", 0) + kinds.get("projector", 0))
-        total_weights = sum(k.get("model", 0) for d, k in measured["memory"].items() if d in (primary, second))
-        total_kv = sum(k.get("KV", 0) for d, k in measured["memory"].items() if d in (primary, second))
-        weights, kv = max(weights, total_weights), max(kv, total_kv)
-    out["memory"] = {"weights_mib": weights, "kv_mib_per_token": kv / TEST_CONTEXT, "fixed_mib": fixed}
-    return out
-
-
-def predict(model_fit, share, capacities, primary, second, split):
-    t = lambda key: share * model_fit[key]["a"] + (1 - share) * model_fit[key]["b"] + (model_fit[key]["c"] if split else 0.0)
-    memory = model_fit["memory"]
-    pools = []
-    for device, part in ((primary, share), (second, 1 - share)):
-        if part <= 0:
-            continue
-        free = capacities[device] - part * memory["weights_mib"] - memory["fixed_mib"].get(device, 0.0) - SAFETY / (1 << 20)
-        per_token = part * memory["kv_mib_per_token"]
-        pools.append(free / per_token if per_token > 0 else 0)
-    pool = int(min(pools)) if pools else 0
-    tg1, pp, parallel = 1 / t("tg1"), 1 / t("pp"), 1 / t("tg_parallel")
-    slots = max(1, min(8, pool // 8192))
-    # per-stream speed falls as streams are added; interpolate from the 1- and 4-stream runs
-    per_stream_at_4 = parallel / TEST_SLOTS
-    per_stream = tg1 * (per_stream_at_4 / tg1) ** (math.log(slots) / math.log(TEST_SLOTS)) if slots > 1 else tg1
-    seconds = slots * 1024 / pp + 192 / per_stream
-    return {"share": share, "pool": pool, "slots": slots, "tg1": tg1, "pp": pp, "jobs_per_min": 60 * slots / seconds}
-
-
 # --- orchestration ------------------------------------------------------------
 
-def configs_for(path, cards, options, pair=None):
-    """Single-card configs on every card, and split configs on pair (the
-    split role's two devices)."""
-    names = [n for n, _ in cards]
-    capacities = {n: (t - P.RESERVE_MIB) << 20 for n, t in cards}
-    weights = os.path.getsize(path) + P.mmproj_bytes(path)
-    single = [{"device": n} for n in names if weights + 2 * GIB <= capacities[n]]
-    if options.get("placement") == "single":
-        return single[:1], []
-    names = list(pair) if pair and len(pair) == 2 and all(n in capacities for n in pair) else names[:2]
-    if len(names) < 2 or weights + 2 * GIB > capacities[names[0]] + capacities[names[1]]:
-        return single, []
-    proportional = capacities[names[0]] / (capacities[names[0]] + capacities[names[1]])
-    # A model that fits one GPU only splits for very long contexts: one
-    # point suffices. One that needs both GPUs gets a scan, because collapses
-    # at single layer boundaries are narrow and no formula predicts them.
-    shares = [proportional] if single else [proportional + d for d in (-0.2, -0.1, 0.0, 0.1, 0.2)]
-    splits = []
-    for share in shares:
-        share = min(0.9, max(0.1, round(share, 2)))
-        if weights * share < capacities[names[0]] - GIB and weights * (1 - share) < capacities[names[1]] - GIB:
-            splits.append({"device": ",".join(names[:2]), "tensor-split": f"{round(share * 100)},{100 - round(share * 100)}"})
-    return single, splits
+def capacity_mib(cards):
+    return {n: t - P.RESERVE_MIB for n, t in cards}
+
+
+def weights_mib(path):
+    return (os.path.getsize(path) + P.mmproj_bytes(path)) / (1 << 20)
+
+
+def single_configs(path, cards, options):
+    """A config for every card the model fits alone."""
+    capacities = capacity_mib(cards)
+    configs = [{"device": n} for n, _ in cards if weights_mib(path) + 2048 <= capacities[n]]
+    return configs[:1] if options.get("placement") == "single" else configs
+
+
+def multi_configs(path, cards, devices, fits_single, options):
+    """Split configs over a multi-GPU role's cards (two or three).
+
+    Pairs: a model that fits one card splits only for long context (one point,
+    proportional to the cards' memory); one that needs both gets a 5-point
+    scan, refined later, because collapses at single layer boundaries are
+    narrow and no formula predicts them. Three cards: only models that fit no
+    single card, at the proportional ratio and with each card given 15 points
+    more of the layers.
+    """
+    capacities = capacity_mib(cards)
+    if options.get("placement") == "single" or any(d not in capacities for d in devices):
+        return []
+    weights = weights_mib(path)
+    total = sum(capacities[d] for d in devices)
+    if weights + 2048 > total:
+        return []
+    proportional = [capacities[d] / total for d in devices]
+    if len(devices) == 2:
+        bases = [proportional] if fits_single else [[proportional[0] + d, proportional[1] - d] for d in (-0.2, -0.1, 0.0, 0.1, 0.2)]
+    elif fits_single:
+        return []
+    else:
+        bases = [proportional]
+        for i in range(len(devices)):
+            skew = [p - 0.15 / (len(devices) - 1) for p in proportional]
+            skew[i] = proportional[i] + 0.15
+            bases.append(skew)
+    configs, seen = [], set()
+    for shares in bases:
+        shares = [min(0.9, max(0.05, s)) for s in shares]
+        parts = [round(s / sum(shares) * 100) for s in shares]
+        parts[-1] = 100 - sum(parts[:-1])
+        if any(weights * p / 100 > capacities[d] - 1024 for p, d in zip(parts, devices)) or tuple(parts) in seen:
+            continue
+        seen.add(tuple(parts))
+        configs.append({"device": ",".join(devices), "tensor-split": ",".join(str(p) for p in parts)})
+    return configs
+
+
+def first_share(config):
+    parts = [float(x) for x in config["tensor-split"].split(",")]
+    return parts[0] / sum(parts)
+
+
+def estimate(config, measured, capacities):
+    """Pool, slots and jobs/min of one measured placement, from that run's own
+    per-GPU buffers, so it holds for one, two or three cards alike."""
+    pools = []
+    for device in config["device"].split(","):
+        kinds = measured["memory"].get(device, {})
+        kv_per_token = kinds.get("KV", 0) / TEST_CONTEXT
+        used = sum(kinds.get(k, 0) for k in ("model", "compute", "output", "RS", "projector"))
+        if kv_per_token > 0:
+            pools.append((capacities[device] - used - SAFETY / (1 << 20)) / kv_per_token)
+    pool = max(0, int(min(pools))) if pools else 0
+    slots = max(1, min(8, pool // 8192))
+    tg1, pp, parallel = measured["tg1"], measured["pp"], measured["tg_parallel"]
+    per_stream = tg1
+    if slots > 1 and tg1 and parallel:
+        # per-stream speed falls as streams are added; interpolate from the 1- and 4-stream runs
+        per_stream = tg1 * (parallel / TEST_SLOTS / tg1) ** (math.log(slots) / math.log(TEST_SLOTS))
+    seconds = slots * 1024 / pp + 192 / per_stream if pp and per_stream else 0
+    return {"pool": pool, "slots": slots, "tg1": tg1, "pp": pp, "jobs_per_min": 60 * slots / seconds if seconds else 0.0}
 
 
 def build_id():
@@ -358,7 +342,8 @@ def build_id():
     return f"{stat.st_size}:{int(stat.st_mtime)}"
 
 
-def main():
+def plan(missing_only, only):
+    """(work, cards, roles): the runs each model needs on each route."""
     base = configparser.ConfigParser(interpolation=None, strict=False)
     base.optionxform = str
     base.read(P.BASE)
@@ -366,13 +351,9 @@ def main():
     if len(cards) < 1:
         sys.exit("no GPUs found")
     roles = P.load_roles(cards)
-    pair = roles.get("split") if len(roles.get("split") or []) == 2 else [n for n, _ in cards[:2]]
-    primary = pair[0]
-    second = pair[1] if len(pair) > 1 else None
+    names = {n for n, _ in cards}
     single_roles = {devices[0]: role for role, devices in roles.items() if len(devices) == 1}
-    capacities = {n: ((t - P.RESERVE_MIB) << 20) / (1 << 20) for n, t in cards}
-    missing_only = "--missing" in sys.argv
-    only = [a for a in sys.argv[1:] if not a.startswith("--")]
+    multi_roles = {role: devices for role, devices in roles.items() if len(devices) >= 2 and set(devices) <= names}
     build = build_id()
     existing = P.load_calibration()
     work = []
@@ -381,24 +362,42 @@ def main():
         if only and model not in only or options.get("embeddings") in ("1", "true", "on"):
             continue
         mtp = P.mtp_settings(P.read_gguf_metadata(path), os.path.getsize(path), options)
-        single, splits = configs_for(path, cards, options, pair)
+        single = single_configs(path, cards, options)
+        multi = {role: multi_configs(path, cards, devices, bool(single), options) for role, devices in multi_roles.items()}
+        multi = {role: configs for role, configs in multi.items() if configs}
         if missing_only:
-            # Only what has no record for this build: a newly added card
-            # measures just its own runs, not every model on every card.
+            # Only what has no record for this build: a newly added card or
+            # route measures just its own runs, not every model everywhere.
+            # A route judged and refused keeps a {"skip": true} record.
             current = lambda role: (existing.get(P.role_key(role, model, path, cards)) or {}).get("build") == build
             single = [c for c in single if c["device"] not in single_roles or not current(single_roles[c["device"]])]
-            if splits and current("split"):
-                splits = []
-            if not single and not splits:
+            multi = {role: configs for role, configs in multi.items() if not current(role)}
+            if not single and not multi:
                 continue
-        work.append((model, path, options, mtp, single, splits))
+        work.append((model, path, options, mtp, single, multi))
+    return work, cards, roles
+
+
+def main():
+    missing_only = "--missing" in sys.argv or "--check" in sys.argv
+    only = [a for a in sys.argv[1:] if not a.startswith("--")]
+    work, cards, roles = plan(missing_only, only)
+    if "--check" in sys.argv:
+        # what --missing would run, without touching a GPU
+        print("uncalibrated:", " ".join(f"{model} ({', '.join([c['device'] for c in single] + list(multi))})" for model, _, _, _, single, multi in work) or "none", flush=True)
+        sys.exit(0 if work else 3)
     if missing_only and not work:
         print("nothing to calibrate", flush=True)
         sys.exit(3)
+    names = {n for n, _ in cards}
+    single_roles = {devices[0]: role for role, devices in roles.items() if len(devices) == 1}
+    multi_roles = {role: devices for role, devices in roles.items() if len(devices) >= 2 and set(devices) <= names}
+    capacities = capacity_mib(cards)
+    build = build_id()
     started = time.time()
     prefetch = Prefetcher()
-    for model, path, options, mtp, single, splits in work:
-        prefetch.expect(path, len(single) + len(splits))
+    for model, path, options, mtp, single, multi in work:
+        prefetch.expect(path, len(single) + sum(len(c) for c in multi.values()))
     runs = {model: [] for model, *_ in work}
     print_lock = threading.Lock()
 
@@ -410,9 +409,10 @@ def main():
             else:
                 print(f"| {model} | {label} | — | does not load | | |", flush=True)
 
+    # Ports clear of the routers (8080-8110) and the speech server (8091).
     # phase 1: single-GPU runs, one lane per GPU in parallel
     lanes = {}
-    for model, path, options, mtp, single, splits in work:
+    for model, path, options, mtp, single, multi in work:
         for config in single:
             lanes.setdefault(config["device"], []).append((model, path, options, mtp, config))
     print("| model | placement | load / whole run | gen 1 stream | gen 4 streams | prompt |\n|---|---|---|---|---|---|", flush=True)
@@ -427,152 +427,132 @@ def main():
             report(model, config, measured)
             prefetch.done(path)
 
-    threads = [threading.Thread(target=lane, args=(device, queue, 8091 + i)) for i, (device, queue) in enumerate(lanes.items())]
+    threads = [threading.Thread(target=lane, args=(device, queue, 8191 + i)) for i, (device, queue) in enumerate(lanes.items())]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    # phase 2: split runs (both GPUs), one at a time
-    split_queue = [(model, path, options, mtp, config) for model, path, options, mtp, _, splits in work for config in splits]
+    # phase 2: multi-GPU runs, one at a time
+    split_queue = [(model, path, options, mtp, config) for model, path, options, mtp, _, multi in work for configs in multi.values() for config in configs]
     for index, (model, path, options, mtp, config) in enumerate(split_queue):
         prefetch.ahead([q[1] for q in split_queue[index:index + 2]])
-        measured = run_config(model, path, config, options, mtp, 8095)
+        measured = run_config(model, path, config, options, mtp, 8199)
         runs[model].append((config, measured))
         report(model, config, measured)
         prefetch.done(path)
-    # phase 3: refine scans of models that need both GPUs. A coarse grid can
-    # step over a narrow good window (Gemma 4 26B: 52:48 read prompts at 180
-    # tok/s, 56:44 at 2180, 62:38 did not load); probe halfway between the
-    # best ratio and each neighbour, failed loads included.
-    for model, path, options, mtp, single, splits in work:
-        if single or len(splits) < 3:
-            continue
-        for _ in range(3):
-            scanned = sorted((share_of(c, primary), m) for c, m in runs[model] if c.get("tensor-split"))
-            good = [(s_, m) for s_, m in scanned if m]
-            if not good:
-                break
-            best_index = max(range(len(scanned)), key=lambda i: (scanned[i][1]["pp"] * scanned[i][1]["tg1"]) if scanned[i][1] else -1)
-            best_share = scanned[best_index][0]
-            probes = []
-            for neighbour in (best_index - 1, best_index + 1):
-                if 0 <= neighbour < len(scanned):
-                    middle = round((best_share + scanned[neighbour][0]) / 2, 2)
-                    if all(abs(middle - s_) > 0.015 for s_, _ in scanned):
-                        probes.append(middle)
-            if not probes:
-                break
-            improved = False
-            for share in probes:
-                config = {"device": f"{primary},{second}", "tensor-split": f"{round(share * 100)},{100 - round(share * 100)}"}
-                prefetch.ahead([path])
-                measured = run_config(model, path, config, options, mtp, 8095)
-                runs[model].append((config, measured))
-                report(model, config, measured)
-                best = scanned[best_index][1]
-                if measured and measured["pp"] * measured["tg1"] > best["pp"] * best["tg1"] * 1.1:
-                    improved = True
-            if not improved:
-                break
+    # phase 3: refine pair scans of models that need two GPUs. A coarse grid
+    # can step over a narrow good window (Gemma 4 26B: 52:48 read prompts at
+    # 180 tok/s, 56:44 at 2180, 62:38 did not load); probe halfway between
+    # the best ratio and each neighbour, failed loads included.
+    for model, path, options, mtp, single, multi in work:
+        for role, configs in multi.items():
+            device = ",".join(multi_roles[role])
+            if single or len(multi_roles[role]) != 2 or len(configs) < 3:
+                continue
+            for _ in range(3):
+                scanned = sorted(((first_share(c), m) for c, m in runs[model] if c["device"] == device), key=lambda sm: sm[0])
+                if not any(m for _, m in scanned):
+                    break
+                best_index = max(range(len(scanned)), key=lambda i: (scanned[i][1]["pp"] * scanned[i][1]["tg1"]) if scanned[i][1] else -1)
+                best_share = scanned[best_index][0]
+                probes = []
+                for neighbour in (best_index - 1, best_index + 1):
+                    if 0 <= neighbour < len(scanned):
+                        middle = round((best_share + scanned[neighbour][0]) / 2, 2)
+                        if all(abs(middle - s_) > 0.015 for s_, _ in scanned):
+                            probes.append(middle)
+                if not probes:
+                    break
+                improved = False
+                for share in probes:
+                    config = {"device": device, "tensor-split": f"{round(share * 100)},{100 - round(share * 100)}"}
+                    prefetch.ahead([path])
+                    measured = run_config(model, path, config, options, mtp, 8199)
+                    runs[model].append((config, measured))
+                    report(model, config, measured)
+                    best = scanned[best_index][1]
+                    if measured and measured["pp"] * measured["tg1"] > best["pp"] * best["tg1"] * 1.1:
+                        improved = True
+                if not improved:
+                    break
         prefetch.unpin(path)
-    # fit, choose, confirm
+    # choose and confirm, per route
     results = P.load_calibration()
-    print("\n| model | chosen | pool | slots | gen 1 stream | prompt | jobs/min (predicted) | confirmed |\n|---|---|---|---|---|---|---|---|", flush=True)
-    for model, path, options, mtp, single, splits in work:
+    print("\n| model | route | placement | pool | slots | gen 1 stream | prompt | jobs/min | confirmed |\n|---|---|---|---|---|---|---|---|---|", flush=True)
+    for model, path, options, mtp, single, multi in work:
         measured_runs = [(c, m) for c, m in runs[model] if m]
-        if not measured_runs:
-            continue
-        model_fit = fit(measured_runs, primary, second)
-        candidates = []
-        for config, _ in measured_runs:
-            if not config.get("tensor-split"):
-                candidates.append((config, predict(model_fit, share_of(config, primary), capacities, primary, second, False)))
-        measured_splits = [(c, m) for c, m in measured_runs if c.get("tensor-split")]
-        cliffs = [share_of(c, primary) for c, m in measured_splits if cliff(m, measured_runs)]
-        for config, measured in measured_splits:
-            if not cliff(measured, measured_runs):
-                # a measured ratio is a candidate as is, with its measured speeds
-                predicted = predict(model_fit, share_of(config, primary), capacities, primary, second, True)
-                predicted.update(tg1=measured["tg1"], pp=measured["pp"])
-                candidates.append((dict(config, **{"n-gpu-layers": "99", "fit": "off"}), predicted))
-        if measured_splits and second:
-            for step in range(5, 100, 5):
-                share = step / 100
-                weights = model_fit["memory"]["weights_mib"]
-                if weights * share > capacities[primary] - 1024 or weights * (1 - share) > capacities[second] - 1024:
-                    continue
-                if any(abs(share - bad) <= 0.03 for bad in cliffs):
-                    continue
-                config = {"device": f"{primary},{second}", "tensor-split": f"{step},{100 - step}", "n-gpu-layers": "99", "fit": "off"}
-                candidates.append((config, predict(model_fit, share, capacities, primary, second, True)))
-        # A placement must hold a useful context, not just load: Gemma 4 26B at
-        # 60:40 read prompts fast but left a 4096-token pool.
-        trained = int(P.read_gguf_metadata(path).get(f"{P.read_gguf_metadata(path).get('general.architecture', '')}.context_length", 0) or 32768)
+        # A placement must hold a useful context, not just load: Gemma 4 26B
+        # at 60:40 read prompts fast but left a 4096-token pool.
+        meta = P.read_gguf_metadata(path)
+        trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
         needed = min(16384, trained)
-        candidates = [(c, p) for c, p in candidates if p["pool"] >= needed]
-        if not candidates:
-            continue
-        best_single = max(p["tg1"] for _, p in candidates)
-        ranked = sorted((cp for cp in candidates if cp[1]["tg1"] >= best_single * 0.75), key=lambda cp: (cp[1]["jobs_per_min"], cp[1]["pool"]), reverse=True)
+        candidates = []
+        for config, measured in measured_runs:
+            same = [(c, m) for c, m in measured_runs if c["device"] == config["device"]]
+            if config.get("tensor-split") and cliff(measured, same):
+                continue
+            est = estimate(config, measured, capacities)
+            if est["pool"] >= needed:
+                extra = {"n-gpu-layers": "99", "fit": "off"} if config.get("tensor-split") else {}
+                candidates.append((dict(config, **extra), measured, est))
         confirmed = {}
 
-        def confirm(config, predicted):
-            """Measure (if needed) and load-check one placement; a record or None."""
+        def confirm(config, measured, est, route):
+            """Load-check one placement at its estimated pool; a record or None.
+            The pool comes from logged buffers; loading at that size with the
+            projector and an image request confirms it."""
             key = (config["device"], config.get("tensor-split"))
-            if key in confirmed:
-                return confirmed[key]
-            measured = next((m for c, m in measured_runs if c["device"] == config["device"] and c.get("tensor-split") == config.get("tensor-split")), None)
-            if measured is None:
-                measured = run_config(model, path, config, options, mtp, 8096)
-            ok = measured is not None and measured["tg1"] >= predicted["tg1"] * 0.8 and measured["pp"] >= predicted["pp"] * 0.6
-            pool = max(4096, int(predicted["pool"] * 0.9) // 256 * 256)
-            if ok:
-                # The pool is calculated from logged buffers; confirm it by
-                # loading at that size with the projector and an image request.
+            if key not in confirmed:
+                pool = max(4096, int(est["pool"] * 0.9) // 256 * 256)
                 preset = dict(config, **mtp)
                 if P.mmproj_path(path):
                     preset["mmproj-device"] = projector_device(config)
+                ok = False
                 for _ in range(4):
                     preset.update({"ctx-size": str(pool), "parallel": str(max(1, min(8, pool // 8192))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
                     if P.loads_on_gpus(path, preset, options):
+                        ok = True
                         break
                     pool = max(4096, int(pool * 0.85) // 256 * 256)
-                else:
-                    ok = False
+                confirmed[key] = dict(config, build=build, projector=bool(P.mmproj_path(path)), projector_device=projector_device(config) if P.mmproj_path(path) else "",
+                                      pool=pool, slots=max(1, min(8, pool // 8192)), tg1=measured["tg1"], pp=measured["pp"], tgN=measured["tg_parallel"],
+                                      jobs=est["jobs_per_min"] / 60) if ok else None
+            record = confirmed[key]
             label = config["device"] + (" " + config["tensor-split"] if config.get("tensor-split") else "")
-            if not ok:
-                print(f"| {model} | {label} | | | {measured['tg1'] if measured else 0:.1f} | {measured['pp'] if measured else 0:.0f} | {predicted['jobs_per_min']:.1f} | ❌ |", flush=True)
-                confirmed[key] = None
-                return None
-            record = dict(config, build=build, projector=bool(P.mmproj_path(path)), projector_device=projector_device(config) if P.mmproj_path(path) else "", pool=pool, slots=max(1, min(8, pool // 8192)), tg1=measured["tg1"], pp=measured["pp"],
-                          tgN=measured["tg_parallel"], jobs=predicted["jobs_per_min"] / 60, predicted=predicted, fit=model_fit)
-            print(f"| {model} | {label} | {pool} | {record['slots']} | {measured['tg1']:.1f} | {measured['pp']:.0f} | {predicted['jobs_per_min']:.1f} | ✅ |", flush=True)
-            confirmed[key] = record
+            print(f"| {model} | {route} | {label} | {record['pool'] if record else ''} | {record['slots'] if record else ''} | {measured['tg1']:.1f} | {measured['pp']:.0f} | {est['jobs_per_min']:.1f} | {'✅' if record else '❌'} |", flush=True)
             return record
 
-        chosen = next((r for r in (confirm(c, p) for c, p in ranked[:4]) if r), None)
-        if chosen:
-            results[P.sweep_key(model, path, cards)] = chosen
-        # Per-router roles: the best confirmed placement on each GPU alone,
-        # and a split when the model needs both GPUs or a split holds much
-        # more context than either GPU (a long-context copy).
+        # Single-card routes: that card's own run.
         singles = {}
-        measured_devices = {c["device"] for c, _ in measured_runs if not c.get("tensor-split")}
+        tried_devices = {c["device"] for c in single}
         for device, role in single_roles.items():
-            option = next(((c, p) for c, p in candidates if c["device"] == device and not c.get("tensor-split")), None)
-            record = confirm(*option) if option else None
+            option = next(((c, m, e) for c, m, e in candidates if c["device"] == device), None)
+            record = confirm(*option, role) if option else None
             if record:
                 singles[role] = record
                 results[P.role_key(role, model, path, cards)] = record
-            elif device in measured_devices:
-                results.pop(P.role_key(role, model, path, cards), None)
-            elif results.get(P.role_key(role, model, path, cards)):
+            elif device in tried_devices:
+                results[P.role_key(role, model, path, cards)] = {"build": build, "skip": True}
+            elif (results.get(P.role_key(role, model, path, cards)) or {}).get("tg1"):
                 singles[role] = results[P.role_key(role, model, path, cards)]  # not re-measured: keep it
-        split_ranked = [cp for cp in sorted(candidates, key=lambda cp: (cp[1]["jobs_per_min"], cp[1]["pool"]), reverse=True) if cp[0].get("tensor-split")]
-        split = next((r for r in (confirm(c, p) for c, p in split_ranked[:4]) if r), None)
-        largest_single = max((r["pool"] for r in singles.values()), default=0)
-        if split and (not singles or split["pool"] >= largest_single * 1.3):
-            results[P.role_key("split", model, path, cards)] = split
-        elif measured_splits:
-            results.pop(P.role_key("split", model, path, cards), None)
+        # Multi-GPU routes: the best measured ratio on those cards. A model
+        # that fits one card gets one only when it holds much more context or
+        # runs clearly faster; the LB then chooses per job among the routes.
+        largest_pool = max((r["pool"] for r in singles.values()), default=0)
+        fastest = max((r["tg1"] for r in singles.values()), default=0)
+        for role in multi:
+            device = ",".join(multi_roles[role])
+            ranked = sorted((cme for cme in candidates if cme[0]["device"] == device), key=lambda cme: (cme[2]["jobs_per_min"], cme[2]["pool"]), reverse=True)
+            record = next((r for r in (confirm(c, m, e, role) for c, m, e in ranked[:3]) if r), None)
+            key = P.role_key(role, model, path, cards)
+            if record and (not singles or record["pool"] >= largest_pool * 1.3 or record["tg1"] >= fastest * 1.15):
+                results[key] = record
+            else:
+                # judged and not worth a copy: remember that for this build,
+                # so --missing does not measure it again
+                results[key] = {"build": build, "skip": True}
+        best = [results.get(P.role_key(role, model, path, cards)) for role in roles]
+        best = max((r for r in best if r and not r.get("skip")), key=lambda r: r.get("jobs", 0), default=None)
+        if best:
+            results[P.sweep_key(model, path, cards)] = best
         P.save_calibration(results)
     prefetch.release_all()
     print(f"\ncalibrated {len(work)} models in {time.time() - started:.0f}s", flush=True)

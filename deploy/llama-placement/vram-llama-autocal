@@ -7,39 +7,25 @@
 set -u
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/root/llama.cpp-mixed/build/bin}
 QUICKCAL=${QUICKCAL:-/usr/local/sbin/vram-llama-quickcal}
-# every router unit on the node and its port (per-GPU layout: one per GPU
-# plus the split router; units that do not exist are skipped)
-ROUTERS=${ROUTERS:-"llama-server:8080 llama-gpu1:8085 llama-split:8086"}
+# every llama.cpp router unit on the node and its port (one per GPU and per
+# GPU combination; vram-gpu-onboard adds new ones), read from the units
+if [ -z "${ROUTERS:-}" ]; then
+    ROUTERS=""
+    for file in /etc/systemd/system/llama-*.service; do
+        [ -e "$file" ] || continue
+        port=$(grep -o -- '--port [0-9]*' "$file" | head -1 | cut -d' ' -f2)
+        [ -n "$port" ] && ROUTERS="$ROUTERS $(basename "$file" .service):$port"
+    done
+fi
 MAX_WAIT=${MAX_WAIT_SECONDS:-3600}
 LOCK=/run/vram-llama-autocal.lock
 
 exec 9>"$LOCK"
 flock -n 9 || { echo "another calibration is running"; exit 0; }
 
-# Anything to do? (quickcal --missing exits 3 when every model is current;
-# a dry check needs no GPU.)
-if ! python3 - <<'PY'
-import importlib.machinery, importlib.util, os, sys
-l = importlib.machinery.SourceFileLoader("q", os.environ.get("QUICKCAL", "/usr/local/sbin/vram-llama-quickcal"))
-s = importlib.util.spec_from_loader("q", l); q = importlib.util.module_from_spec(s); l.exec_module(q)
-P = q.P
-cards = P.devices()
-build = q.build_id()
-results = P.load_calibration()
-import configparser
-base = configparser.ConfigParser(interpolation=None, strict=False); base.optionxform = str; base.read(P.BASE)
-missing = []
-for model, path in P.models().items():
-    options = base[model] if base.has_section(model) else {}
-    if options.get("embeddings") in ("1", "true", "on"):
-        continue
-    record = results.get(P.sweep_key(model, path, cards))
-    if not record or record.get("build") != build:
-        missing.append(model)
-print("uncalibrated:", " ".join(missing) or "none")
-sys.exit(0 if missing else 3)
-PY
-then
+# Anything to do? (quickcal --check lists the routes --missing would measure
+# and exits 3 when every route is current; it needs no GPU.)
+if ! "$QUICKCAL" --check; then
     exit 0
 fi
 
