@@ -165,8 +165,22 @@ def whisper(samples, language, prompt, task):
     if prompt:
         generate["prompt_ids"] = pipe.tokenizer.get_prompt_ids(prompt, return_tensors="pt").to(dev)
     duration = len(samples) / RATE
-    with torch.inference_mode():
-        result = pipe(samples.copy(), chunk_length_s=30, batch_size=8, return_timestamps="word", generate_kwargs=generate)
+    # Word timing keeps the attention weights (eager attention), so a batch of
+    # 30 s chunks can outgrow the card: 8 took 10.8 GB on the 4070. On a CUDA
+    # out-of-memory error the batch halves and the job runs again.
+    batch = 8
+    while True:
+        try:
+            with torch.inference_mode():
+                result = pipe(samples.copy(), chunk_length_s=30, batch_size=batch, return_timestamps="word", generate_kwargs=generate)
+            break
+        except torch.OutOfMemoryError:
+            gc.collect()
+            torch.cuda.empty_cache()
+            if batch == 1:
+                raise
+            batch //= 2
+            log(f"whisper: out of GPU memory, retrying with batch {batch}")
     words = []
     for chunk in result.get("chunks", []):
         start, end = chunk["timestamp"]

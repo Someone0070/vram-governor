@@ -7019,7 +7019,12 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 		m.markModelNotResident(ctx, target, workloadModel(workload))
 		retryAt, retryable = time.Now().UTC(), true
 	}
-	if !retryable || !workload.Request.Recoverable && !notLoaded && !overflow && !parked || workload.ExecutionAttempts >= 4 && !parked {
+	// Nothing has reached a client that does not stream, so a transient
+	// failure (a full GPU, a dropped connection, a 5xx) is simply run again,
+	// on another route if there is one: the client gets its answer instead of
+	// the error. Streaming clients have seen output; they need Recoverable.
+	nothingDelivered := !workload.Request.InteractiveStream
+	if !retryable || !workload.Request.Recoverable && !notLoaded && !overflow && !parked && !nothingDelivered || workload.ExecutionAttempts >= 4 && !parked {
 		return false
 	}
 	latest, err := m.store.GetWorkload(ctx, workload.Request.ID)

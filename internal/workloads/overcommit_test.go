@@ -277,3 +277,24 @@ func TestThroughputGovernorPausesWhenFewerJobsWereFaster(t *testing.T) {
 		t.Fatalf("paused %v; want the least-invested job paused because 5 jobs are slower than 4", adapter.parked)
 	}
 }
+
+// A transient failure of a job whose client does not stream is run again:
+// the client gets the answer, not the error (Whisper ran out of GPU memory).
+func TestTransientFailureIsRetriedWhenNothingWasDelivered(t *testing.T) {
+	ctx := context.Background()
+	for _, stream := range []bool{false, true} {
+		backing := store.NewMemoryStore()
+		mgr := NewManager(quietLogger(), backing, time.Second)
+		target := Target{ID: "speech-gpu0", Adapter: "mock", AcceleratorID: "gpu0", Enabled: true}
+		work := &domain.Workload{Request: domain.WorkloadRequest{ID: "asr", OwnerID: "o", Adapter: "mock", InteractiveStream: stream}, Status: domain.WorkloadRunning, ExecutionAttempts: 1}
+		if _, _, err := backing.CreateWorkload(ctx, work); err != nil {
+			t.Fatal(err)
+		}
+		oom := &BackendError{TargetID: target.ID, Status: 500, Retryable: true, RetryAfter: 5 * time.Second, Message: "speech server returned 500: OutOfMemoryError: CUDA out of memory"}
+		retried := mgr.retryProviderFailure(ctx, work, target, oom)
+		if retried == stream {
+			t.Fatalf("stream=%v: retried=%v", stream, retried)
+		}
+		mgr.Close()
+	}
+}
