@@ -24,6 +24,7 @@ import (
 )
 
 type Manager struct {
+	liveProgress liveProgressTable
 	log      *slog.Logger
 	store    store.WorkloadStore
 	nodes    store.NodeStore
@@ -8926,6 +8927,11 @@ func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) er
 	if pending == nil {
 		return nil, fmt.Errorf("workload %s has no attachable stream", id)
 	}
+	if row, getErr := m.store.GetWorkload(ctx, id); getErr == nil {
+		var stopTracking func()
+		emit, stopTracking = m.trackLiveProgress(id, row.Request.Payload, emit)
+		defer stopTracking()
+	}
 	session := newStreamSession(emit)
 	m.mu.Lock()
 	// The pending entry is consumed exactly once. A second HTTP attachment is
@@ -9396,16 +9402,20 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 				} else {
 					backendStopConfirmed = true
 					m.confirmReservationBackendStopped(reservation)
-					m.failAfterReservation(ctx, w, reservation, err.Error())
+					m.failAfterReservation(context.WithoutCancel(ctx), w, reservation, err.Error())
 				}
 			}
-			latest, getErr := m.store.GetWorkload(ctx, id)
+			latest, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id)
 			if getErr != nil {
 				return nil, getErr
 			}
 			return latest, err
 		}
 	}
+	// The backend generation has finished. Clients close the connection as
+	// soon as they read [DONE], which cancels ctx; recording the outcome with
+	// it failed ("context canceled") and left the row running forever.
+	ctx = context.WithoutCancel(ctx)
 	// A refresh can complete while the runtime is attaching. Do not let a
 	// successful handle turn a cold/stale target into a runnable stream.
 	currentTarget, validationErr = m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id)

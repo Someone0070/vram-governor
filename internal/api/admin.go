@@ -341,6 +341,19 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	// full history (452 jobs with base64 payloads and 11.6k recovered
 	// node-loss incidents made it 15 MB).
 	workloads = overviewWorkloads(workloads, overviewRecentWorkloads)
+	for _, row := range workloads {
+		// Streaming requests report tokens as they pass through the gateway.
+		if tokens, limit, ok := s.workloads.LiveProgress(row.Request.ID); ok && row.Status == domain.WorkloadRunning {
+			row.ProgressCurrent, row.ProgressTotal = int(tokens), int(limit)
+			row.ProgressStage = "generating"
+			if tokens == 0 {
+				row.ProgressStage = "reading prompt"
+			}
+			if limit > 0 {
+				row.Progress = min(0.99, float64(tokens)/float64(limit))
+			}
+		}
+	}
 	incidentCounts := map[string]int{"total": len(incidents)}
 	incidents = overviewIncidents(incidents, overviewRecentIncidents)
 	for index, incident := range incidents {
