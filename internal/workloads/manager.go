@@ -25,10 +25,11 @@ import (
 
 type Manager struct {
 	liveProgress liveProgressTable
-	log      *slog.Logger
-	store    store.WorkloadStore
-	nodes    store.NodeStore
-	leaseTTL time.Duration
+	slowWatch    slowWatchdog
+	log          *slog.Logger
+	store        store.WorkloadStore
+	nodes        store.NodeStore
+	leaseTTL     time.Duration
 
 	mu       sync.RWMutex
 	adapters map[string]Adapter
@@ -3080,6 +3081,7 @@ func (m *Manager) Start(ctx context.Context) {
 	go func() { defer m.loopWG.Done(); m.loop(recoveryCtx) }()
 	go func() { defer m.loopWG.Done(); m.notificationLoop(recoveryCtx) }()
 	go m.residencyRecoveryLoop(recoveryCtx)
+	go m.slowWatchdogLoop(recoveryCtx)
 }
 
 // recoverCheckpointRecoveryIntents resolves an outer-CAS compensation that
