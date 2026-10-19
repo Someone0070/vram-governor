@@ -13,6 +13,8 @@ func PinFile(string, func() bool) (Pin, error) { return nil, errUnsupported }
 
 func MemAvailable() (int64, error) { return 0, errUnsupported }
 
+func MemTotal() (int64, error) { return 0, errUnsupported }
+
 func statFile(path string) (FileID, error) {
 	fi, err := os.Stat(path)
 	if err != nil {

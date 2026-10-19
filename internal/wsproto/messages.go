@@ -451,7 +451,17 @@ const (
 	MsgAck           MsgType = "ack"
 	MsgCommand       MsgType = "command"
 	MsgCommandResult MsgType = "command_result"
+	// MsgWarmHint is advisory and unsigned: it only orders which model files
+	// the node keeps in RAM, never loads or runs anything.
+	MsgWarmHint MsgType = "warm_hint"
 )
+
+// WarmHintPayload lists the models with work queued for the node, the
+// soonest first, so their files are in RAM before their jobs start.
+type WarmHintPayload struct {
+	Models []string  `json:"models"`
+	At     time.Time `json:"at"`
+}
 
 // Envelope is the outer frame for every message on the control channel.
 type Envelope struct {

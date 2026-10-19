@@ -42,12 +42,16 @@ type Config struct {
 	// CommandRecoveryEpoch is an administrator/controller supplied epoch.  It
 	// is intentionally separate from command fences so a recovery can never
 	// be authorized by a stale command stream.
-	CommandRecoveryEpoch      string           `yaml:"command_recovery_epoch"`
-	CommandRecoveryGeneration uint64           `yaml:"command_recovery_generation"`
-	CommandStatePath          string           `yaml:"command_state_path"`
-	WarmRAM                   WarmRAMConfig    `yaml:"warm_ram"`
-	Checkpoint                CheckpointConfig `yaml:"checkpoint"`
-	GPUPerformance            struct {
+	CommandRecoveryEpoch      string `yaml:"command_recovery_epoch"`
+	CommandRecoveryGeneration uint64 `yaml:"command_recovery_generation"`
+	CommandStatePath          string `yaml:"command_state_path"`
+	// WarmHintPath receives the controller's list of models with queued work
+	// (vram-warm-keeper pins them in RAM first). Default: next to the
+	// command state, warm-hint.json.
+	WarmHintPath   string           `yaml:"warm_hint_path"`
+	WarmRAM        WarmRAMConfig    `yaml:"warm_ram"`
+	Checkpoint     CheckpointConfig `yaml:"checkpoint"`
+	GPUPerformance struct {
 		Accelerators []GPUPerformanceConfig `yaml:"accelerators"`
 	} `yaml:"gpu_performance"`
 
@@ -364,6 +368,13 @@ func LoadConfig(path string) (*Config, error) {
 		if c.CommandSigningSecretEnv == "" || len(c.CommandSigningSecret) < 32 {
 			return nil, fmt.Errorf("wss controller connections require a command signing secret of at least 32 bytes via command_signing_secret_env")
 		}
+	}
+	if c.WarmHintPath == "" {
+		dir := filepath.Dir(c.CommandStatePath)
+		if c.CommandStatePath == "" {
+			dir = "data"
+		}
+		c.WarmHintPath = filepath.Join(dir, "warm-hint.json")
 	}
 	if c.CommandStatePath == "" {
 		c.CommandStatePath = "data/node-command-state.json"

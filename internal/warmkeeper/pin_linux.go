@@ -83,7 +83,12 @@ func (p *filePin) Close() error {
 
 // MemAvailable reads MemAvailable from /proc/meminfo (LXCFS-virtualised inside
 // a container, so it reflects the container limit).
-func MemAvailable() (int64, error) {
+func MemAvailable() (int64, error) { return memInfo("MemAvailable:") }
+
+// MemTotal reads MemTotal from /proc/meminfo.
+func MemTotal() (int64, error) { return memInfo("MemTotal:") }
+
+func memInfo(key string) (int64, error) {
 	f, err := os.Open("/proc/meminfo")
 	if err != nil {
 		return 0, err
@@ -92,10 +97,10 @@ func MemAvailable() (int64, error) {
 	s := bufio.NewScanner(f)
 	for s.Scan() {
 		fields := strings.Fields(s.Text())
-		if len(fields) == 3 && fields[0] == "MemAvailable:" && fields[2] == "kB" {
+		if len(fields) == 3 && fields[0] == key && fields[2] == "kB" {
 			n, err := strconv.ParseInt(fields[1], 10, 64)
 			if err != nil || n < 0 {
-				return 0, errors.New("malformed MemAvailable")
+				return 0, errors.New("malformed " + key)
 			}
 			return n * 1024, nil
 		}
@@ -103,7 +108,7 @@ func MemAvailable() (int64, error) {
 	if err := s.Err(); err != nil {
 		return 0, err
 	}
-	return 0, errors.New("MemAvailable not found in /proc/meminfo")
+	return 0, errors.New(key + " not found in /proc/meminfo")
 }
 
 func statFile(path string) (FileID, error) {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestKeeperWatchesEveryRouterOnTheNode(t *testing.T) {
@@ -40,5 +41,31 @@ func TestKeeperWatchesEveryRouterOnTheNode(t *testing.T) {
 	}
 	if !loaded["qwen3.8-27b"] || loaded["qwen3.8_4b"] {
 		t.Fatalf("loaded %v: the 3-card router's model must count as used", loaded)
+	}
+}
+
+func TestKeeperPinsQueuedModelsFirst(t *testing.T) {
+	dir := t.TempDir()
+	hint := filepath.Join(dir, "warm-hint.json")
+	k := New(Config{BudgetBytes: 25 << 30, HintPath: hint}, nil, nil)
+	now := time.Now()
+	k.now = func() time.Time { return now }
+	k.models = map[string]*model{
+		"recent-small": {ID: "recent-small", LastUsed: now.Add(-time.Minute), bytes: 8 << 30, present: true},
+		"queued-27b":   {ID: "queued-27b", LastUsed: now.Add(-48 * time.Hour), bytes: 20 << 30, present: true},
+	}
+	if got := k.desired(); len(got) != 1 || got[0] != "recent-small" {
+		t.Fatalf("without a hint, recency decides: %v", got)
+	}
+	data, _ := json.Marshal(map[string]any{"models": []string{"queued-27b"}, "at": now})
+	_ = os.WriteFile(hint, data, 0o644)
+	if got := k.desired(); len(got) != 1 || got[0] != "queued-27b" {
+		t.Fatalf("a queued model must take the budget first: %v", got)
+	}
+	// a stale hint (the node agent stopped refreshing it) is ignored
+	data, _ = json.Marshal(map[string]any{"models": []string{"queued-27b"}, "at": now.Add(-10 * time.Minute)})
+	_ = os.WriteFile(hint, data, 0o644)
+	if got := k.desired(); got[0] != "recent-small" {
+		t.Fatalf("stale hint used: %v", got)
 	}
 }

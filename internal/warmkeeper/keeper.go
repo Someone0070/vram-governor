@@ -60,6 +60,7 @@ type Config struct {
 	Always        []string
 	StatePath     string
 	StatusPath    string
+	HintPath      string // models with queued work (written by the node agent)
 	PollEvery     time.Duration
 	TickEvery     time.Duration
 	Cooldown      time.Duration
@@ -110,7 +111,9 @@ func New(cfg Config, log *slog.Logger, pin Pinner) *Keeper {
 	k := &Keeper{cfg: cfg, log: log, pin: pin, memAvail: MemAvailable, stat: statFile, now: time.Now,
 		models: map[string]*model{}, pins: map[string]*pinned{}}
 	client := &http.Client{Timeout: 3 * time.Second}
-	k.router = func(ctx context.Context) ([]RouterModel, error) { return fetchAllRouterModels(ctx, client, cfg.RouterURL) }
+	k.router = func(ctx context.Context) ([]RouterModel, error) {
+		return fetchAllRouterModels(ctx, client, cfg.RouterURL)
+	}
 	return k
 }
 
@@ -226,14 +229,17 @@ func (k *Keeper) observe(ctx context.Context, now time.Time) {
 }
 
 // desired returns the models to keep pinned in priority order: the configured
-// always-warm models, then everything ever loaded, most recent first, as long
-// as the running total fits the budget. A model too large for the remaining
-// budget is skipped so smaller recent models can still fit.
+// always-warm models, then the models with queued work (soonest first, from
+// the controller's hint), then everything ever loaded, most recent first, as
+// long as the running total fits the budget. A model too large for the
+// remaining budget is skipped so smaller recent models can still fit.
 func (k *Keeper) desired() []string {
 	order := make([]*model, 0, len(k.models))
 	rank := map[string]int{}
-	for i, id := range k.cfg.Always {
-		rank[id] = i + 1
+	for i, id := range append(append([]string{}, k.cfg.Always...), k.hinted()...) {
+		if rank[id] == 0 {
+			rank[id] = i + 1
+		}
 	}
 	for _, m := range k.models {
 		if m.present && m.bytes > 0 && (rank[m.ID] > 0 || !m.LastUsed.IsZero()) {

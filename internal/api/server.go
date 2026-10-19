@@ -73,6 +73,7 @@ type Server struct {
 	recoveryLifecycleMu   sync.Mutex
 	recoveryClosed        bool
 	recoveryCtx           context.Context
+	warmHintOnce          sync.Once
 	recoveryCancel        context.CancelFunc
 	checkpointRecovery    func() error
 	recoveryWG            sync.WaitGroup
@@ -650,6 +651,7 @@ func (s *Server) SetWorkloadManager(manager *workloads.Manager, backing ...store
 	if manager != nil {
 		manager.SetNodeControl(s.executeNodeCommand)
 		manager.SetGPUPerformanceControl(s.executeNodeCommand)
+		s.warmHintOnce.Do(func() { go s.warmHintLoop() })
 	}
 	if len(backing) > 0 && backing[0] != nil {
 		s.workloadStore = backing[0]

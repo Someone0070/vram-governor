@@ -239,6 +239,10 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 				errCh <- err
 				return
 			}
+			if env.Type == wsproto.MsgWarmHint {
+				writeWarmHint(cfg.WarmHintPath, env.Payload, log)
+				continue
+			}
 			if env.Type == wsproto.MsgCommand {
 				var command wsproto.CommandPayload
 				if err := json.Unmarshal(env.Payload, &command); err != nil {
