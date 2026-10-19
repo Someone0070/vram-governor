@@ -84,6 +84,22 @@ export function describeJob(job:Workload,data:Overview,typical:Typical,now:numbe
     else if(job.decision?.estimated_end){view.doneIn=Math.max(0,(new Date(job.decision.estimated_end).getTime()-now)/1000);view.doneNote="scheduler estimate"}
     return view;
   }
+  // Speech: current/total are seconds of audio (the speech server reports
+  // Parakeet, Cohere and whisper.cpp as they go; Whisper on CUDA from the
+  // route's last measured speed). Speed is how many times realtime.
+  if(job.request.adapter==="speech"){
+    if(job.progress_stage==="decoding"){view.line="decoding the audio";view.doneNote="starts transcribing next";return view}
+    if(!total){view.line=(job.progress_stage||"working").replaceAll("_"," ");view.doneNote="no estimate yet";return view}
+    view.pct=Math.min(99,current/total*100);
+    view.line=`${clock(current)} of ${clock(total)} audio`;
+    const rate=pace(job.request.id+":asr",current,now)||(current>0&&elapsed>1?current/elapsed:0);
+    if(rate){
+      view.speed=`${rate>=10?rate.toFixed(0):rate.toFixed(1)}× realtime`;
+      view.doneIn=Math.max(0,(total-current)/rate);
+      view.doneNote="from this job's pace";
+    }else view.doneNote="measuring its pace";
+    return view;
+  }
   // LLM. While the prompt is read, current/total are prompt tokens (from
   // llama.cpp's prompt_progress); then current is tokens written against the
   // request's limit. The answer length is unknown until the model stops, so

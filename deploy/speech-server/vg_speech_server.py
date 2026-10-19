@@ -11,6 +11,8 @@ while they work, so the card is free for llama.cpp and ComfyUI otherwise.
   POST /v1/audio/translations      same, translated to English (Whisper)
   POST /v1/ocr                     multipart: file (image) -> {"text", "lines"}
   POST /unload                     drop every model from the GPU (and RAM with ?ram=1)
+  GET  /progress/<job>             {"stage", "audio_seconds", "done_seconds", "estimated"}
+                                   for a request sent with X-VG-Job: <job>
 
 Every transcript has timestamps: segments (sentences) always, and words
 where the model can time them (Whisper, Parakeet). Cohere Transcribe has no
@@ -70,7 +72,31 @@ vulkan_locks = {}
 # loaded for it, stopping only when no job is left for that card.
 gpu_waiting = {}
 gpu_waiting_lock = threading.Lock()
-state = {"whisper": None, "cohere": None, "workers": {}, "last_used": {}}
+
+# Progress of running jobs, by the X-VG-Job header the LB sends. Parakeet,
+# Cohere and whisper.cpp report real progress; Whisper in this process does
+# not, so its progress is estimated from the route's last measured speed.
+progress = {}
+progress_lock = threading.Lock()
+realtime = {}  # (model, route) -> seconds of audio per second, last job
+
+
+def report(job, **fields):
+    if not job:
+        return
+    with progress_lock:
+        progress.setdefault(job, {"stage": "decoding", "audio_seconds": 0.0, "done_seconds": 0.0, "estimated": False}).update(fields)
+
+
+def progress_of(job):
+    with progress_lock:
+        entry = dict(progress.get(job) or {})
+    if not entry:
+        return None
+    speed, since = entry.pop("speed", 0), entry.pop("since", 0)
+    if entry.get("estimated") and speed and since:
+        entry["done_seconds"] = round(min(entry["audio_seconds"] * 0.99, (time.time() - since) * speed), 2)
+    return entry
 
 
 def log(*args):
@@ -232,7 +258,7 @@ def speech_pieces(samples, longest=25.0):
     return out or [(0.0, round(duration, 2))]
 
 
-def cohere(samples, language):
+def cohere(samples, language, on_progress=None):
     import torch
     held = load_cohere()
     processor, model = held["processor"], held["model"].to(device())
@@ -249,6 +275,8 @@ def cohere(samples, language):
         text = (text[0] if isinstance(text, list) else text).strip()
         if text:
             segments.append({"start": start, "end": end, "text": text})
+        if on_progress:
+            on_progress(end)
     return " ".join(seg["text"] for seg in segments), segments, None
 
 
@@ -260,7 +288,7 @@ class Worker:
         self.proc = None
         self.lock = threading.Lock()
 
-    def call(self, request, timeout=1800):
+    def call(self, request, timeout=1800, on_progress=None):
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
                 log("starting worker", self.name)
@@ -268,11 +296,17 @@ class Worker:
                                              env=dict(os.environ, **self.env) if self.env else None)
             self.proc.stdin.write(json.dumps(request) + "\n")
             self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
-            if not line:
-                self.proc = None
-                raise RuntimeError(f"{self.name} worker exited")
-            reply = json.loads(line)
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    self.proc = None
+                    raise RuntimeError(f"{self.name} worker exited")
+                reply = json.loads(line)
+                if set(reply) == {"progress"}:  # seconds of audio done
+                    if on_progress:
+                        on_progress(reply["progress"])
+                    continue
+                break
             if reply.get("error"):
                 raise RuntimeError(reply["error"])
             return reply
@@ -301,7 +335,7 @@ def worker(name, cuda=None):
     return state["workers"][key]
 
 
-def whisper_cpp(samples, language, prompt, task, vulkan_index):
+def whisper_cpp(samples, language, prompt, task, vulkan_index, on_progress=None):
     """One whisper.cpp run on a Vulkan GPU; the weights load per job (about
     2 s from page cache) so the card holds no VRAM between jobs."""
     import tempfile
@@ -310,15 +344,23 @@ def whisper_cpp(samples, language, prompt, task, vulkan_index):
         wav, out = os.path.join(tmp, "in.wav"), os.path.join(tmp, "out")
         sf.write(wav, samples, RATE, subtype="PCM_16")
         # -ojf: tokens with times; -dtw: token times aligned on the audio
-        cmd = [WHISPER_CPP, "-m", WHISPER_GGML, "-f", wav, "-l", (language or "auto").lower(), "-ojf", "-dtw", "large.v3", "-nfa", "-of", out, "-np", "-t", "6"]
+        cmd = [WHISPER_CPP, "-m", WHISPER_GGML, "-f", wav, "-l", (language or "auto").lower(), "-ojf", "-dtw", "large.v3", "-nfa", "-of", out, "-pp", "-t", "6"]
         if task == "translate":
             cmd.append("-tr")
         if prompt:
             cmd += ["--prompt", prompt]
         env = dict(os.environ, GGML_VK_VISIBLE_DEVICES=str(vulkan_index))
-        done = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3600)
-        if done.returncode != 0:
-            raise RuntimeError((done.stderr or "whisper.cpp failed").strip()[-800:])
+        import re
+        duration = len(samples) / RATE
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        tail = []
+        for line in proc.stderr:  # -pp prints "progress = N%"
+            tail = (tail + [line])[-20:]
+            match = re.search(r"progress\s*=\s*(\d+)%", line)
+            if match and on_progress:
+                on_progress(duration * int(match.group(1)) / 100)
+        if proc.wait(timeout=3600) != 0:
+            raise RuntimeError(("".join(tail) or "whisper.cpp failed").strip()[-800:])
         with open(out + ".json", encoding="utf-8") as handle:
             result = json.load(handle)
     duration = len(samples) / RATE
@@ -342,15 +384,23 @@ def whisper_cpp(samples, language, prompt, task, vulkan_index):
     return text, words_to_segments(words, duration), public_words(words)
 
 
-def transcribe(model_id, data, language, prompt, task, gpu=""):
+def transcribe(model_id, data, language, prompt, task, gpu="", job=""):
     model_id = ALIASES.get(model_id or "whisper-1", model_id)
     spec = MODELS.get(model_id)
     if spec is None or spec["engine"] == "ocr":
         raise KeyError(f"unknown speech model {model_id!r}; GET /v1/models lists them")
     if task == "translate" and not spec.get("translate"):
         raise KeyError(f"{model_id} cannot translate; use whisper-1")
+    report(job, stage="decoding")
     samples = decode_audio(data)
     started = time.time()
+    audio = len(samples) / RATE
+    route = gpu or "cpu"
+    report(job, stage="transcribing", audio_seconds=round(audio, 2))
+    advance = lambda done: report(job, done_seconds=round(min(done, audio), 2))
+    if spec["engine"] == "whisper" and (not gpu or CUDA_DEVICES.get(gpu) == "0"):
+        # no progress from the pipeline: estimated from the last job's speed
+        report(job, estimated=True, speed=realtime.get((model_id, route), 0), since=time.time())
     if spec["engine"] == "parakeet":
         import tempfile
         import soundfile as sf
@@ -362,7 +412,7 @@ def transcribe(model_id, data, language, prompt, task, gpu=""):
         try:
             sf.write(path, samples, RATE, subtype="PCM_16")
             if cuda is None:
-                reply = worker("parakeet").call({"audio": path})
+                reply = worker("parakeet").call({"audio": path}, on_progress=advance)
             else:
                 # on the GPU only while jobs are here: the LB hands the card on
                 with gpu_waiting_lock:
@@ -371,7 +421,7 @@ def transcribe(model_id, data, language, prompt, task, gpu=""):
                 try:
                     with vulkan_locks.setdefault(gpu, threading.Lock()):
                         held = worker("parakeet", cuda)
-                        reply = held.call({"audio": path})
+                        reply = held.call({"audio": path}, on_progress=advance)
                 finally:
                     with gpu_waiting_lock:
                         gpu_waiting[gpu] -= 1
@@ -385,23 +435,28 @@ def transcribe(model_id, data, language, prompt, task, gpu=""):
         # the in-process CUDA device: as without a prefix
         with gpu_lock:
             try:
-                text, segments, words = whisper(samples, language, prompt, task) if spec["engine"] == "whisper" else cohere(samples, language)
+                text, segments, words = whisper(samples, language, prompt, task) if spec["engine"] == "whisper" else cohere(samples, language, advance)
             finally:
                 release_gpu()
     elif gpu:
         if spec["engine"] != "whisper" or gpu not in VULKAN_DEVICES:
             raise KeyError(f"{model_id} does not run on {gpu}")
         with vulkan_locks.setdefault(gpu, threading.Lock()):
-            text, segments, words = whisper_cpp(samples, language, prompt, task, VULKAN_DEVICES[gpu])
+            text, segments, words = whisper_cpp(samples, language, prompt, task, VULKAN_DEVICES[gpu], advance)
     else:
         with gpu_lock:
             try:
-                text, segments, words = whisper(samples, language, prompt, task) if spec["engine"] == "whisper" else cohere(samples, language)
+                text, segments, words = whisper(samples, language, prompt, task) if spec["engine"] == "whisper" else cohere(samples, language, advance)
             finally:
                 release_gpu()
     seconds = len(samples) / RATE
     state["last_used"][model_id] = time.time()
     took = time.time() - started
+    if took > 0:
+        realtime[(model_id, route)] = seconds / took
+    if job:
+        with progress_lock:
+            progress.pop(job, None)
     log(f"{model_id} {task}{' on ' + gpu if gpu else ''}: {seconds:.1f} s audio in {took:.1f} s")
     for index, segment in enumerate(segments):
         segment["id"] = index
@@ -504,6 +559,11 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(status, {"error": {"message": message, "type": kind}})
 
     def do_GET(self):
+        if self.path.startswith("/gpu"):
+            self.path = "/" + self.path[1:].partition("/")[2]
+        if self.path.startswith("/progress/"):
+            entry = progress_of(self.path[len("/progress/"):])
+            return self.reply(200, entry) if entry else self.error(404, "no such job running")
         if self.path == "/health":
             return self.reply(200, {"status": "ok"})
         if self.path.startswith("/v1/models"):
@@ -529,7 +589,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.startswith("/v1/audio/transcriptions") or self.path.startswith("/v1/audio/translations"):
                 fields, data = parse_multipart(self)
                 task = "translate" if "translations" in self.path else "transcribe"
-                out = transcribe(fields.get("model"), data, fields.get("language", ""), fields.get("prompt", ""), task, gpu)
+                job = self.headers.get("X-VG-Job", "")
+                try:
+                    out = transcribe(fields.get("model"), data, fields.get("language", ""), fields.get("prompt", ""), task, gpu, job)
+                finally:
+                    if job:
+                        with progress_lock:
+                            progress.pop(job, None)
                 kind = fields.get("response_format") or "json"
                 if kind == "text":
                     return self.reply(200, out["text"], "text/plain; charset=utf-8")

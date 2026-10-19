@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"strings"
@@ -40,6 +41,19 @@ type speechRun struct {
 	started  time.Time
 	finished time.Time
 	cancel   context.CancelFunc
+	// progress, as the speech server last reported it (polled at most once
+	// a second while the job runs)
+	progress   speechProgress
+	progressAt time.Time
+}
+
+// speechProgress is the speech server's report for one job: the stage, and
+// seconds of audio done out of the file's length.
+type speechProgress struct {
+	Stage     string  `json:"stage"`
+	AudioSecs float64 `json:"audio_seconds"`
+	DoneSecs  float64 `json:"done_seconds"`
+	Estimated bool    `json:"estimated"`
 }
 
 // SpeechAdapter sends jobs to a rig's speech server, which keeps its models
@@ -197,7 +211,7 @@ func (a *SpeechAdapter) StartAsync(ctx context.Context, req domain.WorkloadReque
 	a.runs[id] = run
 	a.mu.Unlock()
 	go func() {
-		output, runErr := a.execute(runCtx, body, target)
+		output, runErr := a.execute(runCtx, body, target, id)
 		if runErr == nil {
 			a.observeSpeed(target.ID, body.Model, output, time.Since(run.started))
 		}
@@ -208,7 +222,7 @@ func (a *SpeechAdapter) StartAsync(ctx context.Context, req domain.WorkloadReque
 	return &domain.ExecutionHandle{ExternalID: id, StartedAt: run.started.UTC()}, nil
 }
 
-func (a *SpeechAdapter) execute(ctx context.Context, body SpeechRequest, target Target) (json.RawMessage, error) {
+func (a *SpeechAdapter) execute(ctx context.Context, body SpeechRequest, target Target, runID string) (json.RawMessage, error) {
 	_, reader, err := a.artifacts.Open(ctx, body.Artifact)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", body.Artifact, err)
@@ -248,6 +262,7 @@ func (a *SpeechAdapter) execute(ctx context.Context, body SpeechRequest, target 
 		return nil, err
 	}
 	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.Header.Set("X-VG-Job", runID) // the speech server reports progress under it
 	if target.Authorization != "" {
 		request.Header.Set("Authorization", target.Authorization)
 	}
@@ -280,7 +295,7 @@ func (a *SpeechAdapter) execute(ctx context.Context, body SpeechRequest, target 
 	return data, nil
 }
 
-func (a *SpeechAdapter) Observe(_ context.Context, _ domain.WorkloadRequest, _ *domain.ExecutionPlan, h *domain.ExecutionHandle, _ Target) (Observation, error) {
+func (a *SpeechAdapter) Observe(ctx context.Context, _ domain.WorkloadRequest, _ *domain.ExecutionPlan, h *domain.ExecutionHandle, target Target) (Observation, error) {
 	a.mu.Lock()
 	run := a.runs[h.ExternalID]
 	a.mu.Unlock()
@@ -291,13 +306,59 @@ func (a *SpeechAdapter) Observe(_ context.Context, _ domain.WorkloadRequest, _ *
 	done, runErr, output := run.done, run.err, run.output
 	a.mu.Unlock()
 	if !done {
-		return Observation{Status: domain.WorkloadRunning, ProgressStage: "transcribing"}, nil
+		progress := a.pollProgress(ctx, run, h.ExternalID, target)
+		observation := Observation{Status: domain.WorkloadRunning, ProgressStage: "transcribing"}
+		if progress.Stage != "" {
+			observation.ProgressStage = progress.Stage
+		}
+		if progress.AudioSecs > 0 {
+			// seconds of audio: the console turns them into a countdown
+			observation.ProgressCurrent = int(progress.DoneSecs)
+			observation.ProgressTotal = int(math.Ceil(progress.AudioSecs))
+			observation.Progress = math.Min(0.99, progress.DoneSecs/progress.AudioSecs)
+		}
+		return observation, nil
 	}
 	if runErr != nil {
 		return Observation{}, runErr
 	}
 	h.Opaque = output
 	return Observation{Status: domain.WorkloadSucceeded, Progress: 1}, nil
+}
+
+// pollProgress asks the speech server how far the job is, at most once a
+// second; an unreachable or older server just reports nothing.
+func (a *SpeechAdapter) pollProgress(ctx context.Context, run *speechRun, runID string, target Target) speechProgress {
+	a.mu.Lock()
+	cached, at := run.progress, run.progressAt
+	a.mu.Unlock()
+	if time.Since(at) < time.Second {
+		return cached
+	}
+	ctx, done := context.WithTimeout(ctx, 2*time.Second)
+	defer done()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(target.Endpoint, "/")+"/progress/"+runID, nil)
+	if err != nil {
+		return cached
+	}
+	if target.Authorization != "" {
+		request.Header.Set("Authorization", target.Authorization)
+	}
+	var fresh speechProgress
+	if response, err := a.client.Do(request); err == nil {
+		if response.StatusCode == http.StatusOK {
+			_ = json.NewDecoder(io.LimitReader(response.Body, 1<<16)).Decode(&fresh)
+		}
+		response.Body.Close()
+	}
+	a.mu.Lock()
+	if fresh.Stage != "" {
+		run.progress = fresh
+	}
+	run.progressAt = time.Now()
+	cached = run.progress
+	a.mu.Unlock()
+	return cached
 }
 
 func (a *SpeechAdapter) Cancel(_ context.Context, h *domain.ExecutionHandle, _ Target) error {

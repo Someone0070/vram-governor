@@ -27,6 +27,10 @@ func TestSpeechAdapterSendsArtifactAndReturnsReply(t *testing.T) {
 	}
 	var gotPath, gotModel, gotFile string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/progress/") {
+			http.NotFound(w, r) // progress polls while the job runs
+			return
+		}
 		gotPath = r.URL.Path
 		if err := r.ParseMultipartForm(1 << 20); err != nil {
 			t.Errorf("multipart: %v", err)
@@ -79,7 +83,7 @@ func TestSpeechAdapterReportsServerErrors(t *testing.T) {
 	}))
 	defer server.Close()
 	adapter := NewSpeechAdapter(store)
-	out, err := adapter.execute(context.Background(), SpeechRequest{Operation: "ocr", Model: "pp-ocrv5", Artifact: artifact.ID}, Target{ID: "speech", Endpoint: server.URL})
+	out, err := adapter.execute(context.Background(), SpeechRequest{Operation: "ocr", Model: "pp-ocrv5", Artifact: artifact.ID}, Target{ID: "speech", Endpoint: server.URL}, "speech-run-1")
 	var backend *BackendError
 	if out != nil || err == nil || !errors.As(err, &backend) || !backend.Retryable || !strings.Contains(backend.Message, "out of memory") {
 		t.Fatalf("out %s err %v", out, err)
@@ -108,5 +112,22 @@ func TestSpeechSpeedPreferenceNeedsSamplesThenPicksFaster(t *testing.T) {
 	}
 	if speed, samples := adapter.LearnedSpeed("gpu1", "whisper"); samples != 2 || speed < 4.9 || speed > 5.1 {
 		t.Fatalf("speed %v samples %d", speed, samples)
+	}
+}
+
+func TestSpeechObserveReportsAudioSecondsDone(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/gpu2/progress/speech-run-7" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"stage":"transcribing","audio_seconds":1200.4,"done_seconds":300,"estimated":false}`))
+	}))
+	defer server.Close()
+	adapter := NewSpeechAdapter(nil)
+	adapter.runs["speech-run-7"] = &speechRun{started: time.Now()}
+	obs, err := adapter.Observe(context.Background(), domain.WorkloadRequest{}, nil, &domain.ExecutionHandle{ExternalID: "speech-run-7"}, Target{Endpoint: server.URL + "/gpu2"})
+	if err != nil || obs.ProgressStage != "transcribing" || obs.ProgressCurrent != 300 || obs.ProgressTotal != 1201 || obs.Progress < 0.24 || obs.Progress > 0.26 {
+		t.Fatalf("observation %+v err %v", obs, err)
 	}
 }

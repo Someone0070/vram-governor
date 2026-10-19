@@ -41,6 +41,8 @@ def parakeet_engine(model_dir, cuda=False):
                 continue
             texts.append(text)
             offset, end_of_chunk = start / rate, (start + len(chunk)) / rate
+            sys.stdout.write(json.dumps({"progress": round(end_of_chunk, 2)}) + "\n")  # seconds of audio done
+            sys.stdout.flush()
             tokens = list(getattr(result, "tokens", None) or [])
             times = list(getattr(result, "timestamps", None) or [])
             first = len(words)
