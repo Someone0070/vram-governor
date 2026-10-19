@@ -5,12 +5,17 @@ import { activeStatuses, clock, gpuChip, jobTarget, median, nodeOf, routeName, s
 const kinds:Record<string,string>={"llm.chat":"Chat","llm.completion":"Completion","llm.responses":"Responses","llm.embeddings":"Embeddings","comfy.workflow":"Workflow","incident_verification":"Verifier"};
 
 /** What recent finished jobs of each model looked like: the basis for "done in". */
-export type Typical = Map<string,{tokens:number;durationMs:number;decode:number}>;
+/** Answer lengths are spread out, so keep steps: median, 90th percentile, longest. */
+export type Typical = Map<string,{tokens:number;p90:number;longest:number;samples:number;durationMs:number;decode:number}>;
 export function typicalByModel(jobs:Workload[]):Typical{
   const rows=new Map<string,Workload[]>();
   for(const job of jobs){if(job.status!=="succeeded"||!job.execution?.performance)continue;const key=jobModel(job);rows.set(key,[...(rows.get(key)||[]),job])}
   const out:Typical=new Map();
-  rows.forEach((list,key)=>out.set(key,{tokens:median(list.map(j=>j.execution!.performance!.completion_tokens||0)),durationMs:median(list.map(j=>j.execution!.performance!.duration_ms||0)),decode:median(list.map(j=>j.execution!.performance!.decode_tps||0))}));
+  rows.forEach((list,key)=>{
+    const lengths=list.map(j=>j.execution!.performance!.completion_tokens||0).filter(n=>n>0).sort((a,b)=>a-b);
+    const at=(q:number)=>lengths.length?lengths[Math.min(lengths.length-1,Math.floor(q*lengths.length))]:0;
+    out.set(key,{tokens:at(.5),p90:at(.9),longest:lengths[lengths.length-1]||0,samples:lengths.length,durationMs:median(list.map(j=>j.execution!.performance!.duration_ms||0)),decode:median(list.map(j=>j.execution!.performance!.decode_tps||0))});
+  });
   return out;
 }
 
@@ -20,6 +25,19 @@ export const interrupted=(job:Workload)=>/controller restarted/i.test(job.error|
 export const jobModel=(job:Workload)=>job.plan?.model||(job.request as {requirements?:{model?:string}}).requirements?.model||"–";
 export const jobKind=(job:Workload)=>kinds[job.request.workload_type]||job.request.workload_type;
 const seconds=(from?:string,now=Date.now())=>from?(now-new Date(from).getTime())/1000:0;
+
+// Each running job's own pace, from the counts the console sees on each poll
+// (the last minute of them): the elapsed time also covers reading the prompt,
+// so tokens/elapsed would understate how fast it is writing now.
+const paceSamples=new Map<string,{t:number;n:number}[]>();
+function pace(id:string,count:number,now:number):number{
+  const list=paceSamples.get(id)||[];
+  if(!list.length||list[list.length-1].n!==count)list.push({t:now,n:count});
+  while(list.length>2&&now-list[0].t>60_000)list.shift();
+  paceSamples.set(id,list);
+  const first=list[0],last=list[list.length-1];
+  return last.t-first.t>=4000&&last.n>first.n?(last.n-first.n)/((last.t-first.t)/1000):0;
+}
 
 export type JobView = {
   job:Workload; kind:string; model:string; rig?:FleetNode; target?:Target; gpus:string[];
@@ -75,11 +93,11 @@ export function describeJob(job:Workload,data:Overview,typical:Typical,now:numbe
   // Elapsed time includes reading the prompt, so measured decode speeds are
   // the better guide for how fast the rest will be written.
   const decodeRate=typ?.decode||pool?.decode_tps||0;
-  const expectedTokens=(written:number)=>Math.min(limit||Infinity,Math.max(typ?.tokens||0,written*1.15,written+16,typ?.tokens?0:Math.min(limit||1024,1024)));
+  const expectedTokens=(written:number)=>typ?.tokens&&typ.tokens>written?typ.tokens:Math.min(limit||1024,Math.max(written*1.1,1024));
   if(job.progress_stage==="reading prompt"){
     view.pct=total?current/total*100:0;
     view.line=total?`reading prompt ${current.toLocaleString()} / ${total.toLocaleString()} tokens`:"reading prompt";
-    const readRate=current>0&&elapsed>2?current/elapsed:pool?.prompt_tps||0;
+    const readRate=pace(job.request.id+":read",current,now)||(current>0&&elapsed>2?current/elapsed:pool?.prompt_tps||0);
     if(total&&readRate){
       const readLeft=(total-current)/readRate,writeTime=decodeRate?expectedTokens(0)/decodeRate:0;
       view.speed=`${tps(readRate)} tok/s read`;
@@ -88,15 +106,21 @@ export function describeJob(job:Workload,data:Overview,typical:Typical,now:numbe
     }else view.doneNote="no estimate yet";
     return view;
   }
-  const live=current>0&&elapsed>1?current/elapsed:0;
+  const live=pace(job.request.id+":write",current,now)||(current>0&&elapsed>1?current/elapsed:0);
   view.liveTPS=live;
   view.speed=live?`${tps(live)} tok/s`:"–";
-  view.pct=total?Math.min(99,current/total*100):0;
-  view.line=current?`${current.toLocaleString()} tokens written${total?` of ≤${total.toLocaleString()}`:""}`:"starting";
-  const rateNow=decodeRate||live;
+  // Expected length: the next step this answer has not passed yet. It holds
+  // still while the job writes (so the countdown counts down) and moves only
+  // when the answer outgrows a step.
+  const steps=[[typ?.tokens||0,"about this model's typical answer"],[typ?.p90||0,"longer than most of this model's answers"],[typ?.longest||0,"near the longest answer seen"],[limit,"up to the token limit"]] as const;
+  const next=steps.find(([n])=>n>current*1.02);
+  const expected=next?next[0]:Math.max(current+64,Math.round(current*1.1));
+  view.pct=expected?Math.min(99,current/expected*100):0;
+  view.line=current?`${current.toLocaleString()} of ~${expected.toLocaleString()} tokens`:"starting to write";
+  const rateNow=live||decodeRate;
   if(rateNow){
-    view.doneIn=Math.max(0,(expectedTokens(current)-current)/rateNow);
-    view.doneNote=typ?.tokens?"from this model's typical answer":limit||total?"rough, up to the token limit":"rough";
+    view.doneIn=Math.max(0,(expected-current)/rateNow);
+    view.doneNote=next?`${next[1]}${typ?.samples?"":" (no answers seen yet)"}`:"past the limit estimate";
   }else view.doneNote="no estimate yet";
   return view;
 }
