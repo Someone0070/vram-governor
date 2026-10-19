@@ -5003,6 +5003,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		return targets[i].ID < targets[j].ID
 	})
 
+	fastest := fastestPooledRoute(targets, w, req)
 	var blockers []string
 	loadFailures := 0
 	loadFailureBlocker := ""
@@ -5062,6 +5063,10 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if target.ID == boundTarget {
 				blockers = append(blockers, target.ID+": sticky target is disabled")
 			}
+			continue
+		}
+		if boundTarget == "" && slowerRouteOnFastestGPUs(fastest, target, speedViews, w.Request, req) {
+			blockers = append(blockers, coded(domain.BlockerCapacity, fmt.Sprintf("%s: waiting for the faster route %s, which shares its GPUs", target.ID, fastest.ID)))
 			continue
 		}
 		if req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
@@ -5894,6 +5899,37 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			m.enqueueNotification(ctx, w, "workload.rejected")
 		}
 	}
+}
+
+// fastestPooledRoute is the first route, in speed order, that holds the
+// model in a pool large enough for the request and is not cooling down.
+func fastestPooledRoute(sorted []Target, w *domain.Workload, req Requirements) *Target {
+	if req.Model == "" {
+		return nil
+	}
+	for i := range sorted {
+		candidate := sorted[i]
+		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined {
+			continue
+		}
+		pool, pooled := modelPool(candidate, req.Model)
+		if !pooled || req.ContextTokens > pool.MaxRequestTokens || w.TargetRetryAfter[candidate.ID].After(time.Now()) {
+			continue
+		}
+		return &sorted[i]
+	}
+	return nil
+}
+
+// slowerRouteOnFastestGPUs reports a route that is slower than the model's
+// fastest route and shares GPUs with it. Such a route is not used: a copy
+// kept busy there would hold those GPUs, and the model would never move to
+// the faster route (the 27B stayed on 4070 + 6900 XT at 31 tok/s while the
+// pipeline kept it busy; the three cards write 41). Routes on other GPUs
+// still take the overflow.
+func slowerRouteOnFastestGPUs(fastest *Target, target Target, speedViews map[string]Target, request domain.WorkloadRequest, req Requirements) bool {
+	return fastest != nil && target.ID != fastest.ID && targetsShareAccelerator(*fastest, target) &&
+		poolSpeedPreference(speedViews[fastest.ID], speedViews[target.ID], request, req) < 0
 }
 
 // poolSpeedPreference orders two targets that both hold the requested model

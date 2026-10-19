@@ -178,3 +178,50 @@ func TestCrossGPUReclaimUsesSharedGPULease(t *testing.T) {
 		t.Fatalf("a lease on an unrelated GPU must not move the transition, got %s", got)
 	}
 }
+
+// The 27B on three cards (41 tok/s) and on two of them (31 tok/s): the
+// slower route sharing the fastest route's GPUs is not used, a route on
+// other GPUs is.
+func TestSlowerRouteOnTheFastestRoutesGPUsIsNotUsed(t *testing.T) {
+	pool := func(decode float64) map[string]ModelPool {
+		return map[string]ModelPool{"27b": {PoolTokens: 100000, Slots: 8, MaxRequestTokens: 100000, DecodeTPS: decode, PromptTPS: 400}}
+	}
+	triple := Target{ID: "triple", Adapter: "llm", Enabled: true, AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1", "gpu2"}, ModelPools: pool(41)}
+	split := Target{ID: "split", Adapter: "llm", Enabled: true, AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1"}, ModelPools: pool(31)}
+	elsewhere := Target{ID: "other-node", Adapter: "llm", Enabled: true, AcceleratorID: "gpu9", ModelPools: pool(31)}
+	views := map[string]Target{"triple": triple, "split": split, "other-node": elsewhere}
+	w := &domain.Workload{Request: domain.WorkloadRequest{Adapter: "llm", Bounds: domain.WorkloadBounds{MaxOutput: 1000}}}
+	req := Requirements{Model: "27b", ContextTokens: 9000}
+	fastest := fastestPooledRoute([]Target{triple, split, elsewhere}, w, req)
+	if fastest == nil || fastest.ID != "triple" {
+		t.Fatalf("fastest route %v", fastest)
+	}
+	if !slowerRouteOnFastestGPUs(fastest, split, views, w.Request, req) {
+		t.Fatal("the slower route on the same GPUs would take the overflow")
+	}
+	if slowerRouteOnFastestGPUs(fastest, elsewhere, views, w.Request, req) {
+		t.Fatal("a route on other GPUs was refused")
+	}
+	// a fastest route cooling down after a failure does not hold the others back
+	w.TargetRetryAfter = map[string]time.Time{"triple": time.Now().Add(time.Minute)}
+	if fastest := fastestPooledRoute([]Target{triple, split, elsewhere}, w, req); fastest == nil || fastest.ID != "split" {
+		t.Fatalf("fastest route while the 3-card route cools down: %v", fastest)
+	}
+}
+
+// A job that ran beside others reports a share of the route's speed, not
+// the route's speed: it is not learned.
+func TestLearnedSpeedIgnoresJobsThatRanBesideOthers(t *testing.T) {
+	mgr := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	target := Target{ID: "triple", ModelPools: map[string]ModelPool{"27b": {PoolTokens: 8192, Slots: 1, MaxRequestTokens: 8192, DecodeTPS: 41, PromptTPS: 400}}}
+	job := &domain.Workload{Request: domain.WorkloadRequest{ID: "busy"}, Plan: &domain.ExecutionPlan{Model: "27b"}, Execution: &domain.ExecutionHandle{Performance: &domain.ExecutionPerformance{DecodeTPS: 6, PromptTPS: 100, CompletionTokens: 1200}}}
+	mgr.parkWatch.mu.Lock()
+	mgr.parkWatch.shared = map[string]time.Time{"busy": time.Now()}
+	mgr.parkWatch.mu.Unlock()
+	for i := 0; i < learnedSpeedMinSamples+2; i++ {
+		mgr.observeSpeed(job, target)
+	}
+	if got := mgr.withLearnedSpeeds(target, "27b").ModelPools["27b"].DecodeTPS; got != 41 {
+		t.Fatalf("a shared job's speed was learned: %v", got)
+	}
+}

@@ -79,6 +79,7 @@ type parkWatch struct {
 	prevTokens map[string]int64            // workload -> tokens written at the last tick
 	prevSet    map[string]string           // target -> its jobs at the last tick
 	prevAt     map[string]time.Time
+	shared     map[string]time.Time // workload -> last seen running beside another job
 }
 
 type parkRecord struct {
@@ -326,6 +327,14 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 			}
 		}
 		w.sampleCurveLocked(targetID, jobs, now)
+		if len(state.jobs) > 1 {
+			if w.shared == nil {
+				w.shared = map[string]time.Time{}
+			}
+			for _, job := range state.jobs {
+				w.shared[job.placement.workloadID] = now
+			}
+		}
 		if !pooled || len(state.jobs) < 2 || pausing[targetID] {
 			continue // nothing to choose from, or a pause is under way
 		}
@@ -372,6 +381,11 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 		}
 	}
 	w.forgetJobsLocked(running)
+	for id, seen := range w.shared {
+		if now.Sub(seen) > time.Hour {
+			delete(w.shared, id)
+		}
+	}
 	w.mu.Unlock()
 
 	for _, order := range orders {
@@ -402,6 +416,15 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 			"target_id", order.target.ID, "workload_id", order.victim.workloadID, "free_tokens", order.free, "tokens_per_s", int(order.rate))
 		m.audit(ctx, "", order.victim.workloadID, "workload.parked", "info", map[string]any{"target_id": order.target.ID, "reason": order.reason, "free_tokens": order.free, "tokens_per_s": order.rate})
 	}
+}
+
+// ranShared reports whether a job ran beside others on its route: its speed
+// then says how fast the route is under load, not what one job gets.
+func (m *Manager) ranShared(workloadID string) bool {
+	m.parkWatch.mu.Lock()
+	defer m.parkWatch.mu.Unlock()
+	_, shared := m.parkWatch.shared[workloadID]
+	return shared
 }
 
 // RunProgress reports a background llama.cpp run's progress.
