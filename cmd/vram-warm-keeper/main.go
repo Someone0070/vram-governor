@@ -19,7 +19,7 @@ import (
 
 func main() {
 	var (
-		router   = flag.String("router-url", "http://127.0.0.1:8080", "llama.cpp router base URL")
+		router   = flag.String("router-url", "auto", "llama.cpp router base URLs, comma-separated; auto: every llama-*.service on the node")
 		budget   = flag.String("budget", "", "maximum bytes to pin, e.g. 44GiB (required)")
 		floor    = flag.String("min-available", "16GiB", "release pins while MemAvailable is below this")
 		headroom = flag.String("pin-headroom", "4GiB", "extra MemAvailable a new pin must leave above the floor")

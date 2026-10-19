@@ -110,7 +110,7 @@ func New(cfg Config, log *slog.Logger, pin Pinner) *Keeper {
 	k := &Keeper{cfg: cfg, log: log, pin: pin, memAvail: MemAvailable, stat: statFile, now: time.Now,
 		models: map[string]*model{}, pins: map[string]*pinned{}}
 	client := &http.Client{Timeout: 3 * time.Second}
-	k.router = func(ctx context.Context) ([]RouterModel, error) { return fetchRouterModels(ctx, client, cfg.RouterURL) }
+	k.router = func(ctx context.Context) ([]RouterModel, error) { return fetchAllRouterModels(ctx, client, cfg.RouterURL) }
 	return k
 }
 
