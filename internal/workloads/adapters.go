@@ -996,6 +996,10 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	if a.kind == "llama" {
+		// llama.cpp then reports how far it has read a long prompt.
+		body["return_progress"] = true
+	}
 	delete(body, "governor")
 	if a.kind == "openrouter" && target.Provider != "" {
 		body["provider"] = map[string]any{"order": []string{target.Provider}, "allow_fallbacks": false}
@@ -1071,6 +1075,10 @@ func (a *HTTPAdapter) StartStreamLive(ctx context.Context, req domain.WorkloadRe
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	if a.kind == "llama" {
+		// llama.cpp then reports how far it has read a long prompt.
+		body["return_progress"] = true
+	}
 	delete(body, "governor")
 	if a.kind == "openrouter" && target.Provider != "" {
 		body["provider"] = map[string]any{"order": []string{target.Provider}, "allow_fallbacks": false}
@@ -1217,6 +1225,10 @@ func (a *HTTPAdapter) StartStreamWithLease(ctx context.Context, req domain.Workl
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	if a.kind == "llama" {
+		// llama.cpp then reports how far it has read a long prompt.
+		body["return_progress"] = true
+	}
 	body["id_slot"] = slotID
 	body["cache_prompt"] = true
 	delete(body, "governor")
@@ -1789,7 +1801,13 @@ func (a *HTTPAdapter) Observe(ctx context.Context, req domain.WorkloadRequest, p
 					observation.Progress = min(0.99, float64(tokens)/float64(progress.maxTokens))
 				}
 				if tokens == 0 {
+					// Reading the prompt: current/total are prompt tokens.
 					observation.ProgressStage = "reading prompt"
+					if total := progress.promptTotal.Load(); total > 0 {
+						observation.ProgressCurrent = int(progress.promptProcessed.Load())
+						observation.ProgressTotal = int(total)
+						observation.Progress = 0
+					}
 				}
 			}
 			return observation, nil
@@ -2369,6 +2387,10 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	if a.kind == "llama" {
+		// llama.cpp then reports how far it has read a long prompt.
+		body["return_progress"] = true
+	}
 	body["id_slot"] = assignedLease.SlotID
 	body["cache_prompt"] = true
 	if len(partial.AssistantContent) > 0 {

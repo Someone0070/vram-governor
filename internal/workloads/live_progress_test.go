@@ -12,12 +12,31 @@ func TestLiveProgressCountsStreamedTokens(t *testing.T) {
 	_ = emit([]byte(`data: {"choices":[{"delta":{"role":"assistant","content":""}}]}` + "\n\n"))
 	_ = emit([]byte(`data: {"choices":[{"delta":{"reasoning_content":"think"}}]}` + "\n\n"))
 	_ = emit([]byte(`data: {"choices":[{"delta":{"content":"Hi"}}]}` + "\n\n" + `data: {"choices":[{"delta":{"content":" there"}}]}` + "\n\n"))
-	tokens, limit, ok := m.LiveProgress("wl-1")
-	if !ok || tokens != 3 || limit != 100 || forwarded != 3 {
-		t.Fatalf("tokens=%d limit=%d ok=%v forwarded=%d", tokens, limit, ok, forwarded)
+	live, ok := m.LiveProgress("wl-1")
+	if !ok || live.Tokens != 3 || live.MaxTokens != 100 || forwarded != 3 {
+		t.Fatalf("live=%+v ok=%v forwarded=%d", live, ok, forwarded)
 	}
 	stop()
-	if _, _, ok := m.LiveProgress("wl-1"); ok {
+	if _, ok := m.LiveProgress("wl-1"); ok {
 		t.Fatal("progress kept after the stream ended")
+	}
+}
+
+func TestLiveProgressTurnsPromptProgressIntoComments(t *testing.T) {
+	m := &Manager{}
+	var sent []string
+	emit, stop := m.trackLiveProgress("wl-2", json.RawMessage(`{}`), func(chunk []byte) error { sent = append(sent, string(chunk)); return nil })
+	defer stop()
+	_ = emit([]byte(`data: {"choices":[{"delta":{}}],"prompt_progress":{"total":20000,"cache":1000,"processed":3096,"time_ms":900}}` + "\n\n"))
+	live, _ := m.LiveProgress("wl-2")
+	if live.PromptProcessed != 4096 || live.PromptTotal != 20000 || live.Tokens != 0 {
+		t.Fatalf("live %+v", live)
+	}
+	if len(sent) != 1 || sent[0] != ": reading prompt 4096/20000\n\n" {
+		t.Fatalf("client got %q", sent)
+	}
+	_ = emit([]byte(`data: {"choices":[{"delta":{"content":"Hi"}}]}` + "\n\n"))
+	if live, _ := m.LiveProgress("wl-2"); live.Tokens != 1 || len(sent) != 2 {
+		t.Fatalf("live %+v sent %q", live, sent)
 	}
 }

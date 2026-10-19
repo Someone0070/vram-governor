@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { api, Login, Status, usePoll } from "./common";
 import { IncidentDesk, ResidencyRow, TargetPolicyCard, TransitionRow } from "./controls";
 import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTargets, routeName, sum, targetGPUs, tps, waitingStatuses, when } from "./helpers";
-import { describeJob, JobTable, typicalByModel } from "./jobs";
+import { describeJob, interrupted, JobTable, typicalByModel } from "./jobs";
 import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
 import type { FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target } from "./types";
 import "./residency.css";
@@ -47,7 +47,7 @@ function attentionItems(data:Overview,now:number):Attention[]{
   if(waiting.length){const blockers=new Map<string,number>();waiting.forEach(j=>{const b=(j.decision?.blocker||"waiting for a slot").replace(/\d[\d,]*/g,"#");blockers.set(b,(blockers.get(b)||0)+1)});const top=[...blockers.entries()].sort((a,b)=>b[1]-a[1])[0];
     const oldest=Math.max(...waiting.map(j=>(now-new Date(j.created_at).getTime())/1000));
     out.push({tone:"p-wait",label:"Backlog",text:<><b>{waiting.length} job{waiting.length>1?"s":""}</b> waiting, oldest {clock(oldest)}. Most common reason: {top[0].replaceAll("#","…")}</>,action:["See jobs","#jobs"]})}
-  const failed=data.workloads.filter(j=>j.status==="failed"&&j.finished_at&&now-new Date(j.finished_at).getTime()<86_400_000);
+  const failed=data.workloads.filter(j=>j.status==="failed"&&!interrupted(j)&&j.finished_at&&now-new Date(j.finished_at).getTime()<86_400_000);
   if(failed.length)out.push({tone:"p-fail",label:"Failed",text:<><b>{failed.length} job{failed.length>1?"s":""}</b> failed in the last 24 h. Latest: {failed[0].error?.slice(0,140)||"no error recorded"}</>,action:["See jobs","#jobs/failed"]});
   const loadFails=data.residency_transitions.filter(t=>t.status==="failed"&&now-new Date(t.created_at).getTime()<3_600_000);
   if(loadFails.length)out.push({tone:"p-wait",label:"Model load",text:<><b>{loadFails[0].model}</b> failed to load {loadFails.length>1?`(${loadFails.length} failures in the last hour)`:""}: {loadFails[0].error?.slice(0,120)}</>,action:["Models","#models"]});
@@ -83,9 +83,9 @@ function JobsPage({data,typical,now,filter,go}:{data:Overview;typical:ReturnType
     if(filter==="active")return j.status==="running"||waitingStatuses.has(j.status);
     if(filter==="waiting")return waitingStatuses.has(j.status);
     if(filter==="running")return j.status==="running";
-    if(filter==="failed")return j.status==="failed"&&Boolean(j.finished_at)&&now-new Date(j.finished_at!).getTime()<86_400_000;
+    if(filter==="failed")return j.status==="failed"&&!interrupted(j)&&Boolean(j.finished_at)&&now-new Date(j.finished_at!).getTime()<86_400_000;
     return true;});
-  const count=(f:string)=>data.workloads.filter(j=>f==="active"?j.status==="running"||waitingStatuses.has(j.status):f==="waiting"?waitingStatuses.has(j.status):f==="running"?j.status==="running":f==="failed"?j.status==="failed"&&Boolean(j.finished_at)&&now-new Date(j.finished_at!).getTime()<86_400_000:true).length;
+  const count=(f:string)=>data.workloads.filter(j=>f==="active"?j.status==="running"||waitingStatuses.has(j.status):f==="waiting"?waitingStatuses.has(j.status):f==="running"?j.status==="running":f==="failed"?j.status==="failed"&&!interrupted(j)&&Boolean(j.finished_at)&&now-new Date(j.finished_at!).getTime()<86_400_000:true).length;
   return <>
     <div className="c-head"><div><h1>Jobs</h1><div className="c-sub">Everything sent to the LB: chat, API, images, speech and video. The newest {data.workloads.length} are kept here.</div></div>
       <div className="c-actions"><div className="c-seg">{jobFilters.map(([f,label])=><button className={filter===f?"on":""} onClick={()=>go(`#jobs/${f}`)} key={f}>{label} {count(f)}</button>)}</div>

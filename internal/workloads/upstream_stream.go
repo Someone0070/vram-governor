@@ -41,6 +41,35 @@ type streamProgress struct {
 	tokens     atomic.Int64
 	maxTokens  int64
 	firstToken atomic.Pointer[clockSample]
+	// Prompt reading, from llama.cpp's prompt_progress (tokens).
+	promptProcessed, promptTotal atomic.Int64
+}
+
+// notePromptProgress records llama.cpp's prompt_progress if data has one.
+func (p *streamProgress) notePromptProgress(data []byte) {
+	if p == nil || !bytes.Contains(data, []byte(`"prompt_progress"`)) {
+		return
+	}
+	if processed, total, ok := parsePromptProgress(data); ok {
+		p.promptProcessed.Store(processed)
+		p.promptTotal.Store(total)
+	}
+}
+
+// parsePromptProgress reads {"prompt_progress":{"total","cache","processed"}};
+// cached tokens count as read.
+func parsePromptProgress(data []byte) (processed, total int64, ok bool) {
+	var chunk struct {
+		Progress *struct {
+			Total     int64 `json:"total"`
+			Cache     int64 `json:"cache"`
+			Processed int64 `json:"processed"`
+		} `json:"prompt_progress"`
+	}
+	if json.Unmarshal(data, &chunk) != nil || chunk.Progress == nil || chunk.Progress.Total <= 0 {
+		return 0, 0, false
+	}
+	return min(chunk.Progress.Processed+chunk.Progress.Cache, chunk.Progress.Total), chunk.Progress.Total, true
 }
 
 // requestMaxTokens is the request's output limit (0 when it sets none).
@@ -71,6 +100,7 @@ func (p *streamProgress) firstTokenSample() clockSample {
 func (a *HTTPAdapter) requestAggregated(ctx context.Context, url, authorization string, body map[string]any, completion bool, progress *streamProgress) ([]byte, int, http.Header, error) {
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	body["return_progress"] = true
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, 0, nil, err
@@ -112,6 +142,7 @@ func (a *HTTPAdapter) requestAggregated(ctx context.Context, url, authorization 
 				if bytes.Equal(data, []byte("[DONE]")) {
 					break
 				}
+				progress.notePromptProgress(data)
 				if n := agg.add(data); n > 0 && progress != nil {
 					if progress.tokens.Add(int64(n)) == int64(n) {
 						first := a.clockNow()

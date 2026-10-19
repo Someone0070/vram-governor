@@ -3,6 +3,7 @@ package workloads
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"sync/atomic"
 )
@@ -15,6 +16,13 @@ import (
 type liveProgress struct {
 	tokens    atomic.Int64
 	maxTokens int64
+	prompt    streamProgress // prompt reading, from llama.cpp's prompt_progress
+}
+
+// LiveProgressSnapshot is a streaming request's progress right now.
+type LiveProgressSnapshot struct {
+	Tokens, MaxTokens            int64
+	PromptProcessed, PromptTotal int64
 }
 
 type liveProgressTable struct {
@@ -49,19 +57,45 @@ func (m *Manager) trackLiveProgress(id string, payload json.RawMessage, emit fun
 	progress := &liveProgress{maxTokens: requestOutputLimit(payload)}
 	m.liveProgress.byID.Store(id, progress)
 	wrapped := func(chunk []byte) error {
+		if bytes.Contains(chunk, []byte(`"prompt_progress"`)) {
+			chunk = progress.takePromptProgress(chunk)
+			if len(chunk) == 0 {
+				return nil
+			}
+		}
 		progress.tokens.Add(countStreamTokens(chunk))
 		return emit(chunk)
 	}
 	return wrapped, func() { m.liveProgress.byID.Delete(id) }
 }
 
-// LiveProgress reports tokens streamed so far for a running streaming
-// request, and its output limit (0 when unset).
-func (m *Manager) LiveProgress(id string) (tokens, maxTokens int64, ok bool) {
+// takePromptProgress records llama.cpp's prompt_progress events and turns
+// the ones that carry nothing else into SSE comments: OpenAI clients ignore
+// comments, and the bytes keep the connection alive during a long read.
+func (p *liveProgress) takePromptProgress(chunk []byte) []byte {
+	var out bytes.Buffer
+	for _, event := range bytes.SplitAfter(chunk, []byte("\n\n")) {
+		data, isData := bytes.CutPrefix(bytes.TrimSpace(event), []byte("data:"))
+		if !isData || !bytes.Contains(data, []byte(`"prompt_progress"`)) {
+			out.Write(event)
+			continue
+		}
+		p.prompt.notePromptProgress(bytes.TrimSpace(data))
+		if countStreamTokens(event) > 0 || bytes.Contains(event, []byte(`"tool_calls"`)) {
+			out.Write(event) // a real delta that also carries progress
+			continue
+		}
+		fmt.Fprintf(&out, ": reading prompt %d/%d\n\n", p.prompt.promptProcessed.Load(), p.prompt.promptTotal.Load())
+	}
+	return out.Bytes()
+}
+
+// LiveProgress reports a running streaming request's progress.
+func (m *Manager) LiveProgress(id string) (LiveProgressSnapshot, bool) {
 	value, found := m.liveProgress.byID.Load(id)
 	if !found {
-		return 0, 0, false
+		return LiveProgressSnapshot{}, false
 	}
 	progress := value.(*liveProgress)
-	return progress.tokens.Load(), progress.maxTokens, true
+	return LiveProgressSnapshot{Tokens: progress.tokens.Load(), MaxTokens: progress.maxTokens, PromptProcessed: progress.prompt.promptProcessed.Load(), PromptTotal: progress.prompt.promptTotal.Load()}, true
 }

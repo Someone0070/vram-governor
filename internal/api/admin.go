@@ -343,14 +343,16 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	workloads = overviewWorkloads(workloads, overviewRecentWorkloads)
 	for _, row := range workloads {
 		// Streaming requests report tokens as they pass through the gateway.
-		if tokens, limit, ok := s.workloads.LiveProgress(row.Request.ID); ok && row.Status == domain.WorkloadRunning {
-			row.ProgressCurrent, row.ProgressTotal = int(tokens), int(limit)
+		// While the prompt is read, current/total are prompt tokens.
+		if live, ok := s.workloads.LiveProgress(row.Request.ID); ok && row.Status == domain.WorkloadRunning {
+			row.ProgressCurrent, row.ProgressTotal = int(live.Tokens), int(live.MaxTokens)
 			row.ProgressStage = "generating"
-			if tokens == 0 {
-				row.ProgressStage = "reading prompt"
+			if live.MaxTokens > 0 {
+				row.Progress = min(0.99, float64(live.Tokens)/float64(live.MaxTokens))
 			}
-			if limit > 0 {
-				row.Progress = min(0.99, float64(tokens)/float64(limit))
+			if live.Tokens == 0 {
+				row.ProgressStage = "reading prompt"
+				row.ProgressCurrent, row.ProgressTotal, row.Progress = int(live.PromptProcessed), int(live.PromptTotal), 0
 			}
 		}
 	}

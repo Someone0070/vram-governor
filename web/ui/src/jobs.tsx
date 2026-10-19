@@ -14,6 +14,9 @@ export function typicalByModel(jobs:Workload[]):Typical{
   return out;
 }
 
+/** Failed only because the controller restarted mid-run: not the job's fault. */
+export const interrupted=(job:Workload)=>/controller restarted/i.test(job.error||"");
+
 export const jobModel=(job:Workload)=>job.plan?.model||(job.request as {requirements?:{model?:string}}).requirements?.model||"–";
 export const jobKind=(job:Workload)=>kinds[job.request.workload_type]||job.request.workload_type;
 const seconds=(from?:string,now=Date.now())=>from?(now-new Date(from).getTime())/1000:0;
@@ -21,7 +24,7 @@ const seconds=(from?:string,now=Date.now())=>from?(now-new Date(from).getTime())
 export type JobView = {
   job:Workload; kind:string; model:string; rig?:FleetNode; target?:Target; gpus:string[];
   state:"run"|"wait"|"done"|"fail"|"cancel"; pct:number; line:string; speed:string; liveTPS:number;
-  doneIn?:number; doneNote:string; startsIn?:number; elapsedFrom?:string;
+  doneIn?:number; doneNote:string; startsIn?:number; elapsedFrom?:string; interrupted?:boolean;
 };
 
 /** Everything a job row shows, from the overview row alone. */
@@ -39,6 +42,7 @@ export function describeJob(job:Workload,data:Overview,typical:Typical,now:numbe
     view.doneNote=perf?.duration_ms?`took ${clock(perf.duration_ms/1000)}`:job.finished_at&&startedAt?`took ${clock((new Date(job.finished_at).getTime()-new Date(startedAt).getTime())/1000)}`:"done";
     return view;
   }
+  if(job.status==="failed"&&interrupted(job)){view.state="cancel";view.interrupted=true;view.line="interrupted when the controller restarted; the client can resend it";view.doneNote=`interrupted ${timeOf(job.finished_at)}`;return view}
   if(job.status==="failed"||job.status==="rejected"){view.state="fail";view.line=job.error||job.decision?.blocker||"failed";view.doneNote=job.finished_at&&startedAt?`failed after ${clock((new Date(job.finished_at).getTime()-new Date(startedAt).getTime())/1000)}`:"failed";return view}
   if(job.status==="cancelled"){view.state="cancel";view.line=job.error||"cancelled";view.doneNote=`cancelled ${timeOf(job.finished_at)}`;return view}
   if(waitingStatuses.has(job.status)||!activeStatuses.has(job.status)||!startedAt){
@@ -62,19 +66,37 @@ export function describeJob(job:Workload,data:Overview,typical:Typical,now:numbe
     else if(job.decision?.estimated_end){view.doneIn=Math.max(0,(new Date(job.decision.estimated_end).getTime()-now)/1000);view.doneNote="scheduler estimate"}
     return view;
   }
-  // LLM: tokens written so far; the answer length is unknown until it stops,
-  // so estimate from this model's typical answer, capped by the request limit.
+  // LLM. While the prompt is read, current/total are prompt tokens (from
+  // llama.cpp's prompt_progress); then current is tokens written against the
+  // request's limit. The answer length is unknown until the model stops, so
+  // the estimate uses this model's typical answer, capped by the limit.
   const pool=target?.model_pools?.[model];
+  const limit=job.request.bounds?.max_output||0;
+  // Elapsed time includes reading the prompt, so measured decode speeds are
+  // the better guide for how fast the rest will be written.
+  const decodeRate=typ?.decode||pool?.decode_tps||0;
+  const expectedTokens=(written:number)=>Math.min(limit||Infinity,Math.max(typ?.tokens||0,written*1.15,written+16,typ?.tokens?0:Math.min(limit||1024,1024)));
+  if(job.progress_stage==="reading prompt"){
+    view.pct=total?current/total*100:0;
+    view.line=total?`reading prompt ${current.toLocaleString()} / ${total.toLocaleString()} tokens`:"reading prompt";
+    const readRate=current>0&&elapsed>2?current/elapsed:pool?.prompt_tps||0;
+    if(total&&readRate){
+      const readLeft=(total-current)/readRate,writeTime=decodeRate?expectedTokens(0)/decodeRate:0;
+      view.speed=`${tps(readRate)} tok/s read`;
+      view.doneIn=readLeft+writeTime;
+      view.doneNote=`~${clock(readLeft)} to read, then ${decodeRate?`~${clock(writeTime)} to write`:"writing"}`;
+    }else view.doneNote="no estimate yet";
+    return view;
+  }
   const live=current>0&&elapsed>1?current/elapsed:0;
   view.liveTPS=live;
-  const rateNow=live||typ?.decode||pool?.decode_tps||0;
   view.speed=live?`${tps(live)} tok/s`:"–";
   view.pct=total?Math.min(99,current/total*100):0;
-  view.line=current?`${current.toLocaleString()} tokens${total?` of ≤${total.toLocaleString()}`:""}`:job.progress_stage==="reading prompt"||!current?"reading prompt":"";
+  view.line=current?`${current.toLocaleString()} tokens written${total?` of ≤${total.toLocaleString()}`:""}`:"starting";
+  const rateNow=decodeRate||live;
   if(rateNow){
-    const expected=Math.min(total||Infinity,Math.max(typ?.tokens||0,current*1.15,current+16));
-    view.doneIn=Math.max(0,(expected-current)/rateNow);
-    view.doneNote=typ?.tokens?"from this model's typical answer":total?"until the token limit":"rough";
+    view.doneIn=Math.max(0,(expectedTokens(current)-current)/rateNow);
+    view.doneNote=typ?.tokens?"from this model's typical answer":limit||total?"rough, up to the token limit":"rough";
   }else view.doneNote="no estimate yet";
   return view;
 }
@@ -93,7 +115,7 @@ export function JobTable({views,now,rigCol=true,empty,onPick}:{views:JobView[];n
           <div className={`c-step ${v.state==="fail"?"bad":""}`}>{v.line}{running&&since?` · ${v.state==="wait"?"queued":"running"} ${since}`:""}</div></td>
         <td className={v.liveTPS||v.state==="done"&&v.speed!=="–"?"c-tps":"c-mono"}>{v.speed}</td>
         <td>{running?<><span className={`c-clock ${v.state==="wait"?"wait":""}`}>{v.doneIn!==undefined?(v.doneIn>1?`~${clock(v.doneIn)}`:"any moment"):"–"}</span><div className="c-step">{v.doneNote}</div></>:<span className="c-mono">{v.doneNote}</span>}</td>
-        <td><span className={`c-pill ${pills[v.state][1]}`}>{pills[v.state][0]}</span></td>
+        <td><span className={`c-pill ${pills[v.state][1]}`}>{v.interrupted?"Interrupted":pills[v.state][0]}</span></td>
       </tr>})}
   </tbody></table></div>;
 }
