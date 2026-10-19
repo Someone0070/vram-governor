@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -18,24 +19,20 @@ import (
 // write 5,000, so the pool held two jobs while most of it stayed empty.
 //
 // When the reservations are full, a job is still admitted if the context in
-// actual use plus its prompt and a growth margin fits, up to overcommitFactor
-// times the pool in reservations. A watchdog follows actual use; when the
-// pool would fill within parkHorizon at the current writing rate, it pauses
-// the job that has written least (only jobs whose client is not streaming,
-// so nothing was delivered yet): its run is cancelled, llama.cpp moves its
-// KV to the RAM prompt cache (--cache-idle-slots), and the job returns to the
-// queue. It starts again once another job on the route has finished, and its
-// prompt then comes back from RAM instead of being read again.
+// actual use plus its prompt and the growth expected before the LB could
+// react fits. A watchdog follows actual use; when the pool would fill before
+// a pause could free room (the route's measured writing rate times its
+// measured pause time), it pauses the job with the least invested work (only
+// jobs whose client is not streaming, so nothing was delivered yet): its run
+// is cancelled, llama.cpp moves its KV to the RAM prompt cache
+// (--cache-idle-slots), and the job returns to the queue. It starts again
+// once another job on the route has finished, and its prompt then comes back
+// from RAM instead of being read again. Nothing here is a fixed limit: the
+// margins come from what each route is measured doing.
 
 var (
-	overcommitFactor  = 3.0
-	parkInterval      = time.Second
-	parkHorizon       = 20 * time.Second
-	parkMinFree       = 1536
-	parkCooldown      = 3 * time.Second
-	maxParksPerJob    = 8
-	overcommitMargin0 = 2048 // free tokens kept beyond a new job's prompt
-	overcommitMarginN = 1024 // and per job already running
+	parkInterval = time.Second     // how often actual use is sampled
+	parkLatency0 = 5 * time.Second // pause time assumed until one is measured
 )
 
 const parkedMessage = "paused: the context pool is nearly full; the job resumes when another finishes (its KV is kept in RAM)"
@@ -65,17 +62,64 @@ type asyncRunRef struct {
 // than the paused one finishes there, so a paused job is not let straight
 // back in and paused again.
 type parkHold struct {
-	at     time.Time
-	victim string
+	at         time.Time
+	victim     string
+	victimGone bool // the paused run has ended and freed its context
 }
 
 type parkWatch struct {
-	mu       sync.Mutex
-	rate     map[string]float64 // target -> smoothed tokens/s written
-	total    map[string]int64   // target -> tokens written at the last tick
-	at       map[string]time.Time
-	lastPark map[string]time.Time
-	parks    map[string]int // workload -> times paused
+	mu      sync.Mutex
+	rate    map[string]float64 // target -> smoothed tokens/s written
+	total   map[string]int64   // target -> tokens written at the last tick
+	at      map[string]time.Time
+	latency map[string]time.Duration // target -> measured pause-to-freed time
+	parks   map[string]parkRecord    // workload -> its pauses
+}
+
+type parkRecord struct {
+	count   int
+	written int64 // tokens it had written, summed over its pauses
+	last    time.Time
+}
+
+func (w *parkWatch) initLocked() {
+	if w.rate == nil {
+		w.rate, w.total, w.at = map[string]float64{}, map[string]int64{}, map[string]time.Time{}
+		w.latency, w.parks = map[string]time.Duration{}, map[string]parkRecord{}
+	}
+}
+
+// reactionLocked is how long the pool must last for a pause to free room:
+// the route's measured pause time, plus one sampling period.
+func (w *parkWatch) reactionLocked(targetID string) time.Duration {
+	latency, ok := w.latency[targetID]
+	if !ok {
+		latency = parkLatency0
+	}
+	return latency + parkInterval
+}
+
+// rateLocked is target's measured writing rate; before the first sample,
+// the calibrated speed of one stream per job.
+func (w *parkWatch) rateLocked(targetID string, pool ModelPool, jobs int) float64 {
+	if _, sampled := w.at[targetID]; sampled {
+		return w.rate[targetID]
+	}
+	return pool.DecodeTPS * float64(jobs)
+}
+
+// growthLocked is how many tokens target's jobs write before the LB can
+// react, with one more job writing alongside them. Callers hold placementMu.
+func (m *Manager) growthLocked(targetID string, pool ModelPool, running int) int {
+	w := &m.parkWatch
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.initLocked()
+	rate := w.rateLocked(targetID, pool, running)
+	if running > 0 {
+		rate = rate * float64(running+1) / float64(running)
+	}
+	return int(rate * w.reactionLocked(targetID).Seconds())
 }
 
 // rememberAsyncRun records a background run so its progress can be read and
@@ -138,30 +182,46 @@ func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt 
 	if reserved == 0 || reserved+need <= pool.PoolTokens {
 		return false, ""
 	}
-	full := fmt.Sprintf("context pool is full: %d of %d tokens reserved, %d more needed", reserved, pool.PoolTokens, need)
 	// A job that cannot be paused itself (its client streams) is still let
 	// in when running jobs can be paused to make room for it.
-	if overcommitFactor <= 1 || !parkable && pausable == 0 {
-		return false, full
+	if !parkable && pausable == 0 {
+		return false, fmt.Sprintf("context pool is full: %d of %d tokens reserved, %d more needed", reserved, pool.PoolTokens, need)
 	}
 	if hold, held := m.parkHolds[targetID]; held {
 		return false, fmt.Sprintf("context pool is full: a job was paused at %s; new jobs wait until one finishes", hold.at.Format(time.TimeOnly))
 	}
-	if float64(reserved+need) > float64(pool.PoolTokens)*overcommitFactor {
-		return false, full
-	}
-	if margin := overcommitMargin0 + overcommitMarginN*running; used+prompt+margin > pool.PoolTokens {
-		return false, fmt.Sprintf("context pool is full: %d of %d tokens in use, %d more needed", used, pool.PoolTokens, prompt+margin)
+	if growth := m.growthLocked(targetID, pool, running); used+prompt+growth > pool.PoolTokens {
+		return false, fmt.Sprintf("context pool is full: %d of %d tokens in use, %d more needed", used, pool.PoolTokens, prompt+growth)
 	}
 	return true, ""
 }
 
-// clearParkHoldLocked reopens over-admission on a route once a job other
-// than the paused one has finished there. Callers hold placementMu.
+// clearParkHoldLocked notes a job leaving a route: the paused run ending
+// measures the route's pause time, and any other job finishing reopens
+// over-admission. Callers hold placementMu.
 func (m *Manager) clearParkHoldLocked(targetID, workloadID string) {
-	if hold, held := m.parkHolds[targetID]; held && hold.victim != workloadID {
-		delete(m.parkHolds, targetID)
+	hold, held := m.parkHolds[targetID]
+	if !held {
+		return
 	}
+	if hold.victim != workloadID {
+		delete(m.parkHolds, targetID)
+		return
+	}
+	if hold.victimGone {
+		return
+	}
+	hold.victimGone = true
+	m.parkHolds[targetID] = hold
+	took := time.Since(hold.at)
+	w := &m.parkWatch
+	w.mu.Lock()
+	w.initLocked()
+	if previous, ok := w.latency[targetID]; ok && previous > took {
+		took = (previous*7 + took*3) / 10 // rise at once, fall slowly
+	}
+	w.latency[targetID] = took
+	w.mu.Unlock()
 }
 
 func (m *Manager) parkWatchdogLoop(ctx context.Context) {
@@ -183,7 +243,7 @@ type parkCandidate struct {
 }
 
 // checkOvercommittedPools pauses a job on every route whose pool would fill
-// within parkHorizon.
+// before a pause could free room.
 func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 	type routeState struct {
 		reserved, used int
@@ -191,6 +251,7 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 		jobs           []parkCandidate
 	}
 	routes := make(map[string]*routeState)
+	pausing := make(map[string]bool)
 	m.placementMu.Lock()
 	for _, active := range m.activePlacements {
 		if active.contextTokens <= 0 || active.model == "" {
@@ -207,13 +268,16 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 		state.written += written
 		state.jobs = append(state.jobs, parkCandidate{placement: active, written: written})
 	}
+	for targetID, hold := range m.parkHolds {
+		if !hold.victimGone {
+			pausing[targetID] = true // a pause is still freeing room there
+		}
+	}
 	m.placementMu.Unlock()
 
 	w := &m.parkWatch
 	w.mu.Lock()
-	if w.rate == nil {
-		w.rate, w.total, w.at, w.lastPark, w.parks = map[string]float64{}, map[string]int64{}, map[string]time.Time{}, map[string]time.Time{}, map[string]int{}
-	}
+	w.initLocked()
 	for targetID := range w.total {
 		if routes[targetID] == nil {
 			delete(w.total, targetID)
@@ -229,50 +293,53 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 	}
 	var orders []parkOrder
 	for targetID, state := range routes {
-		// writing rate of the whole route, smoothed over a few ticks
-		if last, ok := w.at[targetID]; ok && now.After(last) {
-			delta := state.written - w.total[targetID]
-			if delta >= 0 {
-				sample := float64(delta) / now.Sub(last).Seconds()
-				w.rate[targetID] = 0.7*w.rate[targetID] + 0.3*sample
-			}
-		}
-		w.total[targetID], w.at[targetID] = state.written, now
 		target := m.targetByID(targetID)
 		pool, pooled := modelPool(target, state.jobs[0].placement.model)
-		if !pooled || state.reserved <= pool.PoolTokens || len(state.jobs) < 2 || now.Sub(w.lastPark[targetID]) < parkCooldown {
-			continue // reservations fit: nothing can overflow
+		// writing rate of the whole route, smoothed over a few samples
+		if last, ok := w.at[targetID]; ok && now.After(last) {
+			if delta := state.written - w.total[targetID]; delta >= 0 {
+				w.rate[targetID] = 0.7*w.rate[targetID] + 0.3*float64(delta)/now.Sub(last).Seconds()
+			}
+		} else {
+			w.rate[targetID] = pool.DecodeTPS * float64(len(state.jobs))
+		}
+		w.total[targetID], w.at[targetID] = state.written, now
+		if !pooled || state.reserved <= pool.PoolTokens || len(state.jobs) < 2 || pausing[targetID] {
+			continue // reservations fit (nothing can overflow), or a pause is under way
 		}
 		free := pool.PoolTokens - state.used
-		need := int(w.rate[targetID] * parkHorizon.Seconds())
-		if need < parkMinFree {
-			need = parkMinFree
-		}
-		if free >= need {
+		if need := int(w.rateLocked(targetID, pool, len(state.jobs)) * w.reactionLocked(targetID).Seconds()); free > need {
 			continue
 		}
+		// The job with the least invested work: what it has written now plus
+		// what earlier pauses already cost it, so the same job is not chosen
+		// every time it comes back.
+		invested := func(job *parkCandidate) int64 { return job.written + w.parks[job.placement.workloadID].written }
 		var victim *parkCandidate
 		for i := range state.jobs {
 			job := &state.jobs[i]
-			if !job.placement.parkable || w.parks[job.placement.workloadID] >= maxParksPerJob {
+			if !job.placement.parkable {
 				continue
 			}
 			if _, ok := m.asyncRuns.Load(job.placement.workloadID); !ok {
 				continue
 			}
-			if victim == nil || job.written < victim.written {
+			if victim == nil || invested(job) < invested(victim) {
 				victim = job
 			}
 		}
 		if victim == nil {
 			continue
 		}
-		w.lastPark[targetID] = now
-		w.parks[victim.placement.workloadID]++
+		record := w.parks[victim.placement.workloadID]
+		record.count++
+		record.written += victim.written + 1
+		record.last = now
+		w.parks[victim.placement.workloadID] = record
 		orders = append(orders, parkOrder{target: target, victim: victim.placement, free: free, rate: w.rate[targetID]})
 	}
-	for id := range w.parks {
-		if _, running := m.asyncRuns.Load(id); !running && len(w.parks) > 1024 {
+	for id, record := range w.parks {
+		if now.Sub(record.last) > 24*time.Hour {
 			delete(w.parks, id)
 		}
 	}
@@ -302,7 +369,7 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 			m.placementMu.Unlock()
 			continue
 		}
-		m.log.Info("context pool nearly full; pausing the job that has written least (its KV goes to RAM)",
+		m.log.Info("context pool nearly full; pausing the job with the least invested work (its KV goes to RAM)",
 			"target_id", order.target.ID, "workload_id", order.victim.workloadID, "free_tokens", order.free, "tokens_per_s", int(order.rate))
 		m.audit(ctx, "", order.victim.workloadID, "workload.parked", "info", map[string]any{"target_id": order.target.ID, "free_tokens": order.free, "tokens_per_s": order.rate})
 	}
@@ -320,10 +387,10 @@ func (a *HTTPAdapter) RunProgress(runID string) (LiveProgressSnapshot, bool) {
 	return LiveProgressSnapshot{Tokens: p.tokens.Load(), MaxTokens: p.maxTokens, PromptProcessed: p.promptProcessed.Load(), PromptTotal: p.promptTotal.Load()}, true
 }
 
-// ParkRun cancels a background run so that it ends as paused, then sends
-// the router a one-token request: starting any task makes llama.cpp move
-// idle slots - the paused one now - to its RAM prompt cache and free their
-// KV (otherwise a full pool purges them unsaved).
+// ParkRun cancels a background run so that it ends as paused. Once llama.cpp
+// has stopped the slot, a one-token request follows: starting any task makes
+// llama.cpp move idle slots - the paused one now - to its RAM prompt cache
+// and free their KV (a full pool would otherwise purge them unsaved).
 func (a *HTTPAdapter) ParkRun(runID string, target Target, model string) bool {
 	a.runMu.Lock()
 	run := a.runs[runID]
@@ -334,13 +401,40 @@ func (a *HTTPAdapter) ParkRun(runID string, target Target, model string) bool {
 	run.parked = true
 	cancel := run.cancel
 	a.runMu.Unlock()
+	endpoint := strings.TrimRight(target.Endpoint, "/")
+	busy := a.processingSlots(endpoint, target, model)
 	cancel()
 	go func() {
-		time.Sleep(time.Second) // llama.cpp notices the closed stream within a step
-		body, _ := json.Marshal(map[string]any{"model": model, "prompt": " ", "n_predict": 1, "cache_prompt": false})
 		ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 		defer done()
-		_, _, _, _ = a.request(ctx, "POST", strings.TrimRight(target.Endpoint, "/")+"/completion", target.Authorization, body)
+		for busy > 0 && ctx.Err() == nil && a.processingSlots(endpoint, target, model) >= busy {
+			time.Sleep(100 * time.Millisecond) // until llama.cpp drops the closed stream
+		}
+		body, _ := json.Marshal(map[string]any{"model": model, "prompt": " ", "n_predict": 1, "cache_prompt": false})
+		_, _, _, _ = a.request(ctx, "POST", endpoint+"/completion", target.Authorization, body)
 	}()
 	return true
+}
+
+// processingSlots counts model's slots that are working, or -1 if unknown.
+func (a *HTTPAdapter) processingSlots(endpoint string, target Target, model string) int {
+	ctx, done := context.WithTimeout(context.Background(), 5*time.Second)
+	defer done()
+	body, status, _, err := a.request(ctx, "GET", endpoint+"/slots?model="+url.QueryEscape(model), target.Authorization, nil)
+	if err != nil || status != 200 {
+		return -1
+	}
+	var slots []struct {
+		IsProcessing bool `json:"is_processing"`
+	}
+	if json.Unmarshal(body, &slots) != nil {
+		return -1
+	}
+	n := 0
+	for _, slot := range slots {
+		if slot.IsProcessing {
+			n++
+		}
+	}
+	return n
 }

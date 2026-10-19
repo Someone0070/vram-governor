@@ -158,8 +158,13 @@ def projector_device(config):
     return config["device"].split(",")[-1]
 
 
-def run_config(model, path, config, options, mtp, port):
-    """Load model with config, run the sample jobs, return measurements or None."""
+def run_config(model, path, config, options, mtp, port, reference_pp=0.0):
+    """Load model with config, run the sample jobs, return measurements or None.
+
+    reference_pp is the best prompt speed already measured on the same cards
+    at another ratio: a split reading its first prompt at under a quarter of
+    it is a layer-boundary collapse and stops there (Gemma 4 31B spent 406 s proving a 19 tok/s
+    ratio bad); it returns None, like a placement that does not load."""
     args = [P.SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-lv", "4",
             "-dev", config["device"], "-ngl", "99", "-fit", "off", "-c", str(TEST_CONTEXT), "-np", str(SERVER_SLOTS), "--kv-unified"]
     if config.get("tensor-split"):
@@ -195,7 +200,19 @@ def run_config(model, path, config, options, mtp, port):
         # Untimed warm-up at the measured shapes: the Vulkan backend compiles
         # each kernel on first use (Gemma 4 on the 6900 XT read its first
         # prompt at 97 tok/s instead of ~1000).
-        first = _post(port, "/completion", {"prompt": _prompt(512, 99), "n_predict": 8, "cache_prompt": False})["timings"]
+        if reference_pp and config.get("tensor-split"):
+            # compiles the Vulkan kernels, so the timed probe measures the split
+            _post(port, "/completion", {"prompt": _prompt(64, 98), "n_predict": 2, "cache_prompt": False})
+        # with a reference, a probe slower than a quarter of it times out
+        probe_timeout = max(10.0, 4 * 512 / reference_pp + 5) if reference_pp and config.get("tensor-split") else 600
+        try:
+            first = _post(port, "/completion", {"prompt": _prompt(512, 99), "n_predict": 8, "cache_prompt": False}, timeout=probe_timeout)["timings"]
+        except Exception:
+            if probe_timeout < 600:
+                return None  # collapsed: slower than a quarter of the best
+            raise
+        if reference_pp and config.get("tensor-split") and first.get("prompt_per_second", 0) < reference_pp / 4:
+            return None
         # A split reading prompts this slowly is a layer-boundary collapse
         # (Gemma 4 26B: 100-180 tok/s against 2180): measure it once and
         # skip the slow parallel test, it cannot win.
@@ -471,13 +488,16 @@ def main():
     runs = {model: [] for model, *_ in work}
     print_lock = threading.Lock()
 
+    def best_pp(model, device):
+        return max((m["pp"] for c, m in list(runs[model]) if m and c["device"] == device), default=0.0)
+
     def report(model, config, measured):
         label = config["device"] + (" " + config["tensor-split"] if config.get("tensor-split") else "")
         with print_lock:
             if measured:
                 print(f"| {model} | {label} | {measured['load_s']}s / {measured['run_s']}s | {measured['tg1']:.1f} | {measured['tg_parallel']:.1f} | {measured['pp']:.0f} |", flush=True)
             else:
-                print(f"| {model} | {label} | — | does not load | | |", flush=True)
+                print(f"| {model} | {label} | — | does not load, or collapsed | | |", flush=True)
 
     # Ports clear of the routers (8080-8110) and the speech server (8091).
     # phase 1: single-GPU runs, one lane per GPU in parallel
@@ -520,7 +540,7 @@ def main():
                 upcoming = [q[1] for q in split_queue[:1]]
             model, path, options, mtp, config = job
             prefetch.ahead([path] + upcoming)
-            measured = run_config(model, path, config, options, mtp, port)
+            measured = run_config(model, path, config, options, mtp, port, best_pp(model, config["device"]))
             runs[model].append((config, measured))
             report(model, config, measured)
             prefetch.done(path)
@@ -558,7 +578,7 @@ def main():
                 for share in probes:
                     config = {"device": device, "tensor-split": f"{round(share * 100)},{100 - round(share * 100)}"}
                     prefetch.ahead([path])
-                    measured = run_config(model, path, config, options, mtp, 8199)
+                    measured = run_config(model, path, config, options, mtp, 8199, best_pp(model, device))
                     runs[model].append((config, measured))
                     report(model, config, measured)
                     best = scanned[best_index][1]

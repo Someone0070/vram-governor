@@ -40,7 +40,7 @@ func overcommitFixture(t *testing.T) (*Manager, *parkingAdapter, Target, ModelPo
 	t.Cleanup(mgr.Close)
 	adapter := &parkingAdapter{MockAdapter: NewMockAdapter(), progress: map[string]LiveProgressSnapshot{}}
 	mgr.RegisterAdapter(adapter)
-	pool := ModelPool{PoolTokens: 100000, Slots: 8, MaxRequestTokens: 100000}
+	pool := ModelPool{PoolTokens: 100000, Slots: 8, MaxRequestTokens: 100000, DecodeTPS: 40}
 	target := Target{ID: "triple", Adapter: "mock", AcceleratorID: "gpu0", Enabled: true, ModelPools: map[string]ModelPool{"27b": pool}}
 	mgr.RegisterTarget(target)
 	return mgr, adapter, target, pool
@@ -74,10 +74,19 @@ func TestPoolAdmitsOnActualUseWhenReservationsAreFull(t *testing.T) {
 	if over, reason := mgr.poolAdmitLocked(target.ID, pool, 10000, 8000, true); over || reason != "" {
 		t.Fatalf("a request that fits the reservations is admitted plainly: over=%v reason=%q", over, reason)
 	}
-	// reservations capped at overcommitFactor x pool
-	if _, reason := mgr.poolAdmitLocked(target.ID, pool, 240000, 8000, true); reason == "" {
-		t.Fatal("reservations beyond 3x the pool were admitted")
+	// the margin is the route's measured writing rate over its reaction time:
+	// writing 15k tokens/s, the 67k free fill before a pause could act
+	mgr.parkWatch.mu.Lock()
+	mgr.parkWatch.initLocked()
+	mgr.parkWatch.rate[target.ID] = 15000
+	mgr.parkWatch.at[target.ID] = time.Now()
+	mgr.parkWatch.mu.Unlock()
+	if _, reason := mgr.poolAdmitLocked(target.ID, pool, 28000, 8000, true); !strings.Contains(reason, "in use") {
+		t.Fatalf("admitted although the pool fills before a pause could act: %q", reason)
 	}
+	mgr.parkWatch.mu.Lock()
+	mgr.parkWatch.rate[target.ID] = 100
+	mgr.parkWatch.mu.Unlock()
 	// after a pause, nothing more is over-admitted until a job finishes
 	mgr.parkHolds = map[string]parkHold{target.ID: {at: time.Now(), victim: "c"}}
 	if _, reason := mgr.poolAdmitLocked(target.ID, pool, 28000, 8000, true); !strings.Contains(reason, "paused") {
@@ -123,10 +132,40 @@ func TestPoolWatchdogPausesTheJobThatWroteLeast(t *testing.T) {
 	if hold.victim != "young" {
 		t.Fatalf("hold %+v", hold)
 	}
-	// cooldown: no second pause right away
+	// no second pause while the first is still freeing room
 	mgr.checkOvercommittedPools(context.Background(), time.Now())
 	if len(adapter.parked) != 1 {
-		t.Fatalf("paused again within the cooldown: %v", adapter.parked)
+		t.Fatalf("paused again before the first pause freed room: %v", adapter.parked)
+	}
+	// the paused run ending measures the route's pause time
+	time.Sleep(20 * time.Millisecond)
+	mgr.placementMu.Lock()
+	delete(mgr.activePlacements, "young")
+	mgr.clearParkHoldLocked(target.ID, "young")
+	gone := mgr.parkHolds[target.ID].victimGone
+	mgr.placementMu.Unlock()
+	mgr.parkWatch.mu.Lock()
+	latency := mgr.parkWatch.latency[target.ID]
+	mgr.parkWatch.mu.Unlock()
+	if !gone || latency < 20*time.Millisecond || latency > time.Second {
+		t.Fatalf("pause time not measured: gone=%v latency=%v", gone, latency)
+	}
+}
+
+// A job that was paused carries what the pause cost it, so it is not chosen
+// again ahead of jobs that have invested less.
+func TestPausedJobIsNotAlwaysTheNextVictim(t *testing.T) {
+	mgr, adapter, target, _ := overcommitFixture(t)
+	place(mgr, adapter, target, "back", 8000, 40000, 1000, true) // restarted after losing 20k
+	place(mgr, adapter, target, "mid", 8000, 40000, 5000, true)
+	place(mgr, adapter, target, "big", 8000, 40000, 69500, true) // 500 free: under 3 jobs x 40 tok/s x 6 s
+	mgr.parkWatch.mu.Lock()
+	mgr.parkWatch.initLocked()
+	mgr.parkWatch.parks["back"] = parkRecord{count: 1, written: 20000, last: time.Now()}
+	mgr.parkWatch.mu.Unlock()
+	mgr.checkOvercommittedPools(context.Background(), time.Now())
+	if len(adapter.parked) != 1 || adapter.parked[0] != "run-mid" {
+		t.Fatalf("paused %v, want the job with least invested work (mid)", adapter.parked)
 	}
 }
 
