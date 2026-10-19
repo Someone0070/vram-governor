@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -184,6 +185,7 @@ type nodeConnection struct {
 	conn       *websocket.Conn
 	nodeID     string
 	generation uint64
+	registered atomic.Bool // the register ack was sent; advisory messages may follow
 	writeInit  sync.Once
 	writeGate  chan struct{}
 	done       chan struct{}
@@ -503,7 +505,11 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}()
 	s.log.Info("node registered", "node_id", node.ID, "name", node.Name, "location_class", node.LocationClass)
 
-	if err := s.sendAck(ctx, connection, true, "registered"); err != nil {
+	err = s.sendAck(ctx, connection, true, "registered")
+	if err == nil {
+		connection.registered.Store(true)
+	}
+	if err != nil {
 		return
 	}
 	s.dispatchNodeCommands(ctx, reg.NodeID)

@@ -201,10 +201,17 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 		return 0, err
 	}
 
-	// Read the register ack before starting heartbeat loop.
+	// Read the register ack before starting heartbeat loop (an advisory warm
+	// hint may arrive first; it is applied, not mistaken for the ack).
 	var ackEnv wsproto.Envelope
-	if err := wsjson.Read(ctx, conn, &ackEnv); err != nil {
-		return 0, err
+	for {
+		if err := wsjson.Read(ctx, conn, &ackEnv); err != nil {
+			return 0, err
+		}
+		if ackEnv.Type != wsproto.MsgWarmHint {
+			break
+		}
+		writeWarmHint(cfg.WarmHintPath, ackEnv.Payload, log)
 	}
 	if ackEnv.Type != wsproto.MsgAck {
 		log.Warn("expected ack after register, got unexpected message type")

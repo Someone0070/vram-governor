@@ -34,6 +34,9 @@ func (s *Server) warmHintLoop() {
 		s.nodeConnMu.RUnlock()
 		now := time.Now().UTC()
 		for nodeID, connection := range connections {
+			if !connection.registered.Load() {
+				continue // the agent expects the register ack first
+			}
 			models := hints[nodeID]
 			key := strings.Join(models, "\x00")
 			if key == sent[nodeID] && now.Sub(sentAt[nodeID]) < time.Minute {
