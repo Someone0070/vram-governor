@@ -9418,28 +9418,15 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	// soon as they read [DONE], which cancels ctx; recording the outcome with
 	// it failed ("context canceled") and left the row running forever.
 	ctx = context.WithoutCancel(ctx)
-	// A refresh can complete while the runtime is attaching. Do not let a
-	// successful handle turn a cold/stale target into a runnable stream.
-	currentTarget, validationErr = m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id)
-	if validationErr != nil {
-		if m.isCancelling(id) {
-			return m.store.GetWorkload(context.WithoutCancel(ctx), id)
-		}
-		cancelErr := m.cancelReservationBackend(context.WithoutCancel(ctx), reservation, adapter, handle, target)
-		message := validationErr.Error()
-		if cancelErr != nil {
-			message += "; signed backend cancellation failed: " + cancelErr.Error()
-			cleanupDisposition = "failure"
-			cleanupMessage = message
-			m.retainReservationForBackendCleanup(context.WithoutCancel(ctx), id, reservation, adapter, target, handle, cleanupDisposition, cleanupMessage)
-			return m.store.GetWorkload(ctx, id)
-		}
-		backendStopConfirmed = true
-		m.confirmReservationBackendStopped(reservation)
-		m.failAfterReservation(ctx, w, reservation, message)
-		return m.store.GetWorkload(ctx, id)
+	// The stream has finished and the client has the whole answer. A target
+	// refresh while it ran (the node agent re-advertises the route regularly,
+	// so a 15-minute stream nearly always sees one) is not a reason to call
+	// it failed: that discarded finished answers as "target facts changed".
+	if currentTarget, validationErr := m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id); validationErr == nil {
+		target = currentTarget
+	} else {
+		m.log.Info("target facts changed while a stream ran; recording its finished answer", "workload_id", id, "target_id", target.ID, "change", validationErr.Error())
 	}
-	target = currentTarget
 	if err := m.store.RenewAcceleratorLease(ctx, reservation.lease.AcceleratorID, reservation.lease.WorkloadID, reservation.lease.FencingToken, m.leaseTTL); err != nil {
 		if m.isCancelling(id) {
 			return m.store.GetWorkload(context.WithoutCancel(ctx), id)
