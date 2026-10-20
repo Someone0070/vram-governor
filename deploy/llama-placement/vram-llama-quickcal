@@ -418,28 +418,22 @@ def estimate(config, measured, capacities, pool=None):
     return {"pool": pool, "slots": slots, "tg1": tg1, "pp": pp, "jobs_per_min": 60 * slots / seconds if seconds else 0.0}
 
 
-def measure_slot_cost(model, path, options, port, mtp=None):
-    """Tokens of pool one more slot costs: the recurrent state a hybrid model
-    keeps per slot, over its KV bytes per token (0 for plain transformers).
-    A CPU-only load is enough - the sizes do not depend on the device - so it
-    needs no GPU and takes seconds. With MTP the draft context loads too: its
-    state and KV count like the main context's."""
+def _state_mib(path, options, port, mtp, context, slots):
+    """KV + recurrent-state MiB of a CPU-only load, or None."""
     args = [P.SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-lv", "4",
-            "-dev", "none", "-ngl", "0", "-c", str(TEST_CONTEXT), "-np", str(SERVER_SLOTS), "--kv-unified", "--no-warmup"]
+            "-dev", "none", "-ngl", "0", "-c", str(context), "-np", str(slots), "--kv-unified", "--no-warmup"]
     for key, value in (mtp or {}).items():
         args += ["--" + key, value]
     for key in ("cache-type-k", "cache-type-v"):
         if options.get(key):
             args += ["--" + key, options[key]]
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    kv = rs = None
+    total = None
     try:
         for line in proc.stderr:
             match = _BUFFER.search(line)
-            if match and match.group(2) == "KV":
-                kv = (kv or 0) + float(match.group(3))
-            elif match and match.group(2) == "RS":
-                rs = (rs or 0) + float(match.group(3))
+            if match and match.group(2) in ("KV", "RS"):
+                total = (total or 0) + float(match.group(3))
             if "server is listening" in line or "all slots are idle" in line:
                 break
     finally:
@@ -448,9 +442,26 @@ def measure_slot_cost(model, path, options, port, mtp=None):
             proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
             proc.kill()
-    if not kv:
+    return total
+
+
+def measure_slot_cost(model, path, options, port, mtp=None):
+    """Tokens of pool one more slot costs, from three CPU-only loads (the
+    sizes do not depend on the device, so no GPU and seconds each): memory
+    grown by adding slots over memory grown by adding context. That catches
+    every per-slot cost - a hybrid model's recurrent state, a sliding-window
+    model's per-sequence window (Gemma 4 26B at 145 slots wanted 9 GB of KV on
+    one card), an MTP draft's own state - which a KV/RS split misses."""
+    base = _state_mib(path, options, port, mtp, TEST_CONTEXT, 1)
+    more_slots = _state_mib(path, options, port, mtp, TEST_CONTEXT, SERVER_SLOTS)
+    more_context = _state_mib(path, options, port, mtp, TEST_CONTEXT * 2, 1)
+    if not base or more_slots is None or more_context is None:
         return None
-    return round((rs or 0) / SERVER_SLOTS / (kv / TEST_CONTEXT))
+    per_token = (more_context - base) / TEST_CONTEXT
+    per_slot = max(0.0, (more_slots - base) / (SERVER_SLOTS - 1))
+    if per_token <= 0:
+        return None
+    return round(per_slot / per_token)
 
 
 def slot_costs(models, results):

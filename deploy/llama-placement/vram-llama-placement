@@ -833,9 +833,10 @@ MAX_SEQ = 256  # llama.cpp's LLAMA_MAX_SEQ
 
 
 def slotcost_key(model, path, mtp=None):
-    # an MTP draft context keeps its own per-slot state: measured separately
+    # an MTP draft context keeps its own per-slot state: measured separately;
+    # v2: measured by memory growth, so sliding-window costs count too
     stat = os.stat(path)
-    return f"slotcost|{model}|{stat.st_size}|{int(stat.st_mtime)}" + ("|mtp" if mtp else "")
+    return f"slotcost|v2|{model}|{stat.st_size}|{int(stat.st_mtime)}" + ("|mtp" if mtp else "")
 
 
 _job_sizes = None
@@ -876,10 +877,13 @@ def sized_slots(model, path, pool, slots, max_request, mtp=None):
     # point's share of the pool
     job = sizes[len(sizes) // 2] if len(sizes) >= 20 else max(1, pool // max(1, slots))
     job = max(job, 256)
+    # slots never squeeze out the largest job this model has served: a route
+    # sized for its typical job must still take its long ones
+    floor = min(max_request, max([4096] + sizes[-500:]))
     best = (0.0, slots, pool)
     for n in range(1, MAX_SEQ + 1):
         room = pool - (n - slots) * per_slot
-        if room < min(max_request, 4096):
+        if room < floor:
             break
         jobs = min(n, room / job)
         if jobs > best[0] + 1e-9:
