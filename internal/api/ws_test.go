@@ -1251,8 +1251,8 @@ func TestAdapterRegistrationRejectsCapacityAboveInheritedHardCaps(t *testing.T) 
 		Capacity: domain.CapacityBudget{VRAMHardCapBytes: 1001},
 	}}, domain.CapabilityContractVersion, domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, MaxAcceleratorsPerWorkload: 1}, domain.CapacityBudget{VRAMTotalBytes: 2000, VRAMHardCapBytes: 1000, RAMTotalBytes: 4000, RAMHardCapBytes: 3000}, 1)
 	for _, target := range manager.Targets() {
-		if target.ID == "node-budget-too-wide" {
-			t.Fatalf("adapter capacity exceeded inherited hard cap: %+v", target)
+		if target.ID == "node-budget-too-wide" && (target.Enabled || !strings.Contains(target.CapabilityError, "exceeds inherited ceiling")) {
+			t.Fatalf("adapter capacity was not fenced at inherited hard cap: %+v", target)
 		}
 	}
 }
@@ -1278,8 +1278,8 @@ func TestAdapterCapabilityValidationFencesStateBeforeRegistration(t *testing.T) 
 		Capabilities:       domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SessionCheckpointVerified: true},
 	}})
 	for _, target := range manager.Targets() {
-		if target.ID == "node-contract-broken" {
-			t.Fatalf("invalid capability advertisement changed target state: %+v", manager.Targets())
+		if target.ID == "node-contract-broken" && (target.Enabled || !strings.Contains(target.CapabilityError, "session_checkpoint_verified")) {
+			t.Fatalf("invalid capability advertisement was not fenced: %+v", target)
 		}
 	}
 	if _, err := srv.registerNode(context.Background(), wsproto.RegisterPayload{NodeID: "node-contract", CapabilityVersion: domain.CapabilityContractVersion, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsWarmRAM: true, WarmRAMVerified: true, WarmRAMVerification: "mincore", SupportsModelLifecycle: true, SupportsAcceleratorReclaim: true, MaxResidentModels: 4}, Capacity: domain.CapacityBudget{VRAMTotalBytes: 1024, VRAMReserveBytes: 128}, MaxAcceleratorsPerWorkload: 2}); err != nil {
@@ -1431,8 +1431,13 @@ func TestMultiRowRuntimeObservationFailsNodeWireControllerWithoutStoreWrites(t *
 	if _, err := srv.registerNode(context.Background(), wsproto.RegisterPayload{NodeID: nodeID, CapabilityVersion: domain.CapabilityContractVersion, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion}, MaxAcceleratorsPerWorkload: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.registerAdapterAdvertisementsWithDefaults(nodeID, []wsproto.AdapterAdvertisement{decoded}, domain.CapabilityContractVersion, domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion}, domain.CapacityBudget{}, 1); err == nil {
-		t.Fatal("multi-row runtime observation crossed controller validation")
+	if err := srv.registerAdapterAdvertisementsWithDefaults(nodeID, []wsproto.AdapterAdvertisement{decoded}, domain.CapabilityContractVersion, domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion}, domain.CapacityBudget{}, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range manager.Targets() {
+		if target.ID == nodeID+"-runtime" && (target.Enabled || target.CapabilityError == "") {
+			t.Fatalf("multi-row runtime observation was not fenced: %+v", target)
+		}
 	}
 	if _, err := manager.ModelCapacity(context.Background(), nodeID+"-runtime", "model-a", ""); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("rejected multi-row observation left durable store state: err=%v", err)

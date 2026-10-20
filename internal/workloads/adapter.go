@@ -39,18 +39,18 @@ func (e *BackendError) Error() string {
 func (e *BackendError) Unwrap() error { return e.Cause }
 
 type Requirements struct {
-	Model                     string   `json:"model,omitempty"`
-	RequiredModels            []string `json:"required_models,omitempty"`
-	CustomNodes               []string `json:"custom_nodes,omitempty"`
-	EstimatedVRAMMB           int64    `json:"estimated_vram_mb,omitempty"`
-	ContextTokens             int      `json:"context_tokens,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	RequiredModels  []string `json:"required_models,omitempty"`
+	CustomNodes     []string `json:"custom_nodes,omitempty"`
+	EstimatedVRAMMB int64    `json:"estimated_vram_mb,omitempty"`
+	ContextTokens   int      `json:"context_tokens,omitempty"`
 	// OutputTokens is the part of ContextTokens reserved for the answer
 	// (max_tokens); the rest is the prompt.
-	OutputTokens              int      `json:"output_tokens,omitempty"`
-	RuntimeProtocol           string   `json:"runtime_protocol,omitempty"`
-	AcceleratorRequired       bool     `json:"accelerator_required"`
-	WarmModelBytesRequired    bool     `json:"warm_model_bytes_required,omitempty"`
-	SessionCheckpointRequired bool     `json:"session_checkpoint_required,omitempty"`
+	OutputTokens              int    `json:"output_tokens,omitempty"`
+	RuntimeProtocol           string `json:"runtime_protocol,omitempty"`
+	AcceleratorRequired       bool   `json:"accelerator_required"`
+	WarmModelBytesRequired    bool   `json:"warm_model_bytes_required,omitempty"`
+	SessionCheckpointRequired bool   `json:"session_checkpoint_required,omitempty"`
 }
 
 // RequestVRAMIncrementObservation is an identity-bound, runtime-authoritative
@@ -82,6 +82,7 @@ type RequestVRAMIncrementObserver interface {
 }
 
 type Target struct {
+	CapabilityError              string                                      `json:"capability_error,omitempty" yaml:"-"`
 	ID                           string                                      `json:"id" yaml:"id"`
 	NodeID                       string                                      `json:"node_id,omitempty" yaml:"node_id,omitempty"`
 	Adapter                      string                                      `json:"adapter" yaml:"adapter"`

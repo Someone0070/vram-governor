@@ -36,6 +36,11 @@ type Speed struct {
 	PromptTPS   float64 `json:"prompt_tps"`
 }
 type Placement struct {
+	CurveEvidence  int      `json:"curve_evidence,omitempty"`
+	DecodeEvidence int      `json:"decode_evidence"`
+	PromptEvidence int      `json:"prompt_evidence"`
+	SpeedUnknown   bool     `json:"speed_unknown,omitempty"`
+	LoadEvidence   string   `json:"load_evidence"`
 	ID             string   `json:"id"`
 	NodeID         string   `json:"node_id"`
 	Model          string   `json:"model"`
@@ -66,13 +71,18 @@ type Assignment struct {
 	Finish      float64 `json:"finish"`
 }
 type Action struct {
-	Kind   string  `json:"kind"`
-	Model  string  `json:"model"`
-	From   string  `json:"from,omitempty"`
-	To     string  `json:"to,omitempty"`
-	Start  float64 `json:"start"`
-	Finish float64 `json:"finish"`
-	Reason string  `json:"reason"`
+	CurveEvidence     int     `json:"curve_evidence,omitempty"`
+	DecodeEvidence    int     `json:"decode_evidence"`
+	PromptEvidence    int     `json:"prompt_evidence"`
+	LoadEvidence      string  `json:"load_evidence"`
+	PredictionUnknown bool    `json:"prediction_unknown,omitempty"`
+	Kind              string  `json:"kind"`
+	Model             string  `json:"model"`
+	From              string  `json:"from,omitempty"`
+	To                string  `json:"to,omitempty"`
+	Start             float64 `json:"start"`
+	Finish            float64 `json:"finish"`
+	Reason            string  `json:"reason"`
 }
 type Hold struct {
 	Placement Placement `json:"placement"`
@@ -80,13 +90,14 @@ type Hold struct {
 	Finish    float64   `json:"finish"`
 }
 type Plan struct {
-	Holds          []Hold       `json:"holds"`
-	Assignments    []Assignment `json:"assignments"`
-	Actions        []Action     `json:"actions"`
-	Unplaced       []string     `json:"unplaced"`
-	Makespan       float64      `json:"makespan"`
-	MeanCompletion float64      `json:"mean_completion"`
-	Evaluations    int          `json:"evaluations"`
+	PredictionUnknown bool         `json:"prediction_unknown,omitempty"`
+	Holds             []Hold       `json:"holds"`
+	Assignments       []Assignment `json:"assignments"`
+	Actions           []Action     `json:"actions"`
+	Unplaced          []string     `json:"unplaced"`
+	Makespan          float64      `json:"makespan"`
+	MeanCompletion    float64      `json:"mean_completion"`
+	Evaluations       int          `json:"evaluations"`
 }
 
 // Canonical copies caller-owned slices before imposing stable search order.

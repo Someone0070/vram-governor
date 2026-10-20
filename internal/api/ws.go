@@ -646,9 +646,6 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				var refreshCapacity domain.CapacityBudget
 				var normalizedMax int
 				refreshVersion, refreshCapabilities, refreshCapacity, normalizedMax, refreshErr = mergeNodeCapabilityRefresh(storedNode, capabilities)
-				if refreshErr == nil {
-					_, refreshErr = buildAdapterPlans(reg.NodeID, capabilities.Adapters, refreshVersion, refreshCapabilities, refreshCapacity, normalizedMax)
-				}
 				if refreshErr == nil && storedNode != nil {
 					storedNode.CapabilityVersion = refreshVersion
 					storedNode.Capabilities = refreshCapabilities
@@ -744,9 +741,36 @@ func (s *Server) registerAdapterAdvertisementsWithDefaults(nodeID string, advert
 	if s.workloads == nil {
 		return nil
 	}
-	plans, err := buildAdapterPlans(nodeID, advertisements, defaultVersion, defaultCapabilities, defaultCapacity, defaultMaxAccelerators)
-	if err != nil {
-		return err
+	var plans []registrationAdapterPlan
+	for _, advertised := range advertisements {
+		one, validationErr := buildAdapterPlans(nodeID, []wsproto.AdapterAdvertisement{advertised}, defaultVersion, defaultCapabilities, defaultCapacity, defaultMaxAccelerators)
+		targetID := advertised.ID
+		if !strings.HasPrefix(targetID, nodeID+"-") {
+			targetID = nodeID + "-" + targetID
+		}
+		reason := ""
+		if validationErr != nil {
+			reason = validationErr.Error()
+		}
+		s.adapterRefreshMu.Lock()
+		if s.adapterRefreshErrors == nil {
+			s.adapterRefreshErrors = map[string]string{}
+		}
+		changed := s.adapterRefreshErrors[targetID] != reason
+		if reason == "" {
+			delete(s.adapterRefreshErrors, targetID)
+		} else {
+			s.adapterRefreshErrors[targetID] = reason
+		}
+		s.adapterRefreshMu.Unlock()
+		if validationErr != nil {
+			if changed {
+				s.log.Warn("ws: adapter capability unavailable", "node_id", nodeID, "target_id", targetID, "err", validationErr)
+			}
+			plans = append(plans, registrationAdapterPlan{advertised: wsproto.AdapterAdvertisement{ID: advertised.ID}, validationError: reason})
+			continue
+		}
+		plans = append(plans, one...)
 	}
 	node, err := s.nodes.GetNode(context.Background(), nodeID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -756,6 +780,7 @@ func (s *Server) registerAdapterAdvertisementsWithDefaults(nodeID string, advert
 }
 
 type registrationAdapterPlan struct {
+	validationError    string
 	advertised         wsproto.AdapterAdvertisement
 	capabilityRevision string
 	capabilities       domain.ResidencyCapabilities
@@ -916,6 +941,10 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 			targetID = nodeID + "-" + targetID
 		}
 		registered[targetID] = struct{}{}
+		if plan.validationError != "" {
+			s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, plan.validationError)
+			continue
+		}
 		acceleratorID := fmt.Sprintf("%s-gpu%d", nodeID, advertised.AcceleratorIndex)
 		var companions []string
 		for _, index := range advertised.CompanionAcceleratorIndexes {

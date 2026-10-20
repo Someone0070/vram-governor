@@ -31,12 +31,14 @@ import (
 // Server wires together the controller's HTTP API, the node<->controller
 // websocket endpoint, the node registry (store), and the liveness monitor.
 type Server struct {
-	capabilityMu     sync.Mutex
-	draining         atomic.Bool
-	toolResumeErrors atomic.Uint64
-	cfg              *Config
-	log              *slog.Logger
-	nodes            store.NodeStore
+	adapterRefreshMu     sync.Mutex
+	adapterRefreshErrors map[string]string
+	capabilityMu         sync.Mutex
+	draining             atomic.Bool
+	toolResumeErrors     atomic.Uint64
+	cfg                  *Config
+	log                  *slog.Logger
+	nodes                store.NodeStore
 	// Server keeps narrow interface views even though production injects one
 	// aggregate PostgreSQL authority.
 	engines  store.EngineStore

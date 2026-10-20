@@ -129,8 +129,8 @@ func (m *Manager) loadCapabilitySpeeds() {
 			if w.curves[s.TargetID] == nil {
 				w.curves[s.TargetID] = map[int]*tpsStat{}
 			}
-			if w.curves[s.TargetID][s.Concurrency] == nil {
-				w.curves[s.TargetID][s.Concurrency] = &tpsStat{}
+			if w.curves[s.TargetID][s.Concurrency] == nil || w.curves[s.TargetID][s.Concurrency].model != s.Model {
+				w.curves[s.TargetID][s.Concurrency] = &tpsStat{model: s.Model}
 			}
 			w.curves[s.TargetID][s.Concurrency].add(s.DecodeTPS, r.At)
 		}

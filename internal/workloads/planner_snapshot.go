@@ -168,37 +168,16 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			if model == "*" || model == "" {
 				continue
 			}
-			st := m.withLearnedSpeeds(t, model)
-			pool, ok := modelPool(st, model)
+			pool, ok := modelPool(t, model)
 			if !ok {
 				pool = ModelPool{Slots: max(1, t.Slots), PoolTokens: t.ContextLimit * max(1, t.Slots), MaxRequestTokens: t.ContextLimit}
-				for _, v := range views {
-					if v.Model == model && capability.CardKey(v.Cards) == capability.CardKey(targetAccelerators(t)) {
-						for _, sp := range v.SpeedCurve {
-							if sp.TargetID == t.ID && sp.Concurrency == 1 {
-								pool.DecodeTPS = sp.DecodeTPS
-								pool.PromptTPS = sp.PromptTPS
-							}
-						}
-					}
-				}
 			}
-			if pool.DecodeTPS <= 0 || pool.PoolTokens <= 0 {
-				continue
+			p := planner.Placement{ID: t.ID, NodeID: t.NodeID, Model: model, Cards: targetAccelerators(t), Slots: pool.Slots, Context: pool.PoolTokens, MaxContext: pool.MaxRequestTokens, DecodeTPS: pool.DecodeTPS, PromptTPS: pool.PromptTPS, Efficiency: 1, UnloadSeconds: 1, ParkSeconds: parkLatency0.Seconds(), ResumeSeconds: parkLatency0.Seconds()}
+			tier := "disk"
+			if warm[t.NodeID+"/"+model] {
+				tier = "ram"
 			}
-			p := planner.Placement{ID: t.ID, NodeID: t.NodeID, Model: model, Cards: targetAccelerators(t), Slots: pool.Slots, Context: pool.PoolTokens, MaxContext: pool.MaxRequestTokens, DecodeTPS: pool.DecodeTPS, PromptTPS: pool.PromptTPS, Efficiency: 1, LoadSeconds: 30, UnloadSeconds: 1, ParkSeconds: parkLatency0.Seconds(), ResumeSeconds: parkLatency0.Seconds()}
-			for _, v := range views {
-				if v.Model == model && capability.CardKey(v.Cards) == capability.CardKey(p.Cards) {
-					if n := v.LoadTime["disk"]; n > 0 {
-						p.LoadSeconds = n
-					}
-					if warm[t.NodeID+"/"+model] {
-						if n := v.LoadTime["ram"]; n > 0 {
-							p.LoadSeconds = n
-						}
-					}
-				}
-			}
+			p = m.plannerEstimates(p, views, records, tier)
 			if values := unloads[t.ID]; len(values) > 0 {
 				sort.Float64s(values)
 				p.UnloadSeconds = values[len(values)/2]
@@ -208,20 +187,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 				p.ParkSeconds = n.Seconds()
 				p.ResumeSeconds = n.Seconds()
 			}
-			for n, point := range m.parkWatch.curves[t.ID] {
-				if point.trusted(now) {
-					p.Curve = append(p.Curve, planner.Speed{Concurrency: n, DecodeTPS: point.mean})
-					if n > 1 {
-						p.Efficiency = point.mean / (p.DecodeTPS * float64(n))
-					}
-				}
-			}
 			m.parkWatch.mu.Unlock()
-			sort.Slice(p.Curve, func(i, j int) bool { return p.Curve[i].Concurrency < p.Curve[j].Concurrency })
-			if len(p.Curve) > 0 {
-				v := p.Curve[len(p.Curve)-1]
-				p.Efficiency = v.DecodeTPS / (p.DecodeTPS * float64(v.Concurrency))
-			}
 			s.Candidates = append(s.Candidates, p)
 			resident := containsString(t.ResidentModels, model)
 			for _, r := range residencies {
@@ -237,6 +203,9 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 						elapsed = now.Sub(*tr.StartedAt).Seconds()
 					}
 					p.LoadingSeconds = math.Max(0, p.LoadSeconds-elapsed)
+					if p.LoadSeconds < 0 {
+						p.LoadingSeconds = -1
+					}
 					break
 				}
 			}
@@ -277,9 +246,6 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		p.UnloadSeconds = 1
 		p.ParkSeconds = parkLatency0.Seconds()
 		p.ResumeSeconds = parkLatency0.Seconds()
-		if p.LoadSeconds <= 0 {
-			p.LoadSeconds = 30
-		}
 	}
 	for _, p := range generated {
 		covered := false
@@ -313,23 +279,13 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			if found {
 				continue
 			}
-			p := planner.Placement{ID: instance.TargetID, NodeID: instance.NodeID, Model: instance.Spec.ModelID, Cards: append([]string(nil), instance.Spec.Cards...), Slots: instance.Spec.Slots, Context: instance.Spec.Context, MaxContext: instance.Spec.Context, LoadSeconds: 30, UnloadSeconds: 1, ParkSeconds: parkLatency0.Seconds(), ResumeSeconds: parkLatency0.Seconds(), Efficiency: 1}
-			for _, v := range views {
-				if v.Model != p.Model || capability.CardKey(v.Cards) != capability.CardKey(p.Cards) {
-					continue
-				}
-				if seconds := v.LoadTime["disk"]; seconds > 0 {
-					p.LoadSeconds = seconds
-				}
-				for _, speed := range v.SpeedCurve {
-					if speed.Concurrency == 1 {
-						p.DecodeTPS = speed.DecodeTPS
-						p.PromptTPS = speed.PromptTPS
-					}
-				}
-			}
+			p := planner.Placement{ID: instance.TargetID, NodeID: instance.NodeID, Model: instance.Spec.ModelID, Cards: append([]string(nil), instance.Spec.Cards...), Slots: instance.Spec.Slots, Context: instance.Spec.Context, MaxContext: instance.Spec.Context, UnloadSeconds: 1, ParkSeconds: parkLatency0.Seconds(), ResumeSeconds: parkLatency0.Seconds(), Efficiency: 1}
+			p = m.plannerEstimates(p, views, records, "disk")
 			if instance.State != "ready" {
 				p.LoadingSeconds = math.Max(0, p.LoadSeconds-now.Sub(instance.UpdatedAt).Seconds())
+				if p.LoadSeconds < 0 {
+					p.LoadingSeconds = -1
+				}
 			}
 			s.Placements = append(s.Placements, p)
 			if p.DecodeTPS > 0 {

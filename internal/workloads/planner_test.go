@@ -52,7 +52,7 @@ func plannerFixture(t *testing.T) (*Manager, *store.MemoryStore) {
 			if n == 3 {
 				rate = 40.9 + 6.5*float64(c-1)
 			}
-			m.parkWatch.curves[id][c] = &tpsStat{mean: rate, count: 10, last: at}
+			m.parkWatch.curves[id][c] = &tpsStat{model: "27B", mean: rate, count: 10, last: at}
 		}
 		m.parkWatch.mu.Unlock()
 	}
@@ -202,7 +202,7 @@ func TestPlannerSnapshotIncludesStartingInstanceBeforeAdvertisement(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Placements) != 1 || s.Placements[0].ID != instance.TargetID || s.Placements[0].LoadingSeconds <= 0 || s.Placements[0].Context != 4096 {
+	if len(s.Placements) != 1 || s.Placements[0].ID != instance.TargetID || s.Placements[0].LoadingSeconds != -1 || !s.Placements[0].SpeedUnknown || s.Placements[0].Context != 4096 {
 		t.Fatalf("missing starting instance: %+v", s)
 	}
 	if len(m.Targets()) != 0 {

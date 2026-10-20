@@ -69,11 +69,11 @@ func TestPlannerPacksCompetingModels(t *testing.T) {
 	s := Snapshot{Nodes: []Node{{ID: "n", Cards: []Card{{ID: "a"}, {ID: "b"}}}}, Jobs: []Job{{ID: "a", Model: "A", OutputTokens: 100, Context: 100}, {ID: "b", Model: "B", OutputTokens: 100, Context: 100}}}
 	for _, m := range []string{"A", "B"} {
 		for _, card := range []string{"a", "b"} {
-			s.Candidates = append(s.Candidates, Placement{ID: m + card, NodeID: "n", Model: m, Cards: []string{card}, Slots: 1, Context: 1000, DecodeTPS: 10})
+			s.Candidates = append(s.Candidates, Placement{ID: m + card, NodeID: "n", Model: m, Cards: []string{card}, Slots: 1, Context: 1000, DecodeTPS: 10, LoadSeconds: 1})
 		}
 	}
 	p := Search(s)
-	if len(p.Holds) != 2 || p.Makespan != 10 || overlap(p.Holds[0].Placement, p.Holds[1].Placement) {
+	if len(p.Holds) != 2 || p.Makespan != 11 || overlap(p.Holds[0].Placement, p.Holds[1].Placement) {
 		t.Fatalf("did not pack: %+v", p)
 	}
 }
@@ -89,7 +89,7 @@ func TestPlannerFleetShapesAndDeterminism(t *testing.T) {
 				cards = append(cards, id)
 			}
 			s.Nodes = append(s.Nodes, pn)
-			s.Candidates = append(s.Candidates, Placement{ID: node, NodeID: node, Model: "m", Cards: cards, Slots: 1, Context: 100, DecodeTPS: 10})
+			s.Candidates = append(s.Candidates, Placement{ID: node, NodeID: node, Model: "m", Cards: cards, Slots: 1, Context: 100, DecodeTPS: 10, LoadSeconds: 1})
 		}
 		before, _ := json.Marshal(s)
 		want := Search(s)
@@ -171,10 +171,10 @@ func TestPlannerCardsAreLocalToTheirNodes(t *testing.T) {
 	s := Snapshot{}
 	for _, node := range []string{"a", "b"} {
 		s.Nodes = append(s.Nodes, Node{ID: node, Cards: []Card{{ID: "gpu0"}}})
-		s.Candidates = append(s.Candidates, Placement{ID: node, NodeID: node, Model: node, Cards: []string{"gpu0"}, Slots: 1, Context: 100, DecodeTPS: 10})
+		s.Candidates = append(s.Candidates, Placement{ID: node, NodeID: node, Model: node, Cards: []string{"gpu0"}, Slots: 1, Context: 100, DecodeTPS: 10, LoadSeconds: 1})
 		s.Jobs = append(s.Jobs, Job{ID: node, Model: node, OutputTokens: 100, Context: 100})
 	}
-	if p := Search(s); p.Makespan != 10 || len(p.Unplaced) != 0 {
+	if p := Search(s); p.Makespan != 11 || len(p.Unplaced) != 0 {
 		t.Fatalf("serialized independent nodes: %+v", p)
 	}
 }
@@ -186,9 +186,9 @@ func TestPlannerTransientCardUnavailableUntilUnloadFinishes(t *testing.T) {
 }
 
 func TestPlannerCompletionTimeBreaksEqualMakespan(t *testing.T) {
-	s := Snapshot{Nodes: []Node{{ID: "n", Cards: []Card{{ID: "a"}}}}, Candidates: []Placement{{ID: "p", NodeID: "n", Model: "m", Cards: []string{"a"}, Slots: 1, Context: 1000, DecodeTPS: 10}}, Jobs: []Job{{ID: "a-long", Model: "m", OutputTokens: 100, Context: 100}, {ID: "z-short", Model: "m", OutputTokens: 10, Context: 10}}}
+	s := Snapshot{Nodes: []Node{{ID: "n", Cards: []Card{{ID: "a"}}}}, Candidates: []Placement{{ID: "p", NodeID: "n", Model: "m", Cards: []string{"a"}, Slots: 1, Context: 1000, DecodeTPS: 10, LoadSeconds: 1}}, Jobs: []Job{{ID: "a-long", Model: "m", OutputTokens: 100, Context: 100}, {ID: "z-short", Model: "m", OutputTokens: 10, Context: 10}}}
 	p := Search(s)
-	if p.Makespan != 11 || p.Assignments[0].JobID != "z-short" || p.MeanCompletion != 6 {
+	if p.Makespan != 12 || p.Assignments[0].JobID != "z-short" || p.MeanCompletion != 7 {
 		t.Fatalf("completion tie-break ignored: %+v", p)
 	}
 }

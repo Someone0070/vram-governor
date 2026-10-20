@@ -77,6 +77,8 @@ func (s *Server) recordCapability(ctx context.Context, nodeID string, o capabili
 }
 
 type capabilityView struct {
+	Nodes            []planner.Node          `json:"nodes,omitempty"`
+	Targets          []planner.Placement     `json:"targets,omitempty"`
 	CombinedCurve    []capability.SpeedPoint `json:"combined_speed_curve,omitempty"`
 	Model            string                  `json:"model"`
 	Identity         capability.Identity     `json:"identity"`
@@ -134,6 +136,63 @@ func (s *Server) capabilityViews(ctx context.Context) ([]capabilityView, error) 
 			}
 		}
 		out = append(out, capabilityView{CombinedCurve: planner.CombinedCurve(related), Model: o.Model, Identity: o.Identity, Cards: o.Cards, Config: o.Config, Fit: capability.Fit(rows, o.Identity, o.Cards, o.Config), ObservationCount: len(rows), LoadTime: capability.LoadTimes(rows), SpeedCurve: capability.SpeedCurve(related), Score: capability.Rolling(scores[k])})
+	}
+	// Include inventory even when only a few card sets have memory fits.
+	// plansim reads this through planner.CapabilityView for both policies.
+	var inventory []planner.Node
+	nodes, err := s.nodes.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range nodes {
+		pn := planner.Node{ID: n.ID}
+		for _, c := range n.Accelerators {
+			pn.Cards = append(pn.Cards, planner.Card{ID: c.ID, TotalMiB: float64(c.VRAMTotalMB), FreeMiB: float64(c.VRAMTotalMB)})
+		}
+		inventory = append(inventory, pn)
+	}
+	var targets []planner.Placement
+	if s.workloads != nil {
+		snapshot, err := s.workloads.PlannerSnapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, snapshot.Candidates...)
+		targets = append(targets, snapshot.Placements...)
+		// Preserve identity/cards even for unavailable or unmeasured runtimes.
+		seen := map[string]bool{}
+		for _, p := range targets {
+			seen[p.ID] = true
+		}
+		for _, target := range s.workloads.Targets() {
+			if seen[target.ID] {
+				continue
+			}
+			cards := append([]string(nil), target.CompanionAcceleratorIDs...)
+			if target.AcceleratorID != "" {
+				cards = append(cards, target.AcceleratorID)
+			}
+			targets = append(targets, planner.Placement{ID: target.ID, NodeID: target.NodeID, Cards: cards, SpeedUnknown: true, LoadSeconds: -1, LoadEvidence: "unknown:disk"})
+			seen[target.ID] = true
+		}
+		if backing, ok := s.workloadStore.(store.InstanceStore); ok {
+			instances, err := backing.ListInstances(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, instance := range instances {
+				if !seen[instance.TargetID] {
+					targets = append(targets, planner.Placement{ID: instance.TargetID, NodeID: instance.NodeID, Cards: append([]string(nil), instance.Spec.Cards...), SpeedUnknown: true, LoadSeconds: -1, LoadEvidence: "unknown:disk"})
+				}
+			}
+		}
+	}
+	if len(inventory) > 0 || len(targets) > 0 {
+		if len(out) == 0 {
+			out = append(out, capabilityView{})
+		}
+		out[0].Nodes = inventory
+		out[0].Targets = targets
 	}
 	return out, nil
 }

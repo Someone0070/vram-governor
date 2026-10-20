@@ -25,6 +25,7 @@ var (
 )
 
 type tpsStat struct {
+	model          string
 	mean, variance float64
 	count          int
 	last           time.Time
@@ -73,7 +74,7 @@ func (w *parkWatch) sampleCurveLocked(targetID string, jobs []curveJob, now time
 	clean := len(jobs) > 0
 	for _, job := range jobs {
 		ids = append(ids, job.id)
-		if !job.writing {
+		if !job.writing || job.model != jobs[0].model {
 			clean = false
 		}
 	}
@@ -92,8 +93,8 @@ func (w *parkWatch) sampleCurveLocked(targetID string, jobs []curveJob, now time
 			curve = map[int]*tpsStat{}
 			w.curves[targetID] = curve
 		}
-		if curve[len(jobs)] == nil {
-			curve[len(jobs)] = &tpsStat{}
+		if curve[len(jobs)] == nil || curve[len(jobs)].model != jobs[0].model {
+			curve[len(jobs)] = &tpsStat{model: jobs[0].model}
 		}
 		sample := float64(written) / now.Sub(at).Seconds()
 		curve[len(jobs)].add(sample, now)

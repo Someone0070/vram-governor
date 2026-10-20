@@ -69,7 +69,7 @@ func groups(s Snapshot) []group {
 	return out
 }
 func valid(s Snapshot, p Placement, jobs []Job) bool {
-	if p.Slots < 1 || p.Context < 1 || p.DecodeTPS <= 0 || len(p.Cards) == 0 {
+	if p.Slots < 1 || p.Context < 1 || !speedKnown(p, jobs) || len(p.Cards) == 0 || (!selectedCurrent(s, p) && !positive(p.LoadSeconds)) {
 		return false
 	}
 	cards := map[string]bool{}
@@ -267,6 +267,9 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 // Keep predicts draining resident models without moving their card sets.
 // Cold models still need placement: the cheapest non-moving load is used.
 func Keep(s Snapshot) Plan {
+	if p, ok := unknownResidentPlan(s); ok {
+		return p
+	}
 	s = Canonical(s)
 	gs := []group{}
 	chosen := []Placement{}
@@ -361,10 +364,29 @@ func Keep(s Snapshot) Plan {
 					if p.Model != model || !valid(s, p, []Job{j}) {
 						continue
 					}
-					v := p.LoadSeconds
-					for _, old := range s.Placements {
-						if overlap(old, p) {
-							v += old.UnloadSeconds
+					// Include already selected work when choosing a cold target, so
+					// today can use an idle second card instead of queueing on gpu0.
+					trialGroups := append([]group(nil), gs...)
+					trialChosen := append([]Placement(nil), chosen...)
+					index := -1
+					for i, q := range trialChosen {
+						if Same(q, p) {
+							index = i
+							break
+						}
+					}
+					if index < 0 {
+						trialChosen = append(trialChosen, p)
+						trialGroups = append(trialGroups, group{model: model, jobs: []Job{j}})
+					} else {
+						trialGroups[index].jobs = append(append([]Job(nil), trialGroups[index].jobs...), j)
+					}
+					prediction := evaluate(s, trialGroups, trialChosen)
+					v := math.Inf(1)
+					for _, assignment := range prediction.Assignments {
+						if assignment.JobID == j.ID {
+							v = assignment.Finish
+							break
 						}
 					}
 					if v < cost {
@@ -387,7 +409,7 @@ func Keep(s Snapshot) Plan {
 			gs[bestIndex].jobs = append(gs[bestIndex].jobs, j)
 		}
 	}
-	return evaluate(s, gs, chosen)
+	return annotateEvidence(s, evaluate(s, gs, chosen))
 }
 
 // Search uses a deterministic work budget rather than reading a wall clock.
@@ -396,6 +418,9 @@ func Keep(s Snapshot) Plan {
 // The operation allowance targets 50 ms; small fleets exhaust improvement
 // first. It is a work bound, not a machine-dependent wall-clock guarantee.
 func Search(s Snapshot) Plan {
+	if p, ok := unknownResidentPlan(s); ok {
+		return p
+	}
 	s = Canonical(s)
 	gs := groups(s)
 	chosen := make([]Placement, len(gs))
@@ -495,7 +520,7 @@ func Search(s Snapshot) Plan {
 			break
 		}
 	}
-	if better(baseline, best) {
+	if better(baseline, best) || !safeMoves(s, best) {
 		best = baseline
 	}
 	for i := range best.Actions {
@@ -533,5 +558,5 @@ func Search(s Snapshot) Plan {
 		a.Reason = fmt.Sprintf("%s %s on %s: drains %d jobs in %.1f s vs %.1f s keeping placement; switch costs %.1f s", a.Kind, a.Model, destination, count, finishFor(best), finishFor(baseline), a.Finish-a.Start)
 	}
 	best.Evaluations = evaluations
-	return best
+	return annotateEvidence(s, best)
 }

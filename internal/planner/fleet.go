@@ -10,6 +10,8 @@ import (
 // CapabilityView matches the content-free capability admin export. Fits only
 // extrapolate context and slots on measured card sets and runtime flags.
 type CapabilityView struct {
+	Nodes         []Node                  `json:"nodes,omitempty"`
+	Targets       []Placement             `json:"targets,omitempty"`
 	Model         string                  `json:"model"`
 	Identity      capability.Identity     `json:"identity"`
 	Cards         []string                `json:"cards"`
@@ -52,15 +54,17 @@ func Views(records []capability.Record) []CapabilityView {
 				related = append(related, r)
 			}
 		}
-		out = append(out, CapabilityView{o.Model, o.Identity, o.Cards, o.Config, capability.Fit(rows, o.Identity, o.Cards, o.Config), capability.LoadTimes(rows), capability.SpeedCurve(related), CombinedCurve(related)})
+		out = append(out, CapabilityView{Model: o.Model, Identity: o.Identity, Cards: o.Cards, Config: o.Config, Fit: capability.Fit(rows, o.Identity, o.Cards, o.Config), LoadTime: capability.LoadTimes(rows), SpeedCurve: capability.SpeedCurve(related), CombinedCurve: CombinedCurve(related)})
 	}
 	return out
 }
 
-// Candidates generates every relevant context/slot choice the exact measured
-// card-set model predicts fits. Unknown card sets are deliberately not guessed.
+// Candidates generates relevant context/slot choices from measured memory fits
+// and advertised targets. Transferred single-card fits need measured bandwidth.
 func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[string]bool) []Placement {
 	out := []Placement{}
+	originalViews := views
+	views = expandCardViews(nodes, views)
 	for vi, v := range views {
 		node := ""
 		free := map[string]float64{}
@@ -115,18 +119,15 @@ func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[strin
 			}
 		}
 		sort.Slice(curve, func(i, j int) bool { return curve[i].Concurrency < curve[j].Concurrency })
-		if decode <= 0 {
-			continue
-		}
 		for _, sp := range curve {
-			if sp.Concurrency > 1 && sp.DecodeTPS > 0 {
+			if sp.Concurrency > 1 && sp.DecodeTPS > 0 && decode > 0 {
 				efficiency = sp.DecodeTPS / (decode * float64(sp.Concurrency))
 				break
 			}
 		}
-		load := v.LoadTime["disk"]
-		if warm[node+"/"+v.Model] && v.LoadTime["ram"] > 0 {
-			load = v.LoadTime["ram"]
+		tier := "disk"
+		if warm[node+"/"+v.Model] {
+			tier = "ram"
 		}
 		for slots := 1; slots <= count; slots++ {
 			contexts := []int{required * slots, v.Config.Context}
@@ -140,20 +141,50 @@ func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[strin
 				if !v.Fit.Fits(c, free, 0).Fits {
 					continue
 				}
-				out = append(out, Placement{ID: fmt.Sprintf("%s-instance-%s-%d-%d-%d", node, v.Model, vi, slots, context), NodeID: node, Model: v.Model, Cards: append([]string(nil), v.Cards...), Slots: slots, Context: context, MaxContext: context, DecodeTPS: decode, PromptTPS: prompt, Efficiency: efficiency, Curve: curve, LoadSeconds: load})
+				p := Placement{ID: fmt.Sprintf("%s-instance-%s-%d-%d-%d", node, v.Model, vi, slots, context), NodeID: node, Model: v.Model, Cards: append([]string(nil), v.Cards...), Slots: slots, Context: context, MaxContext: context, DecodeTPS: decode, PromptTPS: prompt, Efficiency: efficiency, Curve: curve, CurveEvidence: 2, DecodeEvidence: 2, PromptEvidence: 2}
+				p = ResolveEstimates(p, originalViews, tier)
+				if positive(p.DecodeTPS) && p.LoadSeconds > 0 {
+					out = append(out, p)
+				}
 			}
 		}
 	}
+	for _, v := range originalViews {
+		for _, p := range v.Targets {
+			tier := "disk"
+			if warm[p.NodeID+"/"+p.Model] {
+				tier = "ram"
+			}
+			p = ResolveEstimates(p, originalViews, tier)
+			if positive(p.DecodeTPS) && p.LoadSeconds > 0 {
+				out = append(out, p)
+			}
+		}
+	}
+
 	return out
 }
 
-// ExportNodes recovers the node/card inventory from measured memory models.
-// The export has no telemetry totals; the observed working envelope is used
-// conservatively rather than inventing additional device memory.
+// ExportNodes merges exported inventory and target card identities with memory
+// observations. Older exports use their observed working envelope for capacity.
 func ExportNodes(views []CapabilityView) []Node {
 	nodes := map[string]map[string]Card{}
 	for _, v := range views {
-		for _, id := range v.Cards {
+		for _, n := range v.Nodes {
+			if nodes[n.ID] == nil {
+				nodes[n.ID] = map[string]Card{}
+			}
+			for _, c := range n.Cards {
+				nodes[n.ID][c.ID] = c
+			}
+		}
+	}
+	for _, v := range views {
+		cards := append([]string(nil), v.Cards...)
+		for _, p := range v.Targets {
+			cards = append(cards, p.Cards...)
+		}
+		for _, id := range cards {
 			i := strings.LastIndex(id, "-gpu")
 			if i < 1 {
 				continue
