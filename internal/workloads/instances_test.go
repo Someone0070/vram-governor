@@ -348,3 +348,25 @@ func TestProbeKeepsMeasuredSplitWhileChangingCapacity(t *testing.T) {
 		t.Fatal("incompatible flags reused a split")
 	}
 }
+
+// PostgreSQL returns command args as plain JSON; the args sent must already
+// be in that form or the replay check rejects the command it just stored.
+func TestInstanceCommandArgsSurviveStoreRoundTrip(t *testing.T) {
+	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	var sent map[string]any
+	m.SetNodeControl(func(_ context.Context, _ string, _ string, args map[string]any, _ string) (map[string]any, error) {
+		sent = args
+		return map[string]any{}, nil
+	})
+	spec := domain.InstanceSpec{NodeID: "n", ModelID: "m", Cards: []string{"n-gpu0"}, Context: 4096, Slots: 1}
+	if _, err := m.instanceCommand(context.Background(), "n", "resolve_instance", map[string]any{"spec": spec}, "k"); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := json.Marshal(sent)
+	var stored map[string]any
+	_ = json.Unmarshal(first, &stored)
+	again, _ := json.Marshal(stored)
+	if string(first) != string(again) {
+		t.Fatalf("args change across a store round trip:\n%s\n%s", first, again)
+	}
+}

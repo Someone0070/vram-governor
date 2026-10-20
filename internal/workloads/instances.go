@@ -37,7 +37,14 @@ func (m *Manager) instanceCommand(ctx context.Context, node, command string, arg
 	if control == nil {
 		return nil, fmt.Errorf("node control unavailable")
 	}
-	return control(ctx, node, command, args, key)
+	// Send the args as plain JSON values: a struct inside them marshals with
+	// different field order than the same args read back from PostgreSQL,
+	// and the command replay check then refuses its own command.
+	var plain map[string]any
+	if err := instanceDecode(args, &plain); err != nil {
+		return nil, err
+	}
+	return control(ctx, node, command, plain, key)
 }
 func instanceDecode(v any, out any) error {
 	b, err := json.Marshal(v)

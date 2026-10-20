@@ -33,8 +33,11 @@ func TestPlannerInstanceUsesPhase2AndReconcilesWithoutCreatingAgain(t *testing.T
 			return result, nil
 		case "start_instance":
 			starts++
-			spec := args["spec"].(domain.InstanceSpec)
-			if err := instanceDecode(domain.InstanceReport{ID: args["instance_id"].(string), Spec: spec, Generation: args["generation"].(uint64), State: "ready", Port: 5555, Revision: 1}, &result); err != nil {
+			var spec domain.InstanceSpec
+			if err := instanceDecode(args["spec"], &spec); err != nil {
+				return nil, err
+			}
+			if err := instanceDecode(domain.InstanceReport{ID: args["instance_id"].(string), Spec: spec, Generation: uint64(args["generation"].(float64)), State: "ready", Port: 5555, Revision: 1}, &result); err != nil {
 				return nil, err
 			}
 			return result, nil
