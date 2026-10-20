@@ -70,33 +70,41 @@ func (m *Manager) probeFailedRuntimes(ctx context.Context) {
 		go func() {
 			defer m.untrackAsync()
 			defer fault.probing.Store(false)
-			probeCtx, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			path := "/health"
-			if fault.target.Adapter == "llamacpp" {
-				path = "/v1/models"
-			}
-			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(fault.target.Endpoint, "/")+path, nil)
-			if err != nil {
-				return
-			}
-			if fault.target.Authorization != "" {
-				req.Header.Set("Authorization", fault.target.Authorization)
-			}
-			response, err := http.DefaultClient.Do(req)
-			if err != nil {
-				return
-			}
-			defer response.Body.Close()
-			if response.StatusCode >= 200 && response.StatusCode < 300 {
-				// Read the bounded probe to completion: a reset after headers is not health.
-				if n, err := io.Copy(io.Discard, io.LimitReader(response.Body, (1<<20)+1)); err == nil && n <= 1<<20 && m.runtimeFailures.CompareAndDelete(key, fault) {
-					m.signal()
-				}
+			if probeRuntimeHealth(ctx, fault.target) && m.runtimeFailures.CompareAndDelete(key, fault) {
+				m.signal()
 			}
 		}()
 		return true
 	})
+}
+
+// probeRuntimeHealth is shared by runtime recovery and running-node loss.
+// An agent connection is independent of the runtime's serving connection.
+func probeRuntimeHealth(ctx context.Context, target Target) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	path := "/health"
+	if target.Adapter == "llamacpp" {
+		path = "/v1/models"
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(target.Endpoint, "/")+path, nil)
+	if err != nil {
+		return false
+	}
+	if target.Authorization != "" {
+		req.Header.Set("Authorization", target.Authorization)
+	}
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return false
+	}
+	// A reset after headers or an oversized response is not health.
+	n, err := io.Copy(io.Discard, io.LimitReader(response.Body, (1<<20)+1))
+	return err == nil && n <= 1<<20
 }
 
 func (m *Manager) CalibrationHeld(nodeID, token string) bool {

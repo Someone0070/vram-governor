@@ -5056,13 +5056,34 @@ func (m *Manager) reconcileRunningNodeLoss(ctx context.Context, rows []*domain.W
 			continue
 		}
 		target := m.targetByID(workload.Plan.TargetID)
-		if target.ID == "" || target.Cloud || m.targetNodeConnected(ctx, target) {
+		if target.ID == "" || target.Cloud || !m.targetNodeLost(ctx, target) || probeRuntimeHealth(ctx, target) {
 			continue
 		}
+		// Probing can overlap reconnects and completed executions. Refresh both
+		// authorities before touching the backend or the durable workload.
+		if ctx.Err() != nil || !m.targetNodeLost(ctx, target) {
+			continue
+		}
+		current, err := m.store.GetWorkload(ctx, workload.Request.ID)
+		if err != nil || current.Status != domain.WorkloadRunning || current.CancellationOwner != "" || current.Plan == nil || current.Plan.ID != workload.Plan.ID {
+			continue
+		}
+		workload = current
 		m.mu.RLock()
 		cancel := m.cancels[workload.Request.ID]
 		adapter := m.adapters[workload.Request.Adapter]
+		session := m.streamSessions[workload.Request.ID]
+		reservation := m.reservations[workload.Request.ID]
 		m.mu.RUnlock()
+		if session != nil {
+			// The stream finalizer owns delivery state, prefix continuation, and
+			// reservation cleanup. Keep its client attached across re-admission.
+			updated, _ := m.endStreamFailure(ctx, workload, target, reservation, session, adapter, workload.Execution, errRunningNodeLost, nil)
+			if updated != nil && updated.Status != domain.WorkloadRunning && cancel != nil {
+				cancel()
+			}
+			continue
+		}
 		backendStopped := workload.Execution == nil
 		var stopErr error
 		if workload.Execution != nil {
@@ -5082,10 +5103,11 @@ func (m *Manager) reconcileRunningNodeLoss(ctx context.Context, rows []*domain.W
 		expectedStatus := workload.Status
 		expectedCancellationOwner := workload.CancellationOwner
 		releaseBudget := false
-		if workload.Request.Recoverable && backendStopped {
+		if (workload.Request.Recoverable || nodeLossReplayable(adapter) && (!workload.Request.InteractiveStream || workload.Execution == nil)) && backendStopped {
 			releaseBudget = true
 			workload.Status = domain.WorkloadQueued
-			workload.Decision = domain.AdmissionDecision{Admitted: false, Blocker: "assigned node was lost; re-admitting recoverable workload", Confidence: .95}
+			workload.Request.QueuePolicy = domain.QueueWait
+			workload.Decision = domain.AdmissionDecision{Admitted: false, Blocker: "assigned node was lost; re-admitting replayable workload", Confidence: .95}
 			workload.Plan = nil
 			workload.Execution = nil
 			workload.Error = "assigned node lost"
@@ -5130,19 +5152,35 @@ func (m *Manager) reconcileRunningNodeLoss(ctx context.Context, rows []*domain.W
 	}
 }
 
-// targetNodeConnected reports whether the node owning target's accelerator is
-// still connected. Unlike targetNodeAvailable it ignores the agent's Ready
-// flag, which only means "idle for new commands" and is false while the
-// agent executes one (for example the load that preceded this execution).
-func (m *Manager) targetNodeConnected(ctx context.Context, target Target) bool {
+var errRunningNodeLost = errors.New("assigned node lost")
+
+// Only inference adapters can replay implicitly. Other adapters retain their
+// explicit Recoverable contract, even when used through the OpenAI plane.
+func nodeLossReplayable(adapter Adapter) bool {
+	a, ok := adapter.(*HTTPAdapter)
+	return ok && a.kind == "llama"
+}
+
+// targetNodeLost uses the liveness monitor's decision, never transport presence,
+// Ready (which can mean busy), or a temporarily missing accelerator listing.
+func (m *Manager) targetNodeLost(ctx context.Context, target Target) bool {
+	if m.nodes == nil {
+		return false
+	}
 	nodes, err := m.nodes.ListNodes(ctx)
 	if err != nil {
-		return true // a store read failure is not evidence of node loss
+		return false
 	}
 	for _, node := range nodes {
+		if target.NodeID != "" {
+			if node.ID == target.NodeID {
+				return node.Observed.Connectivity == domain.ConnectivityLost
+			}
+			continue
+		}
 		for _, accelerator := range node.Accelerators {
 			if accelerator.ID == target.AcceleratorID {
-				return node.Observed.Connectivity != domain.ConnectivityLost
+				return node.Observed.Connectivity == domain.ConnectivityLost
 			}
 		}
 	}
@@ -10107,6 +10145,21 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 	if !clientGone && leaseErr == nil {
 		m.recordProviderFailure(target, failure)
 	}
+	nodeLost := !clientGone && leaseErr == nil && !target.Cloud && m.targetNodeLost(ctx, target) &&
+		(errors.Is(failure, errRunningNodeLost) || !probeRuntimeHealth(ctx, target))
+	if errors.Is(failure, errRunningNodeLost) && !nodeLost {
+		return current, nil // the node reconnected while stream finalization was contended
+	}
+	session.mu.Lock()
+	delivered := session.delivered || len(session.transcript) > 0
+	nodeReplay := nodeLost && nodeLossReplayable(adapter) &&
+		(!delivered || current.Request.EdgeRequestID != "" && session.nodeLossResumeSafeLocked(current.Request))
+	if nodeReplay && delivered {
+		// Fence emit before Cancel: every byte in the continuation was accepted
+		// by the edge, and no late old-segment delta may escape after it.
+		session.poolPaused = true
+	}
+	session.mu.Unlock()
 	disposition, message := "failure", failure.Error()
 	if clientGone {
 		disposition, message = "cancel", "stream client disconnected"
@@ -10139,13 +10192,14 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 	}
 	session.mu.Lock()
 	canResume := session.poolResumeSupported && !session.poolUnsafe
-	canRetry := !clientGone && !session.segmentDelivered && (!session.delivered || canResume) && leaseErr == nil && (w.ExecutionAttempts < 4 || localRuntimeFailure(target, failure))
+	canRetry := nodeReplay || nodeLost && current.Request.Recoverable ||
+		!nodeLost && !clientGone && !session.segmentDelivered && (!session.delivered || canResume) && leaseErr == nil && (w.ExecutionAttempts < 4 || localRuntimeFailure(target, failure))
 	if canRetry && session.delivered {
 		session.poolPaused = true // rebuild the same assistant prefill on the next attempt
 	}
 	session.mu.Unlock()
 	if canRetry {
-		m.requeueAfterReleasedAttempt(ctx, w, reservation, message, "stream ended before output; retrying with attached client")
+		m.requeueAfterReleasedAttempt(ctx, w, reservation, message, "stream interrupted; retrying with attached client")
 	} else {
 		if releaseErr := m.releaseBeforeTerminal(ctx, w, reservation, disposition, message); releaseErr != nil {
 			return nil, errors.Join(failure, releaseErr)
@@ -11443,6 +11497,27 @@ func (s *streamSession) pauseStateLocked() (bool, bool) {
 		}
 	}
 	return true, reasoning
+}
+
+// nodeLossResumeSafeLocked validates the existing continuation builder without
+// consuming the live session's prefix. The caller holds s.mu.
+func (s *streamSession) nodeLossResumeSafeLocked(req domain.WorkloadRequest) bool {
+	if s.clientDisconnected || s.poolUnsafe {
+		return false
+	}
+	if s.partial != nil {
+		for _, choice := range s.partial.choices {
+			if choice.FinishReason != nil || len(choice.ToolCalls) > 0 {
+				return false
+			}
+		}
+	}
+	preview := newStreamSession(nil)
+	preview.partial = s.partial
+	preview.poolPaused = true
+	preview.forwardedTokens = s.forwardedTokens
+	_, err := preview.poolResumePlan(req, &domain.ExecutionPlan{Material: req.Payload})
+	return err == nil
 }
 
 // poolResumePlan lets llama.cpp prefill the final assistant message. Its
