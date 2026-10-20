@@ -906,6 +906,9 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 		}
 	}
 	s.workloads.ReconcileNodeTargets(nodeID, registered)
+	s.nodeConnMu.Lock()
+	delete(s.modelReconnectDeadlines, nodeID)
+	s.nodeConnMu.Unlock()
 	return nil
 }
 

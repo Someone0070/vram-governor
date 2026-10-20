@@ -555,13 +555,8 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		writeOpenAIErrorCode(w, http.StatusBadRequest, "you must provide a model parameter", "invalid_request_error", "missing_model")
 		return
 	}
-	if !s.openAIModelExists(p, envelope.Model) {
+	if !s.openAIModelReconnectPending(r.Context(), p, envelope.Model) && !s.openAIModelExists(p, envelope.Model) {
 		writeOpenAIErrorCode(w, http.StatusNotFound, fmt.Sprintf("the model %q does not exist; GET /v1/models lists the available models", envelope.Model), "invalid_request_error", "model_not_found")
-		return
-	}
-	row, _, err := s.workloads.Submit(r.Context(), req)
-	if err != nil {
-		writeOpenAIErrorCode(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_request")
 		return
 	}
 	// A queued stream gets its 200 and SSE comments while it waits, so the
@@ -585,6 +580,47 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 			_, _ = fmt.Fprintf(w, ": %s\n\n", note)
 			flusher.Flush()
 		}
+	}
+	if queuePolicy == domain.QueueWait && !s.openAIModelExists(p, envelope.Model) {
+		started := time.Now()
+		err := s.waitForOpenAIModel(r.Context(), p, envelope.Model, maxWait, keepalive)
+		if err != nil {
+			if !headersSent {
+				if errors.Is(err, errOpenAIModelNotFound) {
+					writeOpenAIErrorCode(w, http.StatusNotFound, fmt.Sprintf("the model %q does not exist; GET /v1/models lists the available models", envelope.Model), "invalid_request_error", "model_not_found")
+				} else {
+					writeOpenAIBusy(w, &domain.Workload{Decision: domain.AdmissionDecision{Blocker: err.Error(), BlockerCode: domain.BlockerNodeOffline}})
+				}
+			} else {
+				code := "node_offline"
+				if errors.Is(err, errOpenAIModelNotFound) {
+					code = "model_not_found"
+				}
+				encoded, _ := json.Marshal(map[string]any{"error": map[string]string{"message": err.Error(), "type": "invalid_request_error", "code": code}})
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", encoded)
+			}
+			return
+		}
+		// Keep the next admission wait within the same SSE heartbeat cadence.
+		if keepalive != nil {
+			keepalive(nil)
+		}
+		if maxWait > 0 {
+			maxWait -= time.Since(started)
+			if maxWait <= 0 {
+				maxWait = time.Nanosecond
+			}
+		}
+	}
+	row, _, err := s.workloads.Submit(r.Context(), req)
+	if err != nil {
+		if !headersSent {
+			writeOpenAIErrorCode(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_request")
+		} else {
+			encoded, _ := json.Marshal(map[string]any{"error": map[string]string{"message": err.Error(), "type": "invalid_request_error", "code": "invalid_request"}})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", encoded)
+		}
+		return
 	}
 	busy := func(row *domain.Workload) {
 		if !headersSent {
@@ -1741,3 +1777,78 @@ func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait 
 
 // openAIQueueKeepalive is how often a queued stream gets an SSE comment.
 var openAIQueueKeepalive = 15 * time.Second
+
+var errOpenAIModelNotFound = errors.New("model does not exist; GET /v1/models lists the available models")
+
+func (s *Server) openAIModelReconnectPending(ctx context.Context, p Principal, model string) bool {
+	now := time.Now()
+	s.nodeConnMu.RLock()
+	for _, deadline := range s.modelReconnectDeadlines {
+		if now.Before(deadline) {
+			s.nodeConnMu.RUnlock()
+			return true
+		}
+	}
+	s.nodeConnMu.RUnlock()
+	if s.nodes == nil || s.workloads == nil || s.cfg == nil {
+		return false
+	}
+	// Unavailable routes retain model identity across a disconnect.
+	for _, target := range s.workloads.Targets() {
+		if target.Enabled && !target.Quarantined {
+			continue
+		}
+		if target.NodeID == "" || !allowsAdapter(p, target.Adapter) || (!containsString(target.Models, model) && !containsString(target.Models, "*")) {
+			continue
+		}
+		s.nodeConnMu.RLock()
+		connection := s.nodeConnections[target.NodeID]
+		connected := connection != nil && connection.registered.Load()
+		s.nodeConnMu.RUnlock()
+		if connected {
+			continue
+		}
+		node, err := s.nodes.GetNode(ctx, target.NodeID)
+		if err == nil && now.Before(node.Observed.LastHeartbeat.Add(time.Duration(s.cfg.Liveness.LostAfterSeconds)*time.Second)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Wait for advertisements before treating a missing route as a typo.
+func (s *Server) waitForOpenAIModel(ctx context.Context, p Principal, model string, maxWait time.Duration, keepalive func(*domain.Workload)) error {
+	var deadline <-chan time.Time
+	if maxWait > 0 {
+		timer := time.NewTimer(maxWait)
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	nextKeepalive := time.Now().Add(openAIQueueKeepalive)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Registration publishes routes before clearing its pending flag.
+		pending := s.openAIModelReconnectPending(ctx, p, model)
+		if s.openAIModelExists(p, model) {
+			return nil
+		}
+		if !pending {
+			return errOpenAIModelNotFound
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline:
+			return fmt.Errorf("queue wait exceeded %s", maxWait)
+		case <-ticker.C:
+		}
+		if keepalive != nil && time.Now().After(nextKeepalive) {
+			keepalive(nil)
+			nextKeepalive = time.Now().Add(openAIQueueKeepalive)
+		}
+	}
+}

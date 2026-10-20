@@ -86,6 +86,8 @@ type Server struct {
 	telemetryMu           sync.RWMutex
 	telemetryHistory      map[string][]telemetrySnapshot
 	mux                   *http.ServeMux
+
+	modelReconnectDeadlines map[string]time.Time
 }
 
 func (s *Server) SetCheckpointRecovery(recover func() error) { s.checkpointRecovery = recover }
@@ -106,6 +108,17 @@ func NewServer(cfg *Config, log *slog.Logger, backing store.Store, jobsMgr *jobs
 		if err := s.loadCheckpointProofNonces(); err != nil {
 			s.checkpointProofNonceErr = err
 			log.Warn("checkpoint proof replay journal unavailable; proof admission will fail closed", "error", err)
+		}
+	}
+	// Stored nodes may not have advertised their models in this process yet.
+	s.modelReconnectDeadlines = make(map[string]time.Time)
+	if nodes, err := backing.ListNodes(context.Background()); err == nil {
+		for _, node := range nodes {
+			lastSeen := node.Observed.LastHeartbeat
+			if node.Observed.Connectivity != domain.ConnectivityLost {
+				lastSeen = time.Now()
+			}
+			s.modelReconnectDeadlines[node.ID] = lastSeen.Add(time.Duration(cfg.Liveness.LostAfterSeconds) * time.Second)
 		}
 	}
 	s.buildCredentials()
