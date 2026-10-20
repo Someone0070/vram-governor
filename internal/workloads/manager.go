@@ -9492,10 +9492,26 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 		failStream(w, "runtime requirements changed before stream attach: "+requirementsErr.Error())
 		return m.store.GetWorkload(ctx, id)
 	}
+	// Nothing reached the client before this fence. Keep its session attached
+	// while fresh admission replaces the stale reservation.
+	preDispatchDrift := func(failure error) (*domain.Workload, error) {
+		session.mu.Lock()
+		delivered := session.delivered
+		session.mu.Unlock()
+		if delivered {
+			failStream(w, failure.Error())
+		} else {
+			m.requeueAfterPreDispatchDrift(context.WithoutCancel(ctx), w, reservation, failure.Error())
+		}
+		latest, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id)
+		if getErr == nil && (latest.Status == domain.WorkloadQueued || (latest.Status == domain.WorkloadRunning && latest.Plan != nil && latest.Plan.ID != planID)) {
+			return latest, errStreamRetry
+		}
+		return latest, getErr
+	}
 	currentTarget, validationErr := m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id)
 	if validationErr != nil {
-		failStream(w, validationErr.Error())
-		return m.store.GetWorkload(ctx, id)
+		return preDispatchDrift(validationErr)
 	}
 	target = currentTarget
 	if capability, ok := adapter.(TargetLeaseAwareStreamingCapability); ok && !capability.LeaseStreamingEnabledForTarget(target) {
@@ -9512,8 +9528,7 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	// after it returns, closing the attach-delay interleaving before StartStream.
 	currentTarget, validationErr = m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id)
 	if validationErr != nil {
-		failStream(w, validationErr.Error())
-		return m.store.GetWorkload(ctx, id)
+		return preDispatchDrift(validationErr)
 	}
 	target = currentTarget
 	streamCommand := CheckpointCommand{ID: "stream:" + id + ":" + fmt.Sprint(reservation.lease.FencingToken), IdempotencyKey: "stream:" + id + ":" + fmt.Sprint(reservation.lease.FencingToken), OwnerID: w.Request.OwnerID, WorkloadID: id, WorkloadRevision: w.Revision, Generation: reservation.targetGeneration, RuntimeIdentity: target.RuntimeIdentity, ModelFingerprint: w.Plan.ModelFingerprint, ProfileFingerprint: w.Plan.ProfileDigest, ContextLimit: w.Plan.TargetContextLimit, Fence: uint64(reservation.lease.FencingToken)}
