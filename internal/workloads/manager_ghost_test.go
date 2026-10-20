@@ -154,6 +154,10 @@ func TestStreamErrorsLeaveNoGhost(t *testing.T) {
 func TestHTTPStreamRetriesWithSameAttachedClient(t *testing.T) {
 	var requests atomic.Int32
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"data":[{"id":"model"}]}`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if requests.Add(1) == 1 {
 			return

@@ -428,7 +428,7 @@ func consumeSSEStream(reader *bufio.Reader, state *streamSSEState, emit func([]b
 			if state.done {
 				return true, nil
 			}
-			return false, fmt.Errorf("stream ended before terminal data: [DONE]")
+			return false, fmt.Errorf("stream ended before terminal data: [DONE]: %w", io.ErrUnexpectedEOF)
 		}
 	}
 }

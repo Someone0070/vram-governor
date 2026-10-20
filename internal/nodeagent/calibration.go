@@ -1,0 +1,71 @@
+package nodeagent
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+
+	"github.com/coder/websocket"
+	"vram-governor/internal/wsproto"
+)
+
+// The controller acknowledges the exact marker token after closing admission
+// and checking recent and queued work. Both files live in /run.
+func calibrationMarker() string {
+	if path := os.Getenv("VRAM_LLAMA_MAINTENANCE_FILE"); path != "" {
+		return path
+	}
+	return "/run/vram-llama-maintenance"
+}
+
+type calibrationHeartbeat struct {
+	wsproto.HeartbeatPayload
+	CalibrationToken       *string `json:"calibration_token"`
+	CalibrationIdleSeconds int     `json:"calibration_idle_seconds"`
+	CalibrationGranted     bool    `json:"calibration_granted"`
+}
+
+func sendCalibrationHeartbeat(ctx context.Context, conn *websocket.Conn, nodeID string, ready bool) error {
+	data, err := os.ReadFile(calibrationMarker())
+	token := ""
+	seconds := 3600 // vram-llama-autocal.timer runs hourly
+	if err == nil {
+		var marker struct {
+			Token       string `json:"token"`
+			IdleSeconds int    `json:"idle_seconds"`
+		}
+		if json.Unmarshal(data, &marker) == nil && strings.TrimSpace(marker.Token) != "" {
+			token = marker.Token
+			if marker.IdleSeconds > 0 {
+				seconds = marker.IdleSeconds
+			}
+		} else {
+			token = "invalid-maintenance-marker"
+		}
+	} else if !os.IsNotExist(err) {
+		token = "unreadable-maintenance-marker"
+	}
+	ack, _ := os.ReadFile(calibrationMarker() + ".ack")
+	granted := token != "" && string(ack) == token
+	return sendEnvelope(ctx, conn, wsproto.MsgHeartbeat, calibrationHeartbeat{HeartbeatPayload: wsproto.HeartbeatPayload{NodeID: nodeID, Ready: ready}, CalibrationToken: &token, CalibrationIdleSeconds: seconds, CalibrationGranted: granted})
+}
+
+func recordCalibrationAck(payload []byte) {
+	var ack wsproto.AckPayload
+	if json.Unmarshal(payload, &ack) != nil || !ack.OK || !strings.HasPrefix(ack.Message, "calibration:") {
+		return
+	}
+	token := strings.TrimPrefix(ack.Message, "calibration:")
+	data, err := os.ReadFile(calibrationMarker())
+	if err != nil {
+		return
+	}
+	var marker struct {
+		Token string `json:"token"`
+	}
+	if json.Unmarshal(data, &marker) != nil || marker.Token != token {
+		return
+	}
+	_ = os.WriteFile(calibrationMarker()+".ack", []byte(token), 0600)
+}

@@ -246,6 +246,10 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 				errCh <- err
 				return
 			}
+			if env.Type == wsproto.MsgAck {
+				recordCalibrationAck(env.Payload)
+				continue
+			}
 			if env.Type == wsproto.MsgWarmHint {
 				writeWarmHint(cfg.WarmHintPath, env.Payload, log)
 				continue
@@ -269,7 +273,7 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 	// Liveness is deliberately independent from GPU/system sampling. Driver
 	// tools can stall while a model is loading; that must not make a healthy
 	// node look disconnected or invalidate a running workload's lease.
-	if err := sendHeartbeat(sessionCtx, conn, cfg.NodeID, commands.Ready()); err != nil {
+	if err := sendCalibrationHeartbeat(sessionCtx, conn, cfg.NodeID, commands.Ready()); err != nil {
 		return time.Since(establishedAt), err
 	}
 
@@ -284,7 +288,7 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 				errCh <- sessionCtx.Err()
 				return
 			case <-ticker.C:
-				if err := sendHeartbeat(sessionCtx, conn, cfg.NodeID, commands.Ready()); err != nil {
+				if err := sendCalibrationHeartbeat(sessionCtx, conn, cfg.NodeID, commands.Ready()); err != nil {
 					errCh <- err
 					return
 				}
@@ -432,9 +436,6 @@ func capabilityDiscoveryLoop(ctx context.Context, cfg *Config, log *slog.Logger,
 			return
 		case <-ticker.C:
 			advertisements := discoverAdapters(ctx, cfg, log, commandHandler)
-			if len(advertisements) == 0 {
-				continue
-			}
 			select {
 			case out <- advertisements:
 			default:

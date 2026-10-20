@@ -527,14 +527,35 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch env.Type {
 		case wsproto.MsgHeartbeat:
-			var hb wsproto.HeartbeatPayload
-			if err := json.Unmarshal(env.Payload, &hb); err != nil {
+			var heartbeat struct {
+				wsproto.HeartbeatPayload
+				CalibrationToken       *string `json:"calibration_token"`
+				CalibrationIdleSeconds int     `json:"calibration_idle_seconds"`
+				CalibrationGranted     bool    `json:"calibration_granted"`
+			}
+			hb := &heartbeat.HeartbeatPayload
+			if err := json.Unmarshal(env.Payload, &heartbeat); err != nil {
 				s.log.Warn("ws: bad heartbeat payload", "node_id", reg.NodeID, "err", err)
 				continue
 			}
 			var heartbeatErr error
+			calibrationAck := ""
 			if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
-				heartbeatErr = s.handleHeartbeat(ctx, reg.NodeID, hb)
+				heartbeatErr = s.handleHeartbeat(ctx, reg.NodeID, *hb)
+				if heartbeatErr == nil && heartbeat.CalibrationToken != nil && s.workloads != nil {
+					token := *heartbeat.CalibrationToken
+					alreadyHeld := s.workloads.CalibrationHeld(reg.NodeID, token)
+					s.workloads.SetCalibrationHold(reg.NodeID, token)
+					seconds := heartbeat.CalibrationIdleSeconds
+					if seconds <= 0 {
+						seconds = 3600
+					}
+					if token != "" && (alreadyHeld || heartbeat.CalibrationGranted || s.workloads.NodeIdleForCalibration(ctx, reg.NodeID, time.Now().Add(-time.Duration(seconds)*time.Second))) {
+						calibrationAck = "calibration:" + token
+					} else if token != "" {
+						s.workloads.SetCalibrationHold(reg.NodeID, "")
+					}
+				}
 			}) {
 				return
 			}
@@ -543,7 +564,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				_ = conn.Close(websocket.StatusInternalError, "heartbeat persistence unavailable")
 				return
 			}
-			if err := s.sendAck(ctx, connection, true, ""); err != nil {
+			if err := s.sendAck(ctx, connection, true, calibrationAck); err != nil {
 				return
 			}
 

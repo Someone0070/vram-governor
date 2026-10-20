@@ -24,17 +24,19 @@ import (
 )
 
 type Manager struct {
-	liveProgress  liveProgressTable
-	slowWatch     slowWatchdog
-	asyncRuns     sync.Map // workload id -> asyncRunRef of its backend run
-	streamClients sync.Map // workload id -> *streamClient waiting for attachment
-	parkWatch     parkWatch
-	parkHolds     map[string]parkHold // target id -> last pause; guarded by placementMu
-	log           *slog.Logger
-	store         store.WorkloadStore
-	nodes         store.NodeStore
-	leaseTTL      time.Duration
-	startedAt     time.Time
+	liveProgress     liveProgressTable
+	slowWatch        slowWatchdog
+	asyncRuns        sync.Map // workload id -> asyncRunRef of its backend run
+	runtimeFailures  sync.Map // target id -> *runtimeFailure; cleared by discovery or a probe
+	calibrationHolds sync.Map // node id -> calibration token
+	streamClients    sync.Map // workload id -> *streamClient waiting for attachment
+	parkWatch        parkWatch
+	parkHolds        map[string]parkHold // target id -> last pause; guarded by placementMu
+	log              *slog.Logger
+	store            store.WorkloadStore
+	nodes            store.NodeStore
+	leaseTTL         time.Duration
+	startedAt        time.Time
 
 	mu       sync.RWMutex
 	adapters map[string]Adapter
@@ -1516,6 +1518,7 @@ func (m *Manager) RegisterTarget(target Target) {
 	if proofAdapter, ok := m.adapters[target.Adapter].(*HTTPAdapter); ok {
 		proofAdapter.SetTargetCheckpointProof(target.ID, target.CheckpointProof)
 	}
+	m.runtimeFailures.Delete(target.ID)
 	m.pendingObservationGeneration++
 	observationGeneration := m.pendingObservationGeneration
 	m.mu.Unlock()
@@ -4631,6 +4634,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 // reconcilePass admits queued work in priority order. It reports whether it
 // stopped early because capacity was released during the pass.
 func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool {
+	m.probeFailedRuntimes(ctx)
 	releases := m.capacityReleases.Load()
 	m.passWaitersMu.Lock()
 	m.passWaiters = make(map[string]int)
@@ -5386,6 +5390,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			m.residencyAdmissionMu.Unlock()
 		}
 		target = m.targetByID(target.ID)
+		if m.runtimeUnavailable(target) {
+			unlockAdmission()
+			blockers = append(blockers, coded(domain.BlockerNodeOffline, target.ID+": runtime unavailable or under calibration"))
+			continue
+		}
 		if target.ID == "" {
 			unlockAdmission()
 			blockers = append(blockers, "target disappeared during admission refresh")
@@ -6138,7 +6147,7 @@ func (m *Manager) fastestPooledRoute(sorted []Target, w *domain.Workload, req Re
 	}
 	for i := range sorted {
 		candidate := sorted[i]
-		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined {
+		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.runtimeUnavailable(candidate) {
 			continue
 		}
 		pool, pooled := modelPool(candidate, req.Model)
@@ -6900,6 +6909,9 @@ const (
 )
 
 func (m *Manager) inventoryBlocker(ctx context.Context, target Target, requirements Requirements) string {
+	if m.runtimeUnavailable(target) {
+		return "runtime unavailable or under calibration"
+	}
 	if m.nodes == nil || target.Cloud || target.AcceleratorID == "" {
 		return ""
 	}
@@ -9255,6 +9267,9 @@ func (m *Manager) targetFenceMatches(expected Target, generation uint64) bool {
 // node command; the generation checks fence the snapshot after those reads.
 func (m *Manager) validateExecutionFacts(ctx context.Context, expected Target, expectedGeneration uint64, req Requirements, workloadID string) (Target, error) {
 	current := m.targetByID(expected.ID)
+	if m.runtimeUnavailable(current) {
+		return Target{}, fmt.Errorf("runtime unavailable before execution")
+	}
 	if !targetIdentityMatches(expected, current) {
 		return Target{}, fmt.Errorf("target facts changed before execution")
 	}
@@ -9571,13 +9586,6 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	if capability, ok := adapter.(LeaseAwareStreamingCapability); ok && !capability.LeaseStreamingEnabled() {
 		hasLeaseStreaming = false
 	}
-	// Requirements may query a remote/runtime adapter.  Do this before taking
-	// the refresh fence so a blocked attach cannot starve RegisterTarget.
-	requirements, requirementsErr := adapter.Requirements(ctx, w.Request)
-	if requirementsErr != nil {
-		failStream(w, "runtime requirements changed before stream attach: "+requirementsErr.Error())
-		return m.store.GetWorkload(ctx, id)
-	}
 	// Nothing reached the client before this fence. Keep its session attached
 	// while fresh admission replaces the stale reservation.
 	preDispatchDrift := func(failure error) (*domain.Workload, error) {
@@ -9590,11 +9598,23 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 			m.requeueAfterPreDispatchDrift(context.WithoutCancel(ctx), w, reservation, failure.Error())
 		}
 		latest, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id)
-		if getErr == nil && (latest.Status == domain.WorkloadQueued || (latest.Status == domain.WorkloadRunning && latest.Plan != nil && latest.Plan.ID != planID)) {
+		if getErr == nil && (latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || (latest.Status == domain.WorkloadRunning && latest.Plan != nil && latest.Plan.ID != planID)) {
 			return latest, errStreamRetry
 		}
 		return latest, getErr
 	}
+	// Requirements may query a remote/runtime adapter.  Do this before taking
+	// the refresh fence so a blocked attach cannot starve RegisterTarget.
+	requirements, requirementsErr := adapter.Requirements(ctx, w.Request)
+	if requirementsErr != nil {
+		if ctx.Err() == nil && !session.isDisconnected() && localRuntimeFailure(target, requirementsErr) {
+			m.markRuntimeFailed(target)
+			return preDispatchDrift(requirementsErr)
+		}
+		failStream(w, "runtime requirements changed before stream attach: "+requirementsErr.Error())
+		return m.store.GetWorkload(ctx, id)
+	}
+
 	currentTarget, validationErr := m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id)
 	if validationErr != nil {
 		return preDispatchDrift(validationErr)
@@ -9911,7 +9931,7 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 		return nil, getErr
 	}
 	if current.Status != domain.WorkloadRunning || current.Plan == nil || w.Plan == nil || current.Plan.ID != w.Plan.ID {
-		if current.Status == domain.WorkloadQueued || (current.Status == domain.WorkloadRunning && current.Plan != nil && w.Plan != nil && current.Plan.ID != w.Plan.ID) {
+		if current.Status == domain.WorkloadQueued || current.Status == domain.WorkloadWaiting || (current.Status == domain.WorkloadRunning && current.Plan != nil && w.Plan != nil && current.Plan.ID != w.Plan.ID) {
 			return current, errStreamRetry
 		}
 		return current, failure
@@ -9923,7 +9943,12 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 		latest, _ := m.store.GetWorkload(ctx, w.Request.ID)
 		return latest, failure
 	}
-	m.recordProviderFailure(target, failure)
+	if !clientGone && leaseErr == nil && localRuntimeFailure(target, failure) {
+		m.markRuntimeFailed(target)
+	}
+	if !clientGone && leaseErr == nil {
+		m.recordProviderFailure(target, failure)
+	}
 	disposition, message := "failure", failure.Error()
 	if clientGone {
 		disposition, message = "cancel", "stream client disconnected"
@@ -9952,7 +9977,7 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 		}
 	}
 	session.mu.Lock()
-	canRetry := !clientGone && !session.delivered && leaseErr == nil
+	canRetry := !clientGone && !session.delivered && leaseErr == nil && (w.ExecutionAttempts < 4 || localRuntimeFailure(target, failure))
 	session.mu.Unlock()
 	if canRetry {
 		m.requeueAfterReleasedAttempt(ctx, w, reservation, message, "stream ended before output; retrying with attached client")
@@ -9970,7 +9995,7 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 	if getErr != nil {
 		return nil, getErr
 	}
-	if canRetry && latest.Status == domain.WorkloadQueued {
+	if canRetry && (latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || (latest.Status == domain.WorkloadRunning && latest.Plan != nil && w.Plan != nil && latest.Plan.ID != w.Plan.ID)) {
 		return latest, errStreamRetry
 	}
 	return latest, failure
@@ -10127,6 +10152,11 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 	// that call so a signed node refresh can complete while admission is waiting.
 	requirements, requirementsErr := adapter.Requirements(ctx, w.Request)
 	if requirementsErr != nil {
+		if ctx.Err() == nil && localRuntimeFailure(target, requirementsErr) {
+			m.markRuntimeFailed(target)
+			m.requeueAfterPreDispatchDrift(context.WithoutCancel(ctx), w, reservation, requirementsErr.Error())
+			return
+		}
 		m.failAfterReservation(ctx, w, reservation, "runtime requirements changed before execution: "+requirementsErr.Error())
 		return
 	}
@@ -10833,7 +10863,7 @@ func (m *Manager) failAfterReservation(ctx context.Context, w *domain.Workload, 
 // admission and the first backend command. Nothing was dispatched, so the
 // workload returns to the queue for fresh placement instead of failing; the
 // reservation is released through the same confirmed-intent path as provider
-// fallback, and repeated drift is bounded by the execution attempt cap.
+// fallback. Pre-delivery attempts may wait for runtime recovery without a cap.
 func (m *Manager) requeueAfterPreDispatchDrift(ctx context.Context, w *domain.Workload, reservation *targetReservation, message string) {
 	if strings.TrimSpace(w.CheckpointRef) != "" || (reservation != nil && reservation.checkpointOperationID != "") {
 		// Checkpoint resumes own a durable restore protocol with its own
@@ -10866,9 +10896,12 @@ func (m *Manager) requeueAfterReleasedAttempt(ctx context.Context, w *domain.Wor
 		deleteCancel()
 	}
 	latest, err := m.store.GetWorkload(ctx, w.Request.ID)
-	if err == nil && latest.Status == domain.WorkloadRunning && latest.ExecutionAttempts < 4 {
+	if err == nil && latest.Status == domain.WorkloadRunning {
 		latest.Status = domain.WorkloadQueued
 		latest.Decision = domain.AdmissionDecision{Admitted: false, Blocker: blocker, Confidence: .8, Alternatives: []string{message}}
+		// Fail-fast only governs initial admission. An accepted request keeps
+		// its attached client while a pre-delivery runtime failure recovers.
+		latest.Request.QueuePolicy = domain.QueueWait
 		latest.Plan = nil
 		latest.Execution = nil
 		latest.StartedAt = nil
@@ -10889,6 +10922,11 @@ func (m *Manager) requeueAfterReleasedAttempt(ctx context.Context, w *domain.Wor
 }
 
 func (m *Manager) retryProviderFailureAfterReservation(ctx context.Context, w *domain.Workload, target Target, reservation *targetReservation, failure error) bool {
+	if ctx.Err() == nil && !w.Request.InteractiveStream && localRuntimeFailure(target, failure) {
+		m.markRuntimeFailed(target)
+		m.requeueAfterPreDispatchDrift(context.WithoutCancel(ctx), w, reservation, failure.Error())
+		return true
+	}
 	// A provider failure owns a typed failure continuation before its first
 	// release attempt. If release cannot be confirmed, leave that exact intent
 	// pending; retry/recovery will publish failure only after the fenced lease is

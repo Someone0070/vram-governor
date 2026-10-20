@@ -152,6 +152,9 @@ func (a *HTTPAdapter) requestAggregated(ctx context.Context, url, authorization 
 			}
 		}
 		if readErr == io.EOF {
+			if progress == nil || progress.tokens.Load() == 0 {
+				return nil, 0, headers, io.ErrUnexpectedEOF
+			}
 			break
 		}
 		if readErr != nil {

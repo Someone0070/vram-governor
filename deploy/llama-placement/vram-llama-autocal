@@ -1,9 +1,9 @@
 #!/bin/bash
 # Calibrate router models that have no result for the current model files,
 # GPUs and llama.cpp build, without an operator: triggered when the models
-# directory changes (vram-llama-autocal.path), nightly and at boot
-# (vram-llama-autocal.timer). Waits until the router is idle, stops it for
-# the few minutes the runs take, regenerates the presets and starts it again.
+# directory changes (vram-llama-autocal.path), hourly and at boot
+# (vram-llama-autocal.timer). Runs only after sustained node idleness and an
+# acknowledged controller admission hold; busy nodes try again next timer.
 set -u
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/root/llama.cpp-mixed/build/bin}
 QUICKCAL=${QUICKCAL:-/usr/local/sbin/vram-llama-quickcal}
@@ -17,8 +17,21 @@ if [ -z "${ROUTERS:-}" ]; then
         [ -n "$port" ] && ROUTERS="$ROUTERS $(basename "$file" .service):$port"
     done
 fi
-MAX_WAIT=${MAX_WAIT_SECONDS:-3600}
-LOCK=/run/vram-llama-autocal.lock
+MAINTENANCE=${VRAM_LLAMA_MAINTENANCE_FILE:-/run/vram-llama-maintenance}
+ACK_WAIT=${MAINTENANCE_ACK_SECONDS:-15}
+# Match the installed timer rather than treating a gap between jobs as idle.
+IDLE_SECONDS=${CALIBRATION_IDLE_SECONDS:-$(systemctl cat vram-llama-autocal.timer | python3 -c '
+import re, sys
+text = sys.stdin.read()
+cal = re.findall(r"^OnCalendar=(.+)$", text, re.M)
+periods = {"minutely": 60, "hourly": 3600, "daily": 86400, "nightly": 86400}
+if cal and cal[-1].strip() in periods:
+    print(periods[cal[-1].strip()])
+else:
+    sys.exit(1)
+')}
+[[ "$IDLE_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "unknown timer period; set CALIBRATION_IDLE_SECONDS"; exit 0; }
+LOCK=${CALIBRATION_LOCK_FILE:-/run/vram-llama-autocal.lock}
 
 exec 9>"$LOCK"
 flock -n 9 || { echo "another calibration is running"; exit 0; }
@@ -37,14 +50,14 @@ base = sys.argv[1]
 try:
     models = json.load(urllib.request.urlopen(base + "/models", timeout=5))["data"]
 except Exception:
-    sys.exit(0)  # router down: nothing to interrupt
+    sys.exit(1)  # unknown: leave it alone
 for m in models:
     if (m.get("status") or {}).get("value") != "loaded":
         continue
     try:
         slots = json.load(urllib.request.urlopen(base + "/slots?model=" + urllib.request.quote(m["id"]), timeout=5))
     except Exception:
-        continue
+        sys.exit(1)  # unknown slot state: leave it alone
     if any(s.get("is_processing") for s in slots):
         sys.exit(1)
 sys.exit(0)
@@ -89,36 +102,101 @@ sys.exit(0 if pick(new) != pick(old) else 1)' "$pools"; then
     done
 }
 
-# Anything to do? (quickcal --check lists the routes --missing would measure
-# and exits 3 when every route is current; it needs no GPU.)
+# A short empty-slot gap is not sufficient. The controller checks queued and
+# recent LB work, then fences admission before acknowledging this exact marker.
+units=""
+for entry in $ROUTERS; do
+    unit=${entry%%:*}
+    systemctl is-active --quiet "$unit" && units="$units $unit"
+done
+[ -n "$units" ] || { echo "no running routers; trying again next time"; exit 0; }
+journal_units=()
+for unit in $units; do journal_units+=(-u "$unit"); done
+recent=$(journalctl "${journal_units[@]}" --since "$IDLE_SECONDS seconds ago" --no-pager -o cat) || {
+    echo "router activity unknown; trying again next time"; exit 0;
+}
+# the router logs each forwarded request as "proxying request to model"
+if echo "$recent" | grep -Eq 'proxying request to model|POST[[:space:]]+(/v1/|/)?(chat/completions|completions|completion|embeddings)'; then
+    echo "routers served a recent request; trying again next time"
+    exit 0
+fi
+idle || { echo "router busy or slots unknown; trying again next time"; exit 0; }
+
+stopped=""
+child=""
+cleanup() {
+    result=$?
+    trap - TERM INT EXIT
+    if [ -n "$child" ]; then
+        kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    restored=1
+    for unit in $stopped; do
+        systemctl cat "$unit" >/dev/null 2>&1 || continue
+        systemctl start "$unit" || restored=0
+    done
+    # Keep admission fenced if a router could not be restored.
+    if [ "$restored" = 1 ]; then
+        rm -f "$MAINTENANCE" "$MAINTENANCE.ack"
+    fi
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+rm -f "$MAINTENANCE.ack"
+token=$(python3 - "$MAINTENANCE" "$IDLE_SECONDS" <<'PY'
+import json, os, sys, uuid
+token = str(uuid.uuid4())
+with open(sys.argv[1], "x") as marker:
+    json.dump({"token": token, "idle_seconds": int(sys.argv[2])}, marker)
+os.chmod(sys.argv[1], 0o600)
+print(token)
+PY
+) || { echo "maintenance marker already exists; leaving it alone"; trap - EXIT; exit 0; }
+
+# Poll for an actual acknowledgement, never assume propagation after a sleep.
+if ! python3 - "$MAINTENANCE.ack" "$token" "$ACK_WAIT" <<'PY'
+import pathlib, sys, time
+path, token, timeout = pathlib.Path(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+deadline = time.monotonic() + timeout
+while time.monotonic() < deadline:
+    try:
+        if path.read_text() == token:
+            sys.exit(0)
+    except FileNotFoundError:
+        pass
+    time.sleep(0.1)
+sys.exit(1)
+PY
+then
+    echo "node has recent or queued work, or controller did not acknowledge; trying again next time"
+    exit 0
+fi
+idle || { echo "router became busy; trying again next time"; exit 0; }
+
+# Anything to do? --check is passive; slot-cost measurement and resizing run
+# only under the same hold as full calibration.
 "$QUICKCAL" --slot-costs || echo "slot cost measurement failed"
 if ! "$QUICKCAL" --check; then
     resize_idle_routers
     exit 0
 fi
 
-waited=0
-while ! idle; do
-    [ "$waited" -ge "$MAX_WAIT" ] && { echo "router stayed busy for ${MAX_WAIT}s; trying again next time"; exit 0; }
-    sleep 15; waited=$((waited + 15))
-done
-
-units=""
-for entry in $ROUTERS; do
-    unit=${entry%%:*}
-    systemctl cat "$unit" >/dev/null 2>&1 && units="$units $unit"
-done
 echo "stopping$units for calibration"
-systemctl stop $units
-"$QUICKCAL" --missing
+for unit in $units; do
+    # Record before stop so a signal during systemctl still restores the unit.
+    stopped="$stopped $unit"
+    systemctl stop "$unit" || exit 1
+done
+setsid "$QUICKCAL" --missing &
+child=$!
+wait "$child"
 status=$?
+child=""
 # Card sets that gained or lost models get or lose their routers.
 ${ONBOARD:-/usr/local/sbin/vram-gpu-onboard} || echo "vram-gpu-onboard failed"
-started=""
-for unit in $units; do
-    systemctl cat "$unit" >/dev/null 2>&1 || continue  # removed: no models left
-    systemctl start "$unit" && started="$started $unit"
-done
-echo "calibration exit $status;$started started"
+echo "calibration exit $status; restoring$stopped"
 [ "$status" = 3 ] && exit 0
 exit "$status"

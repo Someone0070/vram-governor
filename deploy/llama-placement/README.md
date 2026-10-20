@@ -106,9 +106,37 @@ records are retained.
 Results per role go to the calibration cache: `gpu0` and `gpu1` (each GPU
 alone) and `split` (models that need both GPUs, or a split with 30% more
 context than either GPU). `vram-llama-autocal` (path unit on the models
-directory and base presets, a nightly timer, at boot) calibrates whatever
-has no result for the current files, GPUs and llama.cpp build, waiting for
-the routers to be idle.
+directory and base presets, an hourly timer, at boot) calibrates whatever
+has no result for the current files, GPUs and llama.cpp build. Calibration,
+slot-cost measurement and automatic router resizing require a full timer
+period without LB work: **60 minutes** with the shipped hourly timer.
+Autocal derives this interval from the installed timer's `OnCalendar`
+(`minutely`, `hourly`, `daily`); for other schedules set
+`CALIBRATION_IDLE_SECONDS` to the timer period in seconds. The controller
+checks recently served work, active reservations and queued work that the
+node can serve. Autocal also checks router request journals and every
+loaded model's slots. Busy or unknown state exits 0 and tries again on the
+next timer; it does not wait for a brief gap between requests.
+
+Before touching routers, autocal writes a unique token and the idle interval
+to `/run/vram-llama-maintenance`. The updated node agent reports it on its
+next heartbeat. The controller fences new local dispatch to the node and,
+only when idle, acknowledges that token; the agent writes
+`/run/vram-llama-maintenance.ack`. Autocal requires that exact acknowledgement
+(default `MAINTENANCE_ACK_SECONDS=15`), then rechecks slots before stopping
+anything. Deploy the controller and node-agent changes together: an older
+agent/controller cannot acknowledge the marker, so autocal safely skips.
+If a custom `VRAM_LLAMA_MAINTENANCE_FILE` is used, set it identically for
+autocal and the node agent.
+
+New requests wait with clients attached during an acknowledged hold.
+TERM, INT and EXIT restore the units autocal stopped, then remove the marker
+and acknowledgement. The next heartbeat clears the hold and signals
+admission immediately; successful runtime discovery/probes restore failed
+routes. An acknowledged marker survives an agent/controller reconnect.
+If router restoration fails, the marker remains to keep admission fenced.
+After an untrappable kill or a failed restoration, restore the stopped
+routers and remove both marker files manually before resuming calibration.
 
 ## Per-GPU routers
 
