@@ -1627,6 +1627,9 @@ func (s *Server) handleNodeCommandResult(ctx context.Context, result wsproto.Com
 	if err != nil || command.NodeID != result.NodeID {
 		return
 	}
+	if s.acceptReconciledLifecycleResult(ctx, command, result) {
+		return
+	}
 	if result.Uncertain && command.Command != "query_model_state" {
 		// Uncertainty is monotonic evidence. A valid signed result must win over
 		// an intervening send-failure requeue or ordinary terminal observation;

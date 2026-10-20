@@ -733,6 +733,10 @@ type WorkloadStore interface {
 	CompareAndSwapWorkload(ctx context.Context, w *domain.Workload, expectedRevision uint64, expectedStatus domain.WorkloadStatus, expectedCancellationOwner string) (*domain.Workload, error)
 	GetWorkload(ctx context.Context, id string) (*domain.Workload, error)
 	ListWorkloads(ctx context.Context) ([]*domain.Workload, error)
+	ListControllerWorkloads(ctx context.Context) ([]*domain.Workload, error)
+	ListBudgetIntentWorkloads(ctx context.Context) ([]*domain.Workload, error)
+	ListRecentWorkloads(ctx context.Context, since time.Time) ([]*domain.Workload, error)
+	ListWorkloadHistory(ctx context.Context, filter WorkloadHistoryFilter) ([]*domain.Workload, error)
 
 	AcquireAcceleratorLease(ctx context.Context, acceleratorID, workloadID string, ttl time.Duration) (*domain.AcceleratorLease, bool, error)
 	RenewAcceleratorLease(ctx context.Context, acceleratorID, workloadID string, fencingToken int64, ttl time.Duration) error
@@ -763,6 +767,8 @@ type WorkloadStore interface {
 	MaxResidencyFencingToken(ctx context.Context, targetID, model string) (int64, error)
 	ListActiveResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error)
 	ListResidencyTransitions(ctx context.Context, limit int) ([]*domain.ResidencyTransition, error)
+	ListRecoverableResidencyTransitions(ctx context.Context, targetID string) ([]*domain.ResidencyTransition, error)
+	ListTargetResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error)
 
 	// Model capacity is separate from residency state: a model may be cold
 	// while its last measured footprint remains authoritative for admission.
@@ -881,4 +887,10 @@ type Store interface {
 	BrowserSessionStore
 	NodeEnrollmentStore
 	CreatorStudioStore
+}
+
+// WorkloadHistoryFilter selects only the durable history needed by one
+// admission decision. Active demand belongs to the per-pass workload snapshot.
+type WorkloadHistoryFilter struct {
+	OwnerID, Adapter, WorkloadType, PlacementKey, AffinityKey string
 }

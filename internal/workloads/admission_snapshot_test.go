@@ -15,16 +15,24 @@ import (
 
 type listingCountStore struct {
 	*store.MemoryStore
-	listings atomic.Int64
-	listErr  error
+	listings        atomic.Int64
+	historyListings atomic.Int64
+	listErr         error
 }
 
-func (s *listingCountStore) ListWorkloads(ctx context.Context) ([]*domain.Workload, error) {
+func (s *listingCountStore) ListControllerWorkloads(ctx context.Context) ([]*domain.Workload, error) {
 	s.listings.Add(1)
 	if s.listErr != nil {
 		return nil, s.listErr
 	}
-	return s.MemoryStore.ListWorkloads(ctx)
+	return s.MemoryStore.ListControllerWorkloads(ctx)
+}
+
+func (s *listingCountStore) ListWorkloadHistory(ctx context.Context, filter store.WorkloadHistoryFilter) ([]*domain.Workload, error) {
+	if filter.PlacementKey == "" && filter.AffinityKey == "" {
+		s.historyListings.Add(1)
+	}
+	return s.MemoryStore.ListWorkloadHistory(ctx, filter)
 }
 
 func seedSnapshotWorkload(t *testing.T, backing *store.MemoryStore, row *domain.Workload) *domain.Workload {
@@ -69,18 +77,22 @@ func TestReconcileBurstListsWorkloadsOncePerPass(t *testing.T) {
 				})
 			}
 			backing.listings.Store(0)
+			backing.historyListings.Store(0)
 			mgr.reconcilePass(ctx, false)
+			if calls := backing.historyListings.Load(); calls != 1 {
+				t.Errorf("duration history listings=%d; want one shared predicate per pass", calls)
+			}
 			passCalls := backing.listings.Load()
-			t.Logf("%d queued workloads: %d ListWorkloads calls per pass", count, passCalls)
+			t.Logf("%d queued workloads: %d ListControllerWorkloads calls per pass", count, passCalls)
 			if passCalls != 1 {
-				t.Errorf("ListWorkloads called %d times per pass; want 1", passCalls)
+				t.Errorf("ListControllerWorkloads called %d times per pass; want 1", passCalls)
 			}
 			backing.listings.Store(0)
 			mgr.reconcile(ctx)
 			calls := backing.listings.Load()
-			t.Logf("%d queued workloads: %d ListWorkloads calls per reconcile (at most two passes)", count, calls)
+			t.Logf("%d queued workloads: %d ListControllerWorkloads calls per reconcile (at most two passes)", count, calls)
 			if calls > 2 {
-				t.Errorf("ListWorkloads called %d times; want at most two", calls)
+				t.Errorf("ListControllerWorkloads called %d times; want at most two", calls)
 			}
 			rows, err := backing.MemoryStore.ListWorkloads(ctx)
 			if err != nil {
@@ -143,7 +155,7 @@ func TestWorkloadSnapshotTracksSuccessfulWrites(t *testing.T) {
 		t.Fatal("cancellation left an active principal")
 	}
 	if calls := backing.listings.Load(); calls != 1 {
-		t.Fatalf("ListWorkloads calls=%d, want 1", calls)
+		t.Fatalf("ListControllerWorkloads calls=%d, want 1", calls)
 	}
 }
 
@@ -192,7 +204,7 @@ func TestReconcileSnapshotEnforcesPrincipalLimitWithinPass(t *testing.T) {
 		t.Fatalf("within-pass concurrency: first=%s second=%s blocker=%q", first.Status, second.Status, second.Decision.Blocker)
 	}
 	if calls := backing.listings.Load(); calls != 1 {
-		t.Fatalf("ListWorkloads calls=%d, want 1", calls)
+		t.Fatalf("ListControllerWorkloads calls=%d, want 1", calls)
 	}
 }
 
@@ -230,6 +242,6 @@ func TestWorkloadSnapshotRefreshesBetweenPasses(t *testing.T) {
 		t.Fatal("next pass did not refresh snapshot")
 	}
 	if calls := backing.listings.Load(); calls != 2 {
-		t.Fatalf("ListWorkloads calls=%d, want 2 for two passes", calls)
+		t.Fatalf("ListControllerWorkloads calls=%d, want 2 for two passes", calls)
 	}
 }

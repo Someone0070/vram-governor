@@ -27,6 +27,7 @@ type Manager struct {
 	liveProgress     liveProgressTable
 	slowWatch        slowWatchdog
 	asyncRuns        sync.Map // workload id -> asyncRunRef of its backend run
+	commandBlocks    sync.Map // node id -> immutable command availability
 	runtimeFailures  sync.Map // target id -> *runtimeFailure; cleared by discovery or a probe
 	calibrationHolds sync.Map // node id -> calibration token
 	streamClients    sync.Map // workload id -> *streamClient waiting for attachment
@@ -1302,7 +1303,7 @@ func (m *Manager) RegisterTarget(target Target) {
 			}
 		}
 	}
-	if rows, err := m.store.ListResidencyTransitions(context.Background(), -1); err == nil {
+	if rows, err := m.store.ListTargetResidencyTransitions(context.Background(), target.ID, ""); err == nil {
 		for _, row := range rows {
 			if row == nil || row.TargetID != target.ID {
 				continue
@@ -4158,7 +4159,7 @@ func (m *Manager) retryInMemoryLeaseReleases(ctx context.Context) {
 }
 
 func (m *Manager) retryBudgetIntents(ctx context.Context) {
-	rows, err := m.listWorkloads(ctx)
+	rows, err := m.store.ListBudgetIntentWorkloads(ctx)
 	if err != nil {
 		m.log.Warn("budget intent scan failed; durable intents remain for next retry", "error", err)
 		return
@@ -4404,7 +4405,7 @@ func (m *Manager) Get(ctx context.Context, id string) (*domain.Workload, error) 
 	return m.store.GetWorkload(ctx, id)
 }
 func (m *Manager) List(ctx context.Context) ([]*domain.Workload, error) {
-	return m.listWorkloads(ctx)
+	return m.store.ListWorkloads(ctx)
 }
 
 // mutateWorkloadCAS is the single controller-side workload mutation boundary.
@@ -4639,7 +4640,7 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 	m.passWaitersMu.Lock()
 	m.passWaiters = make(map[string]int)
 	m.passWaitersMu.Unlock()
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.store.ListControllerWorkloads(ctx)
 	if err != nil {
 		m.log.Error("list workloads", "err", err)
 		return false
@@ -6764,15 +6765,24 @@ func (m *Manager) estimateTargets(ctx context.Context, targets []Target, workloa
 	if err != nil {
 		rows = nil
 	}
+	history, historyErr := m.workloadHistory(ctx, store.WorkloadHistoryFilter{WorkloadType: workload.Request.WorkloadType})
+	if historyErr == nil {
+		rows = append(rows, history...)
+	}
 	targetByID := make(map[string]Target, len(targets))
 	durations := make(map[string][]time.Duration, len(targets))
 	for _, target := range targets {
 		targetByID[target.ID] = target
 	}
+	seenHistory := make(map[string]bool)
 	for _, row := range rows {
 		if row.Plan == nil || row.FinishedAt == nil || (row.StartedAt == nil && row.Execution == nil) || row.Status != domain.WorkloadSucceeded || row.Request.WorkloadType != workload.Request.WorkloadType {
 			continue
 		}
+		if seenHistory[row.Request.ID] {
+			continue
+		}
+		seenHistory[row.Request.ID] = true
 		var startedAt time.Time
 		if row.Execution != nil {
 			startedAt = row.Execution.StartedAt
@@ -7410,9 +7420,13 @@ func (m *Manager) boundTarget(ctx context.Context, req domain.WorkloadRequest) s
 	if req.PlacementKey == "" {
 		return ""
 	}
-	rows, err := m.listWorkloads(ctx)
+	rows, err := m.workloadHistory(ctx, store.WorkloadHistoryFilter{OwnerID: req.OwnerID, Adapter: req.Adapter, PlacementKey: req.PlacementKey})
 	if err != nil {
 		return ""
+	}
+	active, activeErr := m.listWorkloads(ctx)
+	if activeErr == nil {
+		rows = append(rows, active...)
 	}
 	var target string
 	var newest time.Time

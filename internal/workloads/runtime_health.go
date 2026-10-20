@@ -45,6 +45,9 @@ func (m *Manager) markRuntimeFailed(target Target) {
 }
 
 func (m *Manager) runtimeUnavailable(target Target) bool {
+	if m.commandUnavailable(target) {
+		return true
+	}
 	if _, failed := m.runtimeFailures.Load(target.ID); failed {
 		return true
 	}
@@ -115,10 +118,15 @@ func (m *Manager) SetCalibrationHold(nodeID, token string) {
 // NodeIdleForCalibration includes queued work that this node could serve and
 // recent completed requests, so an empty slot between requests is not idle.
 func (m *Manager) NodeIdleForCalibration(ctx context.Context, nodeID string, since time.Time) bool {
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.store.ListControllerWorkloads(ctx)
 	if err != nil {
 		return false
 	}
+	recent, err := m.store.ListRecentWorkloads(ctx, since)
+	if err != nil {
+		return false
+	}
+	rows = append(rows, recent...)
 	// An admission already inside its lifecycle fence may still be loading a
 	// model. Refuse this calibration pass without blocking node heartbeats.
 	if !m.residencyAdmissionMu.TryLock() {
@@ -175,4 +183,44 @@ func (m *Manager) NodeIdleForCalibration(ctx context.Context, nodeID string, sin
 		}
 	}
 	return true
+}
+
+type nodeCommandBlocks struct {
+	targets      map[string]bool
+	accelerators map[string]bool
+}
+
+// SetNodeCommandAvailability replaces a node's complete pending-command snapshot.
+// Runtime probes cannot clear a durable command fence.
+func (m *Manager) SetNodeCommandAvailability(nodeID string, targets, accelerators []string) {
+	blocked := nodeCommandBlocks{targets: make(map[string]bool), accelerators: make(map[string]bool)}
+	for _, id := range targets {
+		blocked.targets[id] = true
+	}
+	for _, id := range accelerators {
+		blocked.accelerators[id] = true
+	}
+	m.commandBlocks.Store(nodeID, blocked)
+	m.signal()
+}
+
+func (m *Manager) commandUnavailable(target Target) bool {
+	nodeID := target.NodeID
+	if nodeID == "" {
+		nodeID = mustNodeID(target)
+	}
+	value, ok := m.commandBlocks.Load(nodeID)
+	if !ok {
+		return false
+	}
+	blocked := value.(nodeCommandBlocks)
+	if blocked.targets[target.ID] || blocked.accelerators[target.AcceleratorID] {
+		return true
+	}
+	for _, id := range target.CompanionAcceleratorIDs {
+		if blocked.accelerators[id] {
+			return true
+		}
+	}
+	return false
 }

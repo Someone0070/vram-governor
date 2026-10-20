@@ -446,7 +446,7 @@ func (m *Manager) creatorHintAdjustment(ctx context.Context, workload *domain.Wo
 	}
 	adjustment := 0.0
 	if workload.Request.AffinityKey != "" {
-		if rows, err := m.listWorkloads(ctx); err == nil {
+		if rows, err := m.workloadHistory(ctx, store.WorkloadHistoryFilter{OwnerID: workload.Request.OwnerID, AffinityKey: workload.Request.AffinityKey}); err == nil {
 			for _, row := range rows {
 				if row.Request.OwnerID == workload.Request.OwnerID && row.Request.AffinityKey == workload.Request.AffinityKey && row.Plan != nil && row.Plan.TargetID == target.ID && row.Status == domain.WorkloadSucceeded {
 					adjustment -= 12

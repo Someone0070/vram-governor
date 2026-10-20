@@ -106,7 +106,7 @@ func (m *Manager) ReconcileGPUIdleAfterTelemetry(nodeID string) {
 			return
 		}
 	}
-	workloads, err := m.store.ListWorkloads(context.Background())
+	workloads, err := m.store.ListControllerWorkloads(context.Background())
 	if err != nil {
 		m.mu.Lock()
 		delete(m.gpuIdleReconcileInFlight, nodeID)

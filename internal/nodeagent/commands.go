@@ -67,11 +67,10 @@ type commandProcessor struct {
 	inRecovery             bool
 	initError              error
 	ready                  atomic.Bool
-	// externalWork counts command paths that have crossed (or are about to
-	// cross) the runtime boundary.  A refresh_capabilities proof deliberately
-	// drops p.mu while it performs discovery and re-enters Handle for each
-	// signed phase; the outer refresh must keep this count non-zero for the
-	// whole interval so a reentrant phase cannot publish a stale Ready=true.
+	warmBlocked            map[string]bool
+	unavailable            atomic.Value
+	// externalWork tracks nested runtime calls when a managed capability
+	// refresh drops p.mu and re-enters Handle for signed phases.
 	externalWork            atomic.Int32
 	warmRAM                 *WarmRAMManager
 	persistedWarm           []WarmRAMManifest
@@ -322,7 +321,9 @@ func (p *commandProcessor) block(reason string) {
 		p.stateBlockReason = reason
 	}
 	p.stateBlocked = true
-	p.ready.Store(false)
+	if reason != blockReasonWarmTransient {
+		p.ready.Store(false)
+	}
 }
 
 func (p *commandProcessor) writeRecoveryMarker(reason, phase string, original, quarantine recoveryFileIdentity) error {
@@ -697,7 +698,7 @@ func newCommandProcessor(cfg *Config, log *slog.Logger, strict ...bool) *command
 	processor.rebuildCheckpointSlotOwners()
 	processor.finalizePreparedRecovery()
 	processor.startupRecovery()
-	if processor.initError == nil && cfg.CommandRecoveryGeneration > 0 && processor.stateBlocked && processor.recoveryMarker == nil {
+	if processor.initError == nil && cfg.CommandRecoveryGeneration > 0 && processor.stateBlocked && processor.stateBlockReason != blockReasonWarmTransient && processor.recoveryMarker == nil {
 		processor.initError = errors.New("startup recovery state is invalid")
 	}
 	processor.restoreWarmManifests()
@@ -805,19 +806,14 @@ func NewCommandHandler(cfg *Config, log *slog.Logger) CommandHandler {
 // potentially slow runtime transition while holding that mutex.  Keep a
 // lock-free readiness snapshot for the heartbeat path instead.
 func (p *commandProcessor) refreshReady() {
-	if p.externalWork.Load() > 0 {
-		p.ready.Store(false)
-		return
-	}
-	p.ready.Store(p.initError == nil && !p.stateBlocked && len(p.pending) == 0)
+	p.publishUnavailable()
+	p.ready.Store(p.initError == nil && (!p.stateBlocked || p.stateBlockReason == blockReasonWarmTransient))
 }
 
 func (p *commandProcessor) beginExternalWork() {
-	// Increment first and make Ready consult the counter directly.  This
-	// ordering leaves no observable ready window between admission and the
-	// readiness publication, even when a heartbeat races this transition.
+	// Runtime work has target-scoped admission fences. Keep nested call
+	// accounting independent from shared journal readiness.
 	p.externalWork.Add(1)
-	p.ready.Store(false)
 }
 
 func (p *commandProcessor) endExternalWork() {
@@ -886,7 +882,7 @@ func (p *commandProcessor) restoreWarmManifests() {
 	if len(manifests) > 0 {
 		// Metadata-only and failed-cleanup claims are unresolved until the
 		// startup/reconnect reconciliation proves runtime state and re-establishes
-		// a live pin (or removes the claim). Registration must advertise Ready=false
+		// a live pin (or removes the claim). Keep only that target unavailable
 		// during that window.
 		p.block(blockReasonWarmTransient)
 	}
@@ -997,7 +993,8 @@ func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPa
 	planRelaunchQueryRecovery := command.Command == checkpointPlanRelaunchQueryCommand && p.initError == nil &&
 		((!p.stateBlocked && p.stateBlockReason == "") || (p.stateBlocked && p.stateBlockReason == blockReasonWarmTransient))
 	queryRecovery := isReadOnlyCheckpointCommand(command.Command) || stopQueryRecovery || planRelaunchQueryRecovery || (isReadOnlyResidencyCommand(command.Command) && (p.pendingQueryMatches(ctx, command) || p.completedQueryMatches(command)))
-	absoluteBlocked := p.initError != nil || ((p.stateBlocked || len(p.pending) > 0) && p.stateBlockReason != blockReasonWarmTransient)
+	targetBlocked := p.commandTargetBlocked(command)
+	absoluteBlocked := p.initError != nil || (p.stateBlocked && p.stateBlockReason != blockReasonWarmTransient)
 	// Durable, corruption, recovery, and quarantine blocks are absolute for
 	// cached success replay. The only exceptions are an explicit warm cleanup
 	// retry or a linked live query recovery; neither is allowed to return a
@@ -1021,7 +1018,7 @@ func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPa
 	if p.residencyCacheRecordPresent(command) && !durableMutationReplay && !settledReplay && !cleanupRetry {
 		return wsproto.CommandResultPayload{ID: command.ID, NodeID: p.cfg.NodeID, Error: "command blocked: cached residency result failed closed validation", CompletedAt: time.Now().UTC()}
 	}
-	if (p.initError != nil || p.stateBlocked || len(p.pending) > 0) && isReadOnlyResidencyCommand(command.Command) && !queryRecovery && !settledReplay && !durableMutationReplay && p.strictResidencyEnvelope {
+	if (absoluteBlocked || targetBlocked) && isReadOnlyResidencyCommand(command.Command) && !queryRecovery && !settledReplay && !durableMutationReplay && p.strictResidencyEnvelope {
 		// Read-only recovery queries still pass the complete authoritative
 		// envelope admission while blocked. This gives wrong-resource and
 		// runtime-identity drift a precise rejection without permitting any
@@ -1031,7 +1028,7 @@ func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPa
 			return wsproto.CommandResultPayload{ID: command.ID, NodeID: p.cfg.NodeID, Error: preflightErr.Error(), CompletedAt: time.Now().UTC()}
 		}
 	}
-	if (p.initError != nil && !queryRecovery) || ((p.stateBlocked || len(p.pending) > 0) && !cleanupRetry && !queryRecovery && !settledReplay && !durableMutationReplay) {
+	if (p.initError != nil && !queryRecovery) || ((absoluteBlocked || targetBlocked) && !cleanupRetry && !queryRecovery && !settledReplay && !durableMutationReplay) {
 		message := "command state requires reconciliation"
 		if p.initError != nil {
 			message = "command state initialization failed"
@@ -1187,6 +1184,7 @@ func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPa
 			}
 		}
 	}
+	p.refreshReady()
 	sideEffectStarted := false
 	if result.Error == "" {
 		if time.Now().UTC().After(command.ExpiresAt) {
@@ -5442,10 +5440,8 @@ func (p *commandProcessor) recoverCommandState(newEpoch string, generation uint6
 	return nil
 }
 
-// ReconcilePending inspects runtime truth after a restart or uncertain
-// transition. It clears an intent only when the runtime reports the intended
-// final state; otherwise the durable intent remains blocked for operator or
-// controller recovery.
+// validatePendingManifest binds recovery to the complete durable command
+// envelope before any runtime observation can settle it.
 func (p *commandProcessor) validatePendingManifest(intent pendingCommand) (pendingOperationManifest, error) {
 	var manifest pendingOperationManifest
 	if intent.ManifestJSON == "" || json.Unmarshal([]byte(intent.ManifestJSON), &manifest) != nil {
@@ -5573,14 +5569,17 @@ func cachedResidencyResultAllowedKeys(command string) map[string]bool {
 		"action": true, "target_kind": true, "target_id": true, "model": true, "node_id": true,
 		"resident": true, "warm_ram": true, "runtime_identity": true,
 		"capability_version": true, "capability_revision": true,
-		"fencing_token": true, "observed_after_fence": true, "tier": true,
+		"expected_fence": true, "fencing_token": true, "observed_after_fence": true, "tier": true,
 		"reconciled": true, "original_command_id": true,
 		"original_idempotency_key": true, "command_id": true,
 		"idempotency_key": true, "command_fingerprint": true, "fingerprint": true,
 		"changed": true,
 	}
+	if command == "load_model" || command == "unload_model" {
+		allowed["original_runtime_identity"] = true
+	}
 	switch command {
-	case "unload_model":
+	case "load_model", "unload_model":
 		for _, key := range []string{"cleaned", "warm_entry_absent", "warm_release_verified", "warm_model_bytes", "locked_bytes"} {
 			allowed[key] = true
 		}
@@ -5864,7 +5863,11 @@ func (p *commandProcessor) durableCommandFingerprintAliasesMatch(intent pendingC
 	return idOK && keyOK && byID != "" && byID == expected && byKey == expected && byID == byKey
 }
 
+// ReconcilePending settles each target independently from runtime truth.
+// Unavailable or transitional runtimes retain their durable intents for retry.
 func (p *commandProcessor) ReconcilePending(ctx context.Context) error {
+	p.handleMu.Lock()
+	defer p.handleMu.Unlock()
 	if p.stateBlocked && p.stateBlockReason != "" && p.stateBlockReason != blockReasonWarmTransient {
 		return errors.New("durable command state block requires explicit recovery")
 	}
@@ -5874,140 +5877,154 @@ func (p *commandProcessor) ReconcilePending(ctx context.Context) error {
 		intents[id] = intent
 	}
 	p.mu.Unlock()
+	var reconcileErrors []error
 	for id, intent := range intents {
-		if intent.Command == "llm_displacement_stop" {
-			// A stopped worker cannot be inferred from runtime/model state. Keep
-			// the write-ahead intent and accelerator fence until the explicit
-			// signed owned-stop query joins the original envelope to a root
-			// terminal receipt. Never route this through generic residency
-			// reconciliation, which has no owned-stop completion authority.
-			return errors.New("pending owned stop requires an exact signed root receipt query")
-		}
-		manifest, err := p.validatePendingManifest(intent)
-		if err != nil {
-			return err
-		}
-		// A journaled result may coexist with its pending intent after a crash
-		// between the result write and intent deletion. It is safe to retire the
-		// intent without re-running a local pin or external runtime operation.
-		p.mu.Lock()
-		cachedByID, byIDOK := p.results[intent.CommandID]
-		cachedByKey, byKeyOK := p.results["key:"+intent.IdempotencyKey]
-		if byIDOK && byKeyOK && p.durableCommandFingerprintAliasesMatch(intent, manifest) && cachedReconciledResultAliasesMatch(intent, manifest, cachedByID, cachedByKey) {
-			delete(p.pending, id)
-			delete(p.inflight, fenceKey(intent.TargetID, intent.Model))
+		reconcileErr := func() error {
+			if intent.Command == "llm_displacement_stop" {
+				// A stopped worker cannot be inferred from runtime/model state. Keep
+				// the write-ahead intent and accelerator fence until the explicit
+				// signed owned-stop query joins the original envelope to a root
+				// terminal receipt. Never route this through generic residency
+				// reconciliation, which has no owned-stop completion authority.
+				return errors.New("pending owned stop requires an exact signed root receipt query")
+			}
+			if intent.Command == "reclaim_accelerator" || intent.Command == "drain_runtimes" || intent.Command == "switch_runtime_profile" || intent.Command == "set_gpu_performance_profile" {
+				p.log.Warn("pending command requires operator reconciliation", "command", intent.Command, "target", intent.TargetID)
+				return fmt.Errorf("pending %s on target %s requires explicit operator reconciliation", intent.Command, intent.TargetID)
+			}
+			manifest, err := p.validatePendingManifest(intent)
+			if err != nil {
+				return err
+			}
+			// A journaled result may coexist with its pending intent after a crash
+			// between the result write and intent deletion. It is safe to retire the
+			// intent without re-running a local pin or external runtime operation.
+			p.mu.Lock()
+			cachedByID, byIDOK := p.results[intent.CommandID]
+			cachedByKey, byKeyOK := p.results["key:"+intent.IdempotencyKey]
+			if byIDOK && byKeyOK && p.durableCommandFingerprintAliasesMatch(intent, manifest) && (cachedReconciledResultAliasesMatch(intent, manifest, cachedByID, cachedByKey) || cachedLifecycleObservationAliasesMatch(intent, manifest, cachedByID, cachedByKey)) {
+				delete(p.pending, id)
+				delete(p.inflight, fenceKey(intent.TargetID, intent.Model))
+				p.mu.Unlock()
+				return nil
+			}
 			p.mu.Unlock()
-			continue
-		}
-		p.mu.Unlock()
-		if intent.Command == "reclaim_accelerator" || intent.Command == "drain_runtimes" || intent.Command == "switch_runtime_profile" || intent.Command == "set_gpu_performance_profile" {
-			return errors.New("pending resource transition requires explicit operator reconciliation")
-		}
-		server, ok := p.routerTarget(intent.TargetID)
-		if !ok {
-			return errors.New("pending transition target is not allowlisted")
-		}
-		discovery, err := DiscoverLlamaCPP(ctx, p.cfg.NodeID, server)
-		if err != nil {
-			return errors.New("pending transition runtime could not be reconciled")
-		}
-		if intent.RuntimeIdentity != "" && intent.RuntimeIdentity != canonicalCommandRuntimeIdentity(intent.TargetID, discovery) {
-			return errors.New("pending transition runtime identity drifted")
-		}
-		if intent.Command == "cleanup_warm_model" {
-			if p.warmRAM == nil {
-				return errors.New("pending cleanup lacks a warm manager")
+
+			server, ok := p.routerTarget(intent.TargetID)
+			if !ok {
+				return errors.New("pending transition target is not allowlisted")
 			}
-			state, stateErr := discoverLlamaModelState(ctx, server, intent.Model)
-			if stateErr != nil || state != llamaStateUnloaded {
-				return errors.New("pending warm cleanup lacks exact unloaded runtime confirmation")
+			discovery, err := DiscoverLlamaCPP(ctx, p.cfg.NodeID, server)
+			if err != nil {
+				return errors.New("pending transition runtime could not be reconciled")
 			}
-			if err := p.warmRAM.ReleaseModelFor(intent.TargetID, intent.Model); err != nil {
-				return errors.New("pending warm cleanup remains blocked")
+			if intent.RuntimeIdentity != "" && intent.RuntimeIdentity != canonicalCommandRuntimeIdentity(intent.TargetID, discovery) {
+				p.log.Info("reconciling replaced runtime", "command", intent.Command, "target", intent.TargetID)
 			}
-			if p.warmRAM.HasEntryFor(intent.TargetID, intent.Model) || p.warmRAM.IsVerifiedFor(intent.TargetID, intent.Model) {
-				return errors.New("pending warm cleanup lacks exact release confirmation")
+			if intent.Command == "cleanup_warm_model" {
+				if p.warmRAM == nil {
+					return errors.New("pending cleanup lacks a warm manager")
+				}
+				state, stateErr := discoverLlamaModelState(ctx, server, intent.Model)
+				if stateErr != nil || state != llamaStateUnloaded {
+					return errors.New("pending warm cleanup lacks exact unloaded runtime confirmation")
+				}
+				if err := p.warmRAM.ReleaseModelFor(intent.TargetID, intent.Model); err != nil {
+					return errors.New("pending warm cleanup remains blocked")
+				}
+				if p.warmRAM.HasEntryFor(intent.TargetID, intent.Model) || p.warmRAM.IsVerifiedFor(intent.TargetID, intent.Model) {
+					return errors.New("pending warm cleanup lacks exact release confirmation")
+				}
+				result := p.reconciledResidencyResult(intent, discovery, "cold_disk", false, nil, map[string]any{
+					"cleaned": true, "warm_ram": false, "warm_entry_absent": true,
+					"warm_release_verified": true, "warm_model_bytes": int64(0), "locked_bytes": int64(0),
+				})
+				if err := p.recordReconciledResult(intent, result, ""); err != nil {
+					return errors.New("pending cleanup result could not be journaled")
+				}
+				p.mu.Lock()
+				delete(p.pending, id)
+				delete(p.inflight, fenceKey(intent.TargetID, intent.Model))
+				p.mu.Unlock()
+				return nil
 			}
-			result := p.reconciledResidencyResult(intent, discovery, "cold_disk", false, nil, map[string]any{
-				"cleaned": true, "warm_ram": false, "warm_entry_absent": true,
-				"warm_release_verified": true, "warm_model_bytes": int64(0), "locked_bytes": int64(0),
-			})
-			if err := p.recordReconciledResult(intent, result, ""); err != nil {
-				return errors.New("pending cleanup result could not be journaled")
+			warmIntent := intent.Command == "warm_model" || intent.Command == "offload_model" || intent.Command == "demote_model" || intent.Command == "reverify_warm_model" || intent.Command == "protect_warm_model"
+			if warmIntent {
+				configuredPath := server.ModelPaths[intent.Model]
+				expectedFileFingerprint := server.ModelFingerprints[intent.Model]
+				expectedRuntimeFingerprint := server.RuntimeFingerprints[intent.Model]
+				if configuredPath == "" || expectedFileFingerprint == "" || expectedRuntimeFingerprint == "" || p.warmRAM == nil {
+					return errors.New("pending warm transition lacks a validated model binding")
+				}
+				if intent.Path != configuredPath || intent.FileFingerprint != expectedFileFingerprint || intent.RuntimeFingerprint != expectedRuntimeFingerprint {
+					return errors.New("pending warm transition is blocked by configuration drift")
+				}
+				if !strings.EqualFold(discovery.ModelFingerprint, expectedRuntimeFingerprint) {
+					return errors.New("pending warm transition lacks matching runtime fingerprint")
+				}
+				state, stateErr := discoverLlamaModelState(ctx, server, intent.Model)
+				if stateErr != nil || state != llamaStateUnloaded {
+					// Hot, transitional, unknown, and missing statuses are not a
+					// warm proof. Keep the intent durable and retryable.
+					return errors.New("pending warm transition lacks exact unloaded runtime confirmation")
+				}
+				result, reverifyErr := p.warmRAM.ReverifyModelPreserveLastUsed(intent.TargetID, intent.Model, configuredPath, expectedFileFingerprint, true)
+				if reverifyErr != nil {
+					return fmt.Errorf("pending warm transition could not re-establish a verified pin: %w", reverifyErr)
+				}
+				if intent.Command == "protect_warm_model" {
+					if _, protectErr := p.warmRAM.UpdateProtectionFor(intent.TargetID, intent.Model, intent.ActiveReferences, intent.Protected); protectErr != nil {
+						return errors.New("pending protection transition could not be restored")
+					}
+				}
+				var extra map[string]any
+				if intent.Command == "protect_warm_model" {
+					extra = map[string]any{"protected": intent.Protected, "active_references": intent.ActiveReferences}
+				}
+				canonical := p.reconciledResidencyResult(intent, discovery, "warm_ram", false, &result, extra)
+				if err := p.recordReconciledResult(intent, canonical, ""); err != nil {
+					return errors.New("pending warm result could not be journaled")
+				}
+			} else {
+				desiredResident := intent.Command == "load_model"
+				state, stateErr := discoverLlamaModelState(ctx, server, intent.Model)
+				if stateErr != nil {
+					return errors.New("pending transition runtime state could not be discovered")
+				}
+				if state == llamaStateTransitional {
+					return errors.New("pending transition remains indeterminate while runtime is transitional")
+				}
+				if p.warmRAM != nil {
+					if err := p.warmRAM.ReleaseModelFor(intent.TargetID, intent.Model); err != nil || p.warmRAM.HasEntryFor(intent.TargetID, intent.Model) {
+						return errors.New("pending lifecycle warm cleanup remains blocked")
+					}
+				}
+				observedResident := state == llamaStateLoaded
+				tier := "cold_disk"
+				if observedResident {
+					tier = "hot_vram"
+				}
+				// The agent is the only executor and nothing is in flight after a
+				// restart, so a settled runtime state that differs from the intent
+				// is a definite outcome: the transition did not take effect.
+				message := ""
+				if observedResident != desiredResident {
+					message = "pending transition did not take effect; runtime is " + tier
+				}
+				canonical := p.reconciledResidencyResult(intent, discovery, tier, observedResident, nil, nil)
+				if err := p.recordReconciledResult(intent, canonical, message); err != nil {
+					return errors.New("pending lifecycle result could not be journaled")
+				}
 			}
 			p.mu.Lock()
 			delete(p.pending, id)
 			delete(p.inflight, fenceKey(intent.TargetID, intent.Model))
 			p.mu.Unlock()
-			continue
+			return nil
+		}()
+		if reconcileErr != nil {
+			reconcileErrors = append(reconcileErrors, fmt.Errorf("command %s target %s: %w", intent.Command, intent.TargetID, reconcileErr))
 		}
-		warmIntent := intent.Command == "warm_model" || intent.Command == "offload_model" || intent.Command == "demote_model" || intent.Command == "reverify_warm_model" || intent.Command == "protect_warm_model"
-		if warmIntent {
-			configuredPath := server.ModelPaths[intent.Model]
-			expectedFileFingerprint := server.ModelFingerprints[intent.Model]
-			expectedRuntimeFingerprint := server.RuntimeFingerprints[intent.Model]
-			if configuredPath == "" || expectedFileFingerprint == "" || expectedRuntimeFingerprint == "" || p.warmRAM == nil {
-				return errors.New("pending warm transition lacks a validated model binding")
-			}
-			if intent.Path != configuredPath || intent.FileFingerprint != expectedFileFingerprint || intent.RuntimeFingerprint != expectedRuntimeFingerprint {
-				return errors.New("pending warm transition is blocked by configuration drift")
-			}
-			if !strings.EqualFold(discovery.ModelFingerprint, expectedRuntimeFingerprint) {
-				return errors.New("pending warm transition lacks matching runtime fingerprint")
-			}
-			state, stateErr := discoverLlamaModelState(ctx, server, intent.Model)
-			if stateErr != nil || state != llamaStateUnloaded {
-				// Hot, transitional, unknown, and missing statuses are not a
-				// warm proof. Keep the intent durable and retryable.
-				return errors.New("pending warm transition lacks exact unloaded runtime confirmation")
-			}
-			result, reverifyErr := p.warmRAM.ReverifyModelPreserveLastUsed(intent.TargetID, intent.Model, configuredPath, expectedFileFingerprint, true)
-			if reverifyErr != nil {
-				return fmt.Errorf("pending warm transition could not re-establish a verified pin: %w", reverifyErr)
-			}
-			if intent.Command == "protect_warm_model" {
-				if _, protectErr := p.warmRAM.UpdateProtectionFor(intent.TargetID, intent.Model, intent.ActiveReferences, intent.Protected); protectErr != nil {
-					return errors.New("pending protection transition could not be restored")
-				}
-			}
-			var extra map[string]any
-			if intent.Command == "protect_warm_model" {
-				extra = map[string]any{"protected": intent.Protected, "active_references": intent.ActiveReferences}
-			}
-			canonical := p.reconciledResidencyResult(intent, discovery, "warm_ram", false, &result, extra)
-			if err := p.recordReconciledResult(intent, canonical, ""); err != nil {
-				return errors.New("pending warm result could not be journaled")
-			}
-		} else {
-			desiredResident := intent.Command == "load_model"
-			state, stateErr := discoverLlamaModelState(ctx, server, intent.Model)
-			if stateErr != nil {
-				return errors.New("pending transition runtime state could not be discovered")
-			}
-			if state == llamaStateTransitional {
-				return errors.New("pending transition remains indeterminate while runtime is transitional")
-			}
-			observedResident := state == llamaStateLoaded
-			tier := "cold_disk"
-			if observedResident {
-				tier = "hot_vram"
-			}
-			// The agent is the only executor and nothing is in flight after a
-			// restart, so a settled runtime state that differs from the intent
-			// is a definite outcome: the transition did not take effect.
-			message := ""
-			if observedResident != desiredResident {
-				message = "pending transition did not take effect; runtime is " + tier
-			}
-			canonical := p.reconciledResidencyResult(intent, discovery, tier, observedResident, nil, nil)
-			if err := p.recordReconciledResult(intent, canonical, message); err != nil {
-				return errors.New("pending lifecycle result could not be journaled")
-			}
-		}
-		p.mu.Lock()
-		delete(p.pending, id)
-		delete(p.inflight, fenceKey(intent.TargetID, intent.Model))
-		p.mu.Unlock()
 	}
 	p.mu.Lock()
 	if len(p.pending) > 0 {
@@ -6031,7 +6048,7 @@ func (p *commandProcessor) ReconcilePending(ctx context.Context) error {
 	p.mu.Lock()
 	p.refreshReady()
 	p.mu.Unlock()
-	return nil
+	return errors.Join(reconcileErrors...)
 }
 
 func (p *commandProcessor) reconciledResidencyResult(intent pendingCommand, discovery wsproto.AdapterAdvertisement, tier string, resident bool, warm *WarmRAMResult, extra map[string]any) map[string]any {
@@ -6050,11 +6067,14 @@ func (p *commandProcessor) reconciledResidencyResult(intent pendingCommand, disc
 		"target_kind": "llamacpp", "target_id": intent.TargetID, "model": intent.Model, "node_id": p.cfg.NodeID, "resident": resident,
 		"warm_ram": tier == "warm_ram", "runtime_identity": canonicalCommandRuntimeIdentity(intent.TargetID, discovery),
 		"capability_version": capabilityVersion, "capability_revision": capabilityRevision,
-		"fencing_token": intent.Token, "observed_after_fence": intent.Token, "tier": tier,
+		"expected_fence": intent.Token, "fencing_token": intent.Token, "observed_after_fence": intent.Token, "tier": tier,
 		"changed": false,
 		"action":  intent.Command, "reconciled": true, "original_command_id": intent.CommandID, "original_idempotency_key": intent.IdempotencyKey,
 		"command_id": intent.CommandID, "idempotency_key": intent.IdempotencyKey,
 		"command_fingerprint": intent.Fingerprint, "fingerprint": intent.Fingerprint,
+	}
+	if (intent.Command == "load_model" || intent.Command == "unload_model") && intent.RuntimeIdentity != "" && intent.RuntimeIdentity != result["runtime_identity"] {
+		result["original_runtime_identity"] = intent.RuntimeIdentity
 	}
 	if warm != nil {
 		result["warm_model_bytes_verified"] = warm.Verified
@@ -6063,7 +6083,7 @@ func (p *commandProcessor) reconciledResidencyResult(intent pendingCommand, disc
 		result["oracle"] = warm.Oracle
 		result["released_vram"] = warm.VRAMReleased
 	}
-	if tier == "cold_disk" && intent.Command == "unload_model" {
+	if tier == "cold_disk" && (intent.Command == "load_model" || intent.Command == "unload_model") {
 		result["cleaned"], result["warm_entry_absent"], result["warm_release_verified"] = true, true, true
 		result["warm_model_bytes"], result["locked_bytes"] = int64(0), int64(0)
 	}
@@ -6105,19 +6125,19 @@ func (p *commandProcessor) HasPending() bool {
 	return len(p.pending) > 0
 }
 
-// Ready is deliberately false while a durable or retryable transition is
-// unresolved. The websocket remains available for observability, but the
-// controller must not schedule new work on a node whose state cannot safely
-// accept mutating commands.
+// Ready reports shared journal health. Unresolved runtime mutations are
+// advertised separately so other targets remain available.
 func (p *commandProcessor) Ready() bool {
-	return p.externalWork.Load() == 0 && p.ready.Load()
+	return p.ready.Load()
 }
 
 // ReconcileWarmManifests validates completed warm claims restored from disk
 // before accepting cached commands. A restored pin has no trusted VRAM proof;
 // runtime discovery either proves the model is absent and permits repinning,
 // or proves it is hot and the stale warm claim is removed.
-func (p *commandProcessor) ReconcileWarmManifests(ctx context.Context) error {
+func (p *commandProcessor) ReconcileWarmManifests(ctx context.Context) (reconcileErr error) {
+	p.handleMu.Lock()
+	defer p.handleMu.Unlock()
 	if p.warmRAM == nil {
 		return nil
 	}
@@ -6125,6 +6145,28 @@ func (p *commandProcessor) ReconcileWarmManifests(ctx context.Context) error {
 		return errors.New("durable command state block requires explicit recovery")
 	}
 	manifests := p.warmRAM.ManifestSnapshot()
+	currentTarget := ""
+	completedTargets := make(map[string]bool)
+	defer func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.warmBlocked == nil {
+			p.warmBlocked = make(map[string]bool)
+		}
+		remainingTargets := make(map[string]bool)
+		for _, manifest := range p.warmRAM.ManifestSnapshot() {
+			remainingTargets[manifest.TargetID] = true
+		}
+		for id := range p.warmBlocked {
+			if completedTargets[id] || !remainingTargets[id] {
+				delete(p.warmBlocked, id)
+			}
+		}
+		if reconcileErr != nil && currentTarget != "" {
+			p.warmBlocked[currentTarget] = true
+		}
+		p.refreshReady()
+	}()
 	sort.Slice(manifests, func(i, j int) bool {
 		if manifests[i].LastUsed.Equal(manifests[j].LastUsed) {
 			return warmEntryKey(manifests[i].TargetID, manifests[i].Model) < warmEntryKey(manifests[j].TargetID, manifests[j].Model)
@@ -6132,6 +6174,10 @@ func (p *commandProcessor) ReconcileWarmManifests(ctx context.Context) error {
 		return manifests[i].LastUsed.Before(manifests[j].LastUsed)
 	})
 	for _, manifest := range manifests {
+		if currentTarget != "" {
+			completedTargets[currentTarget] = true
+		}
+		currentTarget = manifest.TargetID
 		if !manifest.Verified {
 			// This is a durable failed-cleanup/retry handle.  Restart may
 			// clean it up, but it must never turn an unverified manifest back
@@ -6220,6 +6266,9 @@ func (p *commandProcessor) ReconcileWarmManifests(ctx context.Context) error {
 			p.mu.Unlock()
 			return errors.New("restored warm manifest runtime identity could not be stored")
 		}
+	}
+	if currentTarget != "" {
+		completedTargets[currentTarget] = true
 	}
 	p.mu.Lock()
 	unresolvedManifest := false

@@ -379,9 +379,9 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close(websocket.StatusPolicyViolation, "expected register message")
 		return
 	}
-	var reg wsproto.RegisterPayload
-	if err := json.Unmarshal(env.Payload, &reg); err != nil {
-		s.log.Warn("ws: bad register payload", "err", err)
+	reg, unavailableTargets, unavailableAccelerators, registrationErr := decodeNodeCommandRegistration(env.Payload)
+	if registrationErr != nil {
+		s.log.Warn("ws: bad register payload", "err", registrationErr)
 		_ = conn.Close(websocket.StatusUnsupportedData, "bad register payload")
 		return
 	}
@@ -472,6 +472,9 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	var targetErr error
 	if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
+		if s.workloads != nil {
+			s.workloads.SetNodeCommandAvailability(reg.NodeID, unavailableTargets, unavailableAccelerators)
+		}
 		targetErr = s.applyRegistrationTargets(registrationPlan, node)
 	}) {
 		return
@@ -529,9 +532,11 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		case wsproto.MsgHeartbeat:
 			var heartbeat struct {
 				wsproto.HeartbeatPayload
-				CalibrationToken       *string `json:"calibration_token"`
-				CalibrationIdleSeconds int     `json:"calibration_idle_seconds"`
-				CalibrationGranted     bool    `json:"calibration_granted"`
+				UnavailableTargets      []string `json:"unavailable_targets"`
+				UnavailableAccelerators []string `json:"unavailable_accelerators"`
+				CalibrationToken        *string  `json:"calibration_token"`
+				CalibrationIdleSeconds  int      `json:"calibration_idle_seconds"`
+				CalibrationGranted      bool     `json:"calibration_granted"`
 			}
 			hb := &heartbeat.HeartbeatPayload
 			if err := json.Unmarshal(env.Payload, &heartbeat); err != nil {
@@ -542,6 +547,9 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			calibrationAck := ""
 			if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
 				heartbeatErr = s.handleHeartbeat(ctx, reg.NodeID, *hb)
+				if heartbeatErr == nil && s.workloads != nil {
+					s.workloads.SetNodeCommandAvailability(reg.NodeID, heartbeat.UnavailableTargets, heartbeat.UnavailableAccelerators)
+				}
 				if heartbeatErr == nil && heartbeat.CalibrationToken != nil && s.workloads != nil {
 					token := *heartbeat.CalibrationToken
 					alreadyHeld := s.workloads.CalibrationHeld(reg.NodeID, token)
@@ -646,6 +654,20 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				s.handleNodeCommandResult(ctx, result)
 			}) {
 				return
+			}
+
+			if result.Result["reconciled"] == true {
+				if command, err := s.workloadStore.GetNodeCommand(ctx, result.ID); err == nil && command.NodeID == reg.NodeID && (command.Command == "load_model" || command.Command == "unload_model") && !command.Uncertain && (command.Status == domain.NodeCommandSucceeded || command.Status == domain.NodeCommandFailed) {
+					if s.workloads != nil {
+						if err := s.workloads.ReconcileReplacedRuntimeCommand(ctx, command); err != nil {
+							s.log.Warn("replaced runtime transition remains pending", "command_id", command.ID, "target", command.Args["target_id"], "error", err)
+							continue
+						}
+					}
+					if err := s.sendAck(ctx, connection, true, "reconciled-command:"+result.ID); err != nil {
+						return
+					}
+				}
 			}
 
 		default:

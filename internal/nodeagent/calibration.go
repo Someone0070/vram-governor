@@ -21,12 +21,14 @@ func calibrationMarker() string {
 
 type calibrationHeartbeat struct {
 	wsproto.HeartbeatPayload
-	CalibrationToken       *string `json:"calibration_token"`
-	CalibrationIdleSeconds int     `json:"calibration_idle_seconds"`
-	CalibrationGranted     bool    `json:"calibration_granted"`
+	UnavailableTargets      []string `json:"unavailable_targets"`
+	UnavailableAccelerators []string `json:"unavailable_accelerators"`
+	CalibrationToken        *string  `json:"calibration_token"`
+	CalibrationIdleSeconds  int      `json:"calibration_idle_seconds"`
+	CalibrationGranted      bool     `json:"calibration_granted"`
 }
 
-func sendCalibrationHeartbeat(ctx context.Context, conn *websocket.Conn, nodeID string, ready bool) error {
+func sendCalibrationHeartbeat(ctx context.Context, conn *websocket.Conn, nodeID string, ready bool, availability ...commandAvailability) error {
 	data, err := os.ReadFile(calibrationMarker())
 	token := ""
 	seconds := 3600 // vram-llama-autocal.timer runs hourly
@@ -48,7 +50,11 @@ func sendCalibrationHeartbeat(ctx context.Context, conn *websocket.Conn, nodeID 
 	}
 	ack, _ := os.ReadFile(calibrationMarker() + ".ack")
 	granted := token != "" && string(ack) == token
-	return sendEnvelope(ctx, conn, wsproto.MsgHeartbeat, calibrationHeartbeat{HeartbeatPayload: wsproto.HeartbeatPayload{NodeID: nodeID, Ready: ready}, CalibrationToken: &token, CalibrationIdleSeconds: seconds, CalibrationGranted: granted})
+	var blocked commandAvailability
+	if len(availability) > 0 {
+		blocked = availability[0]
+	}
+	return sendEnvelope(ctx, conn, wsproto.MsgHeartbeat, calibrationHeartbeat{UnavailableTargets: blocked.Targets, UnavailableAccelerators: blocked.Accelerators, HeartbeatPayload: wsproto.HeartbeatPayload{NodeID: nodeID, Ready: ready}, CalibrationToken: &token, CalibrationIdleSeconds: seconds, CalibrationGranted: granted})
 }
 
 func recordCalibrationAck(payload []byte) {

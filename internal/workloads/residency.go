@@ -487,7 +487,7 @@ func (m *Manager) observeTargetResidency(ctx context.Context, target Target) boo
 var fencedHotGrace = 90 * time.Second
 
 func (m *Manager) hasFencedHotTransition(ctx context.Context, target Target, model string) bool {
-	transitions, err := m.store.ListResidencyTransitions(ctx, -1)
+	transitions, err := m.store.ListTargetResidencyTransitions(ctx, target.ID, model)
 	if err != nil {
 		return false
 	}
@@ -2478,7 +2478,7 @@ func (m *Manager) initializeResidencyRecovery(ctx context.Context) {
 	// Scan the durable transition inventory directly. Reclaim transitions may
 	// legitimately have no ModelResidency projection, so recovery cannot be
 	// discovered only by walking projections.
-	transitions, transitionErr := m.store.ListResidencyTransitions(ctx, -1)
+	transitions, transitionErr := m.store.ListRecoverableResidencyTransitions(ctx, "")
 	if transitionErr != nil {
 		m.log.Warn("list residency transitions for recovery", "err", transitionErr)
 		return
@@ -2490,28 +2490,6 @@ func (m *Manager) initializeResidencyRecovery(ctx context.Context) {
 			recovered[transition.ID] = struct{}{}
 		} else if transition != nil {
 			settled[transition.ID] = struct{}{}
-		}
-	}
-	// Keep the projection walk as a compatibility fallback for stores that
-	// return transition rows without complete target metadata.
-	residencies, err := m.store.ListModelResidencies(ctx)
-	if err != nil {
-		m.log.Warn("list residency transitions for recovery", "err", err)
-		residencies = nil
-	}
-	for _, residency := range residencies {
-		if residency == nil {
-			continue
-		}
-		rows, listErr := m.store.ListActiveResidencyTransitions(ctx, residency.TargetID, residency.Model)
-		if listErr != nil {
-			m.log.Warn("list resource residency transitions for recovery", "target", residency.TargetID, "model", residency.Model, "err", listErr)
-			continue
-		}
-		for _, transition := range rows {
-			if transition != nil {
-				recovered[transition.ID] = struct{}{}
-			}
 		}
 	}
 	m.mu.Lock()
@@ -2533,28 +2511,19 @@ func recoverableResidencyTransition(transition *domain.ResidencyTransition) bool
 
 func (m *Manager) recoverRegisteredResidencyTransitions(ctx context.Context) {
 	m.recoverPendingResidencyObservations(ctx)
-	m.mu.RLock()
-	targetIDs := make([]string, 0, len(m.targets))
-	seen := make(map[string]struct{}, len(m.targets))
-	for targetID := range m.targets {
-		targetIDs = append(targetIDs, targetID)
-		seen[targetID] = struct{}{}
+	rows, err := m.store.ListRecoverableResidencyTransitions(ctx, "")
+	if err != nil {
+		m.log.Warn("list residency transitions for recovery", "err", err)
+		return
 	}
-	recoveryIDs := make([]string, 0, len(m.recoveryTransitions))
-	for transitionID := range m.recoveryTransitions {
-		recoveryIDs = append(recoveryIDs, transitionID)
-	}
-	m.mu.RUnlock()
-	for _, transitionID := range recoveryIDs {
-		if transition, err := m.store.GetResidencyTransition(ctx, transitionID); err == nil && transition != nil {
-			if _, exists := seen[transition.TargetID]; !exists {
-				targetIDs = append(targetIDs, transition.TargetID)
-				seen[transition.TargetID] = struct{}{}
-			}
+	byTarget := make(map[string][]*domain.ResidencyTransition)
+	for _, row := range rows {
+		if row != nil {
+			byTarget[row.TargetID] = append(byTarget[row.TargetID], row)
 		}
 	}
-	for _, targetID := range targetIDs {
-		m.recoverResidencyTransitionsForTarget(ctx, targetID)
+	for targetID, transitions := range byTarget {
+		m.recoverResidencyTransitionRows(ctx, targetID, transitions)
 	}
 }
 
@@ -2586,22 +2555,15 @@ func (m *Manager) recoverPendingResidencyObservations(ctx context.Context) {
 }
 
 func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targetID string) {
-	m.mu.RLock()
-	hasRecovery := len(m.recoveryTransitions) > 0
-	m.mu.RUnlock()
-	if !hasRecovery {
-		return
-	}
-	allTransitions, err := m.store.ListResidencyTransitions(ctx, -1)
+	rows, err := m.store.ListRecoverableResidencyTransitions(ctx, targetID)
 	if err != nil {
 		return
 	}
-	rows := make([]*domain.ResidencyTransition, 0)
-	for _, candidate := range allTransitions {
-		if candidate != nil && candidate.TargetID == targetID && recoverableResidencyTransition(candidate) {
-			rows = append(rows, candidate)
-		}
-	}
+	m.recoverResidencyTransitionRows(ctx, targetID, rows)
+}
+
+// A recovery pass shares one filtered inventory across all registered targets.
+func (m *Manager) recoverResidencyTransitionRows(ctx context.Context, targetID string, rows []*domain.ResidencyTransition) {
 	if len(rows) == 0 {
 		return
 	}

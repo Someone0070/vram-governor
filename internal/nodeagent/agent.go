@@ -197,7 +197,13 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 	}
 	connectionOrdinal := nodeConnectionSequence.Add(1)
 	reg.Adapters = discoverAdaptersForSession(ctx, cfg, log, commands, connectionOrdinal > 1)
-	if err := sendEnvelope(ctx, conn, wsproto.MsgRegister, reg); err != nil {
+	availability := commands.availability()
+	registration := struct {
+		wsproto.RegisterPayload
+		UnavailableTargets      []string `json:"unavailable_targets,omitempty"`
+		UnavailableAccelerators []string `json:"unavailable_accelerators,omitempty"`
+	}{reg, availability.Targets, availability.Accelerators}
+	if err := sendEnvelope(ctx, conn, wsproto.MsgRegister, registration); err != nil {
 		return 0, err
 	}
 
@@ -221,20 +227,14 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 	establishedAt := time.Now()
 	sessionCtx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
-	if commands.HasPending() {
-		if err := commands.ReconcilePending(sessionCtx); err != nil {
-			log.Warn("pending command reconciliation remains blocked", "error", boundedLogText(err.Error(), 240))
-		}
-	}
-	if err := commands.ReconcileWarmManifests(sessionCtx); err != nil {
-		log.Warn("restored warm manifest reconciliation remains blocked", "error", boundedLogText(err.Error(), 240))
-	}
 
 	errCh := make(chan error, 2)
 	capabilitiesCh := make(chan []wsproto.AdapterAdvertisement, 1)
 	commandResultsCh := make(chan wsproto.CommandResultPayload, 8)
+	acknowledgedResults := make(chan string, 8)
 	telemetryCh := make(chan wsproto.TelemetryPayload, 1)
 	go capabilityDiscoveryLoop(sessionCtx, cfg, log, capabilitiesCh, commands)
+	go commands.reconciliationLoop(sessionCtx, commandResultsCh, acknowledgedResults)
 	go telemetrySamplingLoop(sessionCtx, cfg, log, sampler, logs, QueryGPUTelemetry, telemetryCh)
 
 	// Reader goroutine verifies and executes only the node agent's fixed
@@ -248,6 +248,14 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 			}
 			if env.Type == wsproto.MsgAck {
 				recordCalibrationAck(env.Payload)
+				var ack wsproto.AckPayload
+				if json.Unmarshal(env.Payload, &ack) == nil && ack.OK && strings.HasPrefix(ack.Message, "reconciled-command:") {
+					select {
+					case acknowledgedResults <- strings.TrimPrefix(ack.Message, "reconciled-command:"):
+					case <-sessionCtx.Done():
+						return
+					}
+				}
 				continue
 			}
 			if env.Type == wsproto.MsgWarmHint {
@@ -273,7 +281,7 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 	// Liveness is deliberately independent from GPU/system sampling. Driver
 	// tools can stall while a model is loading; that must not make a healthy
 	// node look disconnected or invalidate a running workload's lease.
-	if err := sendCalibrationHeartbeat(sessionCtx, conn, cfg.NodeID, commands.Ready()); err != nil {
+	if err := sendCalibrationHeartbeat(sessionCtx, conn, cfg.NodeID, commands.Ready(), commands.availability()); err != nil {
 		return time.Since(establishedAt), err
 	}
 
@@ -282,13 +290,14 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 		interval := time.Duration(cfg.HeartbeatIntervalSeconds) * time.Second
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		refreshedRuntimeResults := make(map[string]bool)
 		for {
 			select {
 			case <-sessionCtx.Done():
 				errCh <- sessionCtx.Err()
 				return
 			case <-ticker.C:
-				if err := sendCalibrationHeartbeat(sessionCtx, conn, cfg.NodeID, commands.Ready()); err != nil {
+				if err := sendCalibrationHeartbeat(sessionCtx, conn, cfg.NodeID, commands.Ready(), commands.availability()); err != nil {
 					errCh <- err
 					return
 				}
@@ -304,9 +313,19 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 					return
 				}
 			case result := <-commandResultsCh:
-				if err := sendCommandResult(sessionCtx, conn, cfg.NodeID, commands.Ready(), result); err != nil {
+				if err := sendCommandResult(sessionCtx, conn, cfg.NodeID, commands.Ready(), result, commands.availability()); err != nil {
 					errCh <- err
 					return
+				}
+				if _, replaced := result.Result["original_runtime_identity"]; replaced && !refreshedRuntimeResults[result.ID] {
+					refreshedRuntimeResults[result.ID] = true
+					go func() {
+						advertisements := discoverAdapters(sessionCtx, cfg, log, commands)
+						select {
+						case capabilitiesCh <- advertisements:
+						case <-sessionCtx.Done():
+						}
+					}()
 				}
 			}
 		}
@@ -515,8 +534,8 @@ func boundedLogText(text string, limit int) string {
 
 // sendCommandResult publishes stable readiness before releasing the controller
 // waiter. A heartbeat sent during the command may still say not-ready.
-func sendCommandResult(ctx context.Context, conn *websocket.Conn, nodeID string, ready bool, result wsproto.CommandResultPayload) error {
-	if err := sendHeartbeat(ctx, conn, nodeID, ready); err != nil {
+func sendCommandResult(ctx context.Context, conn *websocket.Conn, nodeID string, ready bool, result wsproto.CommandResultPayload, availability ...commandAvailability) error {
+	if err := sendCalibrationHeartbeat(ctx, conn, nodeID, ready, availability...); err != nil {
 		return err
 	}
 	return sendEnvelope(ctx, conn, wsproto.MsgCommandResult, result)

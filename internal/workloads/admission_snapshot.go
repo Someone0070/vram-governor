@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/store"
 )
 
 type workloadSnapshotKey struct{}
@@ -23,6 +24,8 @@ type workloadSnapshot struct {
 	queuedModels      map[string]int
 	unresolvedModels  map[string]*domain.Workload
 	models            map[string]string
+	history           map[store.WorkloadHistoryFilter][]*domain.Workload
+	historyErrors     map[store.WorkloadHistoryFilter]error
 }
 
 func snapshotFromContext(ctx context.Context) *workloadSnapshot {
@@ -35,7 +38,7 @@ func newWorkloadSnapshot(rows []*domain.Workload, err error) *workloadSnapshot {
 		positions: make(map[string]int, len(rows)), err: err,
 		queuedTargets: make(map[string]int), runningPrincipals: make(map[string]int),
 		queuedModels: make(map[string]int), unresolvedModels: make(map[string]*domain.Workload),
-		models: make(map[string]string),
+		models: make(map[string]string), history: make(map[store.WorkloadHistoryFilter][]*domain.Workload), historyErrors: make(map[store.WorkloadHistoryFilter]error),
 	}
 	for _, row := range rows {
 		snapshot.update(row)
@@ -50,14 +53,14 @@ func (m *Manager) withWorkloadSnapshot(ctx context.Context) context.Context {
 	if snapshotFromContext(ctx) != nil {
 		return ctx
 	}
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.store.ListControllerWorkloads(ctx)
 	return context.WithValue(ctx, workloadSnapshotKey{}, newWorkloadSnapshot(rows, err))
 }
 
 func (m *Manager) listWorkloads(ctx context.Context) ([]*domain.Workload, error) {
 	snapshot := snapshotFromContext(ctx)
 	if snapshot == nil {
-		return m.store.ListWorkloads(ctx)
+		return m.store.ListControllerWorkloads(ctx)
 	}
 	snapshot.mu.Lock()
 	defer snapshot.mu.Unlock()
@@ -239,4 +242,20 @@ func (m *Manager) modelHasQueuedDemandAtLeast(ctx context.Context, model string,
 		}
 	}
 	return false
+}
+
+// Each distinct history predicate is read once per pass. History rows never
+// widen the active-demand inventory or reintroduce terminal payload scans.
+func (m *Manager) workloadHistory(ctx context.Context, filter store.WorkloadHistoryFilter) ([]*domain.Workload, error) {
+	snapshot := snapshotFromContext(ctx)
+	if snapshot == nil {
+		return m.store.ListWorkloadHistory(ctx, filter)
+	}
+	snapshot.mu.Lock()
+	defer snapshot.mu.Unlock()
+	if _, found := snapshot.history[filter]; !found {
+		rows, err := m.store.ListWorkloadHistory(ctx, filter)
+		snapshot.history[filter], snapshot.historyErrors[filter] = rows, err
+	}
+	return snapshot.history[filter], snapshot.historyErrors[filter]
 }
