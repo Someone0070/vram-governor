@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 	"vram-governor/internal/capability"
@@ -42,5 +43,68 @@ func TestPlannerCLIExports(t *testing.T) {
 	}
 	if err := execute(nil, &out); err == nil {
 		t.Fatal("accepted missing sources")
+	}
+}
+
+func TestCLIAllUnplacedReportsThenFails(t *testing.T) {
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "trace.jsonl")
+	capPath := filepath.Join(dir, "capability.json")
+	r := trace.Record{ID: "missing", Arrival: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Model: "no-evidence", MaxOutput: 10}
+	b, _ := json.Marshal(r)
+	if err := os.WriteFile(tracePath, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(capPath, []byte("[]"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err := execute([]string{"-trace", tracePath, "-capability", capPath}, &out)
+	if err == nil || !strings.Contains(err.Error(), "every job is unplaced") {
+		t.Fatalf("all-unplaced run succeeded: %v", err)
+	}
+	var result []sim.Metrics
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range result {
+		if m.UnplacedCount != 1 || len(m.UnplacedExamples) != 1 || m.UnplacedExamples[0].Reason == "" {
+			t.Fatal(m)
+		}
+	}
+}
+func TestCLIValidateAndDetails(t *testing.T) {
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "trace.jsonl")
+	capPath := filepath.Join(dir, "capability.json")
+	arrival := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	start := arrival.Add(5 * time.Second)
+	finish := start.Add(10 * time.Second)
+	r := trace.Record{ID: "j", Arrival: arrival, AdmittedAt: &start, StartedAt: &start, FinishedAt: &finish, Status: "succeeded", Model: "m", TargetID: "target", AcceleratorIDs: []string{"n-gpu2"}, CompletionTokens: 100, DecodeTPS: 10}
+	b, _ := json.Marshal(r)
+	if err := os.WriteFile(tracePath, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(capPath, []byte("[]"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := execute([]string{"-validate", "-details", "-trace", tracePath, "-capability", capPath}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Validation sim.Validation
+		Comparison []sim.Metrics
+	}
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Validation.ActualWait.Median != 5 || result.Validation.SimulatedWait.Median != 0 || result.Validation.ActualService.Median != 10 || len(result.Validation.PerJob) != 1 || len(result.Comparison) != 2 {
+		t.Fatalf("wrong validation output: %s", out.String())
+	}
+	for _, m := range result.Comparison {
+		if len(m.Jobs) != 1 || m.CardBusyShare["n-gpu2"] <= 0 || m.UnplacedCount != 0 {
+			t.Fatal(m)
+		}
 	}
 }

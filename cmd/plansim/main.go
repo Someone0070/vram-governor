@@ -40,6 +40,8 @@ func source(path string) (io.ReadCloser, error) {
 }
 func execute(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("plansim", flag.ContinueOnError)
+	validate := flags.Bool("validate", false, "compare today replay with actual trace outcomes")
+	details := flags.Bool("details", false, "include per-job replay and validation results")
 	tracePath := flags.String("trace", "", "trace JSONL file or admin URL")
 	capabilityPath := flags.String("capability", "", "capability JSON file or admin URL")
 	if err := flags.Parse(args); err != nil {
@@ -78,31 +80,43 @@ func execute(args []string, out io.Writer) error {
 	if err = json.NewDecoder(capInput).Decode(&views); err != nil {
 		return err
 	}
-	arrivals := trace.Arrivals(records)
-	// Measured completion lengths supply replay demand where max_output was
-	// absent; arrival timing and ordering always come from trace.Arrivals.
-	ordered := append([]trace.Record(nil), records...)
-	sortRecords(ordered)
-	jobs := []planner.Job{}
-	for i := range arrivals {
-		if ordered[i].CompletionTokens > 0 {
-			arrivals[i].MaxOutput = int(ordered[i].CompletionTokens)
-		}
-		jobs = append(jobs, planner.Job{Model: arrivals[i].Model, PromptTokens: float64(arrivals[i].PromptTokens), OutputTokens: float64(arrivals[i].MaxOutput), Context: int(arrivals[i].PromptTokens) + arrivals[i].MaxOutput})
-	}
-	nodes := planner.ExportNodes(views)
-	fleet := planner.Snapshot{Nodes: nodes, Candidates: planner.Candidates(nodes, views, jobs, nil)}
+	evidence := sim.BuildEvidence(records, views)
 	results := []sim.Metrics{}
+	var replayErr error
+	var validation sim.Validation
 	for _, policy := range []string{"today", "planner"} {
-		r, err := sim.Replay(fleet, arrivals, policy)
-		if err != nil {
-			return err
+		r, err := sim.ReplayRecords(evidence, records, policy)
+		if policy == "today" && *validate {
+			validation = sim.Validate(records, r)
+		}
+		if err != nil && replayErr == nil {
+			replayErr = err
+		}
+		if !*details {
+			r.Jobs = nil
+		}
+		if len(r.UnplacedExamples) > 5 {
+			r.UnplacedExamples = r.UnplacedExamples[:5]
 		}
 		results = append(results, r)
 	}
 	encoder := json.NewEncoder(out)
 	encoder.SetIndent("", "  ")
-	return encoder.Encode(results)
+	if *validate {
+		if !*details {
+			validation.PerJob = nil
+		}
+		err = encoder.Encode(struct {
+			Validation sim.Validation `json:"validation"`
+			Comparison []sim.Metrics  `json:"comparison"`
+		}{validation, results})
+	} else {
+		err = encoder.Encode(results)
+	}
+	if err != nil {
+		return err
+	}
+	return replayErr
 }
 func main() {
 	if err := execute(os.Args[1:], os.Stdout); err != nil {

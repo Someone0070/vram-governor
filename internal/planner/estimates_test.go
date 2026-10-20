@@ -105,3 +105,11 @@ func TestUnknownLoadNeverCreatesFreeSwitch(t *testing.T) {
 		t.Fatalf("unknown load treated as free: %+v", got)
 	}
 }
+
+func TestSameModelLoadWithoutSizeMetadata(t *testing.T) {
+	views := []CapabilityView{{Model: "speech", Cards: []string{"n-gpu0"}, LoadTime: map[string]float64{"disk": 7}}}
+	got, why := LoadEstimate("speech", []string{"n-gpu2"}, views, "disk")
+	if got != 7 || why != "same-model-bytes:disk" {
+		t.Fatalf("lost same-model measured load without weights: %v %s", got, why)
+	}
+}

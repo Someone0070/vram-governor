@@ -15,14 +15,21 @@ type BusyPeriod struct {
 	Makespan float64 `json:"makespan"`
 }
 type Metrics struct {
-	Policy        string             `json:"policy"`
-	BusyPeriods   []BusyPeriod       `json:"busy_periods"`
-	Makespan      float64            `json:"makespan"`
-	MeanQueueWait float64            `json:"mean_queue_wait"`
-	P90QueueWait  float64            `json:"p90_queue_wait"`
-	CardBusyShare map[string]float64 `json:"card_busy_share"`
-	Switches      int                `json:"switches"`
-	Unplaced      []string           `json:"unplaced"`
+	TraceRejected    []string           `json:"trace_rejected,omitempty"`
+	Jobs             []JobResult        `json:"jobs,omitempty"`
+	UnplacedCount    int                `json:"unplaced_count"`
+	UnplacedExamples []UnplacedJob      `json:"unplaced_examples"`
+	MedianQueueWait  float64            `json:"median_queue_wait"`
+	MedianService    float64            `json:"median_service"`
+	P90Service       float64            `json:"p90_service"`
+	Policy           string             `json:"policy"`
+	BusyPeriods      []BusyPeriod       `json:"busy_periods"`
+	Makespan         float64            `json:"makespan"`
+	MeanQueueWait    float64            `json:"mean_queue_wait"`
+	P90QueueWait     float64            `json:"p90_queue_wait"`
+	CardBusyShare    map[string]float64 `json:"card_busy_share"`
+	Switches         int                `json:"switches"`
+	Unplaced         []string           `json:"unplaced"`
 }
 type task struct {
 	job     planner.Job

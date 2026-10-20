@@ -192,3 +192,20 @@ func TestPlannerCompletionTimeBreaksEqualMakespan(t *testing.T) {
 		t.Fatalf("completion tie-break ignored: %+v", p)
 	}
 }
+
+func TestSearchWithBudgetCapsWorkAndRemainsDeterministic(t *testing.T) {
+	s := Snapshot{Nodes: []Node{{ID: "n", Cards: []Card{{ID: "a"}, {ID: "b"}}}}, Jobs: []Job{{ID: "one", Model: "m", OutputTokens: 100, Context: 100}, {ID: "two", Model: "other", OutputTokens: 100, Context: 100}}}
+	for _, model := range []string{"m", "other"} {
+		for _, card := range []string{"a", "b"} {
+			s.Candidates = append(s.Candidates, Placement{ID: model + card, NodeID: "n", Model: model, Cards: []string{card}, Slots: 1, Context: 1000, LoadSeconds: 1, DecodeTPS: 10})
+		}
+	}
+	a := SearchWithBudget(s, 1)
+	if a.Evaluations > 1 || len(a.Unplaced) > 0 {
+		t.Fatalf("work cap or baseline lost: %+v", a)
+	}
+	b := SearchWithBudget(s, 1)
+	if !reflect.DeepEqual(a, b) {
+		t.Fatal("work cap depends on execution timing")
+	}
+}

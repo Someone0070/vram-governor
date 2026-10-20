@@ -168,6 +168,13 @@ func LoadEstimate(model string, cards []string, views []CapabilityView, tier str
 		if v.Model == model && capability.CardKey(cards) == capability.CardKey(v.Cards) {
 			exact = append(exact, seconds)
 		}
+		if v.Model == model {
+			if bytes > 0 && weightBytes(v) > 0 {
+				same = append(same, seconds*bytes/weightBytes(v))
+			} else {
+				same = append(same, seconds)
+			}
+		}
 		size := weightBytes(v)
 		if size > 0 && bytes > 0 {
 			scaled := seconds * bytes / size

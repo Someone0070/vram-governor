@@ -417,7 +417,11 @@ func Keep(s Snapshot) Plan {
 // decisions when identical snapshots run under different controller load.
 // The operation allowance targets 50 ms; small fleets exhaust improvement
 // first. It is a work bound, not a machine-dependent wall-clock guarantee.
-func Search(s Snapshot) Plan {
+func Search(s Snapshot) Plan { return SearchWithBudget(s, 0) }
+
+// SearchWithBudget additionally caps candidate evaluations for event replay.
+// A non-positive limit uses the normal adaptive work allowance.
+func SearchWithBudget(s Snapshot, maxEvaluations int) Plan {
 	if p, ok := unknownResidentPlan(s); ok {
 		return p
 	}
@@ -427,11 +431,14 @@ func Search(s Snapshot) Plan {
 	evaluations := 0
 	work := max(1, len(s.Jobs)*len(s.Jobs)*max(1, len(gs)))
 	budget := max(len(gs), max(16, min(2000, 200000/work)))
+	if maxEvaluations > 0 {
+		budget = min(budget, maxEvaluations)
+	}
 	for i, g := range gs {
 		best := evaluate(s, gs, chosen)
 		stopAt := evaluations + max(1, (budget-evaluations)/max(1, len(gs)-i))
 		for _, p := range g.candidates {
-			if evaluations >= stopAt {
+			if evaluations >= min(stopAt, budget) {
 				break
 			}
 			trial := append([]Placement(nil), chosen...)
