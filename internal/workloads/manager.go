@@ -29,6 +29,7 @@ type Manager struct {
 	probes           probeControlState
 	inference        inferenceState
 	draining         atomic.Bool
+	drainMu          sync.RWMutex // serializes drain with terminal and retention writes
 	liveProgress     liveProgressTable
 	slowWatch        slowWatchdog
 	asyncRuns        sync.Map // workload id -> asyncRunRef of its backend run
@@ -838,6 +839,11 @@ func (a *HTTPAdapter) resumedProtocolFailure(workloadID string, target Target, l
 // capacity.
 func (m *Manager) retainReservationForBackendCleanup(ctx context.Context, id string, reservation *targetReservation, adapter Adapter, target Target, handle *domain.ExecutionHandle, disposition, message string) error {
 	var journalErr error
+	if m.draining.Load() {
+		if w, err := m.store.GetWorkload(context.WithoutCancel(ctx), id); err == nil && w.Request.EdgeRequestID != "" && w.CancellationOwner == "" {
+			disposition = "" // retain physical cleanup, never a shutdown cancellation
+		}
+	}
 	if reservation != nil {
 		if reservation.checkpointOperationID == "" {
 			reservation.checkpointOperationID = checkpointOperationIDFromHandle(handle)
@@ -946,6 +952,10 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 	if !intent.ReleaseConfirmed {
 		return errors.New("terminal continuation release is not confirmed")
 	}
+	if m.draining.Load() && workload.Request.EdgeRequestID != "" && workload.CancellationOwner == "" && !isTerminalWorkloadStatus(workload.Status) && intent.TerminalDisposition != "success" {
+		// Release is confirmed. Do not carry a shutdown error into startup recovery.
+		return m.deleteLeaseCleanupIntent(ctx, intent)
+	}
 	terminalStatus := map[string]domain.WorkloadStatus{"success": domain.WorkloadSucceeded, "failure": domain.WorkloadFailed, "cancel": domain.WorkloadCancelled}[intent.TerminalDisposition]
 	if terminalStatus == "" {
 		return fmt.Errorf("unknown terminal lease disposition %q", intent.TerminalDisposition)
@@ -969,6 +979,9 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 				workload.CancellationOwner = ""
 			}
 			if _, err := m.replaceWorkloadCAS(ctx, workload, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), expectedOwner); err != nil {
+				if errors.Is(err, ErrDraining) {
+					return m.deleteLeaseCleanupIntent(ctx, intent)
+				}
 				return err
 			}
 		}
@@ -2954,7 +2967,17 @@ func (m *Manager) Start(ctx context.Context) {
 		}
 		return
 	}
-	recoveryCtx, recoveryCancel := context.WithCancel(ctx)
+	// Mark drain before parent cancellation reaches executions. The controller's
+	// signal context ends before its HTTP shutdown calls BeginDrain.
+	recoveryCtx, cancelRecovery := context.WithCancel(context.WithoutCancel(ctx))
+	stopParent := context.AfterFunc(ctx, func() {
+		m.BeginDrain()
+		cancelRecovery()
+	})
+	recoveryCancel := func() {
+		stopParent()
+		cancelRecovery()
+	}
 	m.recoveryCtx, m.recoveryCancel, m.recoveryStarted = recoveryCtx, recoveryCancel, true
 	m.managerCtx, m.managerCancel = recoveryCtx, recoveryCancel
 	m.lifecycleStarting = true
@@ -3835,7 +3858,13 @@ func (m *Manager) recordCheckpointCleanupState(ctx context.Context, operationID,
 		if err != nil {
 			return nil, err
 		}
-		if op.CleanupState == state && (handle == nil || checkpointRecoveryHandleMatches(op.CleanupHandle, handle)) && (message == "" || op.CleanupMessage == message) {
+		preserve := false
+		if m.draining.Load() {
+			if w, err := m.store.GetWorkload(cleanupCtx, op.WorkloadID); err == nil {
+				preserve = w.Request.EdgeRequestID != "" && w.CancellationOwner == "" && !isTerminalWorkloadStatus(w.Status)
+			}
+		}
+		if !preserve && op.CleanupState == state && (handle == nil || checkpointRecoveryHandleMatches(op.CleanupHandle, handle)) && (message == "" || op.CleanupMessage == message) {
 			return op, nil
 		}
 		generation := op.CleanupGeneration
@@ -3892,7 +3921,9 @@ func (m *Manager) recordCheckpointCleanupState(ctx context.Context, operationID,
 		// disposition. Preserve the durable intent in that case: clearing a
 		// previously recorded failure/cancel here would make a later retry lose
 		// the requested projection finalization after a restart.
-		if disposition != "" {
+		if preserve {
+			op.CleanupTerminalDisposition = ""
+		} else if disposition != "" {
 			op.CleanupTerminalDisposition = disposition
 		}
 		if message != "" {
@@ -3995,7 +4026,7 @@ func (m *Manager) cancelCheckpointRecoveryHandle(ctx context.Context, op *store.
 // shutdown after cancelling its signal context, making registration and
 // recovery lifetimes explicit and preventing post-close store writes.
 func (m *Manager) Close() {
-	m.draining.Store(true)
+	m.BeginDrain()
 	m.lifecycleMu.Lock()
 	if m.lifecycleClosed {
 		m.lifecycleMu.Unlock()
@@ -4470,7 +4501,7 @@ func (m *Manager) mutateWorkloadCAS(ctx context.Context, id string, allowed map[
 			return nil, store.ErrWorkloadConflict
 		}
 		completeAdmissionDecision(current)
-		updated, err := m.store.CompareAndSwapWorkload(ctx, current, expectedRevision, expectedStatus, expectedCancellationOwner)
+		updated, err := m.compareAndSwapWorkload(ctx, current, expectedRevision, expectedStatus, expectedCancellationOwner)
 		if err == nil {
 			m.updateWorkloadSnapshot(ctx, updated)
 			return updated, nil
@@ -4551,7 +4582,7 @@ func (m *Manager) replaceWorkloadCASAttempt(ctx context.Context, desired *domain
 		}
 	}
 	completeAdmissionDecision(&snapshot)
-	updated, err := m.store.CompareAndSwapWorkload(ctx, &snapshot, current.Revision, current.Status, expectedCancellationOwner)
+	updated, err := m.compareAndSwapWorkload(ctx, &snapshot, current.Revision, current.Status, expectedCancellationOwner)
 	if err == nil {
 		m.updateWorkloadSnapshot(ctx, updated)
 	}
@@ -7661,6 +7692,7 @@ type streamSession struct {
 	preemptRequested    bool
 	clientDisconnected  bool
 	delivered           bool
+	segmentDelivered    bool // output from this backend attempt, excluding the resume prefix
 	lastActivity        time.Time
 	poolPaused          bool
 	responseOutput      json.RawMessage
@@ -9429,6 +9461,7 @@ func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) er
 				session.transcript = append(session.transcript, chunk...)
 			}
 			session.poolPaused = len(row.ResumeDelivered.Events) > 0
+			session.delivered = session.poolPaused
 		}
 	}
 	ticker := time.NewTicker(25 * time.Millisecond)
@@ -9498,7 +9531,7 @@ func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) er
 
 	// Client disconnect is a session event, not a backend-segment event. The
 	// callback cancels only the currently running segment; if the victim is
-	// waiting for re-admission the cancellation path below settles it durably.
+	// waiting for re-admission the disconnect path below preserves edge ownership.
 	stopClientCancellation := context.AfterFunc(ctx, func() {
 		session.disconnect()
 		m.mu.RLock()
@@ -9536,17 +9569,17 @@ func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) er
 					session.disconnect()
 					cancelCtx := context.WithoutCancel(ctx)
 					if current, getErr := m.store.GetWorkload(cancelCtx, id); getErr == nil {
-						_ = m.Cancel(cancelCtx, id, current.Request.OwnerID, false)
+						_ = m.cancelDisconnectedStream(cancelCtx, current)
 					}
 					return row, err
 				}
 			case <-ctx.Done():
 				keepalive.Stop()
 				// A queued checkpoint victim has no active segment for the callback to
-				// cancel. Use the manager's durable cancellation path to settle it.
+				// cancel. Settle a direct client, or leave an edge client for reattachment.
 				cancelCtx := context.WithoutCancel(ctx)
 				if current, getErr := m.store.GetWorkload(cancelCtx, id); getErr == nil {
-					if cancelErr := m.Cancel(cancelCtx, id, current.Request.OwnerID, false); cancelErr != nil {
+					if cancelErr := m.cancelDisconnectedStream(cancelCtx, current); cancelErr != nil {
 						m.log.Error("interactive stream cancellation cleanup remains fenced", "workload_id", id, "error", cancelErr)
 					}
 				}
@@ -9556,7 +9589,7 @@ func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) er
 				if session.isDisconnected() {
 					cancelCtx := context.WithoutCancel(ctx)
 					if current, getErr := m.store.GetWorkload(cancelCtx, id); getErr == nil {
-						if cancelErr := m.Cancel(cancelCtx, id, current.Request.OwnerID, false); cancelErr != nil {
+						if cancelErr := m.cancelDisconnectedStream(cancelCtx, current); cancelErr != nil {
 							m.log.Error("interactive stream disconnect cleanup remains fenced", "workload_id", id, "error", cancelErr)
 						}
 					}
@@ -9578,6 +9611,9 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	if session == nil {
 		session = newStreamSession(nil)
 	}
+	session.mu.Lock()
+	session.segmentDelivered = false
+	session.mu.Unlock()
 	emit := func(chunk []byte) error {
 		session.mu.Lock()
 		defer session.mu.Unlock()
@@ -9588,6 +9624,7 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 		err := session.emit(chunk)
 		if err == nil && len(chunk) > 0 {
 			session.delivered = true
+			session.segmentDelivered = true
 			session.recordForwardedLocked(chunk)
 			session.transcript = append(session.transcript, chunk...)
 		}
@@ -10088,6 +10125,9 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 			return current, errors.Join(failure, journalErr)
 		}
 	}
+	if err := m.persistStreamPrefix(ctx, w.Request.ID, session); err != nil {
+		return current, errors.Join(failure, err)
+	}
 	if !clientGone && leaseErr == nil && backendParked(failure) {
 		if m.retryProviderFailure(ctx, current, target, failure) {
 			latest, getErr := m.store.GetWorkload(ctx, w.Request.ID)
@@ -10098,7 +10138,11 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 		}
 	}
 	session.mu.Lock()
-	canRetry := !clientGone && !session.delivered && leaseErr == nil && (w.ExecutionAttempts < 4 || localRuntimeFailure(target, failure))
+	canResume := session.poolResumeSupported && !session.poolUnsafe
+	canRetry := !clientGone && !session.segmentDelivered && (!session.delivered || canResume) && leaseErr == nil && (w.ExecutionAttempts < 4 || localRuntimeFailure(target, failure))
+	if canRetry && session.delivered {
+		session.poolPaused = true // rebuild the same assistant prefill on the next attempt
+	}
 	session.mu.Unlock()
 	if canRetry {
 		m.requeueAfterReleasedAttempt(ctx, w, reservation, message, "stream ended before output; retrying with attached client")

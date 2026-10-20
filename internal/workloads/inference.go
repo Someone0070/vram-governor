@@ -63,7 +63,14 @@ func (m *Manager) retention() (time.Duration, time.Duration) {
 	}
 	return ttl, window
 }
-func (m *Manager) BeginDrain() { m.draining.Store(true) }
+func (m *Manager) BeginDrain() {
+	m.drainMu.Lock()
+	m.draining.Store(true)
+	m.drainMu.Unlock()
+}
+
+// Draining also covers Close, which marks drain before cancelling any work.
+func (m *Manager) Draining() bool { return m.draining.Load() }
 
 func durableInference(req domain.WorkloadRequest) bool {
 	return req.Plane == domain.PlaneOpenAI && (req.EdgeRequestID != "" || req.RequestFingerprint != "")
@@ -183,6 +190,8 @@ func (m *Manager) Submit(ctx context.Context, req domain.WorkloadRequest) (*doma
 }
 
 func (m *Manager) HoldInference(ctx context.Context, id string) error {
+	m.drainMu.RLock()
+	defer m.drainMu.RUnlock()
 	// A drain cuts the edge's connection, not the client's: the edge
 	// reattaches by id. Holding here would let an identical request claim
 	// an answer whose client is still waiting.
@@ -558,4 +567,56 @@ func mergeInferenceProjection(dst, current *domain.Workload) {
 	dst.HeldUntil, dst.HeldConsumed, dst.ResumeDelivered = current.HeldUntil, current.HeldConsumed, current.ResumeDelivered
 	dst.Request.EdgeRequestID = current.Request.EdgeRequestID
 	dst.Request.EdgeRequestIDs = append([]string(nil), current.Request.EdgeRequestIDs...)
+}
+
+// compareAndSwapWorkload fences every controller terminal write against drain,
+// including delayed backend/lease cleanup and admission failures. Successful
+// completion during the HTTP grace period and explicitly owned cancellation
+// are still allowed to finish.
+func (m *Manager) compareAndSwapWorkload(ctx context.Context, w *domain.Workload, revision uint64, status domain.WorkloadStatus, owner string) (*domain.Workload, error) {
+	m.drainMu.RLock()
+	defer m.drainMu.RUnlock()
+	if m.draining.Load() && w.Request.EdgeRequestID != "" && owner == "" && !isTerminalWorkloadStatus(status) && isTerminalWorkloadStatus(w.Status) && w.Status != domain.WorkloadSucceeded {
+		return nil, ErrDraining
+	}
+	return m.store.CompareAndSwapWorkload(ctx, w, revision, status, owner)
+}
+
+// The edge owns client lifetime. Losing a manager session (including while
+// paused without a reservation) must never become a user cancellation.
+func (m *Manager) cancelDisconnectedStream(ctx context.Context, w *domain.Workload) error {
+	if w.Request.EdgeRequestID != "" {
+		return nil
+	}
+	return m.Cancel(ctx, w.Request.ID, w.Request.OwnerID, false)
+}
+
+// Save complete data events before returning a pool victim to admission. A
+// failed continuation must retain the same prefill, even before reattachment.
+func (m *Manager) persistStreamPrefix(ctx context.Context, id string, session *streamSession) error {
+	session.mu.Lock()
+	transcript := append([]byte(nil), session.transcript...)
+	session.mu.Unlock()
+	delivered := &domain.EdgeDelivered{}
+	for _, event := range bytes.Split(transcript, []byte("\n\n")) {
+		for _, line := range bytes.Split(event, []byte("\n")) {
+			data, ok := bytes.CutPrefix(line, []byte("data:"))
+			data = bytes.TrimSpace(data)
+			if ok && json.Valid(data) {
+				delivered.Events = append(delivered.Events, append(json.RawMessage(nil), data...))
+			}
+		}
+	}
+	if len(delivered.Events) == 0 {
+		return nil
+	}
+	_, err := m.mutateInference(ctx, id, func(w *domain.Workload) error {
+		if !durableInference(w.Request) {
+			return nil
+		}
+		w.ResumeDelivered = delivered
+		w.InferenceRevision++
+		return nil
+	})
+	return err
 }

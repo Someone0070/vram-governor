@@ -31,7 +31,7 @@ func waitPoolStream(t *testing.T, check func() bool) {
 // The fake backend honours final assistant prefills and emits only the new
 // suffix. In particular, a continuation may repeat the old prefix verbatim.
 func TestPoolPausesAttachedStream(t *testing.T) {
-	for _, phase := range []string{"silent", "content", "reasoning", "tool", "disconnect"} {
+	for _, phase := range []string{"silent", "content", "reasoning", "tool", "disconnect", "restart", "resume400-restart"} {
 		t.Run(phase, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
@@ -86,7 +86,7 @@ func TestPoolPausesAttachedStream(t *testing.T) {
 				if attempt == 1 {
 					flush("data: {\"prompt_progress\":{\"total\":1000,\"processed\":1000}}\n\n")
 					switch phase {
-					case "content":
+					case "content", "restart", "resume400-restart":
 						flush("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ha\"}}]}\n\n")
 					case "reasoning":
 						flush("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n")
@@ -98,6 +98,10 @@ func TestPoolPausesAttachedStream(t *testing.T) {
 					default:
 					}
 					<-r.Context().Done()
+					return
+				}
+				if phase == "resume400-restart" && attempt == 2 {
+					http.Error(w, "resume rejected", http.StatusBadRequest)
 					return
 				}
 				if phase == "reasoning" {
@@ -114,6 +118,11 @@ func TestPoolPausesAttachedStream(t *testing.T) {
 			backing := store.NewMemoryStore()
 			mgr := NewManager(quietLogger(), backing, time.Minute)
 			defer mgr.Close()
+			if strings.Contains(phase, "restart") {
+				// Own hub lifetime without starting the automatic scheduler: admission
+				// is driven explicitly below to inspect the failed resume in queue.
+				mgr.managerCtx, mgr.managerCancel = context.WithCancel(ctx)
+			}
 			defer cancel()
 			adapter := NewHTTPAdapter("llamacpp", "llama", server.Client())
 			mgr.RegisterAdapter(adapter)
@@ -133,6 +142,18 @@ func TestPoolPausesAttachedStream(t *testing.T) {
 				}
 			}
 			submit("victim")
+			if strings.Contains(phase, "restart") {
+				_, err := mgr.mutateInference(ctx, "victim", func(w *domain.Workload) error {
+					w.Request.Plane = domain.PlaneOpenAI
+					w.Request.EdgeRequestID = "edge-victim"
+					w.Request.PrincipalID = "principal"
+					w.InferenceRevision++
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			var output strings.Builder
 			done := make(chan error, 1)
 			go func() {
@@ -183,6 +204,69 @@ func TestPoolPausesAttachedStream(t *testing.T) {
 				defer mu.Unlock()
 				return strings.Contains(output.String(), ": waiting for context")
 			})
+			if strings.Contains(phase, "restart") {
+				if phase == "resume400-restart" {
+					peerOnce.Do(func() { close(finishPeer) })
+					if err := <-peerDone; err != nil {
+						t.Fatal(err)
+					}
+					mgr.reconcile(ctx)
+					waitPoolStream(t, func() bool {
+						row, _ := backing.GetWorkload(ctx, "victim")
+						return row != nil && row.Status == domain.WorkloadQueued && strings.Contains(row.Error, "400")
+					})
+				} else {
+					row, _ := backing.GetWorkload(ctx, "victim")
+					row.Status = domain.WorkloadWaiting
+					if _, err := mgr.replaceWorkloadCAS(ctx, row, workloadStatuses(domain.WorkloadQueued), ""); err != nil {
+						t.Fatal(err)
+					}
+					mgr.BeginDrain()
+				}
+				mgr.Close()
+				<-done
+				row, err := backing.GetWorkload(ctx, "victim")
+				if err != nil || isTerminalWorkloadStatus(row.Status) || row.FinishedAt != nil || row.CancellationOwner != "" || row.HeldUntil != nil || row.ResumeDelivered == nil {
+					t.Fatalf("shutdown lost paused stream: %+v %v", row, err)
+				}
+				prefix := row.ResumeDelivered
+				recovered := NewManager(quietLogger(), backing, time.Minute)
+				defer recovered.Close()
+				recovered.RegisterAdapter(NewHTTPAdapter("llamacpp", "llama", server.Client()))
+				recovered.RegisterTarget(target)
+				if _, err := recovered.SetModelCapacity(ctx, measuredCapacityWithProfile(recovered.targetByID(target.ID), "model", 2<<30, 1<<30)); err != nil {
+					t.Fatal(err)
+				}
+				recovered.Start(ctx)
+				if _, err := recovered.LookupInference(ctx, row.Request, prefix); err != nil {
+					t.Fatal(err)
+				}
+				result, err := recovered.AttachInferenceStream(ctx, "victim", prefix, func(b []byte) error { mu.Lock(); defer mu.Unlock(); _, err := output.Write(b); return err })
+				if err != nil || result.Status != domain.WorkloadSucceeded {
+					t.Fatalf("recovery: %+v %v", result, err)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				agg := newStreamAggregate(false)
+				for _, line := range strings.Split(output.String(), "\n") {
+					if data, ok := strings.CutPrefix(line, "data:"); ok {
+						agg.add([]byte(strings.TrimSpace(data)))
+					}
+				}
+				if agg.choices[0] == nil || agg.choices[0].Content.String() != "haha" || strings.Count(output.String(), "data: [DONE]") != 1 {
+					t.Fatalf("out-of-order recovery: %s", output.String())
+				}
+				want := 2
+				if phase == "resume400-restart" {
+					want = 3
+				}
+				messages := resumed["messages"].([]any)
+				last := messages[len(messages)-1].(map[string]any)
+				if attempts != want || last["content"] != "ha" {
+					t.Fatalf("attempts=%d prefill=%+v", attempts, last)
+				}
+				return
+			}
 			if phase == "disconnect" {
 				cancel()
 				if err := <-done; err == nil {

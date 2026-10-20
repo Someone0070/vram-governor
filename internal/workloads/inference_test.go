@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -164,5 +165,130 @@ func TestPhase4aTerminalReleaseToleratesOnlyRetentionDrift(t *testing.T) {
 				t.Fatalf("terminal release lost held answer: %+v", row)
 			}
 		})
+	}
+}
+
+func TestPhase4aShutdownPreservesAllEdgeStates(t *testing.T) {
+	for _, closeOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closeOnly=%t", closeOnly), func(t *testing.T) {
+			ctx := context.Background()
+			backing := store.NewMemoryStore()
+			m := NewManager(quietLogger(), backing, time.Second)
+			defer m.Close()
+			for _, name := range []string{"queued", "waiting", "paused", "running"} {
+				status := domain.WorkloadStatus(name)
+				var prefix *domain.EdgeDelivered
+				if name == "paused" {
+					status = domain.WorkloadWaiting
+					event, _ := json.Marshal(map[string]string{"content": "prefix"})
+					prefix = &domain.EdgeDelivered{Events: []json.RawMessage{event}}
+				}
+				req := domain.WorkloadRequest{ID: name, OwnerID: "owner", PrincipalID: "principal", Plane: domain.PlaneOpenAI, EdgeRequestID: "edge-" + name, InteractiveStream: true}
+				if _, _, err := backing.CreateWorkload(ctx, &domain.Workload{Request: req, Status: status, ResumeDelivered: prefix, CreatedAt: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if closeOnly {
+				m.Close()
+			} else {
+				m.BeginDrain()
+			}
+			for _, name := range []string{"queued", "waiting", "paused", "running"} {
+				row, _ := backing.GetWorkload(ctx, name)
+				if err := m.HoldInference(ctx, name); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.cancelDisconnectedStream(ctx, row); err != nil {
+					t.Fatal(err)
+				}
+				m.fail(ctx, row, "shutdown error")
+				m.markStreamCancelled(name, "shutdown disconnect")
+				for _, terminal := range []domain.WorkloadStatus{domain.WorkloadCancelled, domain.WorkloadFailed, domain.WorkloadRejected} {
+					desired := *row
+					desired.Status = terminal
+					if _, err := m.replaceWorkloadCAS(ctx, &desired, workloadStatuses(row.Status), ""); !errors.Is(err, ErrDraining) {
+						t.Fatalf("%s replacement: %v", name, err)
+					}
+					if _, err := m.mutateWorkloadCAS(ctx, name, workloadStatuses(row.Status), "", func(w *domain.Workload) error { w.Status = terminal; return nil }); !errors.Is(err, ErrDraining) {
+						t.Fatalf("%s mutation: %v", name, err)
+					}
+				}
+			}
+			m.Close()
+			for _, name := range []string{"queued", "waiting", "paused", "running"} {
+				row, _ := backing.GetWorkload(ctx, name)
+				if isTerminalWorkloadStatus(row.Status) || row.FinishedAt != nil || row.HeldUntil != nil || row.CancellationOwner != "" {
+					t.Fatalf("shutdown terminalized %s: %+v", name, row)
+				}
+				if name == "paused" && row.ResumeDelivered == nil {
+					t.Fatal("lost paused prefix")
+				}
+			}
+			// Explicit user cancellation retains its durable owner during drain.
+			if err := m.Cancel(ctx, "queued", "owner", false); err != nil {
+				t.Fatal(err)
+			}
+			row, _ := backing.GetWorkload(ctx, "queued")
+			if row.Status != domain.WorkloadCancelled {
+				t.Fatalf("explicit cancellation: %+v", row)
+			}
+		})
+	}
+}
+
+func TestPhase4aParentCancellationDrainsBeforeExecutionCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	m.Start(ctx)
+	defer m.Close()
+	cancel()
+	select {
+	case <-m.managerCtx.Done():
+		if !m.Draining() {
+			t.Fatal("execution cancellation preceded drain")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent cancellation did not stop manager work")
+	}
+}
+
+func TestPhase4aShutdownCleanupDoesNotPersistTerminalContinuation(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	m := NewManager(quietLogger(), backing, time.Second)
+	defer m.Close()
+	row, _, err := backing.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: "edge", OwnerID: "owner", Plane: domain.PlaneOpenAI, EdgeRequestID: "request"}, Status: domain.WorkloadRunning, CreatedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, _, err := backing.CreateLLMCheckpointOperation(ctx, &store.LLMCheckpointOperation{ID: "op", IdempotencyKey: "op", OwnerID: "owner", WorkloadID: "edge", WorkloadRevision: row.Revision, NodeID: "node", TargetID: "target", AcceleratorID: "gpu", Model: "model", RuntimeIdentity: "runtime", ModelFingerprint: "model-fp", ProfileFingerprint: "profile-fp", ContextFingerprint: "context-fp", ConversationID: "conversation", SlotID: 0, Generation: 1, Fence: 1, Phase: "planned", PhaseOrdinal: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := &domain.AcceleratorLease{AcceleratorID: "gpu", WorkloadID: "edge", FencingToken: 1}
+	target := Target{ID: "target", NodeID: "node"}
+	if _, err := m.recordCheckpointCleanupState(ctx, op.ID, "pending", nil, target, lease, "cancel", "stream disconnected"); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := backing.RecordAcceleratorLeaseCleanupIntent(ctx, &domain.AcceleratorLeaseCleanupIntent{AcceleratorID: "gpu", Owner: "edge", WorkloadID: "edge", FencingToken: 1, ExpectedWorkloadRevision: row.Revision, TerminalDisposition: "cancel", TerminalErrorCode: "terminal_cancel", ReleaseConfirmed: true, Attempts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.BeginDrain()
+	// Identical cleanup callbacks must clear even an already-recorded disposition.
+	op, err = m.recordCheckpointCleanupState(ctx, op.ID, "pending", nil, target, lease, "cancel", "stream disconnected")
+	if err != nil || op.CleanupTerminalDisposition != "" {
+		t.Fatalf("shutdown cleanup still terminal: %+v %v", op, err)
+	}
+	if err := m.finalizeTerminalLeaseIntent(ctx, intent); err != nil {
+		t.Fatal(err)
+	}
+	intents, err := backing.ListAcceleratorLeaseCleanupIntents(ctx, time.Now().Add(time.Hour), 100)
+	if err != nil || len(intents) != 0 {
+		t.Fatalf("shutdown carried terminal lease intent into restart: %+v %v", intents, err)
+	}
+	row, _ = backing.GetWorkload(ctx, "edge")
+	if row.Status != domain.WorkloadRunning || row.FinishedAt != nil {
+		t.Fatalf("cleanup terminalized shutdown: %+v", row)
 	}
 }

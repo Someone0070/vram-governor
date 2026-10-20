@@ -30,7 +30,7 @@ type phaseCore struct {
 	http    *httptest.Server
 }
 
-func startPhaseCore(t *testing.T, backing *store.MemoryStore, backendURL, socket string) *phaseCore {
+func startPhaseCore(t *testing.T, backing *store.MemoryStore, backendURL, socket string, configure ...func(*workloads.Manager)) *phaseCore {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	manager := workloads.NewManager(logger, backing, 5*time.Second)
@@ -42,6 +42,9 @@ func startPhaseCore(t *testing.T, backing *store.MemoryStore, backendURL, socket
 	cfg.Auth.Credentials = []CredentialConfig{{ID: "test-principal", Token: "test-only-token", OwnerID: "test-owner", Plane: "api", Scopes: []string{"inference:submit"}, Adapters: []string{"llamacpp"}, DefaultQueuePolicy: "wait", MaxQueueWaitSeconds: 120}}
 	api := NewServer(cfg, logger, backing, nil, nil)
 	api.SetWorkloadManager(manager)
+	for _, setup := range configure {
+		setup(manager)
+	}
 	manager.Start(context.Background())
 	var server *httptest.Server
 	if socket != "" {
@@ -524,5 +527,148 @@ func TestPhase4aSubmitDuringDrainIsRetryableForEdge(t *testing.T) {
 	}
 	if rows := phaseRows(t, backing); len(rows) != 0 {
 		t.Fatalf("draining core stored work: %+v", rows)
+	}
+}
+
+// Exercise the real edge/socket handoff while overcommit has parked a stream
+// after output. The public response must remain open across the core restart.
+func TestPhase4aEdgePoolPausedStreamRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var calls atomic.Int64
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slots" {
+			io.WriteString(w, "[]")
+			return
+		}
+		if r.URL.Path == "/completion" {
+			io.WriteString(w, "{}")
+			return
+		}
+		var body struct {
+			Messages []struct{ Role, Content string }
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Messages) == 0 {
+			return
+		}
+		if body.Messages[0].Content == "peer" {
+			fmt.Fprint(w, "data: {\"prompt_progress\":{\"total\":99000,\"processed\":99000}}\n\n")
+			for i := 0; i < 10; i++ {
+				phaseDelta(w, "peer ")
+			}
+			<-r.Context().Done()
+			return
+		}
+		calls.Add(1)
+		if len(body.Messages) > 1 {
+			last := body.Messages[len(body.Messages)-1]
+			if last.Role != "assistant" || last.Content != "first " {
+				t.Errorf("invalid resume prefill: %+v", body.Messages)
+			}
+			phaseDelta(w, "second")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"prompt_progress\":{\"total\":1000,\"processed\":1000}}\n\n")
+		phaseDelta(w, "first ")
+		<-r.Context().Done()
+	}))
+	defer backend.Close()
+	backing := store.NewMemoryStore()
+	configure := func(m *workloads.Manager) {
+		target := workloads.Target{ID: "target-0", Adapter: "llamacpp", Endpoint: backend.URL, AcceleratorID: "gpu", Models: []string{"m0"}, ContextLimit: 100000, Slots: 8, Enabled: true,
+			RuntimeIdentity: "pool-runtime", ActiveRuntimeProfile: "pool", RuntimeProfiles: []workloads.RuntimeCapacityProfile{{ID: "pool", ContextLimit: 100000, Slots: 8}},
+			CapabilityVersion: "v1", CapabilityRevision: domain.CapabilityContractVersion, ModelFingerprint: "fp",
+			Capacity: domain.CapacityBudget{VRAMTotalBytes: 32 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 32 << 30}, CapacityVerified: true, CapacitySource: "runtime:/slots",
+			ModelPools: map[string]workloads.ModelPool{"m0": {PoolTokens: 100000, Slots: 8, MaxRequestTokens: 100000, DecodeTPS: 40}}}
+		m.RegisterTarget(target)
+		for _, current := range m.Targets() {
+			if current.ID == target.ID {
+				target = current
+				break
+			}
+		}
+		now := time.Now().UTC()
+		_, err := m.SetModelCapacity(ctx, store.ModelCapacity{TargetID: target.ID, AcceleratorID: target.AcceleratorID, Model: "m0", ProfileID: "pool", ModelFingerprint: "fp", RuntimeIdentity: strings.Join([]string{target.ID, target.Adapter, target.RuntimeProtocol, target.CapabilityVersion, target.ModelFingerprint}, "|"), CapabilityVersion: "v1", CapabilityRevision: domain.CapabilityContractVersion, ModelBytes: 2 << 30, ProfileBytes: 1 << 30, VRAMReserveBytes: 1 << 30, RuntimeHardCapBytes: 32 << 30, VRAMTotalBytes: 32 << 30, CapacitySource: "runtime:test", Verified: true, ObservedAt: now, UpdatedAt: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	socket := filepath.Join(t.TempDir(), "pool.sock")
+	core := startPhaseCore(t, backing, backend.URL, socket, configure)
+	defer func() { core.stop() }()
+	proxy := edge.New(edge.Config{CoreSocketPath: socket})
+	defer proxy.Close()
+	public := httptest.NewServer(proxy)
+	defer public.Close()
+	body := func(prompt string) string {
+		raw, _ := json.Marshal(map[string]any{"model": "m0", "messages": []map[string]string{{"role": "user", "content": prompt}}, "max_tokens": 60000, "stream": true, "governor": map[string]any{"context_tokens": 1000, "max_wait_seconds": 120}})
+		return string(raw)
+	}
+	result := make(chan error, 1)
+	go func() {
+		resp, err := phasePost(ctx, public.Client(), public.URL, body("victim"))
+		if err != nil {
+			result <- err
+			return
+		}
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err == nil && (resp.StatusCode != 200 || phaseText(string(raw)) != "first second" || strings.Count(string(raw), "data: [DONE]") != 1) {
+			err = fmt.Errorf("status=%d output=%s", resp.StatusCode, raw)
+		}
+		result <- err
+	}()
+	var victimID string
+	phaseEventually(t, func() bool {
+		for _, row := range phaseRows(t, backing) {
+			if p, ok := core.manager.LiveProgress(row.Request.ID); ok && p.Tokens > 0 {
+				victimID = row.Request.ID
+				return true
+			}
+		}
+		return false
+	})
+	peerCtx, stopPeer := context.WithCancel(ctx)
+	defer stopPeer()
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		resp, err := phasePost(peerCtx, public.Client(), public.URL, body("peer"))
+		if err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	phaseEventually(t, func() bool {
+		row, _ := backing.GetWorkload(ctx, victimID)
+		return row != nil && (row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadQueued) && row.ResumeDelivered != nil
+	})
+	core.api.BeginDrain()
+	// Match the production HTTP shutdown/forced socket-close sequence.
+	shutdownCtx, done := context.WithTimeout(ctx, 50*time.Millisecond)
+	_ = core.http.Config.Shutdown(shutdownCtx)
+	done()
+	_ = core.http.Config.Close()
+	core.stop()
+	stopPeer()
+	<-peerDone
+	for _, row := range phaseRows(t, backing) {
+		if row.Status == domain.WorkloadCancelled || row.Status == domain.WorkloadFailed || row.Status == domain.WorkloadRejected || row.FinishedAt != nil || row.HeldUntil != nil || row.CancellationOwner != "" {
+			t.Fatalf("shutdown terminalized edge workload: %+v", row)
+		}
+	}
+	// The peer's client has left. Keep its recovery waiting for reattachment.
+	core = startPhaseCore(t, backing, backend.URL, socket, configure)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("victim attempts=%d", calls.Load())
 	}
 }

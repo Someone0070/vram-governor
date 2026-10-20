@@ -725,7 +725,7 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		if admitted, waitErr := s.waitForOpenAIAdmission(r.Context(), row.Request.ID, maxWait, keepalive); waitErr == nil {
 			row = admitted
 		} else {
-			if r.Context().Err() != nil {
+			if r.Context().Err() != nil || errors.Is(waitErr, workloads.ErrDraining) || s.workloads.Draining() {
 				return
 			}
 			_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
@@ -1858,6 +1858,9 @@ func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait 
 	defer ticker.Stop()
 	nextKeepalive := time.Now().Add(openAIQueueKeepalive)
 	for {
+		if s.workloads.Draining() {
+			return nil, workloads.ErrDraining
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
