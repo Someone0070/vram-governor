@@ -911,6 +911,7 @@ func requestedPriority(workload *domain.Workload) int {
 // min_residency window is protected from ordinary demand (that window exists
 // to stop load/unload thrash) and only an urgent request may override it.
 func (m *Manager) evictionCandidates(ctx context.Context, target Target, requested string, priority int) ([]*domain.ModelResidency, evictionProtection, error) {
+	ctx = m.withWorkloadSnapshot(ctx)
 	var protection evictionProtection
 	if (target.QueueRunning > 0 || target.QueuePending > 0) && !m.runtimeQueueCountersStale(target) {
 		return nil, protection, nil
@@ -1616,7 +1617,10 @@ func (m *Manager) modelActiveOnTarget(model, targetID string) bool {
 }
 
 func (m *Manager) modelHasQueuedDemand(ctx context.Context, model string) bool {
-	rows, err := m.store.ListWorkloads(ctx)
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		return m.snapshotModelHasQueuedDemand(ctx, snapshot, model)
+	}
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return true
 	}
@@ -2065,6 +2069,7 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 	}
 	m.mu.RUnlock()
 
+	ctx = m.withWorkloadSnapshot(ctx)
 	var transitionIDs []string
 	for _, foreign := range targets {
 		if foreign.ID == selected.ID || !targetsShareAccelerator(foreign, selected) || m.targetActiveCount(foreign.ID) > 0 {
@@ -2169,7 +2174,12 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 }
 
 func (m *Manager) targetHasQueuedDemand(ctx context.Context, targetID string) bool {
-	rows, err := m.store.ListWorkloads(ctx)
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		snapshot.mu.Lock()
+		defer snapshot.mu.Unlock()
+		return snapshot.err != nil || snapshot.queuedTargets[targetID] > 0
+	}
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return true
 	}
@@ -2409,6 +2419,7 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 		m.log.Warn("list model residencies", "err", err)
 		return
 	}
+	ctx = m.withWorkloadSnapshot(ctx)
 	quiet := withinQuietHours(time.Now(), options.QuietHoursStart, options.QuietHoursEnd)
 	for _, residency := range rows {
 		if residency.ObservedTier != domain.ResidencyHotVRAM || residency.Policy != domain.ResidencyAuto {

@@ -57,7 +57,8 @@ type slowJob struct {
 }
 
 func (m *Manager) checkSlowTargets(ctx context.Context, now time.Time) {
-	rows, err := m.store.ListWorkloads(ctx)
+	ctx = m.withWorkloadSnapshot(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return
 	}

@@ -12,7 +12,7 @@ import (
 // node can keep their files in RAM before the jobs start. A model counts for
 // every node with a route that holds it.
 func (m *Manager) QueuedModelsByNode(ctx context.Context) map[string][]string {
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return nil
 	}

@@ -4153,7 +4153,7 @@ func (m *Manager) retryInMemoryLeaseReleases(ctx context.Context) {
 }
 
 func (m *Manager) retryBudgetIntents(ctx context.Context) {
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		m.log.Warn("budget intent scan failed; durable intents remain for next retry", "error", err)
 		return
@@ -4398,7 +4398,7 @@ func (m *Manager) Get(ctx context.Context, id string) (*domain.Workload, error) 
 	return m.store.GetWorkload(ctx, id)
 }
 func (m *Manager) List(ctx context.Context) ([]*domain.Workload, error) {
-	return m.store.ListWorkloads(ctx)
+	return m.listWorkloads(ctx)
 }
 
 // mutateWorkloadCAS is the single controller-side workload mutation boundary.
@@ -4436,6 +4436,7 @@ func (m *Manager) mutateWorkloadCAS(ctx context.Context, id string, allowed map[
 		completeAdmissionDecision(current)
 		updated, err := m.store.CompareAndSwapWorkload(ctx, current, expectedRevision, expectedStatus, expectedCancellationOwner)
 		if err == nil {
+			m.updateWorkloadSnapshot(ctx, updated)
 			return updated, nil
 		}
 		if !errors.Is(err, store.ErrWorkloadConflict) {
@@ -4485,7 +4486,11 @@ func (m *Manager) replaceWorkloadCAS(ctx context.Context, desired *domain.Worklo
 		}
 	}
 	completeAdmissionDecision(&snapshot)
-	return m.store.CompareAndSwapWorkload(ctx, &snapshot, current.Revision, current.Status, expectedCancellationOwner)
+	updated, err := m.store.CompareAndSwapWorkload(ctx, &snapshot, current.Revision, current.Status, expectedCancellationOwner)
+	if err == nil {
+		m.updateWorkloadSnapshot(ctx, updated)
+	}
+	return updated, err
 }
 
 func isTerminalWorkloadStatus(status domain.WorkloadStatus) bool {
@@ -4632,6 +4637,7 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		m.log.Error("list workloads", "err", err)
 		return false
 	}
+	ctx = context.WithValue(ctx, workloadSnapshotKey{}, newWorkloadSnapshot(rows, nil))
 	m.reconcileRunningNodeLoss(ctx, rows)
 	m.reconcileRunningGhosts(ctx, rows, time.Now())
 	sort.SliceStable(rows, func(i, j int) bool {
@@ -4706,7 +4712,7 @@ func (m *Manager) reconcileRecoveredExecutionsForTarget(ctx context.Context, tar
 	if targetID == "" {
 		return
 	}
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return
 	}
@@ -5053,6 +5059,7 @@ func (m *Manager) targetNodeAvailable(ctx context.Context, target Target) bool {
 }
 
 func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
+	ctx = m.withWorkloadSnapshot(ctx)
 	// Reconcile token-bound budget sagas before dependency, deadline, or
 	// terminal admission decisions. A pending side effect owns the workload;
 	// no new reservation or terminal rejection may race it.
@@ -5699,7 +5706,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
-				blockers = append(blockers, target.ID+": accelerator reclaim failed: "+reclaimErr.Error())
+					blockers = append(blockers, target.ID+": accelerator reclaim failed: "+reclaimErr.Error())
 				return admitCandidateNext
 			}
 			// Reacquire only for the short fact check. A refresh can legitimately
@@ -5945,7 +5952,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			execParent := m.managerCtx
 			m.lifecycleMu.Unlock()
 			if execParent == nil {
-				execParent = ctx
+				// Execution outlives admission and must not retain or mutate the
+				// pass snapshot when the manager has no lifecycle context yet.
+				execParent = context.WithValue(ctx, workloadSnapshotKey{}, (*workloadSnapshot)(nil))
 			}
 			execCtx, cancel := context.WithCancel(execParent)
 			m.lifecycleMu.Lock()
@@ -6738,7 +6747,7 @@ func preferEstimate(current, candidate *targetEstimate) *targetEstimate {
 // the lease TTL as a conservative fallback instead of manufacturing precision.
 func (m *Manager) estimateTargets(ctx context.Context, targets []Target, workload *domain.Workload, requirements Requirements) map[string]*targetEstimate {
 	now := time.Now().UTC()
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		rows = nil
 	}
@@ -6970,10 +6979,13 @@ func modelPool(target Target, model string) (ModelPool, bool) {
 }
 
 func (m *Manager) principalActiveCount(ctx context.Context, principalID, excludeWorkloadID string) int {
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		return snapshot.principalActiveCount(principalID, excludeWorkloadID)
+	}
 	if principalID == "" {
 		return 0
 	}
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return 0
 	}
@@ -7382,7 +7394,7 @@ func (m *Manager) boundTarget(ctx context.Context, req domain.WorkloadRequest) s
 	if req.PlacementKey == "" {
 		return ""
 	}
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return ""
 	}
