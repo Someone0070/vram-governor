@@ -676,6 +676,16 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 	} else {
 		err = nil
 	}
+	if errors.Is(err, workloads.ErrDraining) {
+		// Not the client's error: the edge holds the request for the next
+		// core. With SSE comments already out, ending the body without a
+		// terminal event makes the edge reattach.
+		if !headersSent {
+			w.Header().Set("X-VRAM-Core-Draining", "1")
+			writeOpenAIErrorCode(w, http.StatusServiceUnavailable, err.Error(), "server_error", "core_draining")
+		}
+		return
+	}
 	if err != nil {
 		if !headersSent {
 			writeOpenAIErrorCode(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_request")

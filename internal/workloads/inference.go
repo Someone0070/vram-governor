@@ -14,6 +14,10 @@ import (
 	"vram-governor/internal/store"
 )
 
+// ErrDraining means the core is shutting down; the edge resends the request
+// to the next core with the same edge id.
+var ErrDraining = errors.New("core draining")
+
 var ErrUnsafeToolResume = errors.New("core restarted after tool-call output; partial tool calls cannot be resumed safely")
 
 type inferenceState struct {
@@ -146,7 +150,7 @@ func (m *Manager) Submit(ctx context.Context, req domain.WorkloadRequest) (*doma
 		return nil, false, err
 	}
 	if m.draining.Load() {
-		return nil, false, fmt.Errorf("core draining")
+		return nil, false, ErrDraining
 	}
 	if req.EdgeRequestID != "" {
 		digest := sha256.Sum256([]byte(req.PrincipalID + "\x00" + req.EdgeRequestID))

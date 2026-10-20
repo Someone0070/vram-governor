@@ -499,3 +499,30 @@ func TestPhase4aToolCallInterruptionIsCounted(t *testing.T) {
 		t.Fatalf("tool failure not clean and counted: %s edge=%d core=%d", rest, proxy.ToolInterruptions.Load(), core.api.toolResumeErrors.Load())
 	}
 }
+
+// A request already inside the handler when the core starts draining must
+// be handed back to the edge, not reported to the client as its own error.
+func TestPhase4aSubmitDuringDrainIsRetryableForEdge(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		phaseDelta(w, "ok")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer backend.Close()
+	backing := store.NewMemoryStore()
+	core := startPhaseCore(t, backing, backend.URL, "")
+	defer core.stop()
+	core.manager.BeginDrain()
+	resp, err := phasePost(context.Background(), core.http.Client(), core.http.URL, phaseBody("m0", "late-arrival", false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("X-VRAM-Core-Draining") == "" {
+		t.Fatalf("draining submit: status=%d draining=%q", resp.StatusCode, resp.Header.Get("X-VRAM-Core-Draining"))
+	}
+	if rows := phaseRows(t, backing); len(rows) != 0 {
+		t.Fatalf("draining core stored work: %+v", rows)
+	}
+}
