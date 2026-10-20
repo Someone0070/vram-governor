@@ -1678,6 +1678,14 @@ func demandLoadKey(workloadID, targetID, model, requestKey string, lease *domain
 }
 
 func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleAdapter, target Target, model string, to domain.ResidencyTier, reason, actor, workloadID, idempotencyKey string, lease *domain.AcceleratorLease) (*domain.ResidencyTransition, error) {
+	if to == domain.ResidencyHotVRAM {
+		m.mu.RLock()
+		blocked := m.instanceTargetBlockerLocked(target)
+		m.mu.RUnlock()
+		if blocked != "" {
+			return nil, fmt.Errorf("%s", blocked)
+		}
+	}
 	// Callers may hold a pre-registration advertisement (notably admission
 	// tests and recovery replay). Bind the transition fence to the current
 	// normalized target before capturing its generation; otherwise benign

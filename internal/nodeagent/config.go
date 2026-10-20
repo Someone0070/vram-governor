@@ -15,13 +15,17 @@ import (
 
 // Config is the node agent's configuration file shape (configs/node-agent.yaml).
 type Config struct {
-	ControllerURL    string `yaml:"controller_url"`     // ws:// or wss:// URL of /ws/node
-	ControllerCAFile string `yaml:"controller_ca_file"` // Optional private CA for a self-signed controller.
-	Token            string `yaml:"token"`
-	TokenEnv         string `yaml:"token_env"`
-	NodeID           string `yaml:"node_id"`
-	NodeName         string `yaml:"node_name"`
-	LogLevel         string `yaml:"log_level"`
+	InstanceStatePath             string `yaml:"instance_state_path"`
+	InstanceLibraryPath           string `yaml:"instance_library_path"`
+	InstanceGatewayListen         string `yaml:"instance_gateway_listen"`
+	InstanceGatewayPublicEndpoint string `yaml:"instance_gateway_public_endpoint"`
+	ControllerURL                 string `yaml:"controller_url"`     // ws:// or wss:// URL of /ws/node
+	ControllerCAFile              string `yaml:"controller_ca_file"` // Optional private CA for a self-signed controller.
+	Token                         string `yaml:"token"`
+	TokenEnv                      string `yaml:"token_env"`
+	NodeID                        string `yaml:"node_id"`
+	NodeName                      string `yaml:"node_name"`
+	LogLevel                      string `yaml:"log_level"`
 
 	// LocationClass / PowerControlMode are capability flags (§45 #33/#34),
 	// not a hard local/remote architectural split.
@@ -238,6 +242,12 @@ func LoadConfig(path string) (*Config, error) {
 	var c Config
 	if err := yaml.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if c.InstanceGatewayPublicEndpoint != "" {
+		u, err := url.Parse(c.InstanceGatewayPublicEndpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+			return nil, fmt.Errorf("instance_gateway_public_endpoint must be an absolute http:// or https:// URL without credentials, query, or fragment")
+		}
 	}
 	if c.ControllerURL == "" {
 		return nil, fmt.Errorf("controller_url is required")

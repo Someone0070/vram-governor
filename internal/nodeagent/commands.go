@@ -35,6 +35,8 @@ import (
 )
 
 type commandProcessor struct {
+	instancesOnce  sync.Once
+	instances      *instanceManager
 	capability     *capabilityObserver
 	capabilityOnce sync.Once
 	cfg            *Config
@@ -4244,6 +4246,8 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 		return p.executeCheckpoint(ctx, command, markSideEffect)
 	}
 	switch command.Command {
+	case "resolve_instance", "start_instance", "stop_instance", "query_instances":
+		return p.executeInstance(ctx, command)
 	case "refresh_capabilities":
 		advertisements := discoverAdapters(ctx, p.cfg, p.log, p)
 		return map[string]any{"adapters": advertisements}, ""
@@ -4284,6 +4288,11 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 			return nil, "runtime lifecycle mutation protocol is not configured"
 		}
 		load := command.Command == "load_model"
+		if load {
+			if err := p.instanceManager().beforeRouterLoad(server); err != nil {
+				return nil, err.Error()
+			}
+		}
 		currentState, stateErr := waitLlamaModelState(ctx, server, model)
 		if stateErr != nil {
 			return nil, "router model state is indeterminate: " + stateErr.Error()

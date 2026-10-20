@@ -54,6 +54,7 @@ type Config struct {
 		LANCredential string `yaml:"lan_credential"`
 	} `yaml:"comfy_ui"`
 	Workloads struct {
+		ProbesEnabled                  bool                         `yaml:"probes_enabled"`
 		LeaseTTLSeconds                int                          `yaml:"lease_ttl_seconds"`
 		DefaultMaxAcceleratorsPerModel int                          `yaml:"default_max_accelerators_per_model"`
 		MaxAcceleratorsPerWorkload     int                          `yaml:"max_accelerators_per_workload"`

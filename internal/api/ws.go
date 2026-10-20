@@ -586,6 +586,27 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
+		case wsproto.MsgInstances:
+			var payload wsproto.InstancesPayload
+			if json.Unmarshal(env.Payload, &payload) != nil || payload.NodeID != reg.NodeID {
+				continue
+			}
+			if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
+				if s.workloads != nil {
+					if err := s.workloads.ObserveInstances(ctx, reg.NodeID, payload.Instances); err != nil {
+						s.log.Warn("instance reconciliation failed", "node", reg.NodeID, "error", err)
+					}
+				}
+				for _, o := range payload.Observations {
+					if err := s.recordCapability(ctx, reg.NodeID, o); err != nil {
+						s.log.Warn("instance observation rejected", "node", reg.NodeID, "error", err)
+					} else {
+						_ = s.sendAck(ctx, connection, true, "instances-observed:"+strings.TrimPrefix(o.TargetID, reg.NodeID+"-inst-"))
+					}
+				}
+			}) {
+				return
+			}
 		case wsproto.MsgTelemetry:
 			var tel wsproto.TelemetryPayload
 			if err := json.Unmarshal(env.Payload, &tel); err != nil {

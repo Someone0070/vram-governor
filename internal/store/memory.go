@@ -22,13 +22,15 @@ import (
 // MemoryStore is the concurrency-safe development implementation of the full
 // controller store. Production uses PostgresWorkloadStore.
 type MemoryStore struct {
-	reporting         memoryReporting
-	traceFacts        map[string][]TraceReservation
-	capabilityRecords []capability.Record
-	mu                sync.RWMutex
-	nodes             map[string]*domain.Node
-	engines           map[string]*domain.EngineInstance       // by engine ID
-	profiles          map[string][]*domain.PerformanceProfile // by node ID
+	reporting          memoryReporting
+	traceFacts         map[string][]TraceReservation
+	instances          map[string]*domain.ModelInstance
+	instanceGeneration uint64
+	capabilityRecords  []capability.Record
+	mu                 sync.RWMutex
+	nodes              map[string]*domain.Node
+	engines            map[string]*domain.EngineInstance       // by engine ID
+	profiles           map[string][]*domain.PerformanceProfile // by node ID
 
 	jobs                  map[string]*domain.Job                            // by job ID
 	workItems             map[string]map[string]map[string]*domain.WorkItem // job -> item -> operation version

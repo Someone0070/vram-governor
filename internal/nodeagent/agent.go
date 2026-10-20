@@ -111,6 +111,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, logSnapshots ...fun
 	}
 	commands.capabilityOnce.Do(func() { commands.capability = newCapabilityObserver(cfg.NodeID) })
 	commands.capability.startLoop(ctx, cfg)
+	commands.instanceManager().loop(ctx)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -254,6 +255,9 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 			if env.Type == wsproto.MsgAck {
 				recordCalibrationAck(env.Payload)
 				var ack wsproto.AckPayload
+				if json.Unmarshal(env.Payload, &ack) == nil && ack.OK && strings.HasPrefix(ack.Message, "instances-observed:") {
+					commands.instanceManager().acknowledgeObservations(strings.Split(strings.TrimPrefix(ack.Message, "instances-observed:"), ","))
+				}
 				if json.Unmarshal(env.Payload, &ack) == nil && ack.OK && strings.HasPrefix(ack.Message, "reconciled-command:") {
 					select {
 					case acknowledgedResults <- strings.TrimPrefix(ack.Message, "reconciled-command:"):
@@ -271,6 +275,16 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 				var command wsproto.CommandPayload
 				if err := json.Unmarshal(env.Payload, &command); err != nil {
 					log.Warn("invalid command payload")
+					continue
+				}
+				if command.Command == "resolve_instance" {
+					go func(c wsproto.CommandPayload) {
+						result := commands.resolveInstanceRead(sessionCtx, c)
+						select {
+						case commandResultsCh <- result:
+						case <-sessionCtx.Done():
+						}
+					}(command)
 					continue
 				}
 				result := commands.Handle(sessionCtx, command)
@@ -302,10 +316,26 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 				errCh <- sessionCtx.Err()
 				return
 			case <-ticker.C:
+				if err := sendInstanceSnapshot(sessionCtx, conn, commands.instanceManager()); err != nil {
+					errCh <- err
+					return
+				}
 				if err := sendCalibrationHeartbeat(sessionCtx, conn, cfg.NodeID, commands.Ready(), commands.availability()); err != nil {
 					errCh <- err
 					return
 				}
+			case <-commands.instanceManager().changed:
+				if err := sendInstanceSnapshot(sessionCtx, conn, commands.instanceManager()); err != nil {
+					errCh <- err
+					return
+				}
+				go func() {
+					advertisements := discoverAdapters(sessionCtx, cfg, log, commands)
+					select {
+					case capabilitiesCh <- advertisements:
+					case <-sessionCtx.Done():
+					}
+				}()
 			case <-observer.ready:
 				observation, ok := observer.next()
 				if !ok {
@@ -427,6 +457,9 @@ func discoverAdaptersForSession(ctx context.Context, cfg *Config, log *slog.Logg
 		} else {
 			advertisements = append(advertisements, advertisement)
 		}
+	}
+	if p, ok := commandHandler.(*commandProcessor); ok {
+		advertisements = append(advertisements, p.instanceManager().advertisements()...)
 	}
 	return advertisements
 }

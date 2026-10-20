@@ -190,6 +190,8 @@ func (s *Server) handleListNodeCommands(w http.ResponseWriter, r *http.Request) 
 
 func validateNodeCommand(command string, args map[string]any) error {
 	switch command {
+	case "resolve_instance", "start_instance", "stop_instance", "query_instances":
+		return wsproto.ValidateInstanceCommand(command, args)
 	case "checkpoint_slot_query", "checkpoint_slot_assign", "checkpoint_start", "checkpoint_pause", "checkpoint_save", "checkpoint_stop_confirm", "checkpoint_release", "checkpoint_reload", "checkpoint_restore", "checkpoint_reuse_verify", "checkpoint_resume", "checkpoint_rollback_resume", "checkpoint_cancel", "checkpoint_continue", "checkpoint_state_query":
 		return wsproto.ValidateCheckpointCommandArgs(command, args)
 	case "refresh_capabilities", "drain_runtimes":

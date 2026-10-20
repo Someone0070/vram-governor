@@ -9,6 +9,10 @@ import (
 )
 
 func (s *Server) routes(dashboardFS http.FileSystem) {
+	s.mux.HandleFunc("POST /v1/admin/instances", s.handleCreateInstance)
+	s.mux.HandleFunc("GET /v1/admin/instances", s.handleListInstances)
+	s.mux.HandleFunc("DELETE /v1/admin/instances/{id}", s.handleDeleteInstance)
+	s.mux.HandleFunc("GET /v1/admin/probes", s.handleProbes)
 	s.mux.HandleFunc("GET /nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /nodes/{id}", s.handleGetNode)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)

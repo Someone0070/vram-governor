@@ -677,6 +677,9 @@ func (s *Server) SetWorkloadManager(manager *workloads.Manager, backing ...store
 			s.incidentStore = incidents
 		}
 	}
+	if manager != nil {
+		manager.ConfigureInstances(s.recoveryCtx, s.cfg.Workloads.ProbesEnabled)
+	}
 }
 func (s *Server) SetArtifactStore(store artifacts.Store) { s.artifacts = store }
 

@@ -24,6 +24,8 @@ import (
 )
 
 type Manager struct {
+	instances        instanceControlState
+	probes           probeControlState
 	inference        inferenceState
 	draining         atomic.Bool
 	liveProgress     liveProgressTable
@@ -2442,6 +2444,9 @@ func RuntimeProfileCommandHasAcceptedResult(row *domain.NodeCommand) bool {
 }
 
 func (m *Manager) runtimeProfileTargetBlockerLocked(target Target) string {
+	if reason := m.instanceTargetBlockerLocked(target); reason != "" {
+		return reason
+	}
 	if reason := m.runtimeProfileBlockedTargets[target.ID]; reason != "" {
 		return reason
 	}
@@ -5122,6 +5127,12 @@ func (m *Manager) targetNodeAvailable(ctx context.Context, target Target) bool {
 }
 
 func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
+	if w != nil {
+		if err := m.preemptProbes(ctx, w); err != nil {
+			m.log.Warn("probe preemption pending", "error", err)
+			return
+		}
+	}
 	if m.draining.Load() {
 		return
 	}
