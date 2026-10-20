@@ -19,12 +19,15 @@ import (
 
 // Config is the controller's configuration file shape (configs/controller.yaml).
 type Config struct {
-	ListenAddr  string `yaml:"listen_addr"`
-	LogLevel    string `yaml:"log_level"`
-	DatabaseURL string `yaml:"database_url"`
-	Production  bool   `yaml:"production"`
-	TLSCertFile string `yaml:"tls_cert_file"`
-	TLSKeyFile  string `yaml:"tls_key_file"`
+	CoreSocketPath        string `yaml:"core_socket_path"`
+	HoldUnattachedSeconds int    `yaml:"hold_unattached_seconds"`
+	HeldAnswerTTL         string `yaml:"held_answer_ttl"`
+	ListenAddr            string `yaml:"listen_addr"`
+	LogLevel              string `yaml:"log_level"`
+	DatabaseURL           string `yaml:"database_url"`
+	Production            bool   `yaml:"production"`
+	TLSCertFile           string `yaml:"tls_cert_file"`
+	TLSKeyFile            string `yaml:"tls_key_file"`
 
 	// Auth defines scoped identities for every security plane. SharedToken is
 	// retained only for development compatibility and is forbidden in production.
@@ -231,6 +234,18 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if err := c.Workloads.Capacity.Validate(); err != nil {
 		return nil, fmt.Errorf("workloads.capacity: %w", err)
+	}
+	if c.HoldUnattachedSeconds < 0 {
+		return nil, fmt.Errorf("hold_unattached_seconds must be positive")
+	}
+	if c.HoldUnattachedSeconds == 0 {
+		c.HoldUnattachedSeconds = 120
+	}
+	if c.HeldAnswerTTL == "" {
+		c.HeldAnswerTTL = "24h"
+	}
+	if d, err := time.ParseDuration(c.HeldAnswerTTL); err != nil || d <= 0 {
+		return nil, fmt.Errorf("held_answer_ttl must be a positive duration")
 	}
 	if err := c.validateOpenAIQueueDefaults(); err != nil {
 		return nil, err

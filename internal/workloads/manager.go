@@ -24,6 +24,8 @@ import (
 )
 
 type Manager struct {
+	inference        inferenceState
+	draining         atomic.Bool
 	liveProgress     liveProgressTable
 	slowWatch        slowWatchdog
 	asyncRuns        sync.Map // workload id -> asyncRunRef of its backend run
@@ -949,7 +951,8 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 				return fmt.Errorf("%w: terminal continuation disposition mismatch", store.ErrWorkloadConflict)
 			}
 		} else {
-			if intent.ExpectedWorkloadRevision == 0 || workload.Revision != intent.ExpectedWorkloadRevision {
+			retentionOnly := workload.TerminalRetentionRevision == intent.ExpectedWorkloadRevision && workload.Revision >= intent.ExpectedWorkloadRevision && workload.InferenceRevision >= workload.TerminalRetentionInference && workload.Revision-intent.ExpectedWorkloadRevision == workload.InferenceRevision-workload.TerminalRetentionInference
+			if intent.ExpectedWorkloadRevision == 0 || workload.Revision != intent.ExpectedWorkloadRevision && !retentionOnly {
 				return fmt.Errorf("%w: terminal continuation revision drift expected=%d actual=%d", store.ErrWorkloadConflict, intent.ExpectedWorkloadRevision, workload.Revision)
 			}
 			now := time.Now().UTC()
@@ -1025,6 +1028,10 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 }
 
 func (m *Manager) releaseBeforeTerminal(ctx context.Context, workload *domain.Workload, reservation *targetReservation, disposition, message string) error {
+	// Shutdown releases physical custody while leaving edge jobs recoverable.
+	if reservation != nil && workload != nil && m.draining.Load() && workload.Request.EdgeRequestID != "" && workload.CancellationOwner == "" && disposition != "success" {
+		return m.releaseTarget(ctx, reservation)
+	}
 	if reservation == nil {
 		return nil
 	}
@@ -1102,7 +1109,7 @@ func (m *Manager) prepareTerminalWorkload(ctx context.Context, workload *domain.
 		snapshot.Error = message
 	}
 	snapshot.UpdatedAt = time.Now().UTC()
-	return m.replaceWorkloadCAS(ctx, &snapshot, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), current.CancellationOwner)
+	return m.replaceWorkloadCAS(ctx, &snapshot, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), current.CancellationOwner, true)
 }
 
 func (m *Manager) retryAcceleratorLeaseCleanupIntents(ctx context.Context) {
@@ -3058,7 +3065,7 @@ func (m *Manager) Start(ctx context.Context) {
 				continue
 			}
 			releaseBudget := false
-			if !w.Request.Recoverable && m.runEndsWithController(w) {
+			if w.Request.EdgeRequestID != "" || !w.Request.Recoverable && m.runEndsWithController(w) {
 				// The run was an HTTP request from the old controller process
 				// (llama.cpp, speech): it ended with it and delivered nothing
 				// to a client that does not stream, so it simply runs again.
@@ -3105,6 +3112,10 @@ func (m *Manager) Start(ctx context.Context) {
 	for _, target := range m.Targets() {
 		m.reconcileRecoveredExecutionsForTarget(recoveryCtx, target.ID)
 	}
+	// Recovery may load runtimes for minutes before the socket can open.
+	m.inference.mu.Lock()
+	m.inference.recoveryReadyAt = time.Now()
+	m.inference.mu.Unlock()
 	m.lifecycleMu.Lock()
 	if m.lifecycleClosed {
 		m.lifecycleStarting = false
@@ -3975,6 +3986,7 @@ func (m *Manager) cancelCheckpointRecoveryHandle(ctx context.Context, op *store.
 // shutdown after cancelling its signal context, making registration and
 // recovery lifetimes explicit and preventing post-close store writes.
 func (m *Manager) Close() {
+	m.draining.Store(true)
 	m.lifecycleMu.Lock()
 	if m.lifecycleClosed {
 		m.lifecycleMu.Unlock()
@@ -4060,6 +4072,7 @@ func (m *Manager) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			m.sweepInference(ctx, time.Now())
 			m.retryBudgetIntents(ctx)
 			m.retryAcceleratorLeaseCleanupIntents(ctx)
 			m.retryInMemoryLeaseReleases(ctx)
@@ -4215,7 +4228,7 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b[:])
 }
 
-func (m *Manager) Submit(ctx context.Context, req domain.WorkloadRequest) (*domain.Workload, bool, error) {
+func (m *Manager) submit(ctx context.Context, req domain.WorkloadRequest) (*domain.Workload, bool, error) {
 	if req.ID == "" {
 		req.ID = newID("wl")
 	}
@@ -4469,7 +4482,22 @@ func workloadStatuses(statuses ...domain.WorkloadStatus) map[domain.WorkloadStat
 // mutation helper it is deliberately one-shot: the projection must carry the
 // exact revision that was read by the caller, so a conflict can never cause a
 // stale full snapshot to be retried over newer same-status fields.
-func (m *Manager) replaceWorkloadCAS(ctx context.Context, desired *domain.Workload, allowed map[domain.WorkloadStatus]bool, expectedCancellationOwner string) (*domain.Workload, error) {
+func (m *Manager) replaceWorkloadCAS(ctx context.Context, desired *domain.Workload, allowed map[domain.WorkloadStatus]bool, expectedCancellationOwner string, preparingTerminal ...bool) (*domain.Workload, error) {
+	preparing := len(preparingTerminal) > 0 && preparingTerminal[0]
+	for attempt := 0; attempt < 8; attempt++ {
+		row, err := m.replaceWorkloadCASAttempt(ctx, desired, allowed, expectedCancellationOwner, preparing)
+		if !errors.Is(err, store.ErrWorkloadConflict) {
+			return row, err
+		}
+		current, getErr := m.store.GetWorkload(ctx, desired.Request.ID)
+		if getErr != nil || current.Revision <= desired.Revision || current.InferenceRevision < desired.InferenceRevision || current.Revision-desired.Revision != current.InferenceRevision-desired.InferenceRevision {
+			return row, err
+		}
+	}
+	return nil, store.ErrWorkloadConflict
+}
+
+func (m *Manager) replaceWorkloadCASAttempt(ctx context.Context, desired *domain.Workload, allowed map[domain.WorkloadStatus]bool, expectedCancellationOwner string, preparingTerminal bool) (*domain.Workload, error) {
 	if desired == nil {
 		return nil, fmt.Errorf("nil workload projection")
 	}
@@ -4480,10 +4508,24 @@ func (m *Manager) replaceWorkloadCAS(ctx context.Context, desired *domain.Worklo
 	if err != nil {
 		return nil, err
 	}
+	// Retention-only writes do not invalidate backend execution authority.
+	if current.Revision > desired.Revision && current.InferenceRevision >= desired.InferenceRevision && current.Revision-desired.Revision == current.InferenceRevision-desired.InferenceRevision {
+		copy := *desired
+		copy.Revision, copy.InferenceRevision = current.Revision, current.InferenceRevision
+		copy.HeldUntil, copy.HeldConsumed, copy.ResumeDelivered = current.HeldUntil, current.HeldConsumed, current.ResumeDelivered
+		copy.Request.EdgeRequestID = current.Request.EdgeRequestID
+		copy.Request.EdgeRequestIDs = append([]string(nil), current.Request.EdgeRequestIDs...)
+		desired = &copy
+	}
 	if desired.Revision != current.Revision || !allowed[current.Status] || current.CancellationOwner != expectedCancellationOwner {
 		return nil, store.ErrWorkloadConflict
 	}
 	snapshot := *desired
+	mergeInferenceProjection(&snapshot, current)
+	if preparingTerminal && durableInference(snapshot.Request) {
+		snapshot.TerminalRetentionRevision = current.Revision + 1
+		snapshot.TerminalRetentionInference = current.InferenceRevision
+	}
 	if isTerminalWorkloadStatus(current.Status) && snapshot.Status != current.Status {
 		return nil, store.ErrWorkloadConflict
 	}
@@ -4638,6 +4680,9 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 // reconcilePass admits queued work in priority order. It reports whether it
 // stopped early because capacity was released during the pass.
 func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool {
+	if m.draining.Load() {
+		return false
+	}
 	m.probeFailedRuntimes(ctx)
 	releases := m.capacityReleases.Load()
 	m.passWaitersMu.Lock()
@@ -4682,6 +4727,9 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		if m.cancelOrphanedOpenAI(ctx, w) {
 			continue
 		}
+		if m.edgeAwaitingAttachment(w) {
+			continue
+		}
 		m.tryAdmit(ctx, w)
 		evaluated = true
 	}
@@ -4690,6 +4738,9 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 
 // cancelOrphanedOpenAI drops HTTP requests whose client belonged to the old process.
 func (m *Manager) cancelOrphanedOpenAI(ctx context.Context, w *domain.Workload) bool {
+	if w.Request.EdgeRequestID != "" {
+		return false
+	}
 	if w.Request.Plane != domain.PlaneOpenAI || !w.CreatedAt.Before(m.startedAt) ||
 		(w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting) {
 		return false
@@ -5070,6 +5121,9 @@ func (m *Manager) targetNodeAvailable(ctx context.Context, target Target) bool {
 }
 
 func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
+	if m.draining.Load() {
+		return
+	}
 	ctx = m.withWorkloadSnapshot(ctx)
 	// Reconcile token-bound budget sagas before dependency, deadline, or
 	// terminal admission decisions. A pending side effect owns the workload;
@@ -7589,6 +7643,8 @@ type streamSession struct {
 	delivered           bool
 	lastActivity        time.Time
 	poolPaused          bool
+	responseOutput      json.RawMessage
+	transcript          []byte
 	partial             *streamAggregate
 	poolResumeSupported bool
 	poolUnsafe          bool
@@ -9329,7 +9385,7 @@ func (m *Manager) validateExecutionFacts(ctx context.Context, expected Target, e
 // RunStream claims an admitted interactive stream and synchronously proxies
 // it through emit. The caller's context owns cancellation, while the manager
 // continues to own the accelerator reservation and fencing lease.
-func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) error) (*domain.Workload, error) {
+func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) error) (*domain.Workload, error) {
 	if emit == nil {
 		return nil, fmt.Errorf("stream emitter is required")
 	}
@@ -9342,6 +9398,17 @@ func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) er
 	m.streamClients.LoadOrStore(id, client)
 	defer m.streamClients.CompareAndDelete(id, client)
 	session := newStreamSession(emit)
+	if row, err := m.store.GetWorkload(ctx, id); err == nil {
+		session.partial = newStreamAggregate(row.Request.WorkloadType == WorkloadTypeCompletion)
+		if row.ResumeDelivered != nil {
+			for _, event := range row.ResumeDelivered.Events {
+				chunk := append(append([]byte("data: "), event...), []byte("\n\n")...)
+				session.recordForwardedLocked(chunk)
+				session.transcript = append(session.transcript, chunk...)
+			}
+			session.poolPaused = len(row.ResumeDelivered.Events) > 0
+		}
+	}
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	var pending *pendingStream
@@ -9500,6 +9567,7 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 		if err == nil && len(chunk) > 0 {
 			session.delivered = true
 			session.recordForwardedLocked(chunk)
+			session.transcript = append(session.transcript, chunk...)
 		}
 		// Record a failed write under the same lock as a pause decision.
 		if err != nil && !session.clientDisconnected {
@@ -9702,7 +9770,7 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 		}
 		return streaming.StartStream(runCtx, w.Request, w.Plan, target, emit)
 	}
-	if httpAdapter, ok := adapter.(*HTTPAdapter); ok && httpAdapter.kind == "llama" && !resumingCheckpoint {
+	if httpAdapter, ok := adapter.(*HTTPAdapter); !resumingCheckpoint && (ok && httpAdapter.kind == "llama" || w.ResumeDelivered != nil) {
 		var resumeErr error
 		w.Plan, resumeErr = session.poolResumePlan(w.Request, w.Plan)
 		if resumeErr != nil {
@@ -9918,6 +9986,17 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 		latest.CheckpointRef = ""
 	}
 	latest.InlineOutput = json.RawMessage(`{"streamed":true}`)
+	session.mu.Lock()
+	latest.StreamOutput = append([]byte(nil), session.transcript...)
+	if session.partial != nil {
+		if answer, err := session.partial.result(); err == nil {
+			latest.InlineOutput = answer
+		}
+	}
+	if len(session.responseOutput) > 0 {
+		latest.InlineOutput = combinedResponseOutput(session.responseOutput, session.partial)
+	}
+	session.mu.Unlock()
 	latest.UpdatedAt = now
 	latest.FinishedAt = &now
 	if releaseErr := m.releaseBeforeTerminal(ctx, latest, reservation, "success", ""); releaseErr != nil {
@@ -10004,6 +10083,9 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 	} else {
 		if releaseErr := m.releaseBeforeTerminal(ctx, w, reservation, disposition, message); releaseErr != nil {
 			return nil, errors.Join(failure, releaseErr)
+		}
+		if m.draining.Load() && w.Request.EdgeRequestID != "" {
+			return current, failure
 		}
 		if disposition == "cancel" {
 			m.markStreamCancelled(w.Request.ID, message)
@@ -10845,6 +10927,9 @@ func cloneInterferenceProfile(profile *domain.InterferenceProfile) *domain.Inter
 }
 
 func (m *Manager) fail(ctx context.Context, w *domain.Workload, message string) {
+	if m.draining.Load() && w.Request.EdgeRequestID != "" {
+		return
+	}
 	if m.isCancelling(w.Request.ID) {
 		return
 	}
@@ -11252,7 +11337,24 @@ func (s *streamSession) recordForwardedLocked(chunk []byte) {
 			if inspectSSEBlock(line).unsafe {
 				s.poolUnsafe = true
 			}
-			s.forwardedTokens += int64(s.partial.add(data))
+			var event struct {
+				Type     string          `json:"type"`
+				Delta    string          `json:"delta"`
+				Response json.RawMessage `json:"response"`
+			}
+			_ = json.Unmarshal(data, &event)
+			if strings.Contains(event.Type, "function_call") || responseToolEvent(data) {
+				s.poolUnsafe = true
+			}
+			if event.Type == "response.completed" {
+				s.responseOutput = append(json.RawMessage(nil), event.Response...)
+			}
+			if event.Type == "response.output_text.delta" {
+				translated, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": event.Delta}}}})
+				s.forwardedTokens += int64(s.partial.add(translated))
+			} else {
+				s.forwardedTokens += int64(s.partial.add(data))
+			}
 		}
 	}
 }
@@ -11305,7 +11407,7 @@ func (s *streamSession) poolResumePlan(req domain.WorkloadRequest, plan *domain.
 		return plan, nil
 	}
 	c := s.partial.choices[s.partial.order[0]]
-	if c.Content.Len() == 0 && c.Reasoning.Len() == 0 {
+	if c.Content.Len() == 0 && c.Reasoning.Len() == 0 && c.Text.Len() == 0 {
 		return plan, nil
 	}
 	assistant := map[string]any{"role": "assistant", "content": c.Content.String()}
@@ -11318,13 +11420,40 @@ func (s *streamSession) poolResumePlan(req domain.WorkloadRequest, plan *domain.
 			body["continue_final_message"] = "reasoning_content"
 		}
 	}
-	body["messages"] = append(append([]any(nil), messages...), assistant)
+	if s.poolUnsafe || len(s.partial.choices) > 1 || n > 1 {
+		return nil, fmt.Errorf("assistant output cannot be safely prefilled")
+	}
+	switch req.WorkloadType {
+	case WorkloadTypeCompletion:
+		prompt, ok := body["prompt"].(string)
+		if !ok {
+			return nil, fmt.Errorf("completion prefill requires one text prompt")
+		}
+		body["prompt"] = prompt + c.Text.String()
+		delete(body, "continue_final_message")
+	case WorkloadTypeResponses:
+		var input []any
+		switch value := body["input"].(type) {
+		case string:
+			input = []any{map[string]any{"role": "user", "content": value}}
+		case []any:
+			input = append([]any(nil), value...)
+		default:
+			return nil, fmt.Errorf("responses prefill requires text or message input")
+		}
+		body["input"] = append(input, assistant)
+	default:
+		if !chat {
+			return nil, fmt.Errorf("assistant prefill requires chat messages")
+		}
+		body["messages"] = append(append([]any(nil), messages...), assistant)
+	}
 	// A pause must not renew the caller's total generation allowance.
 	written := int64(0)
 	if s.partial != nil {
 		written = s.forwardedTokens
 	}
-	for _, key := range []string{"max_completion_tokens", "max_tokens", "n_predict"} {
+	for _, key := range []string{"max_completion_tokens", "max_tokens", "max_output_tokens", "n_predict"} {
 		if limit, ok := body[key].(float64); ok && limit > 0 {
 			body[key] = limit - float64(written)
 		}

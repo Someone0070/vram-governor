@@ -1133,7 +1133,7 @@ func TestNativeCheckpointPublicStreamIgnoresDuplicateDoneAndPostDoneContent(t *t
 	}
 }
 
-func TestNativeNodeCheckpointResumedDisconnectSignsCancelAndRelease(t *testing.T) {
+func TestNativeNodeCheckpointResumedExplicitCancelSignsCancelAndRelease(t *testing.T) {
 	fixture := newNativeCheckpointFixture(t, true)
 	reqBody := nativeVictimBody()
 	payload, err := json.Marshal(reqBody)
@@ -1177,6 +1177,14 @@ func TestNativeNodeCheckpointResumedDisconnectSignsCancelAndRelease(t *testing.T
 	case <-fixture.backend.resumedStarted:
 	case <-time.After(10 * time.Second):
 		t.Fatal("resumed backend stream did not start")
+	}
+	rows, _ := fixture.backing.ListWorkloads(context.Background())
+	for _, row := range rows {
+		if row.Request.OwnerID == "victim-owner" && row.Status == domain.WorkloadRunning {
+			if err := fixture.manager.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	_ = response.Body.Close()
 	select {

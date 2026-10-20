@@ -200,12 +200,15 @@ func TestOpenAIQueuedRequestLifetime(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if row.Status == domain.WorkloadCancelled {
+					if tc.action == "disconnect" && row.HeldUntil != nil && row.Status != domain.WorkloadCancelled {
+						break
+					}
+					if tc.action == "timeout" && row.Status == domain.WorkloadCancelled {
 						break
 					}
 					select {
 					case <-ctx.Done():
-						t.Fatalf("queued workload was not cancelled: %s", row.Status)
+						t.Fatalf("queued workload did not reach expected held/cancelled state: %s", row.Status)
 					case <-time.After(10 * time.Millisecond):
 					}
 				}

@@ -109,40 +109,43 @@ type NotificationPreferences struct {
 // WorkloadRequest is immutable after admission. Runtime state is kept in
 // Workload; payloads large enough to be artifacts should be supplied by ref.
 type WorkloadRequest struct {
-	ID                     string                  `json:"id"`
-	PrincipalID            string                  `json:"principal_id,omitempty"`
-	OwnerID                string                  `json:"owner_id"`
-	Plane                  Plane                   `json:"plane"`
-	Adapter                string                  `json:"adapter"`
-	WorkloadType           string                  `json:"workload_type"`
-	Operation              string                  `json:"operation,omitempty"`
-	QualityClass           string                  `json:"quality_class,omitempty"`
-	CapabilityRequirements CapabilityRequirements  `json:"requirements,omitempty"`
-	ProfilePreferences     ProfilePreferences      `json:"profile_preferences,omitempty"`
-	SessionID              string                  `json:"session_id,omitempty"`
-	BatchID                string                  `json:"batch_id,omitempty"`
-	AffinityKey            string                  `json:"affinity_key,omitempty"`
-	Ordered                bool                    `json:"ordered,omitempty"`
-	Parallelism            ParallelismPolicy       `json:"parallelism,omitempty"`
-	Dependencies           []string                `json:"dependencies,omitempty"`
-	LatencyClass           string                  `json:"latency_class,omitempty"`
-	PriorityClass          string                  `json:"priority_class,omitempty"`
-	ContinuationRef        string                  `json:"continuation_ref,omitempty"`
-	CompatibilityToken     string                  `json:"compatibility_token,omitempty"`
-	Payload                json.RawMessage         `json:"payload,omitempty"`
-	ArtifactRefs           []string                `json:"artifact_refs,omitempty"`
-	ItemID                 string                  `json:"item_id"`
+	EdgeRequestIDs         []string               `json:"edge_request_ids,omitempty"`
+	EdgeRequestID          string                 `json:"edge_request_id,omitempty"`
+	RequestFingerprint     string                 `json:"request_fingerprint,omitempty"`
+	ID                     string                 `json:"id"`
+	PrincipalID            string                 `json:"principal_id,omitempty"`
+	OwnerID                string                 `json:"owner_id"`
+	Plane                  Plane                  `json:"plane"`
+	Adapter                string                 `json:"adapter"`
+	WorkloadType           string                 `json:"workload_type"`
+	Operation              string                 `json:"operation,omitempty"`
+	QualityClass           string                 `json:"quality_class,omitempty"`
+	CapabilityRequirements CapabilityRequirements `json:"requirements,omitempty"`
+	ProfilePreferences     ProfilePreferences     `json:"profile_preferences,omitempty"`
+	SessionID              string                 `json:"session_id,omitempty"`
+	BatchID                string                 `json:"batch_id,omitempty"`
+	AffinityKey            string                 `json:"affinity_key,omitempty"`
+	Ordered                bool                   `json:"ordered,omitempty"`
+	Parallelism            ParallelismPolicy      `json:"parallelism,omitempty"`
+	Dependencies           []string               `json:"dependencies,omitempty"`
+	LatencyClass           string                 `json:"latency_class,omitempty"`
+	PriorityClass          string                 `json:"priority_class,omitempty"`
+	ContinuationRef        string                 `json:"continuation_ref,omitempty"`
+	CompatibilityToken     string                 `json:"compatibility_token,omitempty"`
+	Payload                json.RawMessage        `json:"payload,omitempty"`
+	ArtifactRefs           []string               `json:"artifact_refs,omitempty"`
+	ItemID                 string                 `json:"item_id"`
 	// PinnedTargetID restricts placement to one target. It is set by the
 	// controller itself (the LB-hosted ComfyUI); client requests cannot set it.
-	PinnedTargetID string `json:"pinned_target_id,omitempty"`
-	OperationVersion       string                  `json:"operation_version"`
-	IdempotencyKey         string                  `json:"idempotency_key"`
-	QoS                    QoSClass                `json:"qos"`
-	Priority               int                     `json:"priority"`
-	Deadline               *time.Time              `json:"deadline,omitempty"`
-	QueuePolicy            QueuePolicy             `json:"queue_policy"`
-	Notifications          NotificationPreferences `json:"notifications"`
-	Disruption             DisruptionPolicy        `json:"disruption"`
+	PinnedTargetID   string                  `json:"pinned_target_id,omitempty"`
+	OperationVersion string                  `json:"operation_version"`
+	IdempotencyKey   string                  `json:"idempotency_key"`
+	QoS              QoSClass                `json:"qos"`
+	Priority         int                     `json:"priority"`
+	Deadline         *time.Time              `json:"deadline,omitempty"`
+	QueuePolicy      QueuePolicy             `json:"queue_policy"`
+	Notifications    NotificationPreferences `json:"notifications"`
+	Disruption       DisruptionPolicy        `json:"disruption"`
 	// InterruptionConsent is an explicit opt-in for scheduler preemption of a
 	// running workload. The zero value is deliberately fail-closed: legacy
 	// clients remain runnable but are never checkpoint-preempted until they
@@ -286,7 +289,14 @@ type ExecutionPerformance struct {
 }
 
 type Workload struct {
-	Request WorkloadRequest `json:"request"`
+	TerminalRetentionRevision  uint64          `json:"terminal_retention_revision,omitempty"`
+	TerminalRetentionInference uint64          `json:"terminal_retention_inference,omitempty"`
+	InferenceRevision          uint64          `json:"inference_revision,omitempty"`
+	HeldUntil                  *time.Time      `json:"held_until,omitempty"`
+	HeldConsumed               bool            `json:"held_consumed,omitempty"`
+	ResumeDelivered            *EdgeDelivered  `json:"resume_delivered,omitempty"`
+	StreamOutput               []byte          `json:"stream_output,omitempty"`
+	Request                    WorkloadRequest `json:"request"`
 	// Revision is the durable optimistic-concurrency version for this workload.
 	// It is initialized on creation and advanced by every persisted mutation.
 	Revision             uint64               `json:"revision"`
@@ -443,37 +453,37 @@ type ModelResidency struct {
 }
 
 type ResidencyTransition struct {
-	ID                      string                    `json:"id"`
-	IdempotencyKey          string                    `json:"idempotency_key"`
-	TargetID                string                    `json:"target_id"`
-	AcceleratorID           string                    `json:"accelerator_id,omitempty"`
-	Model                   string                    `json:"model"`
-	FromTier                ResidencyTier             `json:"from_tier"`
-	ToTier                  ResidencyTier             `json:"to_tier"`
-	Reason                  string                    `json:"reason"`
-	RequestedBy             string                    `json:"requested_by"`
-	WorkloadID              string                    `json:"workload_id,omitempty"`
-	Status                  ResidencyTransitionStatus `json:"status"`
-	Revision                uint64                    `json:"revision"`
-	TargetGeneration        uint64                    `json:"target_generation,omitempty"`
-	ExecutionFingerprint    string                    `json:"execution_fingerprint,omitempty"`
-	FencingToken            int64                     `json:"fencing_token,omitempty"`
-	LeaseOriginAcceleratorID string                   `json:"lease_origin_accelerator_id,omitempty"`
-	LeaseOriginWorkloadID    string                   `json:"lease_origin_workload_id,omitempty"`
-	LeaseOriginFencingToken  int64                    `json:"lease_origin_fencing_token,omitempty"`
-	LeaseOriginAllocated     bool                     `json:"lease_origin_allocated,omitempty"`
-	Error                   string                    `json:"error,omitempty"`
-	ObservedTier            ResidencyTier             `json:"observed_tier,omitempty"`
-	WarmModelBytes          int64                     `json:"warm_model_bytes,omitempty"`
-	WarmModelBytesVerified  bool                      `json:"warm_model_bytes_verified,omitempty"`
-	RuntimeIdentity         string                    `json:"runtime_identity,omitempty"`
-	CapabilityVersion       string                    `json:"capability_version,omitempty"`
-	CapabilityRevision      string                    `json:"capability_revision,omitempty"`
-	ObservedFence           int64                     `json:"observed_fence,omitempty"`
-	ProjectionRepairPending bool                      `json:"projection_repair_pending,omitempty"`
-	CreatedAt               time.Time                 `json:"created_at"`
-	StartedAt               *time.Time                `json:"started_at,omitempty"`
-	FinishedAt              *time.Time                `json:"finished_at,omitempty"`
+	ID                       string                    `json:"id"`
+	IdempotencyKey           string                    `json:"idempotency_key"`
+	TargetID                 string                    `json:"target_id"`
+	AcceleratorID            string                    `json:"accelerator_id,omitempty"`
+	Model                    string                    `json:"model"`
+	FromTier                 ResidencyTier             `json:"from_tier"`
+	ToTier                   ResidencyTier             `json:"to_tier"`
+	Reason                   string                    `json:"reason"`
+	RequestedBy              string                    `json:"requested_by"`
+	WorkloadID               string                    `json:"workload_id,omitempty"`
+	Status                   ResidencyTransitionStatus `json:"status"`
+	Revision                 uint64                    `json:"revision"`
+	TargetGeneration         uint64                    `json:"target_generation,omitempty"`
+	ExecutionFingerprint     string                    `json:"execution_fingerprint,omitempty"`
+	FencingToken             int64                     `json:"fencing_token,omitempty"`
+	LeaseOriginAcceleratorID string                    `json:"lease_origin_accelerator_id,omitempty"`
+	LeaseOriginWorkloadID    string                    `json:"lease_origin_workload_id,omitempty"`
+	LeaseOriginFencingToken  int64                     `json:"lease_origin_fencing_token,omitempty"`
+	LeaseOriginAllocated     bool                      `json:"lease_origin_allocated,omitempty"`
+	Error                    string                    `json:"error,omitempty"`
+	ObservedTier             ResidencyTier             `json:"observed_tier,omitempty"`
+	WarmModelBytes           int64                     `json:"warm_model_bytes,omitempty"`
+	WarmModelBytesVerified   bool                      `json:"warm_model_bytes_verified,omitempty"`
+	RuntimeIdentity          string                    `json:"runtime_identity,omitempty"`
+	CapabilityVersion        string                    `json:"capability_version,omitempty"`
+	CapabilityRevision       string                    `json:"capability_revision,omitempty"`
+	ObservedFence            int64                     `json:"observed_fence,omitempty"`
+	ProjectionRepairPending  bool                      `json:"projection_repair_pending,omitempty"`
+	CreatedAt                time.Time                 `json:"created_at"`
+	StartedAt                *time.Time                `json:"started_at,omitempty"`
+	FinishedAt               *time.Time                `json:"finished_at,omitempty"`
 }
 
 type NotificationDelivery struct {

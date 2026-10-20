@@ -1,0 +1,12 @@
+listen_addr: ":8443"
+tls_cert_file: /path/to/public/fullchain.pem
+tls_key_file: /path/to/public/private-key.pem
+core_socket_path: /var/lib/vram-governor/core.sock
+max_held_requests: 4096
+max_body_bytes: 8388608
+
+# Controller configuration:
+# listen_addr: "127.0.0.1:8444"
+# core_socket_path: /var/lib/vram-governor/core.sock
+# hold_unattached_seconds: 120
+# held_answer_ttl: 24h

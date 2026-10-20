@@ -304,7 +304,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.Production && r.TLS == nil {
+		if s.cfg.Production && r.TLS == nil && !trustedCoreSocket(r) {
 			writeJSON(w, http.StatusUpgradeRequired, map[string]string{"error": "https_required"})
 			return
 		}

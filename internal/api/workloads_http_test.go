@@ -1245,7 +1245,7 @@ func TestOpenAIStreamingRoutesTwoSameModelProfilesAndHoldsStickySlot(t *testing.
 	}
 }
 
-func TestOpenAIStreamingDisconnectCancelsBackendAndReleasesSlot(t *testing.T) {
+func TestOpenAIStreamingDisconnectHoldsUntilExplicitCancel(t *testing.T) {
 	backendCancelled := make(chan struct{})
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1283,10 +1283,24 @@ func TestOpenAIStreamingDisconnectCancelsBackendAndReleasesSlot(t *testing.T) {
 	disconnect()
 	_, _ = io.ReadAll(response.Body)
 	_ = response.Body.Close()
+	defer manager.Close()
+	phaseEventually(t, func() bool { count, _ := manager.HeldInferenceCount(context.Background()); return count == 1 })
+	select {
+	case <-backendCancelled:
+		t.Fatal("disconnect cancelled retained generation")
+	default:
+	}
+	rows, err := manager.List(context.Background())
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("held workloads: %v %v", rows, err)
+	}
+	if err := manager.Cancel(context.Background(), rows[0].Request.ID, rows[0].Request.OwnerID, false); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-backendCancelled:
 	case <-time.After(2 * time.Second):
-		t.Fatal("client disconnect was not propagated to llama.cpp backend")
+		t.Fatal("explicit cancel was not propagated to llama.cpp backend")
 	}
 
 	deadline := time.Now().Add(2 * time.Second)

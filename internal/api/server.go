@@ -31,10 +31,12 @@ import (
 // Server wires together the controller's HTTP API, the node<->controller
 // websocket endpoint, the node registry (store), and the liveness monitor.
 type Server struct {
-	capabilityMu sync.Mutex
-	cfg          *Config
-	log          *slog.Logger
-	nodes        store.NodeStore
+	capabilityMu     sync.Mutex
+	draining         atomic.Bool
+	toolResumeErrors atomic.Uint64
+	cfg              *Config
+	log              *slog.Logger
+	nodes            store.NodeStore
 	// Server keeps narrow interface views even though production injects one
 	// aggregate PostgreSQL authority.
 	engines  store.EngineStore
@@ -131,6 +133,7 @@ func NewServer(cfg *Config, log *slog.Logger, backing store.Store, jobsMgr *jobs
 		}
 		s.adminNets = append(s.adminNets, block)
 	}
+	s.mux.HandleFunc("GET /api/admin/inference/held", s.handleHeldInference)
 	s.routes(dashboardFS)
 	s.recoveryWG.Add(1)
 	go s.resumeNodeRecoveries()
@@ -663,6 +666,7 @@ func (s *Server) resumeNodeRecoveries() {
 func (s *Server) SetWorkloadManager(manager *workloads.Manager, backing ...store.WorkloadStore) {
 	s.workloads = manager
 	if manager != nil {
+		manager.ConfigureInferenceRetention(s.heldAnswerTTL(), time.Duration(s.cfg.HoldUnattachedSeconds)*time.Second)
 		manager.SetNodeControl(s.executeNodeCommand)
 		manager.SetGPUPerformanceControl(s.executeNodeCommand)
 		s.warmHintOnce.Do(func() { go s.warmHintLoop() })
@@ -713,7 +717,7 @@ func (s *Server) serveAppHTML(w http.ResponseWriter, r *http.Request, appFS fs.F
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }
 
-func (s *Server) Handler() http.Handler { return s.securityMiddleware(s.mux) }
+func (s *Server) Handler() http.Handler { return s.edgeBoundary(s.securityMiddleware(s.mux), false) }
 
 // RunLivenessMonitor periodically scans the node registry and flips observed
 // connectivity between connected/suspect/lost based on time since last

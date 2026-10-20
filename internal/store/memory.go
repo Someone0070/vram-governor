@@ -775,10 +775,22 @@ func (m *MemoryStore) ListWorkItemsForJob(ctx context.Context, jobID string) ([]
 
 func cloneWorkload(w *domain.Workload) *domain.Workload {
 	cp := *w
+	cp.StreamOutput = append([]byte(nil), w.StreamOutput...)
+	if w.HeldUntil != nil {
+		t := *w.HeldUntil
+		cp.HeldUntil = &t
+	}
+	if w.ResumeDelivered != nil {
+		cp.ResumeDelivered = &domain.EdgeDelivered{}
+		for _, event := range w.ResumeDelivered.Events {
+			cp.ResumeDelivered.Events = append(cp.ResumeDelivered.Events, append(json.RawMessage(nil), event...))
+		}
+	}
 	if w.StartedAt != nil {
 		startedAt := *w.StartedAt
 		cp.StartedAt = &startedAt
 	}
+	cp.Request.EdgeRequestIDs = append([]string(nil), w.Request.EdgeRequestIDs...)
 	cp.Request.Payload = append(json.RawMessage(nil), w.Request.Payload...)
 	cp.Request.ArtifactRefs = append([]string(nil), w.Request.ArtifactRefs...)
 	cp.Request.CapabilityRequirements.Features = append([]string(nil), w.Request.CapabilityRequirements.Features...)

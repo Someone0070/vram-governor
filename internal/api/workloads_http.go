@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ func (s *Server) workloadsUnavailable(w http.ResponseWriter) bool {
 
 func (s *Server) prepareRequest(r *http.Request, p Principal, req *domain.WorkloadRequest) error {
 	req.PinnedTargetID = ""
+	req.EdgeRequestID, req.RequestFingerprint, req.EdgeRequestIDs = "", "", nil
 	if !allowsAdapter(p, req.Adapter) {
 		return fmt.Errorf("adapter %q is not allowed", req.Adapter)
 	}
@@ -475,11 +477,16 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 	if !ok {
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	body, err := io.ReadAll(io.LimitReader(r.Body, (8<<20)+1))
+	if len(body) > 8<<20 {
+		writeOpenAIErrorCode(w, 413, "request body exceeds 8 MiB", "invalid_request_error", "request_too_large")
+		return
+	}
 	if err != nil || !json.Valid(body) {
 		writeOpenAIErrorCode(w, http.StatusBadRequest, "request body is not valid JSON", "invalid_request_error", "invalid_json")
 		return
 	}
+	originalBody := append([]byte(nil), body...)
 	if workloadType == "llm.chat" {
 		body = enforceJSONObjectFormat(body)
 	}
@@ -490,6 +497,8 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		MaxCompletionTokens int    `json:"max_completion_tokens"`
 		MaxOutputTokens     int    `json:"max_output_tokens"`
 		Governor            struct {
+			Cancel          json.RawMessage        `json:"cancel"`
+			WorkloadID      string                 `json:"workload_id"`
 			Adapter         string                 `json:"adapter"`
 			Egress          domain.EgressPolicy    `json:"egress"`
 			ContextTokens   int                    `json:"context_tokens"`
@@ -508,6 +517,30 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		} `json:"governor"`
 	}
 	_ = json.Unmarshal(body, &envelope)
+	if len(envelope.Governor.Cancel) > 0 && string(envelope.Governor.Cancel) != "false" && string(envelope.Governor.Cancel) != "null" {
+		id := envelope.Governor.WorkloadID
+		var named string
+		if json.Unmarshal(envelope.Governor.Cancel, &named) == nil {
+			id = named
+		} else {
+			var cancel bool
+			if json.Unmarshal(envelope.Governor.Cancel, &cancel) != nil || !cancel {
+				writeOpenAIErrorCode(w, 400, "governor.cancel must name a workload or be true with governor.workload_id", "invalid_request_error", "invalid_cancel")
+				return
+			}
+		}
+		row, err := s.workloads.Get(r.Context(), id)
+		if err != nil || row.Request.PrincipalID != p.ID {
+			writeOpenAIErrorCode(w, 404, "workload not found", "invalid_request_error", "workload_not_found")
+			return
+		}
+		if err := s.workloads.Cancel(r.Context(), id, row.Request.OwnerID, false); err != nil {
+			writeOpenAIErrorCode(w, 503, "workload cancellation failed", "server_error", "cancel_failed")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id, "cancelled": true})
+		return
+	}
 	if workloadType == workloads.WorkloadTypeEmbeddings {
 		envelope.Stream = false
 	}
@@ -551,11 +584,37 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		writeOpenAIErrorCode(w, http.StatusForbidden, err.Error(), "permission_error", "request_not_allowed")
 		return
 	}
+	req.EdgeRequestID = r.Header.Get("X-VRAM-Edge-Request")
+	fingerprint := sha256.Sum256(append([]byte(p.ID+"\x00"+r.URL.Path+"\x00"), originalBody...))
+	req.RequestFingerprint = hex.EncodeToString(fingerprint[:])
+	delivered, deliveredErr := edgeDelivered(r)
+	if deliveredErr != nil {
+		writeOpenAIErrorCode(w, 400, "invalid delivered stream state", "invalid_request_error", "edge_delivered_invalid")
+		return
+	}
+	var row *domain.Workload
+	row, err = s.workloads.LookupInference(r.Context(), req, delivered)
+	if errors.Is(err, workloads.ErrUnsafeToolResume) {
+		s.toolResumeErrors.Add(1)
+		w.Header().Set("X-VRAM-Edge-Tool-Error", "1")
+		writeOpenAIErrorCode(w, 409, err.Error(), "stream_error", "edge_tool_resume_unsafe")
+		return
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeOpenAIErrorCode(w, 503, "inference replay lookup failed", "server_error", "edge_lookup_failed")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		row = nil
+	}
+	if row != nil && envelope.Stream && (delivered == nil || len(delivered.Events) == 0) && strings.HasPrefix(row.Error, "controller restarted;") {
+		w.Header().Set("X-VRAM-Edge-Restart", "1")
+	}
 	if envelope.Model == "" {
 		writeOpenAIErrorCode(w, http.StatusBadRequest, "you must provide a model parameter", "invalid_request_error", "missing_model")
 		return
 	}
-	if !s.openAIModelReconnectPending(r.Context(), p, envelope.Model) && !s.openAIModelExists(p, envelope.Model) {
+	if row == nil && !s.openAIModelReconnectPending(r.Context(), p, envelope.Model) && !s.openAIModelExists(p, envelope.Model) {
 		writeOpenAIErrorCode(w, http.StatusNotFound, fmt.Sprintf("the model %q does not exist; GET /v1/models lists the available models", envelope.Model), "invalid_request_error", "model_not_found")
 		return
 	}
@@ -581,7 +640,7 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 			flusher.Flush()
 		}
 	}
-	if queuePolicy == domain.QueueWait && !s.openAIModelExists(p, envelope.Model) {
+	if row == nil && queuePolicy == domain.QueueWait && !s.openAIModelExists(p, envelope.Model) {
 		started := time.Now()
 		err := s.waitForOpenAIModel(r.Context(), p, envelope.Model, maxWait, keepalive)
 		if err != nil {
@@ -612,7 +671,11 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 			}
 		}
 	}
-	row, _, err := s.workloads.Submit(r.Context(), req)
+	if row == nil {
+		row, _, err = s.workloads.Submit(r.Context(), req)
+	} else {
+		err = nil
+	}
 	if err != nil {
 		if !headersSent {
 			writeOpenAIErrorCode(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_request")
@@ -622,6 +685,17 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		}
 		return
 	}
+	responseComplete := false
+	deliveryFailed := false
+	heldID := row.Request.ID
+	w.Header().Set("X-VRAM-Workload-ID", heldID)
+	defer func() {
+		if responseComplete {
+			_ = s.workloads.AcknowledgeInference(context.Background(), heldID)
+		} else if r.Context().Err() != nil || deliveryFailed {
+			_ = s.workloads.HoldInference(context.Background(), heldID)
+		}
+	}()
 	busy := func(row *domain.Workload) {
 		if !headersSent {
 			writeOpenAIBusy(w, row)
@@ -641,6 +715,9 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		if admitted, waitErr := s.waitForOpenAIAdmission(r.Context(), row.Request.ID, maxWait, keepalive); waitErr == nil {
 			row = admitted
 		} else {
+			if r.Context().Err() != nil {
+				return
+			}
 			_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
 			// The submit-time row is usually still queued with no blocker; the
 			// scheduler has since recorded why this request kept waiting.
@@ -658,8 +735,16 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		busy(row)
 		return
 	}
+	if row.Status == domain.WorkloadFailed || row.Status == domain.WorkloadCancelled {
+		if !headersSent {
+			writeOpenAIErrorCode(w, 503, row.Error, "backend_error", "execution_error")
+		} else {
+			emitOpenAIStreamError(w, row.Error)
+		}
+		return
+	}
 	if envelope.Stream {
-		flusher, ok := w.(http.Flusher)
+		_, ok := w.(http.Flusher)
 		if !ok {
 			_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]string{"message": "streaming is unsupported by this HTTP writer", "type": "stream_error"}})
@@ -669,7 +754,7 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
 		started := headersSent
-		_, streamErr := s.workloads.RunStream(r.Context(), row.Request.ID, func(chunk []byte) error {
+		_, streamErr := s.workloads.AttachInferenceStream(r.Context(), row.Request.ID, delivered, func(chunk []byte) error {
 			if !started {
 				w.WriteHeader(http.StatusOK)
 				started = true
@@ -678,13 +763,21 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 			if err == nil && written != len(chunk) {
 				err = io.ErrShortWrite
 			}
-			flusher.Flush()
+			if flushErr := http.NewResponseController(w).Flush(); err == nil {
+				err = flushErr
+			}
+			if err == nil && streamTerminalChunk(chunk) {
+				responseComplete = true
+			}
+			if err != nil {
+				deliveryFailed = true
+			}
 			return err
 		})
 		if streamErr != nil {
-			if r.Context().Err() != nil {
-				// An attachment wait can end before admission creates a segment.
-				_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
+
+			if started && r.Context().Err() == nil && !s.draining.Load() {
+				emitOpenAIStreamError(w, streamErr.Error())
 			}
 			if !started && r.Context().Err() == nil {
 				w.Header().Set("Content-Type", "application/json")
@@ -697,13 +790,10 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		}
 		return
 	}
-	id, owner := row.Request.ID, row.Request.OwnerID
+	id := row.Request.ID
 	row, err = s.workloads.Wait(r.Context(), id)
 	if err != nil {
 		if r.Context().Err() != nil {
-			// The client left: nobody can collect this answer, so stop the
-			// generation and free its slot and pool tokens now.
-			_ = s.workloads.Cancel(context.Background(), id, owner, false)
 			return
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{"message": err.Error(), "type": "execution_error"}})
@@ -715,7 +805,11 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(row.InlineOutput)
+	if n, err := w.Write(row.InlineOutput); err != nil || n != len(row.InlineOutput) {
+		deliveryFailed = true
+	} else {
+		responseComplete = true
+	}
 }
 
 func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {

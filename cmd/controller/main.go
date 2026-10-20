@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -205,7 +204,6 @@ func main() {
 		workloadMgr.RegisterTarget(workloads.Target{ID: configured.ID, Adapter: configured.Adapter, Endpoint: configured.Endpoint, RuntimeProtocol: configured.RuntimeProtocol, AcceleratorID: configured.AcceleratorID, Models: configured.Models, Profiles: configured.Profiles, ResidentModels: configured.ResidentModels, CustomNodes: configured.CustomNodes, ContextLimit: configured.ContextLimit, Slots: configured.Slots, CapabilityVersion: capabilityVersion, CapabilityRevision: capabilityRevision, Capabilities: capabilities, Capacity: capacity, MaxAcceleratorsPerWorkload: maxAccelerators, ModelFingerprint: configured.ModelFingerprint, CapacitySource: configured.CapacitySource, CapacityVerified: configured.CapacityVerified, SupportsModelLifecycle: configured.SupportsModelLifecycle, SupportsAcceleratorReclaim: configured.SupportsAcceleratorReclaim, MaxResidentModels: configured.MaxResidentModels, WarmRAMSupported: configured.WarmRAMSupported, ResidencyPolicy: domain.ResidencyPolicyMode(configured.ResidencyPolicy), IdleUnloadAfter: time.Duration(configured.IdleUnloadSeconds) * time.Second, MinResidency: time.Duration(configured.MinResidencySeconds) * time.Second, Cloud: configured.Cloud, Enabled: enabled, Authorization: authorization, InputCentsPerMTok: configured.InputCentsPerMTok, OutputCentsPerMTok: configured.OutputCentsPerMTok, WorkloadClass: configured.WorkloadClass, StandaloneVRAMMB: configured.StandaloneVRAMMB, AcceleratorVRAMMB: configured.AcceleratorVRAMMB, VRAMReserveMB: configured.VRAMReserveMB, SharingEnabled: configured.SharingEnabled, GuardedExploration: configured.GuardedExploration, PredictedSlowdown: configured.PredictedSlowdown, MaxSlowdown: configured.MaxSlowdown, SafetyCritical: configured.SafetyCritical, Provider: configured.Provider, Quarantined: configured.Quarantined, ComfyUI: configured.ComfyUI})
 	}
 	srv := api.NewServer(cfg, log, controllerStore, serverJobs, dashboard.FS())
-	defer srv.Close()
 	srv.SetWorkloadManager(workloadMgr, workloadStore)
 	if checkpointCoordinator != nil {
 		checkpointCoordinator.SetRecoveryEvidenceQuery(func(ctx context.Context, op *store.LLMCheckpointOperation) (workloads.RecoveryObservation, error) {
@@ -372,38 +370,34 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Bound shutdown even if a transport or worker cannot unwind.
+	stopDeadline := context.AfterFunc(ctx, func() {
+		time.AfterFunc(14*time.Second, func() {
+			log.Warn("controller shutdown deadline reached; persisted work will recover")
+			os.Exit(0)
+		})
+	})
+	defer stopDeadline()
 
-	jobsMgr.Start(ctx)
-	defer jobsMgr.Stop()
-	workloadMgr.Start(ctx)
-	defer workloadMgr.Close()
-
-	go srv.RunLivenessMonitor(ctx)
-
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	go func() {
-		<-ctx.Done()
-		log.Info("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
-	}()
-
-	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
-	log.Info("controller listening", "addr", cfg.ListenAddr, "tls", tlsEnabled)
-	serve := httpSrv.ListenAndServe
-	if tlsEnabled {
-		serve = func() error { return httpSrv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile) }
-	}
-	if err := serve(); err != nil && err != http.ErrServerClosed {
+	serviceCtx, cancelService := context.WithCancel(context.Background())
+	defer cancelService()
+	jobsMgr.Start(serviceCtx)
+	workloadMgr.Start(serviceCtx)
+	go srv.RunLivenessMonitor(serviceCtx)
+	log.Info("controller listening", "addr", cfg.ListenAddr, "core_socket", cfg.CoreSocketPath)
+	if err := serveCore(ctx, cfg, srv); err != nil {
 		log.Error("server error", "err", err)
-		os.Exit(1)
 	}
+	cancelService()
+	closed := make(chan struct{})
+	go func() { workloadMgr.Close(); jobsMgr.Stop(); srv.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(4 * time.Second):
+		log.Warn("controller shutdown budget reached; persisted work will recover")
+		os.Exit(0)
+	}
+
 }
 
 // importCalibrationPath is a one-shot maintenance mode: no listener starts.
