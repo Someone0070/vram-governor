@@ -62,6 +62,8 @@ type Manager struct {
 	targetActive                   map[string]int
 	targetLeases                   map[string]*domain.AcceleratorLease
 	activePlacements               map[string]activePlacement
+	residencyRecoveryTargets       map[string]Target
+	targetCapacityReleasedAt       map[string]time.Time
 	targetReleasedAt               map[string]time.Time
 	targetAdvertisedAt             map[string]time.Time
 	reservations                   map[string]*targetReservation
@@ -2924,8 +2926,8 @@ func (m *Manager) Start(ctx context.Context) {
 			releaseOperation, operationErr := m.beginResidencyOperation(recoveryCtx)
 			if operationErr == nil {
 				m.initializeResidencyRecovery(recoveryCtx)
-				m.recoverRegisteredResidencyTransitions(recoveryCtx)
 				releaseOperation()
+				m.recoverRegisteredResidencyTransitions(recoveryCtx)
 			}
 		}
 		return
@@ -4024,8 +4026,8 @@ func (m *Manager) residencyRecoveryLoop(ctx context.Context) {
 		if operationErr != nil {
 			return
 		}
-		defer releaseOperation()
 		m.initializeResidencyRecovery(ctx)
+		releaseOperation()
 		m.recoverRegisteredResidencyTransitions(ctx)
 	}
 	// Run once immediately without making Manager.Start block on an external
@@ -4185,6 +4187,7 @@ func (m *Manager) signal() {
 // NotifyResidencyRecovery wakes the durable residency worker after an
 // externally observed node reconnect/readiness event.
 func (m *Manager) NotifyResidencyRecovery() {
+	m.signal()
 	m.lifecycleMu.Lock()
 	started := m.recoveryStarted
 	m.lifecycleMu.Unlock()
@@ -5264,7 +5267,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			blockers = append(blockers, coded(domain.BlockerNodeOffline, target.ID+": provider/model route is quarantined"))
 			continue
 		}
-		if retryAt := w.TargetRetryAfter[target.ID]; retryAt.After(time.Now()) {
+		if retryAt := w.TargetRetryAfter[target.ID]; m.targetRetryCoolingDown(w, target) {
 			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": provider retry cooldown until "+retryAt.UTC().Format(time.RFC3339)))
 			continue
 		}
@@ -5706,7 +5709,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
-					m.dropIdleCompanionHold(ctx, target.ID)
+				m.dropIdleCompanionHold(ctx, target.ID)
 				blockers = append(blockers, target.ID+": accelerator reclaim failed: "+reclaimErr.Error())
 				return admitCandidateNext
 			}
@@ -6139,7 +6142,7 @@ func (m *Manager) fastestPooledRoute(sorted []Target, w *domain.Workload, req Re
 			continue
 		}
 		pool, pooled := modelPool(candidate, req.Model)
-		if !pooled || req.ContextTokens > pool.MaxRequestTokens || w.TargetRetryAfter[candidate.ID].After(time.Now()) {
+		if !pooled || req.ContextTokens > pool.MaxRequestTokens || m.targetRetryCoolingDown(w, candidate) {
 			continue
 		}
 		// A failed load must not hold back routes that can serve the model.
@@ -7668,6 +7671,11 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 	if current := m.targetByID(target.ID); current.ID != "" {
 		target = current
 	}
+	finishCompanionClaim := m.beginCompanionClaim(ctx, target.ID)
+	defer finishCompanionClaim()
+	if reason := m.unresolvedResidencyBlocker(ctx, target); reason != "" {
+		return nil, false, reason, nil
+	}
 	m.mu.RLock()
 	blockedReason := m.runtimeProfileTargetBlockerLocked(target)
 	pendingKey := m.runtimeProfileTransitionTarget[target.ID]
@@ -7798,6 +7806,12 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			return nil, false, "target facts changed before placement", nil
 		}
 		m.placementMu.Lock()
+		if m.residencyRecoveryBusyLocked(target) {
+			m.placementMu.Unlock()
+			targetFence.RUnlock()
+			m.residencyAdmissionMu.Unlock()
+			return nil, false, "accelerator residency recovery in progress", nil
+		}
 		if m.targetActive[target.ID] >= slots {
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
@@ -7920,7 +7934,10 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		}
 		m.placementMu.Lock()
 		poolReason := ""
-		if pooled {
+		if m.residencyRecoveryBusyLocked(target) {
+			poolReason = "accelerator residency recovery in progress"
+		}
+		if pooled && poolReason == "" {
 			_, poolReason = m.poolAdmitLocked(target.ID, pool, requirements.ContextTokens, m.poolPrompt(workload, requirements), true, requirements.Model)
 		}
 		if poolReason != "" {
@@ -8938,6 +8955,7 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 		return nil
 	}
 	m.placementMu.Lock()
+	stopped := reservation.backendStopConfirmed
 	if reservation.backendStopPending && !reservation.backendStopConfirmed {
 		reservation.releaseRequested = true
 		m.placementMu.Unlock()
@@ -8969,6 +8987,10 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 		m.asyncRuns.Delete(reservation.workloadID)
 		m.clearParkHoldLocked(reservation.targetID, reservation.workloadID)
 		m.targetReleasedAt[reservation.targetID] = time.Now()
+		m.capacityReleases.Add(1)
+		if stopped {
+			m.noteTargetCapacityReleasedLocked(reservation.targetID)
+		}
 		active := m.targetActive[reservation.targetID]
 		if active > 1 {
 			m.targetActive[reservation.targetID] = active - 1
@@ -8984,6 +9006,10 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 			delete(m.reservations, reservation.workloadID)
 		}
 		m.mu.Unlock()
+		m.dropIdleCompanionHold(ctx, reservation.targetID)
+		if stopped {
+			m.signal()
+		}
 		return nil
 	}
 	cleanupErr := m.rollbackAcceleratorLeaseWithIntent(ctx, reservation.lease, reservation.lease.WorkloadID, false, terminal)
@@ -9058,13 +9084,21 @@ func (m *Manager) finishReleasedReservation(reservation *targetReservation) {
 		m.placementMu.Unlock()
 		return
 	}
+	stopped := reservation.backendStopConfirmed
 	m.finishReleasedReservationLocked(reservation)
+	if stopped {
+		m.noteTargetCapacityReleasedLocked(reservation.targetID)
+	}
 	m.placementMu.Unlock()
 	m.mu.Lock()
 	if current := m.reservations[reservation.workloadID]; current == reservation {
 		delete(m.reservations, reservation.workloadID)
 	}
 	m.mu.Unlock()
+	m.dropIdleCompanionHold(m.lifecycleContext(), reservation.targetID)
+	if stopped {
+		m.signal()
+	}
 }
 
 func (m *Manager) finishReleasedReservationLocked(reservation *targetReservation) {

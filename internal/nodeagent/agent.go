@@ -300,7 +300,7 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 					return
 				}
 			case result := <-commandResultsCh:
-				if err := sendEnvelope(sessionCtx, conn, wsproto.MsgCommandResult, result); err != nil {
+				if err := sendCommandResult(sessionCtx, conn, cfg.NodeID, commands.Ready(), result); err != nil {
 					errCh <- err
 					return
 				}
@@ -510,4 +510,13 @@ func boundedLogText(text string, limit int) string {
 		return text
 	}
 	return text[:limit] + "…"
+}
+
+// sendCommandResult publishes stable readiness before releasing the controller
+// waiter. A heartbeat sent during the command may still say not-ready.
+func sendCommandResult(ctx context.Context, conn *websocket.Conn, nodeID string, ready bool, result wsproto.CommandResultPayload) error {
+	if err := sendHeartbeat(ctx, conn, nodeID, ready); err != nil {
+		return err
+	}
+	return sendEnvelope(ctx, conn, wsproto.MsgCommandResult, result)
 }

@@ -149,6 +149,9 @@ func (m *Manager) persistResidencyTransition(ctx context.Context, transition *do
 		m.log.Warn("residency transition CAS update lost or failed", "transition_id", transition.ID, "err", err)
 		return false
 	}
+	if transition.Status == domain.ResidencyTransitionSucceeded || transition.Status == domain.ResidencyTransitionFailed {
+		m.signal()
+	}
 	return true
 }
 
@@ -1829,6 +1832,7 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 		}
 		return transition, fmt.Errorf("residency transition %s is %s", transition.ID, transition.Status)
 	}
+	defer m.signal()
 	started := time.Now().UTC()
 	transition.StartedAt = &started
 	transition.Status = domain.ResidencyTransitionRunning
@@ -2011,6 +2015,7 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 	if residentErr := m.setTargetResident(target.ID, model, to == domain.ResidencyHotVRAM, targetGeneration); residentErr != nil {
 		return transition, residentErr
 	}
+	m.noteTargetCapacityAvailable(target.ID)
 	m.auditActor(context.Background(), actor, "", workloadID, "residency.transition.succeeded", "info", transition)
 	return transition, nil
 }
@@ -2358,6 +2363,7 @@ func (m *Manager) setTargetResident(targetID, model string, resident bool, expec
 		return err
 	}
 	m.refreshRuntimeProfileProjectedGenerationLocked(target)
+	m.signal()
 	return nil
 }
 
@@ -2478,9 +2484,12 @@ func (m *Manager) initializeResidencyRecovery(ctx context.Context) {
 		return
 	}
 	recovered := make(map[string]struct{})
+	settled := make(map[string]struct{})
 	for _, transition := range transitions {
 		if transition != nil && recoverableResidencyTransition(transition) {
 			recovered[transition.ID] = struct{}{}
+		} else if transition != nil {
+			settled[transition.ID] = struct{}{}
 		}
 	}
 	// Keep the projection walk as a compatibility fallback for stores that
@@ -2506,6 +2515,9 @@ func (m *Manager) initializeResidencyRecovery(ctx context.Context) {
 		}
 	}
 	m.mu.Lock()
+	for transitionID := range settled {
+		delete(m.recoveryTransitions, transitionID)
+	}
 	for transitionID := range recovered {
 		m.recoveryTransitions[transitionID] = struct{}{}
 	}
@@ -2590,6 +2602,17 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 			rows = append(rows, candidate)
 		}
 	}
+	if len(rows) == 0 {
+		return
+	}
+	target := m.targetByID(targetID)
+	if target.ID != "" {
+		release, ok := m.beginTargetResidencyRecovery(target)
+		if !ok {
+			return
+		}
+		defer release()
+	}
 	for _, transition := range rows {
 		m.mu.RLock()
 		_, recovering := m.recoveryTransitions[transition.ID]
@@ -2621,7 +2644,7 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 				if transition.Model == "runtime-cache" && controllerAdapter != nil && target.ID != "" && target.SupportsAcceleratorReclaim && target.RuntimeProtocol == managedComfyProtocol {
 					nodeID := mustNodeID(target)
 					if nodeID != "" && m.nodeReady(ctx, nodeID) {
-						observation, reconcileErr := controllerAdapter.TransitionWithNodeIDFromTier(ctx, target, transition.Model, transition.FromTier, transition.ToTier, transition.IdempotencyKey, nodeID)
+						observation, reconcileErr := controllerAdapter.TransitionWithNodeIDFromTier(ctx, target, transition.Model, transition.FromTier, transition.ToTier, residencyRecoveryRequestKey(transition), nodeID)
 						if reconcileErr == nil {
 							transition.ObservedTier = observation.Tier
 							transition.RuntimeIdentity = observation.RuntimeIdentity
@@ -2668,6 +2691,10 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 			if err := m.acceptSucceededResidencyTransition(ctx, transition, target, residency, residencyRevision, targetGeneration); err != nil {
 				continue
 			}
+			if err := m.setTargetResident(target.ID, transition.Model, transition.ObservedTier == domain.ResidencyHotVRAM, targetGeneration); err != nil {
+				continue
+			}
+			m.noteTargetCapacityAvailable(target.ID)
 			m.mu.Lock()
 			delete(m.recoveryTransitions, transition.ID)
 			m.mu.Unlock()
@@ -2734,7 +2761,7 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 			if nodeID == "" || !m.nodeReady(ctx, nodeID) {
 				continue
 			}
-			observation, reconcileErr := controllerAdapter.TransitionWithNodeIDFromTier(ctx, target, transition.Model, transition.FromTier, transition.ToTier, transition.IdempotencyKey, nodeID)
+			observation, reconcileErr := controllerAdapter.TransitionWithNodeIDFromTier(ctx, target, transition.Model, transition.FromTier, transition.ToTier, residencyRecoveryRequestKey(transition), nodeID)
 			if reconcileErr != nil {
 				var adapterErr *ResidencyAdapterError
 				if errors.As(reconcileErr, &adapterErr) && adapterErr.IsIndeterminate() {
@@ -2774,6 +2801,10 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 			if err := m.acceptSucceededResidencyTransition(ctx, transition, target, residency, residencyRevision, targetGeneration); err != nil {
 				continue
 			}
+			if err := m.setTargetResident(target.ID, transition.Model, transition.ObservedTier == domain.ResidencyHotVRAM, targetGeneration); err != nil {
+				continue
+			}
+			m.noteTargetCapacityAvailable(target.ID)
 			m.mu.Lock()
 			delete(m.recoveryTransitions, transition.ID)
 			m.mu.Unlock()
