@@ -47,6 +47,7 @@ type FleetLoad struct {
 	MedianSeconds float64 `json:"median_seconds"`
 }
 type Fleet struct {
+	Planner       map[string]any `json:"planner,omitempty"`
 	Since         time.Time      `json:"since"`
 	Until         time.Time      `json:"until"`
 	Cards         []FleetCard    `json:"cards"`

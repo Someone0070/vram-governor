@@ -10,6 +10,7 @@ import (
 )
 
 type PlannerDecision struct {
+	Mode                   string           `json:"mode,omitempty"`
 	ID                     string           `json:"id"`
 	At                     time.Time        `json:"at"`
 	SnapshotDigest         string           `json:"snapshot_digest"`

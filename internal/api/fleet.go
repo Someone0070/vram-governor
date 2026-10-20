@@ -75,6 +75,13 @@ func (s *Server) handleAdminFleet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "fleet snapshot unavailable"})
 		return
 	}
+	if s.workloads != nil {
+		result.Planner, err = s.workloads.PlannerStatus(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "planner snapshot unavailable"})
+			return
+		}
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, result)
 }

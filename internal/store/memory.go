@@ -23,6 +23,8 @@ import (
 // controller store. Production uses PostgresWorkloadStore.
 type MemoryStore struct {
 	plannerDecisions   map[string]PlannerDecision
+	plannerRuntime     *PlannerRuntime
+	plannerActions     map[string]PlannerAction
 	reporting          memoryReporting
 	traceFacts         map[string][]TraceReservation
 	instances          map[string]*domain.ModelInstance

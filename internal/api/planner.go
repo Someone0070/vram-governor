@@ -1,6 +1,8 @@
 package api
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"time"
 	"vram-governor/internal/store"
@@ -14,7 +16,7 @@ func (s *Server) handlePlanner(w http.ResponseWriter, r *http.Request) {
 	if s.workloads != nil {
 		mode = s.workloads.PlannerMode()
 	}
-	result := map[string]any{"mode": mode, "enabled": mode == "shadow", "latest_plan": nil, "reasons": []string{}, "predicted_gain_seconds": 0}
+	result := map[string]any{"mode": mode, "enabled": mode != "off", "latest_plan": nil, "reasons": []string{}, "predicted_gain_seconds": 0}
 	if backing, ok := s.workloadStore.(store.PlannerStore); ok {
 		rows, err := backing.ListPlannerDecisions(r.Context(), time.Time{}, 1)
 		if err != nil {
@@ -26,6 +28,16 @@ func (s *Server) handlePlanner(w http.ResponseWriter, r *http.Request) {
 			result["latest_plan"] = d
 			result["reasons"] = d.Reasons
 			result["predicted_gain_seconds"] = d.KeepMakespan - d.PredictedMakespan
+		}
+	}
+	if s.workloads != nil {
+		view, err := s.workloads.PlannerStatus(r.Context())
+		if err != nil {
+			writeJSON(w, 503, map[string]string{"error": err.Error()})
+			return
+		}
+		for key, value := range view {
+			result[key] = value
 		}
 	}
 	writeJSON(w, 200, result)
@@ -54,4 +66,37 @@ func (s *Server) handlePlannerDecisions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, 200, rows)
+}
+
+func (s *Server) handlePlannerUpdate(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	if s.workloads == nil {
+		writeJSON(w, 503, map[string]string{"error": "planner unavailable"})
+		return
+	}
+	var body struct {
+		Mode       string   `json:"mode"`
+		LiveModels []string `json:"live_models"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid planner settings"})
+		return
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		writeJSON(w, 400, map[string]string{"error": "expected one JSON object"})
+		return
+	}
+	if body.Mode == "" {
+		writeJSON(w, 400, map[string]string{"error": "mode is required"})
+		return
+	}
+	if err := s.workloads.SetPlannerRuntime(r.Context(), body.Mode, body.LiveModels); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	s.handlePlanner(w, r)
 }

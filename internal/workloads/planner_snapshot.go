@@ -281,7 +281,18 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			p.LoadSeconds = 30
 		}
 	}
-	s.Candidates = append(s.Candidates, generated...)
+	for _, p := range generated {
+		covered := false
+		for _, t := range targets {
+			if t.NodeID == p.NodeID && cardsEqual(targetAccelerators(t), p.Cards) && (containsString(t.Models, p.Model) || t.ModelPools[p.Model].PoolTokens > 0) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			s.Candidates = append(s.Candidates, p)
+		}
+	}
 	// Durable instances can be starting before their first target advertisement.
 	// Include their exact spec without resolving or starting anything on a node.
 	if backing, ok := m.store.(store.InstanceStore); ok {

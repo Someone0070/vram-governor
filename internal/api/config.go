@@ -55,7 +55,8 @@ type Config struct {
 	} `yaml:"comfy_ui"`
 	Workloads struct {
 		Planner struct {
-			Mode string `yaml:"mode"`
+			Mode       string   `yaml:"mode"`
+			LiveModels []string `yaml:"live_models"`
 		} `yaml:"planner"`
 		ProbesEnabled                  bool                         `yaml:"probes_enabled"`
 		LeaseTTLSeconds                int                          `yaml:"lease_ttl_seconds"`
@@ -198,8 +199,8 @@ func LoadConfig(path string) (*Config, error) {
 	if c.Workloads.Planner.Mode == "" {
 		c.Workloads.Planner.Mode = "shadow"
 	}
-	if c.Workloads.Planner.Mode != "off" && c.Workloads.Planner.Mode != "shadow" {
-		return nil, fmt.Errorf("workloads.planner.mode must be off or shadow")
+	if c.Workloads.Planner.Mode != "off" && c.Workloads.Planner.Mode != "shadow" && c.Workloads.Planner.Mode != "live" {
+		return nil, fmt.Errorf("workloads.planner.mode must be off, shadow or live")
 	}
 	if c.Workloads.LeaseTTLSeconds == 0 {
 		c.Workloads.LeaseTTLSeconds = 30

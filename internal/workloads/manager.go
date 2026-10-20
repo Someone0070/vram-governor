@@ -298,6 +298,7 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 		recoveryWake:                   make(chan struct{}, 1),
 	}
 	m.loadCapabilitySpeeds()
+	m.loadPlannerState(context.Background())
 	return m
 }
 
@@ -5330,6 +5331,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	for _, target := range targets {
 		speedViews[target.ID] = m.withLearnedSpeeds(target, req.Model)
 	}
+	plannedTarget := m.plannerPreferred(req.Model)
 	occupied := m.gpuOccupiedByOthers(targets)
 	sort.SliceStable(targets, func(i, j int) bool {
 		if boundTarget != "" && (targets[i].ID == boundTarget) != (targets[j].ID == boundTarget) {
@@ -5360,6 +5362,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if preference := speechSpeedPreference(ranker, targets[i], targets[j], req.Model); preference != 0 {
 				return preference < 0
 			}
+		}
+		if plannedTarget != "" && (targets[i].ID == plannedTarget) != (targets[j].ID == plannedTarget) {
+			return targets[i].ID == plannedTarget
 		}
 		if preference := poolSpeedPreference(speedViews[targets[i].ID], speedViews[targets[j].ID], w.Request, req); preference != 0 {
 			return preference < 0
@@ -5536,6 +5541,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			m.residencyAdmissionMu.Unlock()
 		}
 		target = m.targetByID(target.ID)
+		if m.plannerAdmissionBlocked(target, req.Model) {
+			unlockAdmission()
+			blockers = append(blockers, target.ID+": planner is draining placement")
+			continue
+		}
 		if m.runtimeUnavailable(target) {
 			unlockAdmission()
 			blockers = append(blockers, coded(domain.BlockerNodeOffline, target.ID+": runtime unavailable or under calibration"))
@@ -7981,6 +7991,12 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			return nil, false, "target facts changed before placement", nil
 		}
 		m.placementMu.Lock()
+		if m.plannerReservationConflictLocked(target, workloadID) {
+			m.placementMu.Unlock()
+			targetFence.RUnlock()
+			m.residencyAdmissionMu.Unlock()
+			return nil, false, "planner residency command requires free cards", nil
+		}
 		if m.residencyRecoveryBusyLocked(target) {
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
@@ -8111,6 +8127,9 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		}
 		m.placementMu.Lock()
 		poolReason := ""
+		if m.plannerReservationConflictLocked(target, workloadID) {
+			poolReason = "planner residency command requires free cards"
+		}
 		if m.residencyRecoveryBusyLocked(target) {
 			poolReason = "accelerator residency recovery in progress"
 		}

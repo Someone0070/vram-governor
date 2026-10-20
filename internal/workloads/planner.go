@@ -13,10 +13,17 @@ import (
 )
 
 type plannerControl struct {
-	mu         sync.Mutex
-	mode       string
-	kick       chan struct{}
-	lastDigest string
+	mu           sync.Mutex
+	mode         string
+	liveModels   []string
+	shadowModels map[string]string
+	failures     map[string]int
+	preferred    map[string]string
+	active       []store.PlannerAction
+	unusable     map[string]bool
+	passMu       sync.Mutex
+	kick         chan struct{}
+	lastDigest   string
 	// Capability rows are append-only: keep them and read only new ones.
 	capRecords []capability.Record
 	capAfter   int64
@@ -28,16 +35,43 @@ type plannerControl struct {
 
 const plannerFactsTTL = 30 * time.Second
 
-func (m *Manager) ConfigurePlanner(mode string) error {
+func (m *Manager) ConfigurePlanner(mode string, models ...string) error {
+	if backing, ok := m.store.(store.PlannerExecutorStore); ok {
+		v, err := backing.GetPlannerRuntime(context.Background())
+		if err == nil {
+			m.applyPlannerRuntime(v)
+			return nil
+		}
+		if err != store.ErrNotFound {
+			return err
+		}
+	}
+	return m.SetPlannerRuntime(context.Background(), mode, models)
+}
+
+func (m *Manager) SetPlannerRuntime(ctx context.Context, mode string, models []string) error {
 	if mode == "" {
 		mode = "shadow"
 	}
-	if mode != "off" && mode != "shadow" {
-		return fmt.Errorf("workloads.planner.mode must be off or shadow")
+	if mode != "off" && mode != "shadow" && mode != "live" {
+		return fmt.Errorf("workloads.planner.mode must be off, shadow or live")
+	}
+	for _, model := range models {
+		if model == "" {
+			return fmt.Errorf("live_models must contain non-empty model names")
+		}
+	}
+	v := store.PlannerRuntime{Mode: mode, LiveModels: append([]string{}, models...), ShadowModels: map[string]string{}, Failures: map[string]int{}}
+	backing, ok := m.store.(store.PlannerExecutorStore)
+	if !ok {
+		return fmt.Errorf("planner executor store unavailable")
 	}
 	m.planner.mu.Lock()
-	m.planner.mode = mode
-	m.planner.mu.Unlock()
+	defer m.planner.mu.Unlock()
+	if err := backing.SavePlannerRuntime(ctx, v); err != nil {
+		return err
+	}
+	m.setPlannerRuntimeLocked(v)
 	m.signal()
 	return nil
 }
@@ -50,45 +84,27 @@ func (m *Manager) PlannerMode() string {
 	return m.planner.mode
 }
 
-// plannerLoop listens on its own coalescing channel; it never consumes the
-// admission wakeup. A fixed one-second debounce bounds burst cost without
-// postponing shadow evaluation indefinitely under sustained traffic.
+// plannerLoop has its own coalescing wakeup. Plans advance on observed changes,
+// without a timer or a fixed dwell period between placement decisions.
 func (m *Manager) plannerLoop(ctx context.Context) {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
+	m.restorePlannerActions(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-m.planner.kick:
-		case <-ticker.C:
 		}
-		timer := time.NewTimer(time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		if err := m.plannerPass(ctx); err != nil && ctx.Err() == nil {
+			m.log.Warn("planner pass failed", "error", err)
 		}
-		for {
-			select {
-			case <-m.planner.kick:
-				continue
-			default:
-			}
-			break
-		}
-		if m.PlannerMode() == "off" {
-			continue
-		}
-		passCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if err := m.plannerPass(passCtx); err != nil && ctx.Err() == nil {
-			m.log.Warn("planner shadow pass failed", "error", err)
-		}
-		cancel()
 	}
 }
 func (m *Manager) plannerPass(ctx context.Context) error {
+	m.planner.passMu.Lock()
+	defer m.planner.passMu.Unlock()
+	if _, err := m.advancePlannerActions(ctx); err != nil {
+		return err
+	}
 	if m.PlannerMode() == "off" {
 		return nil
 	}
@@ -114,8 +130,9 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 		return nil
 	}
 	keep := planner.Keep(snapshot)
-	// Planning is observational. Neither the snapshot builder nor this pass
-	// calls a lifecycle, instance, lease mutation, or admission entry point.
+	snapshot = m.plannerEligibleSnapshot(snapshot)
+	// Shadow and live modes share search; only the executor below may change
+	// placement, after the measured gain check.
 	plan := planner.Search(snapshot)
 	changed := false
 	for _, a := range plan.Actions {
@@ -136,7 +153,7 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 		return nil
 	}
 	now := time.Now().UTC()
-	decision := store.PlannerDecision{ID: fmt.Sprintf("planner-%d-%s", now.UnixNano(), digest[:16]), At: now, SnapshotDigest: digest, Plan: plan, KeepMakespan: keep.Makespan, PredictedMakespan: plan.Makespan, Actions: plan.Actions, Reasons: []string{}, JobIDs: []string{}}
+	decision := store.PlannerDecision{ID: fmt.Sprintf("planner-%d-%s", now.UnixNano(), digest[:16]), At: now, SnapshotDigest: digest, Plan: plan, KeepMakespan: keep.Makespan, PredictedMakespan: plan.Makespan, Mode: m.PlannerMode(), Actions: plan.Actions, Reasons: []string{}, JobIDs: []string{}}
 	for _, a := range plan.Actions {
 		decision.Reasons = append(decision.Reasons, a.Reason)
 	}
@@ -150,7 +167,10 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 	m.planner.mu.Lock()
 	m.planner.lastDigest = digest
 	m.planner.mu.Unlock()
-	m.log.Info("planner shadow decision", "id", decision.ID, "keep_seconds", keep.Makespan, "plan_seconds", plan.Makespan, "reasons", decision.Reasons)
+	if err := m.acceptPlannerDecision(ctx, backing, decision, snapshot); err != nil {
+		return err
+	}
+	m.log.Info("planner decision", "id", decision.ID, "keep_seconds", keep.Makespan, "plan_seconds", plan.Makespan, "reasons", decision.Reasons)
 	return nil
 }
 func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) error {

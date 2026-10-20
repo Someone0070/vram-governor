@@ -1,0 +1,620 @@
+package workloads
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"time"
+	"vram-governor/internal/domain"
+	"vram-governor/internal/planner"
+	"vram-governor/internal/store"
+)
+
+func (m *Manager) setPlannerRuntimeLocked(v store.PlannerRuntime) {
+	m.planner.mode = v.Mode
+	m.planner.liveModels = append([]string{}, v.LiveModels...)
+	m.planner.shadowModels = v.ShadowModels
+	m.planner.failures = v.Failures
+	m.planner.preferred = v.Preferred
+	m.planner.factsAt = time.Time{}
+	m.planner.lastDigest = ""
+}
+func (m *Manager) applyPlannerRuntime(v store.PlannerRuntime) {
+	m.planner.mu.Lock()
+	m.setPlannerRuntimeLocked(v)
+	m.planner.mu.Unlock()
+	m.signal()
+}
+func (m *Manager) PlannerRuntime() store.PlannerRuntime {
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	v := store.PlannerRuntime{Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), ShadowModels: map[string]string{}, Failures: map[string]int{}, Preferred: map[string]string{}}
+	if v.Mode == "" {
+		v.Mode = "shadow"
+	}
+	for k, target := range m.planner.preferred {
+		v.Preferred[k] = target
+	}
+	for k, r := range m.planner.shadowModels {
+		v.ShadowModels[k] = r
+	}
+	for k, n := range m.planner.failures {
+		v.Failures[k] = n
+	}
+	return v
+}
+func (m *Manager) plannerLiveLocked(model string) bool {
+	return m.planner.mode == "live" && m.planner.shadowModels[model] == "" && (len(m.planner.liveModels) == 0 || containsString(m.planner.liveModels, model))
+}
+func (m *Manager) plannerLive(model string) bool {
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	return m.plannerLiveLocked(model)
+}
+func (m *Manager) plannerPreferred(model string) string {
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	if !m.plannerLiveLocked(model) {
+		return ""
+	}
+	return m.planner.preferred[model]
+}
+
+// plannerAdmissionBlocked fences only a draining placement. The mode check
+// makes shadow an immediate admission kill switch, including during node I/O.
+func (m *Manager) plannerAdmissionBlocked(t Target, model string) bool {
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	if !m.plannerLiveLocked(model) {
+		return false
+	}
+	for _, a := range m.planner.active {
+		if a.FinishedAt != nil {
+			continue
+		}
+		for i, step := range a.Steps {
+			if step.Kind == "unload" && step.Placement.ID == t.ID && step.Placement.Model == model && (!a.Rollback || i >= a.Next) {
+				return true
+			}
+		}
+	}
+	return false
+}
+func (m *Manager) plannerEligibleSnapshot(s planner.Snapshot) planner.Snapshot {
+	if m.PlannerMode() != "live" {
+		return s
+	}
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	candidates := []planner.Placement{}
+	for _, p := range s.Candidates {
+		if m.planner.unusable[p.Model+"/"+p.ID] {
+			continue
+		}
+		if m.plannerLiveLocked(p.Model) {
+			candidates = append(candidates, p)
+			continue
+		}
+		for _, old := range s.Placements {
+			if planner.Same(old, p) {
+				candidates = append(candidates, p)
+				break
+			}
+		}
+	}
+	s.Candidates = candidates
+	m.planner.unusable = nil
+	return s
+}
+
+// PlannerPredictionError is a relative margin, measured on the most recent
+// fifty completed shadow decisions. Unscored and live decisions cannot train it.
+func (m *Manager) PlannerPredictionError(ctx context.Context) (float64, int, error) {
+	backing, ok := m.store.(store.PlannerStore)
+	if !ok {
+		return .2, 0, nil
+	}
+	rows, err := backing.ListPlannerDecisions(ctx, time.Time{}, 1000)
+	if scored, ok := m.store.(store.PlannerExecutorStore); ok {
+		rows, err = scored.ListScoredPlannerDecisions(ctx)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	values := []float64{}
+	for _, d := range rows {
+		if d.Mode == "live" || d.ActualSeconds == nil || *d.ActualSeconds <= 0 || d.FailedJobs != 0 {
+			continue
+		}
+		values = append(values, math.Abs(d.PredictedMakespan-*d.ActualSeconds) / *d.ActualSeconds)
+		if len(values) == 50 {
+			break
+		}
+	}
+	n := len(values)
+	if n < 20 {
+		return .2, n, nil
+	}
+	sort.Float64s(values)
+	median := values[n/2]
+	if n%2 == 0 {
+		median = (values[n/2-1] + median) / 2
+	}
+	return median, n, nil
+}
+func (m *Manager) restorePlannerActions(ctx context.Context) {
+	if backing, ok := m.store.(store.PlannerExecutorStore); ok {
+		rows, err := backing.ListPlannerActions(ctx, true, 0)
+		if err != nil {
+			m.log.Warn("restore planner actions", "error", err)
+			return
+		}
+		m.planner.mu.Lock()
+		m.planner.active = rows
+		m.planner.mu.Unlock()
+	}
+}
+func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.PlannerStore, d store.PlannerDecision, s planner.Snapshot) error {
+	if journal, ok := m.store.(store.PlannerExecutorStore); ok {
+		rows, err := journal.ListPlannerActions(ctx, true, 0)
+		if err != nil {
+			return err
+		}
+		if len(rows) > 0 {
+			return nil
+		}
+	}
+	if m.PlannerMode() != "live" {
+		return nil
+	}
+	margin, _, err := m.PlannerPredictionError(ctx)
+	if err != nil {
+		return err
+	}
+	if d.KeepMakespan <= 0 || (d.KeepMakespan-d.PredictedMakespan)/d.KeepMakespan <= margin {
+		return nil
+	}
+	preferred := map[string]string{}
+	for _, h := range d.Plan.Holds {
+		if m.plannerLive(h.Placement.Model) {
+			preferred[h.Placement.Model] = h.Placement.ID
+		}
+	}
+	m.planner.mu.Lock()
+	if m.planner.mode != "live" {
+		m.planner.mu.Unlock()
+		return nil
+	}
+	runtime := store.PlannerRuntime{Mode: m.planner.mode, LiveModels: m.planner.liveModels, Failures: m.planner.failures, ShadowModels: m.planner.shadowModels, Preferred: preferred}
+	if journal, ok := m.store.(store.PlannerExecutorStore); ok {
+		if err := journal.SavePlannerRuntime(ctx, runtime); err != nil {
+			m.planner.mu.Unlock()
+			return err
+		}
+	}
+	m.planner.preferred = preferred
+	m.planner.mu.Unlock()
+	journal, ok := m.store.(store.PlannerExecutorStore)
+	if !ok {
+		return fmt.Errorf("planner executor store unavailable")
+	}
+	// Start one durable operation, then replan from the observed result. This
+	// serializes all cards, including overlaps between different router routes.
+	for _, h := range d.Plan.Holds {
+		p := h.Placement
+		if !m.plannerLive(p.Model) {
+			continue
+		}
+		resident := false
+		for _, old := range s.Placements {
+			if planner.Same(old, p) {
+				resident = true
+			}
+		}
+		if resident {
+			continue
+		}
+		a := store.PlannerAction{ID: d.ID + ":" + p.Model, PlanID: d.ID, Action: planner.Action{Kind: "load", Model: p.Model, To: p.ID}, State: "running", StartedAt: time.Now().UTC(), Parked: []string{}}
+		allowed := true
+		for _, old := range s.Placements {
+			if old.Model != p.Model && (old.NodeID != p.NodeID || !cardsOverlap(old.Cards, p.Cards)) {
+				continue
+			}
+			if !m.plannerLive(old.Model) {
+				allowed = false
+				break
+			}
+			park := false
+			for _, j := range s.Jobs {
+				if j.Running && j.PlacementID == old.ID {
+					park = true
+				}
+			}
+			if park {
+				a.Steps = append(a.Steps, store.PlannerStep{Kind: "park", Placement: old})
+				a.Action.Kind = "park-and-move"
+			}
+			a.Steps = append(a.Steps, store.PlannerStep{Kind: "unload", Placement: old})
+			a.Action.From = old.ID
+		}
+		if !allowed {
+			continue
+		}
+		a.Steps = append(a.Steps, store.PlannerStep{Kind: "load", Placement: p}, store.PlannerStep{Kind: "resume", Placement: p})
+		if err = m.bindPlannerSteps(ctx, &a); err != nil {
+			return err
+		}
+		if err = journal.SavePlannerAction(ctx, a); err != nil {
+			return err
+		}
+		m.planner.mu.Lock()
+		m.planner.active = []store.PlannerAction{a}
+		m.planner.mu.Unlock()
+		m.signal()
+		return nil
+	}
+	// A plan can shed a redundant resident without loading a new copy.
+	for _, action := range d.Plan.Actions {
+		if action.From == "" || !m.plannerLive(action.Model) {
+			continue
+		}
+		var p planner.Placement
+		for _, old := range s.Placements {
+			if old.ID == action.From && old.Model == action.Model {
+				p = old
+				break
+			}
+		}
+		if p.ID == "" {
+			continue
+		}
+		a := store.PlannerAction{ID: d.ID + ":" + p.ID + ":" + p.Model, PlanID: d.ID, Action: action, State: "running", StartedAt: time.Now().UTC()}
+		if action.Kind == "park-and-move" {
+			a.Steps = append(a.Steps, store.PlannerStep{Kind: "park", Placement: p})
+		}
+		a.Steps = append(a.Steps, store.PlannerStep{Kind: "unload", Placement: p})
+		if err = journal.SavePlannerAction(ctx, a); err != nil {
+			return err
+		}
+		m.planner.mu.Lock()
+		m.planner.active = []store.PlannerAction{a}
+		m.planner.mu.Unlock()
+		m.signal()
+		return nil
+	}
+	return nil
+}
+func (m *Manager) savePlannerAction(ctx context.Context, a store.PlannerAction) error {
+	backing := m.store.(store.PlannerExecutorStore)
+	if err := backing.SavePlannerAction(ctx, a); err != nil {
+		return err
+	}
+	m.planner.mu.Lock()
+	m.planner.active = []store.PlannerAction{a}
+	m.planner.factsAt = time.Time{}
+	m.planner.mu.Unlock()
+	return nil
+}
+func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
+	backing, ok := m.store.(store.PlannerExecutorStore)
+	if !ok {
+		return false, nil
+	}
+	rows, err := backing.ListPlannerActions(ctx, true, 0)
+	if err != nil {
+		return true, err
+	}
+	m.planner.mu.Lock()
+	m.planner.active = rows
+	m.planner.mu.Unlock()
+	if len(rows) == 0 {
+		return false, nil
+	}
+	a := rows[len(rows)-1]
+	if !a.Rollback && !m.plannerLive(a.Action.Model) {
+		// Completed node commands are observed below; undo a move whose new copy
+		// has not loaded yet. Parked jobs remain queued with their resume state.
+		loaded := false
+		for _, step := range a.Steps {
+			if step.Kind == "load" {
+				loaded = m.plannerResident(ctx, step.Placement)
+			}
+		}
+		if !loaded {
+			return true, m.rollbackPlannerAction(ctx, &a, "planner switched to shadow")
+		}
+	}
+	if a.Next >= len(a.Steps) {
+		return true, m.finishPlannerAction(ctx, &a)
+	}
+	step := a.Steps[a.Next]
+	var done bool
+	switch step.Kind {
+	case "park":
+		done, err = m.parkPlannerPlacement(ctx, &a, step.Placement)
+	case "unload":
+		done, err = m.plannerResidencyStep(ctx, &a, step.Placement, false)
+	case "load":
+		done, err = m.plannerResidencyStep(ctx, &a, step.Placement, true)
+	case "resume":
+		done, err = m.plannerResumeStep(ctx, a, step.Placement)
+	default:
+		err = fmt.Errorf("unknown planner step %q", step.Kind)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return true, err
+		}
+		if a.Rollback {
+			return true, err
+		}
+		a.FailureModel = step.Placement.Model
+		a.FailedPlacement = step.Placement.ID
+		return true, m.rollbackPlannerAction(ctx, &a, err.Error())
+	}
+	if done {
+		a.Next++
+		if err = m.savePlannerAction(ctx, a); err != nil {
+			return true, err
+		}
+		m.signal()
+	}
+	return true, nil
+}
+func (m *Manager) plannerResident(ctx context.Context, p planner.Placement) bool {
+	if backing, ok := m.store.(store.InstanceStore); ok {
+		rows, err := backing.ListInstances(ctx)
+		if err == nil {
+			for _, v := range rows {
+				if v.NodeID == p.NodeID && v.Spec.ModelID == p.Model && cardsEqual(v.Spec.Cards, p.Cards) && v.Spec.Context == p.Context && v.Spec.Slots == p.Slots && v.State == "ready" {
+					return true
+				}
+			}
+		}
+	}
+	p.ID = m.plannerPlacementTarget(ctx, p)
+	r, err := m.store.GetModelResidency(ctx, p.ID, p.Model)
+	if err == nil && r != nil {
+		return r.ObservedTier == domain.ResidencyHotVRAM
+	}
+	return containsString(m.targetByID(p.ID).ResidentModels, p.Model)
+}
+func (m *Manager) parkPlannerPlacement(ctx context.Context, a *store.PlannerAction, p planner.Placement) (bool, error) {
+	rows, err := m.store.ListControllerWorkloads(ctx)
+	if err != nil {
+		return false, err
+	}
+	busy := false
+	for _, w := range rows {
+		if w.Status != domain.WorkloadRunning || w.Decision.TargetID != p.ID {
+			continue
+		}
+		busy = true
+		if !containsString(a.Parked, w.Request.ID) {
+			a.Parked = append(a.Parked, w.Request.ID)
+			if err = m.savePlannerAction(ctx, *a); err != nil {
+				return false, err
+			}
+		}
+		value, ok := m.asyncRuns.Load(w.Request.ID)
+		if !ok {
+			continue
+		}
+		ref := value.(asyncRunRef)
+		parker, ok := ref.adapter.(runParker)
+		if !ok {
+			continue
+		}
+		safe, _ := ref.pauseState()
+		if !safe {
+			continue
+		}
+		ref.park(parker, m.targetByID(p.ID), p.Model)
+	}
+	return !busy && !m.instanceCardsBusy(domain.InstanceSpec{Cards: p.Cards}), nil
+}
+func (m *Manager) plannerResumeStep(ctx context.Context, a store.PlannerAction, p planner.Placement) (bool, error) {
+	p.ID = m.plannerPlacementTarget(ctx, p)
+	m.planner.mu.Lock()
+	if m.planner.preferred == nil {
+		m.planner.preferred = map[string]string{}
+	}
+	m.planner.preferred[p.Model] = p.ID
+	m.planner.mu.Unlock()
+	for _, id := range a.Parked {
+		w, err := m.store.GetWorkload(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		switch w.Status {
+		case domain.WorkloadQueued, domain.WorkloadWaiting:
+			return false, nil
+		case domain.WorkloadRunning:
+			if w.Decision.TargetID != p.ID && m.plannerLive(a.Action.Model) {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerAction, p planner.Placement, hot bool) (bool, error) {
+	mechanism := ""
+	if a.Next < len(a.Steps) {
+		mechanism = a.Steps[a.Next].Mechanism
+	}
+	if mechanism == "instance" {
+		return m.plannerInstanceStep(ctx, a, p, hot)
+	}
+	if mechanism == "residency" && m.targetByID(p.ID).ID == "" {
+		return false, nil
+	}
+	if backing, ok := m.store.(store.InstanceStore); ok {
+		rows, err := backing.ListInstances(ctx)
+		if err != nil {
+			return false, err
+		}
+		for _, v := range rows {
+			if v.TargetID == p.ID {
+				return m.plannerInstanceStep(ctx, a, p, hot)
+			}
+		}
+	}
+	target := m.targetByID(p.ID)
+	if target.ID == "" {
+		return m.plannerInstanceStep(ctx, a, p, hot)
+	}
+	desired := domain.ResidencyColdDisk
+	if hot {
+		desired = domain.ResidencyHotVRAM
+	}
+	key := fmt.Sprintf("%s:step:%t:%d", a.ID, a.Rollback, a.Next)
+	// Reconcile durable command outcomes before any attempt to reserve or send.
+	if tr, e := m.store.GetResidencyTransitionByIdempotency(ctx, key); e == nil {
+		if tr.Status == domain.ResidencyTransitionSucceeded {
+			return true, nil
+		}
+		if recoverableResidencyTransition(tr) {
+			m.recoverResidencyTransitionsForTarget(ctx, p.ID)
+			return false, nil
+		}
+		return false, fmt.Errorf("residency transition %s: %s", tr.ID, tr.Error)
+	} else if !errors.Is(e, store.ErrNotFound) {
+		return false, e
+	}
+	if m.plannerResident(ctx, p) == hot {
+		return true, nil
+	}
+	if m.instanceCardsBusy(domain.InstanceSpec{Cards: p.Cards}) {
+		return false, nil
+	}
+	// A planner load must never evict an unplanned copy or another model.
+	if hot {
+		for _, t := range m.Targets() {
+			if t.NodeID != p.NodeID || !cardsOverlap(p.Cards, targetAccelerators(t)) {
+				continue
+			}
+			for _, model := range t.ResidentModels {
+				if t.ID != p.ID || model != p.Model {
+					return false, nil
+				}
+			}
+		}
+	}
+	lifecycle, ok := m.adapterLifecycle(target.Adapter)
+	if !ok {
+		m.mu.RLock()
+		lifecycle = m.controllerResidency
+		m.mu.RUnlock()
+	}
+	if lifecycle == nil {
+		return false, fmt.Errorf("target %s cannot change residency", p.ID)
+	}
+	release, err := m.beginResidencyOperation(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	holder := &domain.Workload{Request: domain.WorkloadRequest{ID: "planner-command:" + key, Disruption: domain.DisruptionLocked}}
+	reservation, acquired, _, err := m.reserveTarget(ctx, target, holder, Requirements{})
+	if err != nil || !acquired {
+		return false, err
+	}
+	defer m.releaseTarget(context.WithoutCancel(ctx), reservation)
+	_, err = m.transitionModel(ctx, lifecycle, target, p.Model, desired, "planner", "planner", "", key, reservation.lease)
+	if err != nil {
+		if tr, e := m.store.GetResidencyTransitionByIdempotency(context.WithoutCancel(ctx), key); e == nil && recoverableResidencyTransition(tr) {
+			return false, nil
+		}
+	}
+	if hot && err != nil {
+		m.recordModelLoadFailure(target, p.Model, err.Error())
+	}
+	if hot && err == nil {
+		m.clearModelLoadFailure(target.ID, p.Model)
+	}
+	return err == nil, err
+}
+func (m *Manager) rollbackPlannerAction(ctx context.Context, a *store.PlannerAction, reason string) error {
+	steps := []store.PlannerStep{}
+	// Unload the new copy before restoring old card sets. These steps use the
+	// same lifecycle path and are themselves journaled and restartable.
+	for _, s := range a.Steps {
+		if s.Kind == "load" && (m.plannerResident(ctx, s.Placement) || a.Instances[s.Placement.ID] != "") {
+			s.Kind = "unload"
+			steps = append(steps, s)
+		}
+	}
+	for _, s := range a.Steps {
+		if s.Kind == "unload" {
+			s.Kind = "load"
+			steps = append(steps, s)
+		}
+	}
+	a.Rollback = true
+	a.Error = reason
+	a.Steps = steps
+	a.Next = 0
+	a.State = "rolling_back"
+	m.planner.mu.Lock()
+	m.planner.preferred = nil
+	m.planner.lastDigest = ""
+	if m.planner.unusable == nil {
+		m.planner.unusable = map[string]bool{}
+	}
+	failureModel, failedPlacement := a.FailureModel, a.FailedPlacement
+	if failureModel == "" {
+		failureModel = a.Action.Model
+		failedPlacement = a.Action.To
+	}
+	m.planner.unusable[failureModel+"/"+failedPlacement] = true
+	m.planner.mu.Unlock()
+	if err := m.savePlannerAction(ctx, *a); err != nil {
+		return err
+	}
+	m.signal()
+	return nil
+}
+func (m *Manager) finishPlannerAction(ctx context.Context, a *store.PlannerAction) error {
+	now := time.Now().UTC()
+	a.FinishedAt = &now
+	a.State = "succeeded"
+	if a.Rollback {
+		a.State = "rolled_back"
+	}
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	v := store.PlannerRuntime{Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), Failures: map[string]int{}, ShadowModels: map[string]string{}, Preferred: m.planner.preferred}
+	for k, n := range m.planner.failures {
+		v.Failures[k] = n
+	}
+	for k, r := range m.planner.shadowModels {
+		v.ShadowModels[k] = r
+	}
+	failureModel := a.FailureModel
+	if failureModel == "" {
+		failureModel = a.Action.Model
+	}
+	if a.Rollback && a.Error != "planner switched to shadow" {
+		v.Failures[failureModel]++
+	} else if !a.Rollback {
+		v.Failures[a.Action.Model] = 0
+	}
+	if v.Failures[failureModel] >= 3 {
+		v.ShadowModels[failureModel] = "three consecutive planner action failures: " + a.Error
+	}
+	if err := m.store.(store.PlannerExecutorStore).CompletePlannerAction(ctx, *a, v); err != nil {
+		return err
+	}
+	m.planner.failures = v.Failures
+	m.planner.shadowModels = v.ShadowModels
+	if reason := v.ShadowModels[failureModel]; reason != "" {
+		m.log.Warn("planner model returned to shadow", "model", failureModel, "reason", reason)
+	}
+	m.planner.active = nil
+	m.planner.lastDigest = ""
+	m.planner.factsAt = time.Time{}
+	m.signal()
+	return nil
+}

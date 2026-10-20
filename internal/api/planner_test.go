@@ -50,7 +50,7 @@ func TestPlannerAdminEndpoints(t *testing.T) {
 }
 
 func TestPlannerConfigModes(t *testing.T) {
-	for _, mode := range []string{"", "off", "shadow", "execute"} {
+	for _, mode := range []string{"", "off", "shadow", "live", "execute"} {
 		path := filepath.Join(t.TempDir(), "controller.yaml")
 		data := "listen_addr: ':8080'\n"
 		if mode != "" {
