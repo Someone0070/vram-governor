@@ -51,6 +51,22 @@ func main() {
 		defer postgresStore.Close()
 		controllerStore = postgresStore
 	}
+	if importCalibrationPath != "" {
+		backing, ok := controllerStore.(store.CapabilityStore)
+		if !ok {
+			log.Error("controller store cannot hold capability observations")
+			os.Exit(1)
+		}
+		importCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		count, importErr := api.ImportCalibrationFile(importCtx, backing, importCalibrationPath)
+		cancel()
+		if importErr != nil {
+			log.Error("calibration import failed", "err", importErr)
+			os.Exit(1)
+		}
+		fmt.Printf("calibration import: %d imported, %d skipped\n", count.Imported, count.Skipped)
+		return
+	}
 
 	// Legacy job compatibility uses deterministic in-process workers by
 	// default. Unified GPU workloads use the adapter targets configured below.
@@ -412,6 +428,7 @@ func prepareController(args []string, stdout, stderr io.Writer) (*api.Config, bo
 	cfgPath := flags.String("config", "configs/controller.yaml", "path to controller config YAML")
 	listenOverride := flags.String("listen", "", "optional listen address override (useful for local verification)")
 	checkConfig := flags.Bool("check-config", false, "validate configuration and exit without starting services")
+	flags.StringVar(&importCalibrationPath, "import-calibration", "", "import a llama placement calibration cache as capability observations and exit")
 	if err := flags.Parse(args); err != nil {
 		return nil, false, err
 	}
