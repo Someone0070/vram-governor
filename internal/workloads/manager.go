@@ -4576,6 +4576,7 @@ func (m *Manager) reconcile(ctx context.Context) {
 }
 
 func (m *Manager) tryReconcileWithin(ctx context.Context, wait time.Duration) bool {
+	started := time.Now()
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	ticker := time.NewTicker(5 * time.Millisecond)
@@ -4583,8 +4584,15 @@ func (m *Manager) tryReconcileWithin(ctx context.Context, wait time.Duration) bo
 	for {
 		if m.reconcileMu.TryLock() {
 			m.reconcileMu.Unlock()
-			releaseOperation, operationErr := m.beginResidencyOperation(ctx)
+			// The budget covers waiting for the residency operation too:
+			// without it every Submit in a burst queued behind every earlier
+			// Submit's full pass (124 handlers stuck here, 24 admitted streams
+			// never attached). The background loop reconciles what is skipped.
+			opCtx, cancelOp := context.WithTimeout(ctx, max(0, wait-time.Since(started)))
+			releaseOperation, operationErr := m.beginResidencyOperation(opCtx)
+			cancelOp()
 			if operationErr != nil {
+				m.signal()
 				return false
 			}
 			defer releaseOperation()
