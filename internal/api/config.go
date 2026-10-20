@@ -54,6 +54,9 @@ type Config struct {
 		LANCredential string `yaml:"lan_credential"`
 	} `yaml:"comfy_ui"`
 	Workloads struct {
+		Planner struct {
+			Mode string `yaml:"mode"`
+		} `yaml:"planner"`
 		ProbesEnabled                  bool                         `yaml:"probes_enabled"`
 		LeaseTTLSeconds                int                          `yaml:"lease_ttl_seconds"`
 		DefaultMaxAcceleratorsPerModel int                          `yaml:"default_max_accelerators_per_model"`
@@ -191,6 +194,12 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.Jobs.DefaultMaxAttempts == 0 {
 		c.Jobs.DefaultMaxAttempts = 8
+	}
+	if c.Workloads.Planner.Mode == "" {
+		c.Workloads.Planner.Mode = "shadow"
+	}
+	if c.Workloads.Planner.Mode != "off" && c.Workloads.Planner.Mode != "shadow" {
+		return nil, fmt.Errorf("workloads.planner.mode must be off or shadow")
 	}
 	if c.Workloads.LeaseTTLSeconds == 0 {
 		c.Workloads.LeaseTTLSeconds = 30

@@ -24,6 +24,7 @@ import (
 )
 
 type Manager struct {
+	planner          plannerControl
 	instances        instanceControlState
 	probes           probeControlState
 	inference        inferenceState
@@ -268,7 +269,8 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 		leaseTTL = 30 * time.Second
 	}
 	m := &Manager{
-		log: log, store: backing, leaseTTL: leaseTTL, startedAt: time.Now().UTC(),
+		planner: plannerControl{kick: make(chan struct{}, 1)},
+		log:     log, store: backing, leaseTTL: leaseTTL, startedAt: time.Now().UTC(),
 		adapters: make(map[string]Adapter), targets: make(map[string]Target), retiredTargets: make(map[string]Target), targetGenerations: make(map[string]uint64),
 		cancels: make(map[string]context.CancelFunc), cancelling: make(map[string]struct{}), pendingStreams: make(map[string]*pendingStream), streamSessions: make(map[string]*streamSession), subscribers: make(map[chan domain.AuditEvent]struct{}),
 		kick: make(chan struct{}, 1), targetActive: make(map[string]int), targetLeases: make(map[string]*domain.AcceleratorLease), activePlacements: make(map[string]activePlacement), targetReleasedAt: make(map[string]time.Time), targetAdvertisedAt: make(map[string]time.Time), reservations: make(map[string]*targetReservation),
@@ -3132,11 +3134,12 @@ func (m *Manager) Start(ctx context.Context) {
 	// Reserve the loop wait-group slots before publishing that startup is
 	// complete. Close may race this boundary, but it will either wait for the
 	// reserved goroutines or observe the closed state and skip their launch.
-	m.loopWG.Add(2)
+	m.loopWG.Add(3)
 	m.lifecycleStarting = false
 	m.lifecycleMu.Unlock()
 	go func() { defer m.loopWG.Done(); m.loop(recoveryCtx) }()
 	go func() { defer m.loopWG.Done(); m.notificationLoop(recoveryCtx) }()
+	go func() { defer m.loopWG.Done(); m.plannerLoop(recoveryCtx) }()
 	go m.residencyRecoveryLoop(recoveryCtx)
 	go m.slowWatchdogLoop(recoveryCtx)
 	go m.parkWatchdogLoop(recoveryCtx)
@@ -4204,6 +4207,10 @@ func (m *Manager) retryBudgetIntents(ctx context.Context) {
 }
 
 func (m *Manager) signal() {
+	select {
+	case m.planner.kick <- struct{}{}:
+	default:
+	}
 	select {
 	case m.kick <- struct{}{}:
 	default:

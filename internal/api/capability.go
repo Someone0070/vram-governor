@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 	"vram-governor/internal/capability"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 )
 
@@ -76,6 +77,7 @@ func (s *Server) recordCapability(ctx context.Context, nodeID string, o capabili
 }
 
 type capabilityView struct {
+	CombinedCurve    []capability.SpeedPoint `json:"combined_speed_curve,omitempty"`
 	Model            string                  `json:"model"`
 	Identity         capability.Identity     `json:"identity"`
 	Cards            []string                `json:"cards"`
@@ -131,7 +133,7 @@ func (s *Server) capabilityViews(ctx context.Context) ([]capabilityView, error) 
 				related = append(related, v)
 			}
 		}
-		out = append(out, capabilityView{Model: o.Model, Identity: o.Identity, Cards: o.Cards, Config: o.Config, Fit: capability.Fit(rows, o.Identity, o.Cards, o.Config), ObservationCount: len(rows), LoadTime: capability.LoadTimes(rows), SpeedCurve: capability.SpeedCurve(related), Score: capability.Rolling(scores[k])})
+		out = append(out, capabilityView{CombinedCurve: planner.CombinedCurve(related), Model: o.Model, Identity: o.Identity, Cards: o.Cards, Config: o.Config, Fit: capability.Fit(rows, o.Identity, o.Cards, o.Config), ObservationCount: len(rows), LoadTime: capability.LoadTimes(rows), SpeedCurve: capability.SpeedCurve(related), Score: capability.Rolling(scores[k])})
 	}
 	return out, nil
 }

@@ -1,0 +1,224 @@
+package planner
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"vram-governor/internal/capability"
+)
+
+// CapabilityView matches the content-free capability admin export. Fits only
+// extrapolate context and slots on measured card sets and runtime flags.
+type CapabilityView struct {
+	Model         string                  `json:"model"`
+	Identity      capability.Identity     `json:"identity"`
+	Cards         []string                `json:"cards"`
+	Config        capability.Config       `json:"config"`
+	Fit           capability.Model        `json:"fit"`
+	LoadTime      map[string]float64      `json:"load_time_by_tier"`
+	SpeedCurve    []capability.SpeedPoint `json:"speed_curve"`
+	CombinedCurve []capability.SpeedPoint `json:"combined_speed_curve,omitempty"`
+}
+
+func Views(records []capability.Record) []CapabilityView {
+	groups := map[string][]capability.LoadObservation{}
+	var speeds []capability.SpeedObservation
+	for _, r := range records {
+		if r.Load != nil {
+			o := *r.Load
+			k := o.Model + o.Identity.Key() + capability.CardKey(o.Cards) + o.Config.FlagKey()
+			groups[k] = append(groups[k], o)
+		}
+		if r.Speed != nil {
+			speeds = append(speeds, *r.Speed)
+		}
+	}
+	keys := []string{}
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := []CapabilityView{}
+	for _, k := range keys {
+		rows := groups[k]
+		o := rows[len(rows)-1]
+		targets := map[string]bool{}
+		for _, r := range rows {
+			targets[r.TargetID] = true
+		}
+		var related []capability.SpeedObservation
+		for _, r := range speeds {
+			if r.Model == o.Model && targets[r.TargetID] {
+				related = append(related, r)
+			}
+		}
+		out = append(out, CapabilityView{o.Model, o.Identity, o.Cards, o.Config, capability.Fit(rows, o.Identity, o.Cards, o.Config), capability.LoadTimes(rows), capability.SpeedCurve(related), CombinedCurve(related)})
+	}
+	return out
+}
+
+// Candidates generates every relevant context/slot choice the exact measured
+// card-set model predicts fits. Unknown card sets are deliberately not guessed.
+func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[string]bool) []Placement {
+	out := []Placement{}
+	for vi, v := range views {
+		node := ""
+		free := map[string]float64{}
+		for _, n := range nodes {
+			cards := map[string]Card{}
+			for _, c := range n.Cards {
+				cards[c.ID] = c
+			}
+			ok := len(v.Cards) > 0
+			for _, id := range v.Cards {
+				c, exists := cards[id]
+				ok = ok && exists && !c.Blocked
+				free[id] = c.TotalMiB
+			}
+			if ok {
+				node = n.ID
+				break
+			}
+		}
+		if node == "" {
+			continue
+		}
+		required, count := 1, 0
+		for _, j := range jobs {
+			if j.Model == v.Model {
+				required = max(required, j.Context, int(j.PromptTokens+j.OutputTokens+0.999))
+				count++
+			}
+		}
+		if count == 0 {
+			continue
+		}
+		decode, prompt := 0.0, 0.0
+		var curve []Speed
+		efficiency := 1.0
+		for _, sp := range v.SpeedCurve {
+			if sp.Concurrency == 1 {
+				decode, prompt = sp.DecodeTPS, sp.PromptTPS
+			}
+			curve = append(curve, Speed{sp.Concurrency, sp.DecodeTPS * float64(sp.Concurrency), sp.PromptTPS * float64(sp.Concurrency)})
+		}
+		for _, sp := range v.CombinedCurve {
+			found := false
+			for i := range curve {
+				if curve[i].Concurrency == sp.Concurrency {
+					curve[i].DecodeTPS = sp.DecodeTPS
+					found = true
+				}
+			}
+			if !found {
+				curve = append(curve, Speed{Concurrency: sp.Concurrency, DecodeTPS: sp.DecodeTPS})
+			}
+		}
+		sort.Slice(curve, func(i, j int) bool { return curve[i].Concurrency < curve[j].Concurrency })
+		if decode <= 0 {
+			continue
+		}
+		for _, sp := range curve {
+			if sp.Concurrency > 1 && sp.DecodeTPS > 0 {
+				efficiency = sp.DecodeTPS / (decode * float64(sp.Concurrency))
+				break
+			}
+		}
+		load := v.LoadTime["disk"]
+		if warm[node+"/"+v.Model] && v.LoadTime["ram"] > 0 {
+			load = v.LoadTime["ram"]
+		}
+		for slots := 1; slots <= count; slots++ {
+			contexts := []int{required * slots, v.Config.Context}
+			sort.Ints(contexts)
+			for ci, context := range contexts {
+				if context < required || (ci > 0 && context == contexts[ci-1]) {
+					continue
+				}
+				c := v.Config
+				c.Slots, c.Context = slots, context
+				if !v.Fit.Fits(c, free, 0).Fits {
+					continue
+				}
+				out = append(out, Placement{ID: fmt.Sprintf("%s-instance-%s-%d-%d-%d", node, v.Model, vi, slots, context), NodeID: node, Model: v.Model, Cards: append([]string(nil), v.Cards...), Slots: slots, Context: context, MaxContext: context, DecodeTPS: decode, PromptTPS: prompt, Efficiency: efficiency, Curve: curve, LoadSeconds: load})
+			}
+		}
+	}
+	return out
+}
+
+// ExportNodes recovers the node/card inventory from measured memory models.
+// The export has no telemetry totals; the observed working envelope is used
+// conservatively rather than inventing additional device memory.
+func ExportNodes(views []CapabilityView) []Node {
+	nodes := map[string]map[string]Card{}
+	for _, v := range views {
+		for _, id := range v.Cards {
+			i := strings.LastIndex(id, "-gpu")
+			if i < 1 {
+				continue
+			}
+			node := id[:i]
+			if nodes[node] == nil {
+				nodes[node] = map[string]Card{}
+			}
+			b := v.Fit.Devices[id]
+			total := b.Fixed + b.PerToken*float64(v.Config.Context) + b.PerSlot*float64(v.Config.Slots)
+			c := nodes[node][id]
+			c.ID = id
+			c.TotalMiB = max(c.TotalMiB, total)
+			c.FreeMiB = c.TotalMiB
+			nodes[node][id] = c
+		}
+	}
+	out := []Node{}
+	for id, cards := range nodes {
+		n := Node{ID: id}
+		for _, c := range cards {
+			n.Cards = append(n.Cards, c)
+		}
+		out = append(out, n)
+	}
+	return Canonical(Snapshot{Nodes: out}).Nodes
+}
+
+// CombinedCurve preserves aggregate decode samples separately from the
+// per-job finished-request speeds in capability.SpeedCurve.
+func CombinedCurve(rows []capability.SpeedObservation) []capability.SpeedPoint {
+	type key struct {
+		model, target string
+		n             int
+	}
+	by := map[key]capability.SpeedPoint{}
+	for _, r := range rows {
+		if !r.Curve || r.Concurrency < 1 || r.DecodeTPS <= 0 {
+			continue
+		}
+		k := key{r.Model, r.TargetID, r.Concurrency}
+		v := by[k]
+		v.Model = r.Model
+		v.TargetID = r.TargetID
+		v.Concurrency = r.Concurrency
+		v.DecodeTPS += r.DecodeTPS
+		v.Count++
+		by[k] = v
+	}
+	out := []capability.SpeedPoint{}
+	for _, v := range by {
+		if v.Count >= 5 {
+			v.DecodeTPS /= float64(v.Count)
+			out = append(out, v)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Model != b.Model {
+			return a.Model < b.Model
+		}
+		if a.TargetID != b.TargetID {
+			return a.TargetID < b.TargetID
+		}
+		return a.Concurrency < b.Concurrency
+	})
+	return out
+}

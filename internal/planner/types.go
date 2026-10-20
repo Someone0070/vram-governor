@@ -1,0 +1,133 @@
+// Package planner predicts placements and completion timelines without performing I/O.
+package planner
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"sort"
+)
+
+type Card struct {
+	ID             string  `json:"id"`
+	TotalMiB       float64 `json:"total_mib"`
+	FreeMiB        float64 `json:"free_mib"`
+	Holder         string  `json:"holder,omitempty"`
+	Blocked        bool    `json:"blocked,omitempty"`
+	AvailableAfter float64 `json:"available_after,omitempty"`
+}
+type Node struct {
+	ID    string `json:"id"`
+	Cards []Card `json:"cards"`
+}
+type Job struct {
+	ID           string  `json:"id"`
+	Model        string  `json:"model"`
+	PromptTokens float64 `json:"prompt_tokens"`
+	OutputTokens float64 `json:"output_tokens"`
+	Context      int     `json:"context"`
+	Priority     int     `json:"priority"`
+	Running      bool    `json:"running"`
+	PlacementID  string  `json:"placement_id,omitempty"`
+}
+type Speed struct {
+	Concurrency int     `json:"concurrency"`
+	DecodeTPS   float64 `json:"decode_tps"`
+	PromptTPS   float64 `json:"prompt_tps"`
+}
+type Placement struct {
+	ID             string   `json:"id"`
+	NodeID         string   `json:"node_id"`
+	Model          string   `json:"model"`
+	Cards          []string `json:"cards"`
+	Slots          int      `json:"slots"`
+	Context        int      `json:"context"`
+	MaxContext     int      `json:"max_context"`
+	DecodeTPS      float64  `json:"decode_tps"`
+	PromptTPS      float64  `json:"prompt_tps"`
+	Efficiency     float64  `json:"efficiency"`
+	Curve          []Speed  `json:"curve,omitempty"`
+	LoadSeconds    float64  `json:"load_seconds"`
+	UnloadSeconds  float64  `json:"unload_seconds"`
+	ParkSeconds    float64  `json:"park_seconds"`
+	ResumeSeconds  float64  `json:"resume_seconds"`
+	LoadingSeconds float64  `json:"loading_seconds"`
+}
+type Snapshot struct {
+	Nodes      []Node      `json:"nodes"`
+	Placements []Placement `json:"placements"`
+	Candidates []Placement `json:"candidates"`
+	Jobs       []Job       `json:"jobs"`
+}
+type Assignment struct {
+	JobID       string  `json:"job_id"`
+	PlacementID string  `json:"placement_id"`
+	Start       float64 `json:"start"`
+	Finish      float64 `json:"finish"`
+}
+type Action struct {
+	Kind   string  `json:"kind"`
+	Model  string  `json:"model"`
+	From   string  `json:"from,omitempty"`
+	To     string  `json:"to,omitempty"`
+	Start  float64 `json:"start"`
+	Finish float64 `json:"finish"`
+	Reason string  `json:"reason"`
+}
+type Hold struct {
+	Placement Placement `json:"placement"`
+	Start     float64   `json:"start"`
+	Finish    float64   `json:"finish"`
+}
+type Plan struct {
+	Holds          []Hold       `json:"holds"`
+	Assignments    []Assignment `json:"assignments"`
+	Actions        []Action     `json:"actions"`
+	Unplaced       []string     `json:"unplaced"`
+	Makespan       float64      `json:"makespan"`
+	MeanCompletion float64      `json:"mean_completion"`
+	Evaluations    int          `json:"evaluations"`
+}
+
+// Canonical copies caller-owned slices before imposing stable search order.
+func Canonical(s Snapshot) Snapshot {
+	b, _ := json.Marshal(s)
+	var out Snapshot
+	_ = json.Unmarshal(b, &out)
+	for i := range out.Nodes {
+		sort.Slice(out.Nodes[i].Cards, func(a, b int) bool { return out.Nodes[i].Cards[a].ID < out.Nodes[i].Cards[b].ID })
+	}
+	sort.Slice(out.Nodes, func(i, j int) bool { return out.Nodes[i].ID < out.Nodes[j].ID })
+	for _, ps := range [][]Placement{out.Placements, out.Candidates} {
+		for i := range ps {
+			sort.Strings(ps[i].Cards)
+			sort.Slice(ps[i].Curve, func(a, b int) bool { return ps[i].Curve[a].Concurrency < ps[i].Curve[b].Concurrency })
+		}
+		sort.Slice(ps, func(i, j int) bool { return placementKey(ps[i]) < placementKey(ps[j]) })
+	}
+	sort.Slice(out.Jobs, func(i, j int) bool {
+		a, b := out.Jobs[i], out.Jobs[j]
+		if a.Running != b.Running {
+			return a.Running
+		}
+		if a.Priority != b.Priority {
+			return a.Priority > b.Priority
+		}
+		return a.ID < b.ID
+	})
+	return out
+}
+func Digest(s Snapshot) string {
+	b, _ := json.Marshal(Canonical(s))
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+func placementKey(p Placement) string {
+	b, _ := json.Marshal(struct {
+		Model, Node, ID     string
+		Cards               []string
+		Slots, Context, Max int
+	}{p.Model, p.NodeID, p.ID, p.Cards, p.Slots, p.Context, p.MaxContext})
+	return string(b)
+}
+func Same(a, b Placement) bool { return placementKey(a) == placementKey(b) }
