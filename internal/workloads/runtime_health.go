@@ -1,8 +1,11 @@
 package workloads
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -10,9 +13,11 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"vram-governor/internal/domain"
 )
 
-// Runtime failures with no delivered output belong to admission, not to the
+// Runtime failures with a safe delivered prefix belong to admission, not to the
 // client. A cancelled client is handled by the caller before reaching here.
 func localRuntimeFailure(target Target, failure error) bool {
 	if target.Cloud || failure == nil || errors.Is(failure, context.Canceled) {
@@ -81,7 +86,7 @@ func (m *Manager) probeFailedRuntimes(ctx context.Context) {
 // probeRuntimeHealth is shared by runtime recovery and running-node loss.
 // An agent connection is independent of the runtime's serving connection.
 func probeRuntimeHealth(ctx context.Context, target Target) bool {
-	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, runtimeFailureProbeTimeout)
 	defer cancel()
 	path := "/health"
 	if target.Adapter == "llamacpp" {
@@ -231,4 +236,139 @@ func (m *Manager) commandUnavailable(target Target) bool {
 		}
 	}
 	return false
+}
+
+// A full reconciliation cadence plus a health request gives a failed placement
+// one opportunity to clear. Keep the retry evidence window tied to that probe.
+const runtimeFailureProbeTimeout = time.Second
+const runtimeFailureProbeCadence = time.Second
+
+var errLocalStreamFailed = errors.New("local stream runtime failed")
+
+type streamRuntimeAttempt struct {
+	Attempt int       `json:"attempt"`
+	Target  string    `json:"target"`
+	At      time.Time `json:"at"`
+	Error   string    `json:"error"`
+}
+
+// Ignore transient admission fences when counting candidates: the very runtime
+// faults being measured must not shrink N. Models lists include loadable models.
+func (m *Manager) streamRuntimeCandidates(w *domain.Workload) map[string]bool {
+	candidates := make(map[string]bool)
+	model := workloadModel(w)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, target := range m.targets {
+		if target.Adapter != w.Request.Adapter || !target.Enabled || target.Quarantined || target.Cloud {
+			continue
+		}
+		if w.Request.PinnedTargetID != "" && w.Request.PinnedTargetID != target.ID {
+			continue
+		}
+		if model != "" && (!containsString(target.Models, model) || !containsString(target.ResidentModels, model) && !target.SupportsModelLifecycle) {
+			continue
+		}
+		if target.ContextLimit > 0 && target.ContextLimit < w.Request.Bounds.ContextTokens {
+			continue
+		}
+		candidates[target.ID] = true
+	}
+	return candidates
+}
+
+// Each audit entry carries the bounded suffix, so an edge attaching to a new
+// controller can recover the evidence without changing the workload schema.
+func (m *Manager) streamRuntimeExhausted(ctx context.Context, w *domain.Workload, target Target, s *streamSession, failure error) (error, error) {
+	candidates := m.streamRuntimeCandidates(w)
+	candidates[target.ID] = true
+	n := len(candidates)
+	if len(s.runtimeAttempts) == 0 {
+		events, err := m.store.ListAuditEvents(ctx, w.Request.OwnerID, 1000)
+		if err != nil {
+			return nil, fmt.Errorf("read stream recovery attempts: %w", err)
+		}
+		for _, event := range events {
+			if event.WorkloadID == w.Request.ID && event.Type == "workload.stream_runtime_failed" {
+				if err := json.Unmarshal(event.Payload, &s.runtimeAttempts); err != nil {
+					return nil, fmt.Errorf("decode stream recovery attempts: %w", err)
+				}
+				break
+			}
+		}
+	}
+	now := time.Now().UTC()
+	s.runtimeAttempts = append(s.runtimeAttempts, streamRuntimeAttempt{Attempt: w.ExecutionAttempts, Target: target.ID, At: now, Error: failure.Error()})
+	if len(s.runtimeAttempts) > n {
+		s.runtimeAttempts = s.runtimeAttempts[len(s.runtimeAttempts)-n:]
+	}
+	payload, _ := json.Marshal(s.runtimeAttempts)
+	if err := m.store.AppendAuditEvent(ctx, &domain.AuditEvent{ID: newID("evt"), Timestamp: now, OwnerID: w.Request.OwnerID, WorkloadID: w.Request.ID, Type: "workload.stream_runtime_failed", Severity: "warn", Payload: payload}); err != nil {
+		return nil, fmt.Errorf("persist stream recovery attempts: %w", err)
+	}
+	if len(s.runtimeAttempts) < n {
+		return nil, nil
+	}
+	seen := make(map[string]bool)
+	for i, attempt := range s.runtimeAttempts {
+		if !candidates[attempt.Target] || seen[attempt.Target] || now.Sub(attempt.At) > runtimeFailureProbeCadence+runtimeFailureProbeTimeout || attempt.Attempt != w.ExecutionAttempts-n+1+i {
+			return nil, nil
+		}
+		seen[attempt.Target] = true
+	}
+	details := make([]string, 0, n)
+	for _, attempt := range s.runtimeAttempts {
+		details = append(details, fmt.Sprintf("attempt %d on %s at %s: %s", attempt.Attempt, attempt.Target, attempt.At.Format(time.RFC3339Nano), attempt.Error))
+	}
+	return fmt.Errorf("stream recovery exhausted all %d candidate placements within runtime probe window: %s", n, strings.Join(details, "; ")), nil
+}
+
+func (s *streamSession) resumeSafe(req domain.WorkloadRequest) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nodeLossResumeSafeLocked(req)
+}
+
+// Only usage changes; deltas and the final segment's finish reason pass through.
+func (s *streamSession) resumeUsageLocked(chunk []byte) []byte {
+	if s.resumePrefixTokens == 0 || !bytes.Contains(chunk, []byte(`"usage"`)) {
+		return chunk
+	}
+	lines := bytes.Split(chunk, []byte("\n"))
+	for i, line := range lines {
+		data, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
+			continue
+		}
+		var event map[string]any
+		if json.Unmarshal(bytes.TrimSpace(data), &event) != nil {
+			continue
+		}
+		container := event
+		if response, ok := event["response"].(map[string]any); ok {
+			container = response
+		}
+		usage, ok := container["usage"].(map[string]any)
+		if !ok {
+			continue
+		}
+		key := "completion_tokens"
+		input := "prompt_tokens"
+		if _, ok := usage["output_tokens"]; ok {
+			key, input = "output_tokens", "input_tokens"
+		}
+		output, ok := usage[key].(float64)
+		if !ok {
+			continue
+		}
+		usage[key] = output + float64(s.resumePrefixTokens)
+		if prompt, ok := usage[input].(float64); ok {
+			usage["total_tokens"] = prompt + usage[key].(float64)
+		}
+		encoded, err := json.Marshal(event)
+		if err == nil {
+			lines[i] = append([]byte("data: "), encoded...)
+		}
+	}
+	return bytes.Join(lines, []byte("\n"))
 }

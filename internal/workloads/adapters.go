@@ -1053,7 +1053,7 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 		return handle, streamErr
 	}
 	if !done {
-		return handle, fmt.Errorf("stream ended before terminal data: [DONE]")
+		return handle, fmt.Errorf("stream ended before terminal data: [DONE]: %w", io.ErrUnexpectedEOF)
 	}
 	handle.Performance = a.measuredPerformance(startedAt, a.clockNow(), firstToken, usageBody, "gateway_wall_clock_stream")
 	return handle, nil

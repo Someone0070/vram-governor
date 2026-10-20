@@ -4106,7 +4106,7 @@ func (m *Manager) residencyRecoveryLoop(ctx context.Context) {
 }
 
 func (m *Manager) loop(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(runtimeFailureProbeCadence)
 	defer ticker.Stop()
 	for {
 		select {
@@ -7750,6 +7750,8 @@ type streamSession struct {
 	poolUnsafe          bool
 	poolOutputLimit     int64
 	forwardedTokens     int64
+	resumePrefixTokens  int64
+	runtimeAttempts     []streamRuntimeAttempt
 }
 
 func newStreamSession(emit func([]byte) error) *streamSession {
@@ -9678,6 +9680,7 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 			return context.Canceled
 		}
 		session.lastActivity = time.Now()
+		chunk = session.resumeUsageLocked(chunk)
 		err := session.emit(chunk)
 		if err == nil && len(chunk) > 0 {
 			session.delivered = true
@@ -9796,9 +9799,12 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 		session.mu.Lock()
 		delivered := session.delivered
 		session.mu.Unlock()
-		if delivered {
+		if delivered && (!nodeLossReplayable(adapter) || !session.resumeSafe(w.Request)) {
 			failStream(w, failure.Error())
 		} else {
+			session.mu.Lock()
+			session.poolPaused = delivered
+			session.mu.Unlock()
 			m.requeueAfterPreDispatchDrift(context.WithoutCancel(ctx), w, reservation, failure.Error())
 		}
 		latest, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id)
@@ -9812,8 +9818,7 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	requirements, requirementsErr := adapter.Requirements(ctx, w.Request)
 	if requirementsErr != nil {
 		if ctx.Err() == nil && !session.isDisconnected() && localRuntimeFailure(target, requirementsErr) {
-			m.markRuntimeFailed(target)
-			return preDispatchDrift(requirementsErr)
+			return m.endStreamFailure(ctx, w, target, reservation, session, adapter, nil, requirementsErr, nil)
 		}
 		failStream(w, "runtime requirements changed before stream attach: "+requirementsErr.Error())
 		return m.store.GetWorkload(ctx, id)
@@ -10016,6 +10021,9 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 				backendStopConfirmed = true
 				m.confirmReservationBackendStopped(reservation)
 				err = fmt.Errorf("stream backend ended %s: %s", observation.Status, observation.Error)
+				if observation.Status == domain.WorkloadFailed && !target.Cloud {
+					err = fmt.Errorf("%w: %v", errLocalStreamFailed, err)
+				}
 				break
 			}
 			if observation.Status == domain.WorkloadSucceeded {
@@ -10158,7 +10166,9 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 		latest, _ := m.store.GetWorkload(ctx, w.Request.ID)
 		return latest, failure
 	}
-	if !clientGone && leaseErr == nil && localRuntimeFailure(target, failure) {
+	_, markedFailed := m.runtimeFailures.Load(target.ID)
+	runtimeFailed := !target.Cloud && (markedFailed || localRuntimeFailure(target, failure) || errors.Is(failure, errLocalStreamFailed))
+	if !clientGone && leaseErr == nil && runtimeFailed {
 		m.markRuntimeFailed(target)
 	}
 	if !clientGone && leaseErr == nil {
@@ -10169,13 +10179,19 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 	if errors.Is(failure, errRunningNodeLost) && !nodeLost {
 		return current, nil // the node reconnected while stream finalization was contended
 	}
+	if nodeLost {
+		runtimeFailed = true
+		m.markRuntimeFailed(target)
+	}
 	session.mu.Lock()
 	delivered := session.delivered || len(session.transcript) > 0
 	nodeReplay := nodeLost && nodeLossReplayable(adapter) &&
-		(!delivered || current.Request.EdgeRequestID != "" && session.nodeLossResumeSafeLocked(current.Request))
-	if nodeReplay && delivered {
-		// Fence emit before Cancel: every byte in the continuation was accepted
-		// by the edge, and no late old-segment delta may escape after it.
+		(!delivered || session.nodeLossResumeSafeLocked(current.Request))
+	runtimeReplay := !clientGone && leaseErr == nil && runtimeFailed && nodeLossReplayable(adapter) &&
+		(!delivered || session.nodeLossResumeSafeLocked(current.Request))
+	if nodeReplay || runtimeReplay {
+		// Fence emit before Cancel, including a segment with no output yet:
+		// no late token or tool delta may escape the continuation decision.
 		session.poolPaused = true
 	}
 	session.mu.Unlock()
@@ -10209,10 +10225,27 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 			return latest, errStreamRetry
 		}
 	}
+	if (runtimeReplay || nodeReplay) && delivered {
+		if exhausted, err := m.streamRuntimeExhausted(ctx, current, target, session, failure); err != nil {
+			nodeReplay = false
+			runtimeReplay = false
+			failure = err
+			message = err.Error()
+		} else if exhausted != nil {
+			nodeReplay = false
+			runtimeReplay = false
+			failure = exhausted
+			message = exhausted.Error()
+		}
+	}
 	session.mu.Lock()
+	if delivered && session.poolUnsafe && !clientGone && leaseErr == nil && (runtimeFailed || nodeLost) {
+		failure = ErrUnsafeToolResume
+		message = failure.Error()
+	}
 	canResume := session.poolResumeSupported && !session.poolUnsafe
-	canRetry := nodeReplay || nodeLost && current.Request.Recoverable ||
-		!nodeLost && !clientGone && !session.segmentDelivered && (!session.delivered || canResume) && leaseErr == nil && (w.ExecutionAttempts < 4 || localRuntimeFailure(target, failure))
+	canRetry := nodeReplay || runtimeReplay || nodeLost && current.Request.Recoverable && !delivered ||
+		(!runtimeFailed || !nodeLossReplayable(adapter)) && !nodeLost && !clientGone && !session.segmentDelivered && (!session.delivered || canResume) && leaseErr == nil && (w.ExecutionAttempts < 4 || localRuntimeFailure(target, failure))
 	if canRetry && session.delivered {
 		session.poolPaused = true // rebuild the same assistant prefill on the next attempt
 	}
@@ -11563,6 +11596,7 @@ func (s *streamSession) poolResumePlan(req domain.WorkloadRequest, plan *domain.
 		return plan, nil
 	}
 	s.poolPaused = false
+	s.resumePrefixTokens = s.forwardedTokens
 	if s.partial == nil || len(s.partial.choices) == 0 {
 		return plan, nil
 	}

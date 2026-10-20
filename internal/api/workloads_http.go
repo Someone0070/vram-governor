@@ -785,7 +785,13 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 			return err
 		})
 		if streamErr != nil {
-
+			if errors.Is(streamErr, workloads.ErrUnsafeToolResume) && r.Context().Err() == nil && !s.draining.Load() {
+				s.toolResumeErrors.Add(1)
+				encoded, _ := json.Marshal(map[string]any{"error": map[string]string{"message": streamErr.Error(), "type": "stream_error", "code": "edge_tool_resume_unsafe"}})
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", encoded)
+				_ = http.NewResponseController(w).Flush()
+				return
+			}
 			if started && r.Context().Err() == nil && !s.draining.Load() {
 				emitOpenAIStreamError(w, streamErr.Error())
 			}

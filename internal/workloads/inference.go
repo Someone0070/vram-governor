@@ -18,7 +18,7 @@ import (
 // to the next core with the same edge id.
 var ErrDraining = errors.New("core draining")
 
-var ErrUnsafeToolResume = errors.New("core restarted after tool-call output; partial tool calls cannot be resumed safely")
+var ErrUnsafeToolResume = errors.New("stream interrupted after tool-call output; partial tool calls cannot be resumed safely")
 
 type inferenceState struct {
 	submitMu        sync.Mutex

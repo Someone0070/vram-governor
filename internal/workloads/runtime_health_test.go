@@ -31,7 +31,7 @@ func TestPreDeliveryRequeueHasNoAttemptCap(t *testing.T) {
 	assertGhostReleased(t, mgr, backing)
 }
 
-func TestDeliveredThenResetStreamStillFails(t *testing.T) {
+func TestUnsupportedPrefillAdapterDeliveredResetFails(t *testing.T) {
 	adapter := &ghostStreamAdapter{MockAdapter: NewMockAdapter()}
 	const partial = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
 	adapter.start = func(_ context.Context, emit func([]byte) error) (*domain.ExecutionHandle, error) {

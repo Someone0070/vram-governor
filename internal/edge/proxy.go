@@ -226,6 +226,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		done, writeErr := copySSE(resp.Body, w, &delivered.Events)
 		resp.Body.Close()
+		if done && len(delivered.Events) > 0 {
+			var terminal struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(delivered.Events[len(delivered.Events)-1], &terminal) == nil && terminal.Error.Code == "edge_tool_resume_unsafe" {
+				p.ToolInterruptions.Add(1)
+			}
+		}
 		if writeErr != nil || done {
 			return
 		}
@@ -237,7 +247,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *Proxy) toolFailure(w http.ResponseWriter) {
 	p.ToolInterruptions.Add(1)
-	_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"core restarted after tool-call output; partial tool calls cannot be resumed safely\",\"code\":\"edge_tool_resume_unsafe\"}}\n\n")
+	_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"stream interrupted after tool-call output; partial tool calls cannot be resumed safely\",\"code\":\"edge_tool_resume_unsafe\"}}\n\n")
 	_ = http.NewResponseController(w).Flush()
 }
 

@@ -3,6 +3,7 @@ package workloads
 import (
 	"context"
 	"math"
+	"reflect"
 	"sort"
 	"time"
 	"vram-governor/internal/capability"
@@ -25,6 +26,10 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	nodes := m.nodes
 	if nodes == nil {
 		nodes, _ = m.store.(store.NodeStore)
+	}
+	// A nil store pointer inside the interface is not a node store.
+	if v := reflect.ValueOf(nodes); nodes != nil && v.Kind() == reflect.Pointer && v.IsNil() {
+		nodes = nil
 	}
 	if nodes != nil {
 		inventory, err := nodes.ListNodes(ctx)

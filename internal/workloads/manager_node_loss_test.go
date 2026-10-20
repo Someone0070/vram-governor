@@ -161,7 +161,7 @@ func TestNodeLossStreamReplayUsesDeliveredPrefix(t *testing.T) {
 		{name: "edge partial", edge: true, delivered: true},
 		{name: "edge partial backend ends first", edge: true, delivered: true, naturalFailure: true},
 		{name: "HTTP before output"},
-		{name: "HTTP partial", delivered: true, fail: true},
+		{name: "HTTP partial", delivered: true},
 		{name: "edge partial tool call", edge: true, delivered: true, toolCall: true, fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -200,6 +200,19 @@ func TestNodeLossStreamReplayUsesDeliveredPrefix(t *testing.T) {
 			defer backend.Close()
 			defer breakOnce.Do(func() { close(breakFirst) })
 			mgr, backing, ctx := nodeLossStreamManager(t, backend.URL)
+			// A second candidate keeps this recovery test below exhaustion. Hold
+			// its admission so the test can restore and observe the original node.
+			spare := mgr.targetByID("llm")
+			spare.ID, spare.NodeID, spare.AcceleratorID = "spare", "spare-node", "spare-gpu"
+			if _, err := backing.UpsertNode(ctx, &domain.Node{ID: "spare-node", SchedulingState: domain.SchedulingEnabled, Desired: domain.Desired{SchedulingEnabled: true}, Observed: domain.Observed{Connectivity: domain.ConnectivityConnected, Ready: true}, Accelerators: []domain.Accelerator{{ID: "spare-gpu", NodeID: "spare-node", VRAMTotalMB: 32768, VRAMFreeMB: 32768}}}); err != nil {
+				t.Fatal(err)
+			}
+			mgr.SetCalibrationHold("spare-node", "hold-for-test")
+			mgr.RegisterTarget(spare)
+			if _, err := mgr.SetModelCapacity(ctx, measuredCapacityWithProfile(mgr.targetByID("spare"), "model", 2<<30, 1<<30)); err != nil {
+				t.Fatal(err)
+			}
+
 			req := domain.WorkloadRequest{OwnerID: "owner", PrincipalID: "principal", Plane: domain.PlaneOpenAI, Adapter: "llamacpp", InteractiveStream: true, QueuePolicy: domain.QueueWait, Payload: json.RawMessage(`{"model":"model","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":20}`)}
 			if tc.edge {
 				req.EdgeRequestID = "edge-request"
