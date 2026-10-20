@@ -2135,7 +2135,7 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 					if m.modelActiveOnTarget(model, foreign.ID) {
 						return transitionIDs, fmt.Errorf("foreign resident %s on %s is running work", model, foreign.ID)
 					}
-				} else if m.modelHasActiveDemand(model) || m.modelHasQueuedDemand(ctx, model) {
+				} else if m.modelHasActiveDemand(model) || m.modelHasQueuedDemandAtLeast(ctx, model, reclaimPriority(workload)) {
 					return transitionIDs, fmt.Errorf("foreign resident %s on %s is protected by active or queued demand", model, foreign.ID)
 				}
 				fence := m.reclaimLease(selected, foreign, lease)
@@ -3133,4 +3133,13 @@ func leaseFenceKey(lease *domain.AcceleratorLease) string {
 		return "no-lease"
 	}
 	return strconv.FormatInt(lease.FencingToken, 10)
+}
+
+// reclaimPriority is the rank a reclaim is made for; without a requesting
+// workload any queued demand protects a resident (math.MinInt).
+func reclaimPriority(workload *domain.Workload) int {
+	if workload == nil {
+		return math.MinInt
+	}
+	return effectiveWorkloadPriority(workload)
 }

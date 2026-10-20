@@ -194,3 +194,49 @@ func (m *Manager) snapshotModelHasQueuedDemand(ctx context.Context, snapshot *wo
 	defer snapshot.mu.Unlock()
 	return snapshot.queuedModels[model] > 0
 }
+
+// modelHasQueuedDemandAtLeast is modelHasQueuedDemand counting only queued
+// work ranked at least priority. Lower-ranked queued work must not protect a
+// resident model from a higher-ranked request: the higher one already holds
+// the GPU for itself (pass waiter), so the lower one cannot run either, and
+// the rig stalled - Gemma 31B loaded with one queued request, the 27B ranked
+// above it waiting for its GPUs, neither able to move.
+func (m *Manager) modelHasQueuedDemandAtLeast(ctx context.Context, model string, priority int) bool {
+	if !m.modelHasQueuedDemand(ctx, model) {
+		return false
+	}
+	var rows []*domain.Workload
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		snapshot.mu.Lock()
+		if snapshot.err != nil {
+			snapshot.mu.Unlock()
+			return true
+		}
+		rows = append(rows, snapshot.rows...)
+		snapshot.mu.Unlock()
+	} else {
+		listed, err := m.listWorkloads(ctx)
+		if err != nil {
+			return true
+		}
+		rows = listed
+	}
+	for _, row := range rows {
+		if row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting {
+			continue
+		}
+		if effectiveWorkloadPriority(row) < priority {
+			continue
+		}
+		m.mu.RLock()
+		adapter := m.adapters[row.Request.Adapter]
+		m.mu.RUnlock()
+		if adapter == nil {
+			continue
+		}
+		if requirements, err := adapter.Requirements(ctx, row.Request); err == nil && requirements.Model == model {
+			return true
+		}
+	}
+	return false
+}

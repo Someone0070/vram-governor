@@ -245,3 +245,35 @@ func TestLearnedSpeedIgnoresJobsThatRanBesideOthers(t *testing.T) {
 		t.Fatalf("a shared job's speed was learned: %v", got)
 	}
 }
+
+// A route that fails to admit (its reclaim was refused) must not keep its
+// companion leases, or the per-card target it waits on can never run.
+func TestFailedAdmissionDropsIdleCompanionHold(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	mgr := NewManager(quietLogger(), backing, time.Second)
+	defer mgr.Close()
+	split := Target{ID: "split", AcceleratorID: "node-gpu0", CompanionAcceleratorIDs: []string{"node-gpu1"}}
+	if reason, err := mgr.holdCompanionLeases(ctx, split); err != nil || reason != "" {
+		t.Fatalf("claim: %q %v", reason, err)
+	}
+	if _, acquired, _ := backing.AcquireAcceleratorLease(ctx, "node-gpu1", "per-card", time.Second); acquired {
+		t.Fatal("companion not held")
+	}
+	mgr.dropIdleCompanionHold(ctx, split.ID)
+	if _, acquired, err := backing.AcquireAcceleratorLease(ctx, "node-gpu1", "per-card", time.Second); err != nil || !acquired {
+		t.Fatalf("the idle failed route still holds its companion: acquired=%v err=%v", acquired, err)
+	}
+	// a route with running work keeps its companions
+	busy := Target{ID: "busy", AcceleratorID: "node-gpu2", CompanionAcceleratorIDs: []string{"node-gpu3"}}
+	if reason, err := mgr.holdCompanionLeases(ctx, busy); err != nil || reason != "" {
+		t.Fatalf("claim busy: %q %v", reason, err)
+	}
+	mgr.placementMu.Lock()
+	mgr.targetActive["busy"] = 1
+	mgr.placementMu.Unlock()
+	mgr.dropIdleCompanionHold(ctx, busy.ID)
+	if _, acquired, _ := backing.AcquireAcceleratorLease(ctx, "node-gpu3", "per-card", time.Second); acquired {
+		t.Fatal("a route with running work lost its companion")
+	}
+}

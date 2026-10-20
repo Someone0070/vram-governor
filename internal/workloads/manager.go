@@ -5706,7 +5706,8 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
-					blockers = append(blockers, target.ID+": accelerator reclaim failed: "+reclaimErr.Error())
+					m.dropIdleCompanionHold(ctx, target.ID)
+				blockers = append(blockers, target.ID+": accelerator reclaim failed: "+reclaimErr.Error())
 				return admitCandidateNext
 			}
 			// Reacquire only for the short fact check. A refresh can legitimately
@@ -7878,9 +7879,11 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		// with every manager/placement lock released.
 		lease, acquired, err := m.store.AcquireAcceleratorLease(ctx, leaseID, workloadID, m.leaseTTL)
 		if err != nil {
+			m.dropIdleCompanionHold(ctx, target.ID)
 			return nil, false, "", err
 		}
 		if !acquired {
+			m.dropIdleCompanionHold(ctx, target.ID)
 			return nil, false, acceleratorReservedBy + lease.WorkloadID, nil
 		}
 

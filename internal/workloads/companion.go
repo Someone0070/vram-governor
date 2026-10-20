@@ -144,3 +144,23 @@ func (m *Manager) keepCompanionLeases() {
 		m.companions.mu.Unlock()
 	}
 }
+
+// dropIdleCompanionHold releases target's companion leases at once when it
+// has no work. A failed admission attempt (reclaim refused, own lease busy)
+// must not keep them: renewing the hold on every retry deadlocked the
+// per-card targets on those GPUs - the 27B's 4070 + 6900 XT route held the
+// 6900 XT while the Qwen2.5 14B resident there, protected by its own queued
+// jobs, could neither be evicted nor run them, and nothing ran at all.
+func (m *Manager) dropIdleCompanionHold(ctx context.Context, targetID string) {
+	m.companions.mu.Lock()
+	hold := m.companions.holds[targetID]
+	if hold == nil || m.targetActiveCount(targetID) > 0 {
+		m.companions.mu.Unlock()
+		return
+	}
+	delete(m.companions.holds, targetID)
+	m.companions.mu.Unlock()
+	for _, lease := range hold.leases {
+		_ = m.store.ReleaseAcceleratorLease(context.WithoutCancel(ctx), lease.AcceleratorID, lease.WorkloadID, lease.FencingToken)
+	}
+}
