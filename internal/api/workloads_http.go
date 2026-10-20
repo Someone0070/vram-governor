@@ -220,6 +220,9 @@ func (s *Server) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
 	}
 	result := make([]any, 0, len(rows))
 	for _, row := range rows {
+		if row.CancellationOwner != "" && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadRunning || row.Status == domain.WorkloadPendingApproval) {
+			continue
+		}
 		if row.Request.Plane == domain.PlaneCreatorStudio && !hasScope(p, "admin") {
 			result = append(result, s.creatorResponse(r, row))
 		} else {
@@ -725,10 +728,22 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		if admitted, waitErr := s.waitForOpenAIAdmission(r.Context(), row.Request.ID, maxWait, keepalive); waitErr == nil {
 			row = admitted
 		} else {
-			if r.Context().Err() != nil || errors.Is(waitErr, workloads.ErrDraining) || s.workloads.Draining() {
+			if r.Context().Err() != nil {
 				return
 			}
-			_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
+			if errors.Is(waitErr, workloads.ErrDraining) || s.workloads.Draining() {
+				w.Header().Set("X-VRAM-Core-Draining", "1")
+				if !headersSent {
+					writeOpenAIErrorCode(w, http.StatusServiceUnavailable, "core draining", "server_error", "core_draining")
+				}
+				return
+			}
+			if !errors.Is(waitErr, errOpenAIQueueWaitExceeded) || row.Request.EdgeRequestID != "" {
+				// Store failures are not cancellation. The edge can reattach later.
+				writeOpenAIErrorCode(w, http.StatusServiceUnavailable, waitErr.Error(), "server_error", "admission_unavailable")
+				return
+			}
+			_ = s.workloads.CancelWithReason(context.Background(), row.Request.ID, row.Request.OwnerID, false, "HTTP admission queue timeout: "+waitErr.Error())
 			// The submit-time row is usually still queued with no blocker; the
 			// scheduler has since recorded why this request kept waiting.
 			if latest, getErr := s.workloads.Get(context.Background(), row.Request.ID); getErr == nil {
@@ -1570,7 +1585,7 @@ func (s *Server) handleComfyQueue(w http.ResponseWriter, r *http.Request) {
 	running := []any{}
 	pending := []any{}
 	for _, row := range rows {
-		if row.Request.Plane != domain.PlaneComfy || (!hasScope(p, "admin") && row.Request.OwnerID != p.OwnerID) {
+		if row.CancellationOwner != "" || row.Request.Plane != domain.PlaneComfy || (!hasScope(p, "admin") && row.Request.OwnerID != p.OwnerID) {
 			continue
 		}
 		entry := []any{0, row.Request.ItemID, json.RawMessage(row.Request.Payload)}
@@ -1620,7 +1635,7 @@ func (s *Server) handleComfyWS(w http.ResponseWriter, r *http.Request) {
 	rows, _ := s.workloads.List(r.Context())
 	queueRemaining := 0
 	for _, row := range rows {
-		if row.Request.Plane == domain.PlaneComfy && (hasScope(p, "admin") || row.Request.OwnerID == p.OwnerID) && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadRunning) {
+		if row.CancellationOwner == "" && row.Request.Plane == domain.PlaneComfy && (hasScope(p, "admin") || row.Request.OwnerID == p.OwnerID) && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadRunning) {
 			queueRemaining++
 		}
 	}
@@ -1873,7 +1888,7 @@ func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-deadline:
-			return nil, fmt.Errorf("queue wait exceeded %s", maxWait)
+			return nil, fmt.Errorf("%w: queue wait exceeded %s", errOpenAIQueueWaitExceeded, maxWait)
 		case <-ticker.C:
 		}
 		row, err := s.workloads.Get(ctx, id)
@@ -1895,6 +1910,8 @@ var openAIQueueKeepalive = 15 * time.Second
 
 // openAIQueuePoll is how often a queued request rechecks its workload.
 var openAIQueuePoll = 500 * time.Millisecond
+
+var errOpenAIQueueWaitExceeded = errors.New("admission wait timeout")
 
 var errOpenAIModelNotFound = errors.New("model does not exist; GET /v1/models lists the available models")
 

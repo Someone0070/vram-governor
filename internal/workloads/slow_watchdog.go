@@ -131,7 +131,7 @@ func (m *Manager) reloadSlowTarget(ctx context.Context, target Target, jobs []sl
 	for _, job := range jobs {
 		m.audit(ctx, job.workload.Request.OwnerID, job.workload.Request.ID, "workload.slow_model_reload", "warning",
 			map[string]any{"target_id": target.ID, "model": model, "tok_per_s": job.rate, "calibrated_tok_per_s": pool.DecodeTPS})
-		if err := m.Cancel(ctx, job.workload.Request.ID, job.workload.Request.OwnerID, false); err != nil {
+		if err := m.CancelWithReason(ctx, job.workload.Request.ID, job.workload.Request.OwnerID, false, "controller slow-model watchdog: decode speed below calibrated threshold; reloading "+model); err != nil {
 			m.log.Error("slow-model watchdog could not cancel a job", "workload_id", job.workload.Request.ID, "error", err)
 		}
 	}

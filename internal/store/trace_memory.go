@@ -55,7 +55,7 @@ func (m *MemoryStore) indexTraceWorkloadLocked(old, next *domain.Workload) {
 	r.terminal = replaceReportCursor(r.terminal, a, b)
 	id := next.Request.ID
 	delete(r.active, id)
-	if next.Status == domain.WorkloadQueued || next.Status == domain.WorkloadWaiting || next.Status == domain.WorkloadPendingApproval || next.Status == domain.WorkloadRunning {
+	if next.CancellationOwner == "" && (next.Status == domain.WorkloadQueued || next.Status == domain.WorkloadWaiting || next.Status == domain.WorkloadPendingApproval || next.Status == domain.WorkloadRunning) {
 		r.active[id] = true
 	}
 	for _, card := range r.cardsByWorkload[id] {

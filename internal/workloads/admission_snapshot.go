@@ -96,7 +96,7 @@ func (m *Manager) updateWorkloadSnapshot(ctx context.Context, row *domain.Worklo
 }
 
 func queuedWorkload(row *domain.Workload) bool {
-	return row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting
+	return row.CancellationOwner == "" && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting)
 }
 
 func (snapshot *workloadSnapshot) index(row *domain.Workload, delta int) {
@@ -225,7 +225,7 @@ func (m *Manager) modelHasQueuedDemandAtLeast(ctx context.Context, model string,
 		rows = listed
 	}
 	for _, row := range rows {
-		if row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting {
+		if !queuedWorkload(row) {
 			continue
 		}
 		if effectiveWorkloadPriority(row) < priority {

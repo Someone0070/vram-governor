@@ -23,6 +23,9 @@ func (m *Manager) QueuedModelsByNode(ctx context.Context) map[string][]string {
 	}
 	var wanted []demand
 	for _, row := range rows {
+		if row.CancellationOwner != "" {
+			continue
+		}
 		switch row.Status {
 		case domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning:
 		default:

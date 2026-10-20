@@ -54,7 +54,7 @@ func (p *PostgresWorkloadStore) ListTracePage(ctx context.Context, since, until 
 	return p.traceRows(ctx, `SELECT body, trace_facts FROM workloads WHERE finished_at >= $1 AND finished_at < $2 AND (finished_at, id) > ($3, $4) AND status IN ('succeeded','failed','cancelled','rejected') ORDER BY finished_at, id LIMIT $5`, since, until, cursor.FinishedAt, cursor.ID, traceLimit(limit))
 }
 func (p *PostgresWorkloadStore) ListFleetActive(ctx context.Context) ([]TraceRow, error) {
-	return p.traceRows(ctx, `SELECT body, trace_facts FROM workloads WHERE status IN ('queued','waiting','pending_approval','running') ORDER BY created_at, id`)
+	return p.traceRows(ctx, `SELECT body, trace_facts FROM workloads WHERE status IN ('queued','waiting','pending_approval','running') AND COALESCE(body->>'cancellation_owner', '') = '' ORDER BY created_at, id`)
 }
 func (p *PostgresWorkloadStore) traceRows(ctx context.Context, query string, args ...any) ([]TraceRow, error) {
 	rows, err := p.db.QueryContext(ctx, query, args...)

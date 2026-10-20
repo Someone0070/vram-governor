@@ -661,18 +661,18 @@ func TestContextBestFitBeatsResidentLongProfile(t *testing.T) {
 		ID: "short-cold", Adapter: adapter.Name(), Endpoint: "in-process", AcceleratorID: "gpu-short",
 		Models: []string{"same-model"}, ContextLimit: 2048, Slots: 2, ActiveRuntimeProfile: "ctx-short", SupportsModelLifecycle: true,
 		Capacity: fixtureBudget, CapacitySource: "runtime:/slots", CapacityVerified: true,
-		RuntimeProfiles: []RuntimeCapacityProfile{{ID: "ctx-short", ContextLimit: 2048, Slots: 2}},
+		RuntimeProfiles:   []RuntimeCapacityProfile{{ID: "ctx-short", ContextLimit: 2048, Slots: 2}},
 		CapabilityVersion: "fixture-profile-runtime-v1", CapabilityRevision: domain.CapabilityContractVersion,
-		Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
+		Capabilities:     domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
 		ModelFingerprint: "fixture-profile-model-fingerprint", Enabled: true,
 	})
 	mgr.RegisterTarget(Target{
 		ID: "long-hot", Adapter: adapter.Name(), Endpoint: "in-process", AcceleratorID: "gpu-long",
 		Models: []string{"same-model"}, ResidentModels: []string{"same-model"}, ContextLimit: 8192, Slots: 1, ActiveRuntimeProfile: "ctx-long", SupportsModelLifecycle: true,
 		Capacity: fixtureBudget, CapacitySource: "runtime:/slots", CapacityVerified: true,
-		RuntimeProfiles: []RuntimeCapacityProfile{{ID: "ctx-long", ContextLimit: 8192, Slots: 1}},
+		RuntimeProfiles:   []RuntimeCapacityProfile{{ID: "ctx-long", ContextLimit: 8192, Slots: 1}},
 		CapabilityVersion: "fixture-profile-runtime-v1", CapabilityRevision: domain.CapabilityContractVersion,
-		Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
+		Capabilities:     domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
 		ModelFingerprint: "fixture-profile-model-fingerprint", Enabled: true,
 	})
 	for _, targetID := range []string{"short-cold", "long-hot"} {
@@ -1046,12 +1046,20 @@ func TestCancellationOwnerRetryIsIdempotentAndForeignOwnerConflicts(t *testing.T
 	if _, err := backing.CompareAndSwapWorkload(ctx, &claimed, row.Revision, domain.WorkloadRunning, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := mgr.Cancel(ctx, row.Request.ID, "owner", false); err != nil {
-		t.Fatalf("same cancellation owner retry was not idempotent: %v", err)
-	}
 	if err := mgr.Cancel(ctx, row.Request.ID, "intruder", true); !errors.Is(err, store.ErrWorkloadConflict) {
 		t.Fatalf("foreign cancellation owner did not fail ownership check: %v", err)
 	}
+	if err := mgr.Cancel(ctx, row.Request.ID, "owner", false); err != nil {
+		t.Fatal(err)
+	}
+	after, err := backing.GetWorkload(ctx, row.Request.ID)
+	if err != nil || after.Status != domain.WorkloadCancelled || after.CancellationOwner != "" || after.Error == "" {
+		t.Fatalf("retry did not complete claim: %+v %v", after, err)
+	}
+	if err := mgr.Cancel(ctx, row.Request.ID, "owner", false); err != nil {
+		t.Fatalf("terminal retry: %v", err)
+	}
+
 }
 
 func ptrTime(value time.Time) *time.Time { return &value }
@@ -2136,9 +2144,9 @@ func TestLongStreamRenewsPhysicalLeaseAcrossAdapters(t *testing.T) {
 	target := Target{
 		ID: "llm", Adapter: "llamacpp", Endpoint: backend.URL, AcceleratorID: "gpu-0", Models: []string{"model"},
 		ContextLimit: 8192, Slots: 1, ActiveRuntimeProfile: "stream-profile",
-		RuntimeProfiles: []RuntimeCapacityProfile{{ID: "stream-profile", ContextLimit: 8192, Slots: 1}},
+		RuntimeProfiles:   []RuntimeCapacityProfile{{ID: "stream-profile", ContextLimit: 8192, Slots: 1}},
 		CapabilityVersion: "stream-runtime-v1", CapabilityRevision: domain.CapabilityContractVersion, ModelFingerprint: "stream-model-fp",
-		Capacity: domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
+		Capacity:         domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
 		CapacityVerified: true, CapacitySource: "runtime:/slots", Enabled: true,
 	}
 	mgr.RegisterTarget(target)
@@ -2197,9 +2205,9 @@ func TestRunStreamCloseWaitsForExecutionUnwind(t *testing.T) {
 	target := Target{
 		ID: "llm-close", Adapter: "llamacpp", Endpoint: backend.URL, AcceleratorID: "gpu-close", Models: []string{"model"},
 		ContextLimit: 8192, Slots: 1, ActiveRuntimeProfile: "stream-profile",
-		RuntimeProfiles: []RuntimeCapacityProfile{{ID: "stream-profile", ContextLimit: 8192, Slots: 1}},
+		RuntimeProfiles:   []RuntimeCapacityProfile{{ID: "stream-profile", ContextLimit: 8192, Slots: 1}},
 		CapabilityVersion: "stream-runtime-v1", CapabilityRevision: domain.CapabilityContractVersion, ModelFingerprint: "stream-model-fp",
-		Capacity: domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
+		Capacity:         domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
 		CapacityVerified: true, CapacitySource: "runtime:/slots", Enabled: true,
 	}
 	mgr.RegisterTarget(target)
@@ -2412,7 +2420,7 @@ func TestRuntimeProfileSchedulerSwitchesIdleTargetToSmallestSufficientProfile(t 
 		ID: "node-runtime", NodeID: "node", Adapter: "model-mock", Endpoint: "http://runtime", AcceleratorID: "node-gpu0", Models: []string{"model"}, ResidentModels: []string{"model"},
 		ContextLimit: 8192, Slots: 4, ActiveRuntimeProfile: "ctx-8k", SupportsRuntimeProfileSwitch: true, Enabled: true,
 		CapabilityVersion: "runtime-v1", RuntimeIdentity: "runtime-v1", CapabilityRevision: "cap-v1", ModelFingerprint: "model-fp", CapacitySource: "runtime:/slots", CapacityVerified: true,
-		Capacity: fixtureEnvelope,
+		Capacity:        fixtureEnvelope,
 		RuntimeProfiles: []RuntimeCapacityProfile{{ID: "ctx-8k", ContextLimit: 8192, Slots: 4}, {ID: "ctx-32k", ContextLimit: 32768, Slots: 1}},
 	}
 	mgr.RegisterTarget(registered)
@@ -4055,7 +4063,9 @@ func TestRequestVRAMAccountingRejectsStaleOrWrongIdentityObservation(t *testing.
 		{name: "wrong runtime", mutate: func(o *RequestVRAMIncrementObservation) { o.RuntimeIdentity = "other-runtime" }},
 		{name: "negative bytes", mutate: func(o *RequestVRAMIncrementObservation) { o.Bytes = -1 }},
 		{name: "future timestamp", mutate: func(o *RequestVRAMIncrementObservation) { o.ObservedAt = time.Now().Add(time.Hour) }},
-		{name: "stale timestamp", mutate: func(o *RequestVRAMIncrementObservation) { o.ObservedAt = time.Now().Add(-modelCapacityMaxAge - time.Minute) }},
+		{name: "stale timestamp", mutate: func(o *RequestVRAMIncrementObservation) {
+			o.ObservedAt = time.Now().Add(-modelCapacityMaxAge - time.Minute)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
@@ -4205,7 +4215,10 @@ func TestRequestVRAMAccountingSameModelOnDifferentRuntimeCountsBothFootprints(t 
 	if _, err := backing.UpsertModelResidency(ctx, &domain.ModelResidency{ID: targetA.ID + "::same-model", TargetID: targetA.ID, AcceleratorID: targetA.AcceleratorID, Model: "same-model", ObservedTier: domain.ResidencyHotVRAM, Policy: domain.ResidencyAuto}); err != nil {
 		t.Fatal(err)
 	}
-	for _, item := range []struct{ target Target; id string }{{targetA, "alias-request-a"}, {targetB, "alias-request-b"}} {
+	for _, item := range []struct {
+		target Target
+		id     string
+	}{{targetA, "alias-request-a"}, {targetB, "alias-request-b"}} {
 		workload := &domain.Workload{Request: domain.WorkloadRequest{ID: item.id, Disruption: domain.DisruptionSlowdown}}
 		if _, acquired, reason, err := mgr.reserveTarget(ctx, item.target, workload, Requirements{Model: "same-model", ContextTokens: 128}); err != nil || !acquired {
 			t.Fatalf("alias placement %s failed: acquired=%v reason=%q err=%v", item.id, acquired, reason, err)
@@ -4220,7 +4233,7 @@ func requestVRAMAccountingProfileTarget(id, accelerator string) Target {
 	return Target{
 		ID: id, Adapter: "mock", AcceleratorID: accelerator,
 		CapabilityVersion: "runtime-v1", CapabilityRevision: "request-vram-profile-rev-" + id,
-		ModelFingerprint: "request-vram-profile-fp-" + id,
+		ModelFingerprint:     "request-vram-profile-fp-" + id,
 		ActiveRuntimeProfile: "ctx-4k", CapacitySource: "runtime:/slots", CapacityVerified: true,
 		ContextLimit: 4096, Slots: 2, RuntimeProfiles: []RuntimeCapacityProfile{{ID: "ctx-4k", ContextLimit: 4096, Slots: 2}},
 		SharingEnabled: true, StandaloneVRAMMB: 1, AcceleratorVRAMMB: 10 * 1024, VRAMReserveMB: 1,
@@ -4715,14 +4728,14 @@ func TestModelAcceleratorLimitDefaultsToOneAndCanBeRaised(t *testing.T) {
 			ID: "card-a", Adapter: "model-mock", AcceleratorID: "gpu-a", Models: []string{"model"}, ContextLimit: 8192, Slots: 1,
 			ActiveRuntimeProfile: "model-profile", RuntimeProfiles: []RuntimeCapacityProfile{{ID: "model-profile", ContextLimit: 8192, Slots: 1}},
 			CapabilityVersion: "model-runtime-v1", CapabilityRevision: domain.CapabilityContractVersion, ModelFingerprint: "model-fixture-fp",
-			Capacity: domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
+			Capacity:         domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
 			CapacityVerified: true, CapacitySource: "runtime:/slots", Enabled: true,
 		},
 		{
 			ID: "card-b", Adapter: "model-mock", AcceleratorID: "gpu-b", Models: []string{"model"}, ContextLimit: 8192, Slots: 1,
 			ActiveRuntimeProfile: "model-profile", RuntimeProfiles: []RuntimeCapacityProfile{{ID: "model-profile", ContextLimit: 8192, Slots: 1}},
 			CapabilityVersion: "model-runtime-v1", CapabilityRevision: domain.CapabilityContractVersion, ModelFingerprint: "model-fixture-fp",
-			Capacity: domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
+			Capacity:         domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
 			CapacityVerified: true, CapacitySource: "runtime:/slots", Enabled: true,
 		},
 	} {
@@ -4763,7 +4776,7 @@ func TestModelCapacitySnapshotHonorsCardCeilingAndForeignOccupancy(t *testing.T)
 		ID: "llm-b", Adapter: "model-mock", AcceleratorID: "gpu-b", Models: []string{"model"}, ContextLimit: 4096, Slots: 4,
 		ActiveRuntimeProfile: "model-profile", RuntimeProfiles: []RuntimeCapacityProfile{{ID: "model-profile", ContextLimit: 4096, Slots: 4}},
 		CapabilityVersion: "model-runtime-v1", CapabilityRevision: domain.CapabilityContractVersion, ModelFingerprint: "model-fixture-fp",
-		Capacity: domain.CapacityBudget{VRAMTotalBytes: 16 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 16 << 30},
+		Capacity:         domain.CapacityBudget{VRAMTotalBytes: 16 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 16 << 30},
 		CapacityVerified: true, CapacitySource: "runtime:/slots", Enabled: true,
 	}
 	mgr.RegisterTarget(target)
@@ -6360,7 +6373,7 @@ func TestNativeHTTPCheckpointCASConflictAdoptsDurably(t *testing.T) {
 		ActiveRuntimeProfile: proof.ProfileFingerprint, RuntimeProfiles: []RuntimeCapacityProfile{{ID: proof.ProfileFingerprint, ContextLimit: 4096, Slots: 1}},
 		CapabilityVersion: "runtime-v1", CapabilityRevision: domain.CapabilityContractVersion,
 		RuntimeIdentity: proof.RuntimeIdentity, ModelFingerprint: proof.ModelFingerprint,
-		Capacity: domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
+		Capacity:         domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
 		CapacityVerified: true, CapacitySource: "runtime:/slots",
 		CheckpointProof: proof, Enabled: true,
 	}
@@ -6502,7 +6515,9 @@ type handoffTransitionReadMutator struct {
 
 func (s handoffTransitionReadMutator) GetResidencyTransition(ctx context.Context, id string) (*domain.ResidencyTransition, error) {
 	transition, err := s.WorkloadStore.GetResidencyTransition(ctx, id)
-	if err == nil && transition != nil && s.mutate != nil { s.mutate(transition) }
+	if err == nil && transition != nil && s.mutate != nil {
+		s.mutate(transition)
+	}
 	return transition, err
 }
 
@@ -6512,7 +6527,7 @@ func TestAdmissionOwnedPlacementGenerationHandoff(t *testing.T) {
 		Models: []string{"owned-model", "other-model"}, ContextLimit: 2048, Slots: 2,
 		ActiveRuntimeProfile: "profile-handoff", RuntimeProfiles: []RuntimeCapacityProfile{{ID: "profile-handoff", ContextLimit: 2048, Slots: 2}},
 		CapabilityVersion: "handoff-runtime-v1", CapabilityRevision: domain.CapabilityContractVersion,
-		Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
+		Capabilities:     domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
 		ModelFingerprint: "handoff-model-fingerprint", Enabled: true,
 	}
 	const beforeGeneration = uint64(9)
@@ -6522,23 +6537,23 @@ func TestAdmissionOwnedPlacementGenerationHandoff(t *testing.T) {
 		profileID: before.ActiveRuntimeProfile, runtimeIdentity: residencyCapacityIdentity(before),
 	}
 	tests := []struct {
-		name              string
-		victims           []string
-		unprofiled        bool
-		omitPlacement     bool
-		omitReservation   bool
+		name               string
+		victims            []string
+		unprofiled         bool
+		omitPlacement      bool
+		omitReservation    bool
 		replaceReservation bool
-		release           string
-		mutatePlacement   func(*activePlacement)
-		mutateTarget      func(*Target)
-		mutateTransition  func(*domain.ResidencyTransition)
-		staleLease        bool
-		foreignTransition bool
+		release            string
+		mutatePlacement    func(*activePlacement)
+		mutateTarget       func(*Target)
+		mutateTransition   func(*domain.ResidencyTransition)
+		staleLease         bool
+		foreignTransition  bool
 		allocatedHighwater bool
-		unallocatedOrigin bool
+		unallocatedOrigin  bool
 		foreignOrigin      bool
 		removeOrigin       bool
-		wantSuccess       bool
+		wantSuccess        bool
 	}{
 		{name: "single owned load", wantSuccess: true},
 		{name: "allocated same-model highwater exceeds accelerator lease", allocatedHighwater: true, wantSuccess: true},
@@ -6579,33 +6594,45 @@ func TestAdmissionOwnedPlacementGenerationHandoff(t *testing.T) {
 			fixturePlacement := placement
 			fixturePlacement.profileID = fixtureBefore.ActiveRuntimeProfile
 			fixturePlacement.runtimeIdentity = residencyCapacityIdentity(fixtureBefore)
-			if test.unprofiled { fixturePlacement.contextTokens = 0 }
+			if test.unprofiled {
+				fixturePlacement.contextTokens = 0
+			}
 			fixtureAfter := fixtureBefore
-			for _, victim := range test.victims { fixtureAfter.ResidentModels = withoutExact(fixtureAfter.ResidentModels, victim) }
+			for _, victim := range test.victims {
+				fixtureAfter.ResidentModels = withoutExact(fixtureAfter.ResidentModels, victim)
+			}
 			fixtureAfter.ResidentModels = append(fixtureAfter.ResidentModels, "owned-model")
 			afterGeneration := beforeGeneration + uint64(len(test.victims)) + 1
 			backing := store.NewMemoryStore()
 			lease, acquired, leaseErr := backing.AcquireAcceleratorLease(context.Background(), fixtureBefore.AcceleratorID, "handoff-lease-owner", time.Minute)
-			if leaseErr != nil || !acquired { t.Fatalf("acquire fixture accelerator lease: acquired=%t err=%v", acquired, leaseErr) }
+			if leaseErr != nil || !acquired {
+				t.Fatalf("acquire fixture accelerator lease: acquired=%t err=%v", acquired, leaseErr)
+			}
 			placementReservation := &targetReservation{targetID: fixtureBefore.ID, workloadID: fixturePlacement.workloadID, targetGeneration: beforeGeneration, lease: lease}
 			if test.allocatedHighwater {
 				now := time.Now().UTC()
-				historical := &domain.ResidencyTransition{ID:"historical-owned-model", IdempotencyKey:"historical-owned-model-key", TargetID:fixtureBefore.ID,
-					AcceleratorID:fixtureBefore.AcceleratorID, Model:"owned-model", FromTier:domain.ResidencyColdDisk, ToTier:domain.ResidencyColdDisk,
-					Reason:"prior completed model-fence allocation", RequestedBy:"prior-owner", WorkloadID:"prior-workload", Status:domain.ResidencyTransitionPlanned,
-					Revision:1, TargetGeneration:beforeGeneration, ExecutionFingerprint:targetExecutionFingerprint(fixtureBefore), FencingToken:lease.FencingToken+20,
-					CapabilityVersion:fixtureBefore.CapabilityVersion, CapabilityRevision:fixtureBefore.CapabilityRevision}
+				historical := &domain.ResidencyTransition{ID: "historical-owned-model", IdempotencyKey: "historical-owned-model-key", TargetID: fixtureBefore.ID,
+					AcceleratorID: fixtureBefore.AcceleratorID, Model: "owned-model", FromTier: domain.ResidencyColdDisk, ToTier: domain.ResidencyColdDisk,
+					Reason: "prior completed model-fence allocation", RequestedBy: "prior-owner", WorkloadID: "prior-workload", Status: domain.ResidencyTransitionPlanned,
+					Revision: 1, TargetGeneration: beforeGeneration, ExecutionFingerprint: targetExecutionFingerprint(fixtureBefore), FencingToken: lease.FencingToken + 20,
+					CapabilityVersion: fixtureBefore.CapabilityVersion, CapabilityRevision: fixtureBefore.CapabilityRevision}
 				allocated, _, allocateErr := backing.AllocateResidencyTransition(context.Background(), historical)
-				if allocateErr != nil { t.Fatalf("allocate historical same-model fence: %v", allocateErr) }
+				if allocateErr != nil {
+					t.Fatalf("allocate historical same-model fence: %v", allocateErr)
+				}
 				running := *allocated
 				running.Status = domain.ResidencyTransitionRunning
 				running.StartedAt = &now
-				if _, casErr := backing.CompareAndSwapResidencyTransition(context.Background(), &running, allocated.Revision, domain.ResidencyTransitionPlanned, allocated.FencingToken); casErr != nil { t.Fatalf("start historical allocated fence: %v", casErr) }
+				if _, casErr := backing.CompareAndSwapResidencyTransition(context.Background(), &running, allocated.Revision, domain.ResidencyTransitionPlanned, allocated.FencingToken); casErr != nil {
+					t.Fatalf("start historical allocated fence: %v", casErr)
+				}
 				failed := running
 				failed.Status = domain.ResidencyTransitionFailed
 				failed.Error = "historical allocation fixture"
 				failed.FinishedAt = &now
-				if _, casErr := backing.CompareAndSwapResidencyTransition(context.Background(), &failed, running.Revision+1, domain.ResidencyTransitionRunning, allocated.FencingToken); casErr != nil { t.Fatalf("finish historical allocated fence: %v", casErr) }
+				if _, casErr := backing.CompareAndSwapResidencyTransition(context.Background(), &failed, running.Revision+1, domain.ResidencyTransitionRunning, allocated.FencingToken); casErr != nil {
+					t.Fatalf("finish historical allocated fence: %v", casErr)
+				}
 			}
 			currentTarget := fixtureAfter
 			if test.mutateTarget != nil {
@@ -6621,46 +6648,72 @@ func TestAdmissionOwnedPlacementGenerationHandoff(t *testing.T) {
 			allocationLease := lease
 			var allocateErr error
 			if test.foreignOrigin {
-				if releaseErr := backing.ReleaseAcceleratorLease(context.Background(), lease.AcceleratorID, lease.WorkloadID, lease.FencingToken); releaseErr != nil { t.Fatalf("release initial lease for foreign-origin fixture: %v", releaseErr) }
+				if releaseErr := backing.ReleaseAcceleratorLease(context.Background(), lease.AcceleratorID, lease.WorkloadID, lease.FencingToken); releaseErr != nil {
+					t.Fatalf("release initial lease for foreign-origin fixture: %v", releaseErr)
+				}
 				foreignLease, foreignAcquired, foreignErr := backing.AcquireAcceleratorLease(context.Background(), fixtureBefore.AcceleratorID, "foreign-origin-owner", time.Minute)
-				if foreignErr != nil || !foreignAcquired { t.Fatalf("acquire foreign-origin lease: acquired=%t err=%v", foreignAcquired, foreignErr) }
+				if foreignErr != nil || !foreignAcquired {
+					t.Fatalf("acquire foreign-origin lease: acquired=%t err=%v", foreignAcquired, foreignErr)
+				}
 				allocationLease = foreignLease
 			}
 			createReceipt := func(id, model, reason, key string, to domain.ResidencyTier) {
 				identity, _, identityErr := canonicalResidencyIdentity(cursor, model, false)
-				if identityErr != nil { t.Fatalf("transition identity: %v", identityErr) }
+				if identityErr != nil {
+					t.Fatalf("transition identity: %v", identityErr)
+				}
 				from := domain.ResidencyColdDisk
-				if to == domain.ResidencyColdDisk { from = domain.ResidencyHotVRAM }
+				if to == domain.ResidencyColdDisk {
+					from = domain.ResidencyHotVRAM
+				}
 				finished := time.Now().UTC()
 				// Allocation supplies origin/revision; execution observations arrive in the following CASes.
-				row := &domain.ResidencyTransition{ID:id, IdempotencyKey:key, TargetID:cursor.ID, AcceleratorID:cursor.AcceleratorID, Model:model,
-					FromTier:from, ToTier:to, Reason:reason+" runtime="+residencyCapacityIdentity(cursor), RequestedBy:"handoff-owner", WorkloadID:fixturePlacement.workloadID,
-					Status:domain.ResidencyTransitionPlanned, TargetGeneration:generation, ExecutionFingerprint:targetExecutionFingerprint(cursor),
-					FencingToken:allocationLease.FencingToken, CapabilityVersion:cursor.CapabilityVersion,
-					CapabilityRevision:cursor.CapabilityRevision}
-				if test.unallocatedOrigin { row.FencingToken = lease.FencingToken + 20 }
-				if test.foreignTransition { row.WorkloadID = "foreign-workload"; test.foreignTransition = false }
-				if test.mutateTransition != nil { test.mutateTransition(row); test.mutateTransition = nil }
+				row := &domain.ResidencyTransition{ID: id, IdempotencyKey: key, TargetID: cursor.ID, AcceleratorID: cursor.AcceleratorID, Model: model,
+					FromTier: from, ToTier: to, Reason: reason + " runtime=" + residencyCapacityIdentity(cursor), RequestedBy: "handoff-owner", WorkloadID: fixturePlacement.workloadID,
+					Status: domain.ResidencyTransitionPlanned, TargetGeneration: generation, ExecutionFingerprint: targetExecutionFingerprint(cursor),
+					FencingToken: allocationLease.FencingToken, CapabilityVersion: cursor.CapabilityVersion,
+					CapabilityRevision: cursor.CapabilityRevision}
+				if test.unallocatedOrigin {
+					row.FencingToken = lease.FencingToken + 20
+				}
+				if test.foreignTransition {
+					row.WorkloadID = "foreign-workload"
+					test.foreignTransition = false
+				}
+				if test.mutateTransition != nil {
+					test.mutateTransition(row)
+					test.mutateTransition = nil
+				}
 				var allocated *domain.ResidencyTransition
 				if test.unallocatedOrigin {
 					allocated, _, allocateErr = backing.AllocateResidencyTransition(context.Background(), row)
 				} else {
 					allocated, _, allocateErr = backing.AllocateResidencyTransitionWithLease(context.Background(), row, allocationLease)
 				}
-				if allocateErr != nil { t.Fatalf("allocate receipt: %v", allocateErr) }
+				if allocateErr != nil {
+					t.Fatalf("allocate receipt: %v", allocateErr)
+				}
 				running := *allocated
 				running.Status = domain.ResidencyTransitionRunning
 				running.StartedAt = &finished
-				if _, casErr := backing.CompareAndSwapResidencyTransition(context.Background(), &running, allocated.Revision, domain.ResidencyTransitionPlanned, allocated.FencingToken); casErr != nil { t.Fatalf("start allocated receipt: %v", casErr) }
+				if _, casErr := backing.CompareAndSwapResidencyTransition(context.Background(), &running, allocated.Revision, domain.ResidencyTransitionPlanned, allocated.FencingToken); casErr != nil {
+					t.Fatalf("start allocated receipt: %v", casErr)
+				}
 				succeeded := running
 				succeeded.Status = domain.ResidencyTransitionSucceeded
 				succeeded.ObservedTier = to
 				succeeded.RuntimeIdentity = identity
 				succeeded.ObservedFence = allocated.FencingToken
 				succeeded.FinishedAt = &finished
-				if _, casErr := backing.CompareAndSwapResidencyTransition(context.Background(), &succeeded, running.Revision+1, domain.ResidencyTransitionRunning, allocated.FencingToken); casErr != nil { t.Fatalf("complete allocated receipt: %v", casErr) }
+				if _, casErr := backing.CompareAndSwapResidencyTransition(context.Background(), &succeeded, running.Revision+1, domain.ResidencyTransitionRunning, allocated.FencingToken); casErr != nil {
+					t.Fatalf("complete allocated receipt: %v", casErr)
+				}
 				transitionIDs = append(transitionIDs, id)
-				if to == domain.ResidencyColdDisk { cursor.ResidentModels = withoutExact(cursor.ResidentModels, model) } else { cursor.ResidentModels = append(cursor.ResidentModels, model) }
+				if to == domain.ResidencyColdDisk {
+					cursor.ResidentModels = withoutExact(cursor.ResidentModels, model)
+				} else {
+					cursor.ResidentModels = append(cursor.ResidentModels, model)
+				}
 				generation++
 			}
 			for index, victim := range test.victims {
@@ -6668,23 +6721,33 @@ func TestAdmissionOwnedPlacementGenerationHandoff(t *testing.T) {
 			}
 			createReceipt("load-owned", "owned-model", "workload_demand", demandLoadKey(fixturePlacement.workloadID, fixtureBefore.ID, "owned-model", "", allocationLease), domain.ResidencyHotVRAM)
 			if test.foreignOrigin {
-				if releaseErr := backing.ReleaseAcceleratorLease(context.Background(), allocationLease.AcceleratorID, allocationLease.WorkloadID, allocationLease.FencingToken); releaseErr != nil { t.Fatalf("release foreign-origin lease: %v", releaseErr) }
+				if releaseErr := backing.ReleaseAcceleratorLease(context.Background(), allocationLease.AcceleratorID, allocationLease.WorkloadID, allocationLease.FencingToken); releaseErr != nil {
+					t.Fatalf("release foreign-origin lease: %v", releaseErr)
+				}
 				lease, acquired, leaseErr = backing.AcquireAcceleratorLease(context.Background(), fixtureBefore.AcceleratorID, "handoff-lease-owner", time.Minute)
-				if leaseErr != nil || !acquired { t.Fatalf("reacquire current handoff lease: acquired=%t err=%v", acquired, leaseErr) }
+				if leaseErr != nil || !acquired {
+					t.Fatalf("reacquire current handoff lease: acquired=%t err=%v", acquired, leaseErr)
+				}
 				placementReservation.lease = lease
 			}
 			if test.allocatedHighwater {
 				loaded, getErr := backing.GetResidencyTransition(context.Background(), "load-owned")
 				highwater, highwaterErr := backing.MaxResidencyFencingToken(context.Background(), fixtureBefore.ID, "owned-model")
 				loadedFence := int64(0)
-				if loaded != nil { loadedFence = loaded.FencingToken }
+				if loaded != nil {
+					loadedFence = loaded.FencingToken
+				}
 				if getErr != nil || highwaterErr != nil || loaded == nil || loadedFence <= lease.FencingToken || loadedFence != highwater {
 					t.Fatalf("allocated transition did not advance its independent model fence: lease=%d loaded=%+v highwater=%d errors=%v/%v", lease.FencingToken, loaded, highwater, getErr, highwaterErr)
 				}
 			}
 			reservations := map[string]*targetReservation{placementReservation.workloadID: placementReservation}
-			if test.omitReservation { delete(reservations, placementReservation.workloadID) }
-			if test.replaceReservation { reservations[placementReservation.workloadID] = &targetReservation{targetID: fixtureBefore.ID, workloadID: fixturePlacement.workloadID, targetGeneration: beforeGeneration, lease: placementReservation.lease} }
+			if test.omitReservation {
+				delete(reservations, placementReservation.workloadID)
+			}
+			if test.replaceReservation {
+				reservations[placementReservation.workloadID] = &targetReservation{targetID: fixtureBefore.ID, workloadID: fixturePlacement.workloadID, targetGeneration: beforeGeneration, lease: placementReservation.lease}
+			}
 			manager := &Manager{
 				store:             backing,
 				targets:           map[string]Target{fixtureBefore.ID: currentTarget},
@@ -6700,10 +6763,18 @@ func TestAdmissionOwnedPlacementGenerationHandoff(t *testing.T) {
 					row.LeaseOriginAllocated = false
 				}}
 			}
-			if test.release == "released" { placementReservation.released = true }
-			if test.release == "requested" { placementReservation.releaseRequested = true }
-			if test.release == "in-flight" { placementReservation.releaseInFlight = true }
-			if test.staleLease { placementReservation.lease.FencingToken++ }
+			if test.release == "released" {
+				placementReservation.released = true
+			}
+			if test.release == "requested" {
+				placementReservation.releaseRequested = true
+			}
+			if test.release == "in-flight" {
+				placementReservation.releaseInFlight = true
+			}
+			if test.staleLease {
+				placementReservation.lease.FencingToken++
+			}
 			if !test.omitPlacement {
 				manager.activePlacements[placementReservation.workloadID] = currentPlacement
 			}
@@ -6726,8 +6797,8 @@ func TestAdmissionOwnedPlacementGenerationHandoff(t *testing.T) {
 	// stateful lifecycle observation. The lifecycle fixture reports its actual
 	// loaded map, so an unload failure cannot be hidden by an unconditional tier.
 	for _, scenario := range []struct {
-		name     string
-		victims  []string
+		name    string
+		victims []string
 	}{
 		{name: "actual single-load legacy context-zero"},
 		{name: "actual multiple-victim eviction and load", victims: []string{"live-victim-a", "live-victim-b"}},
@@ -6742,11 +6813,11 @@ func TestAdmissionOwnedPlacementGenerationHandoff(t *testing.T) {
 			target := Target{
 				ID: "handoff-live-target", Adapter: adapter.Name(), Endpoint: "in-process", AcceleratorID: "gpu-handoff-live",
 				Models: []string{"owned-model"}, ResidentModels: append([]string(nil), scenario.victims...),
-					SupportsModelLifecycle: true, MaxResidentModels: 1, Slots: 1, Enabled: true,
+				SupportsModelLifecycle: true, MaxResidentModels: 1, Slots: 1, Enabled: true,
 				CapabilityVersion: "handoff-live-v1", CapabilityRevision: domain.CapabilityContractVersion,
-				Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
+				Capabilities:     domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
 				ModelFingerprint: "handoff-live-model-fingerprint", ResidencyPolicy: domain.ResidencyAuto,
-				Capacity: domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
+				Capacity:         domain.CapacityBudget{VRAMTotalBytes: 8 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 8 << 30},
 				CapacityVerified: true, CapacitySource: "runtime:/slots",
 			}
 			manager.RegisterTarget(target)
@@ -6763,21 +6834,35 @@ func TestAdmissionOwnedPlacementGenerationHandoff(t *testing.T) {
 					Adapter: target.Adapter, Model: victim, DesiredTier: domain.ResidencyHotVRAM, ObservedTier: domain.ResidencyHotVRAM,
 					Policy: domain.ResidencyAuto, UpdatedAt: time.Now().UTC()}
 				bindResidencyTargetFacts(row, registered, generation)
-				if _, err := backing.UpsertModelResidency(ctx, row); err != nil { t.Fatalf("seed victim residency %s: %v", victim, err) }
+				if _, err := backing.UpsertModelResidency(ctx, row); err != nil {
+					t.Fatalf("seed victim residency %s: %v", victim, err)
+				}
 			}
 			manager.Start(ctx)
 			workload, _, err := manager.Submit(ctx, domain.WorkloadRequest{OwnerID: "handoff-live-owner", Adapter: adapter.Name(), Payload: json.RawMessage(`{"model":"owned-model"}`)})
-			if err != nil { t.Fatalf("actual lifecycle admission: %v", err) }
-			if workload.Plan == nil || workload.Plan.TargetID != target.ID { t.Fatalf("actual admission selected unexpected target: %+v", workload.Plan) }
+			if err != nil {
+				t.Fatalf("actual lifecycle admission: %v", err)
+			}
+			if workload.Plan == nil || workload.Plan.TargetID != target.ID {
+				t.Fatalf("actual admission selected unexpected target: %+v", workload.Plan)
+			}
 			current := manager.targetByID(target.ID)
-			if !sameStringSet(current.ResidentModels, []string{"owned-model"}) { t.Fatalf("actual handoff did not publish expected resident set: %v", current.ResidentModels) }
+			if !sameStringSet(current.ResidentModels, []string{"owned-model"}) {
+				t.Fatalf("actual handoff did not publish expected resident set: %v", current.ResidentModels)
+			}
 			loads, unloads := adapter.Counts()
-			if loads != 1 || unloads != len(scenario.victims) { t.Fatalf("stateful lifecycle effects loads=%d unloads=%d; want 1/%d", loads, unloads, len(scenario.victims)) }
+			if loads != 1 || unloads != len(scenario.victims) {
+				t.Fatalf("stateful lifecycle effects loads=%d unloads=%d; want 1/%d", loads, unloads, len(scenario.victims))
+			}
 			for _, victim := range scenario.victims {
-				if row, getErr := backing.GetModelResidency(ctx, target.ID, victim); getErr != nil || row.ObservedTier != domain.ResidencyColdDisk { t.Fatalf("victim %s durable observation=%+v err=%v", victim, row, getErr) }
+				if row, getErr := backing.GetModelResidency(ctx, target.ID, victim); getErr != nil || row.ObservedTier != domain.ResidencyColdDisk {
+					t.Fatalf("victim %s durable observation=%+v err=%v", victim, row, getErr)
+				}
 			}
 			loaded, getErr := backing.GetModelResidency(ctx, target.ID, "owned-model")
-			if getErr != nil || loaded.ObservedTier != domain.ResidencyHotVRAM { t.Fatalf("requested model durable observation=%+v err=%v", loaded, getErr) }
+			if getErr != nil || loaded.ObservedTier != domain.ResidencyHotVRAM {
+				t.Fatalf("requested model durable observation=%+v err=%v", loaded, getErr)
+			}
 		})
 	}
 }
@@ -6878,8 +6963,8 @@ type gatedAdapter struct {
 	hook func(domain.WorkloadRequest)
 }
 
-func (a gatedAdapter) Name() string                                           { return a.name }
-func (gatedAdapter) Version() string                                          { return "v1" }
+func (a gatedAdapter) Name() string                                         { return a.name }
+func (gatedAdapter) Version() string                                        { return "v1" }
 func (gatedAdapter) Validate(context.Context, domain.WorkloadRequest) error { return nil }
 func (a gatedAdapter) Requirements(_ context.Context, req domain.WorkloadRequest) (Requirements, error) {
 	if a.hook != nil {

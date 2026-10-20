@@ -878,7 +878,9 @@ func (m *Manager) retainReservationForBackendCleanup(ctx context.Context, id str
 	}
 	if current, err := m.store.GetWorkload(context.WithoutCancel(ctx), id); err == nil && !isTerminalWorkloadStatus(current.Status) {
 		if _, updateErr := m.mutateWorkloadCAS(context.WithoutCancel(ctx), id, workloadStatuses(current.Status), current.CancellationOwner, func(candidate *domain.Workload) error {
-			candidate.Error = message
+			if candidate.CancellationOwner == "" {
+				candidate.Error = message
+			}
 			candidate.UpdatedAt = time.Now().UTC()
 			return nil
 		}); updateErr != nil {
@@ -976,8 +978,8 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 			workload.Status = terminalStatus
 			workload.UpdatedAt = now
 			workload.FinishedAt = &now
-			if intent.TerminalDisposition == "cancel" {
-				workload.CancellationOwner = ""
+			if intent.TerminalDisposition == "cancel" && strings.TrimSpace(workload.Error) == "" {
+				workload.Error = "cancelled by controller: backend cancellation completed"
 			}
 			if _, err := m.replaceWorkloadCAS(ctx, workload, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), expectedOwner); err != nil {
 				if errors.Is(err, ErrDraining) {
@@ -1003,7 +1005,11 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 		eventType, severity = "workload.cancelled", "warn"
 	}
 	if !intent.AuditPublished {
-		payload, _ := json.Marshal(map[string]string{"error_code": intent.TerminalErrorCode})
+		actor := workload.CancellationOwner
+		if actor == "" {
+			actor = "controller/lease-cleanup"
+		}
+		payload, _ := json.Marshal(map[string]string{"error_code": intent.TerminalErrorCode, "actor": actor, "reason": workload.Error})
 		event := &domain.AuditEvent{ID: "lease-terminal-audit-" + intent.WorkloadID + "-" + fmt.Sprint(intent.FencingToken), Timestamp: time.Now().UTC(), OwnerID: workload.Request.OwnerID, WorkloadID: workload.Request.ID, Type: eventType, Severity: severity, Payload: payload}
 		if err := m.store.AppendAuditEvent(ctx, event); err != nil {
 			return err
@@ -1126,6 +1132,9 @@ func (m *Manager) prepareTerminalWorkload(ctx context.Context, workload *domain.
 	snapshot.CancellationOwner = current.CancellationOwner
 	if disposition == "failure" || disposition == "cancel" {
 		snapshot.Error = message
+		if current.CancellationOwner != "" && strings.TrimSpace(current.Error) != "" {
+			snapshot.Error = current.Error
+		}
 	}
 	snapshot.UpdatedAt = time.Now().UTC()
 	return m.replaceWorkloadCAS(ctx, &snapshot, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), current.CancellationOwner, true)
@@ -3082,6 +3091,7 @@ func (m *Manager) Start(ctx context.Context) {
 				}
 			}
 			if w.CancellationOwner != "" {
+				m.redriveCancellation(recoveryCtx, w)
 				continue
 			}
 			if m.cancelOrphanedOpenAI(recoveryCtx, w) {
@@ -4577,6 +4587,9 @@ func (m *Manager) replaceWorkloadCASAttempt(ctx context.Context, desired *domain
 	// Preserve the exact ownership token checked above. Full projections must
 	// never smuggle a cancellation owner into an observer mutation.
 	snapshot.CancellationOwner = expectedCancellationOwner
+	if snapshot.Status == domain.WorkloadCancelled {
+		snapshot.CancellationOwner = ""
+	}
 	if !(current.BudgetSettlementPending && !snapshot.BudgetSettlementPending) {
 		if err := ensureBudgetSettlementIntent(&snapshot); err != nil {
 			return nil, err
@@ -4739,6 +4752,9 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		return false
 	}
 	ctx = context.WithValue(ctx, workloadSnapshotKey{}, newWorkloadSnapshot(rows, nil))
+	for _, w := range rows {
+		m.redriveCancellation(ctx, w)
+	}
 	m.reconcileRunningNodeLoss(ctx, rows)
 	m.reconcileRunningGhosts(ctx, rows, time.Now())
 	sort.SliceStable(rows, func(i, j int) bool {
@@ -7338,7 +7354,11 @@ func (m *Manager) retryBudgetCleanupIntent(ctx context.Context, workload *domain
 	latest.BudgetCleanupToken = ""
 	latest.BudgetCleanupAttempt = 0
 	latest.UpdatedAt = time.Now().UTC()
-	_, err = m.replaceWorkloadCAS(ctx, latest, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadPendingApproval), latest.CancellationOwner)
+	allowed := workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadPendingApproval)
+	if latest.CancellationOwner != "" {
+		allowed[domain.WorkloadRunning] = true
+	}
+	_, err = m.replaceWorkloadCAS(ctx, latest, allowed, latest.CancellationOwner)
 	return err
 }
 
@@ -7825,6 +7845,30 @@ func (m *Manager) stopPendingStreamTimer(pending *pendingStream) {
 }
 
 func (m *Manager) expirePendingStream(id string, pending *pendingStream) {
+	m.mu.RLock()
+	live := m.pendingStreams[id] == pending
+	m.mu.RUnlock()
+	if !live {
+		return
+	}
+	ctx := m.lifecycleContext()
+	w, getErr := m.store.GetWorkload(ctx, id)
+	if getErr != nil {
+		m.log.Error("expired stream workload lookup failed; keeping pending attachment", "workload_id", id, "error", getErr)
+		m.retryPendingStreamExpiry(id, pending)
+		return
+	}
+	if w.Request.EdgeRequestID != "" && w.CancellationOwner == "" && !isTerminalWorkloadStatus(w.Status) {
+		// The core's attach timer does not own the edge client's lifetime. Finish
+		// into the retained inference hub so a late edge can replay the answer.
+		if err := m.HoldInference(ctx, id); err != nil {
+			m.log.Error("expired edge stream hold failed", "workload_id", id, "error", err)
+			m.retryPendingStreamExpiry(id, pending)
+			return
+		}
+		m.ensureInferenceHub(w)
+		return
+	}
 	m.mu.Lock()
 	if m.pendingStreams[id] != pending {
 		m.mu.Unlock()
@@ -7834,13 +7878,6 @@ func (m *Manager) expirePendingStream(id string, pending *pendingStream) {
 	delete(m.cancels, id)
 	m.mu.Unlock()
 	pending.cancel()
-	ctx := m.lifecycleContext()
-	w, getErr := m.store.GetWorkload(ctx, id)
-	if getErr != nil {
-		m.log.Error("expired stream workload lookup failed", "workload_id", id, "error", getErr)
-		m.signal()
-		return
-	}
 	if releaseErr := m.releaseBeforeTerminal(ctx, w, pending.reservation, "failure", "stream client did not attach within 5 seconds"); releaseErr != nil {
 		m.log.Error("expired stream remains non-terminal until accelerator cleanup is durable", "workload_id", id, "error", releaseErr)
 		m.signal()
@@ -7848,6 +7885,15 @@ func (m *Manager) expirePendingStream(id string, pending *pendingStream) {
 	}
 	m.fail(ctx, w, "stream client did not attach within 5 seconds")
 	m.signal()
+}
+
+func (m *Manager) retryPendingStreamExpiry(id string, pending *pendingStream) {
+	m.mu.RLock()
+	live := m.pendingStreams[id] == pending
+	m.mu.RUnlock()
+	if live && m.trackAsync() {
+		time.AfterFunc(time.Second, func() { defer m.untrackAsync(); m.expirePendingStream(id, pending) })
+	}
 }
 
 func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *domain.Workload, requirements Requirements) (*targetReservation, bool, string, error) {
@@ -9010,6 +9056,9 @@ func (m *Manager) tryPreempt(ctx context.Context, newcomer *domain.Workload, tar
 		victim.FinishedAt = nil
 	}
 	victim.Error = "preempted: " + resultAction
+	if resultAction == "cancelled" {
+		victim.Error = "controller preemption by workload " + newcomer.Request.ID + ": " + resultAction
+	}
 	victim.UpdatedAt = now
 	updatedVictim, err := m.replaceWorkloadCAS(ctx, victim, workloadStatuses(domain.WorkloadRunning), "")
 	if err != nil {
@@ -9055,6 +9104,7 @@ func (m *Manager) tryPreempt(ctx context.Context, newcomer *domain.Workload, tar
 	victim = updatedVictim
 	if resultAction == "cancelled" {
 		m.settleWorkloadBudget(ctx, victim)
+		m.audit(ctx, victim.Request.OwnerID, victim.Request.ID, "workload.cancelled", "warn", map[string]string{"actor": "controller.preemption", "reason": victim.Error})
 	}
 	newcomer.PreemptionsInitiated++
 	newcomer.TransitionPlanIDs = append(newcomer.TransitionPlanIDs, transition.ID)
@@ -10276,6 +10326,9 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 }
 
 func (m *Manager) markStreamCancelled(id, reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "cancelled by controller/backend: stream backend reported cancellation without a reason"
+	}
 	ctx := m.lifecycleContext()
 	w, err := m.store.GetWorkload(ctx, id)
 	if err != nil || w.Status != domain.WorkloadRunning {
@@ -11239,6 +11292,16 @@ func (m *Manager) retryProviderFailureAfterReservation(ctx context.Context, w *d
 }
 
 func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) error {
+	return m.CancelWithReason(ctx, id, ownerID, admin, "explicit cancellation requested by "+ownerID)
+}
+
+// CancelWithReason persists the actor and cause before any interruptible cleanup.
+func (m *Manager) CancelWithReason(ctx context.Context, id, ownerID string, admin bool, reason string) (err error) {
+	defer func() {
+		if err != nil {
+			m.log.Error("workload cancellation remains pending", "workload_id", id, "error", err)
+		}
+	}()
 	w, err := m.store.GetWorkload(ctx, id)
 	if err != nil {
 		return err
@@ -11260,41 +11323,55 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 		}
 		return nil
 	}
-	if w.CancellationOwner == cancellationOwner {
-		m.mu.RLock()
-		_, reservationExists := m.reservations[id]
-		m.mu.RUnlock()
-		if !reservationExists {
-			// A prior caller already owns cancellation and there is no physical
-			// reservation left for this retry to finish.
-			return nil
-		}
+	if w.CancellationOwner != "" && w.CancellationOwner != cancellationOwner {
+		return store.ErrWorkloadConflict
 	}
-	// Claim cancellation durably before calling the backend. This is the
-	// ownership boundary that prevents an observer from publishing progress or
-	// failure while the stop operation is in flight.
-	claimedRow, err := m.mutateWorkloadCAS(ctx, id, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), "", func(current *domain.Workload) error {
-		current.CancellationOwner = cancellationOwner
-		current.UpdatedAt = time.Now().UTC()
+	m.mu.Lock()
+	if _, live := m.cancelling[id]; live {
+		m.mu.Unlock()
 		return nil
-	})
-	if err != nil {
-		if errors.Is(err, store.ErrWorkloadConflict) {
-			latest, getErr := m.store.GetWorkload(ctx, id)
-			if getErr == nil && (latest.Status == domain.WorkloadCancelled || latest.Status == domain.WorkloadSucceeded || latest.Status == domain.WorkloadFailed) {
-				return nil
-			}
-			if getErr == nil && latest.CancellationOwner == cancellationOwner &&
-				(latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || latest.Status == domain.WorkloadRunning || latest.Status == domain.WorkloadPendingApproval) {
-				// The same caller retried while its durable stop claim is still
-				// in flight. Continue the physical stop/release path so a prior
-				// cleanup-intent persistence failure can make progress.
-				claimedRow = latest
+	}
+	m.cancelling[id] = struct{}{}
+	m.mu.Unlock()
+	defer func() { m.mu.Lock(); delete(m.cancelling, id); m.mu.Unlock() }()
+	if strings.TrimSpace(reason) == "" {
+		reason = "cancellation requested"
+	}
+	reason = "cancelled by " + cancellationOwner + ": " + reason
+	var claimedRow *domain.Workload
+	if w.CancellationOwner != "" {
+		claimedRow = w
+		if strings.TrimSpace(w.Error) != "" {
+			reason = w.Error
+		}
+	} else {
+		// Claim cancellation durably before calling the backend. This is the
+		// ownership boundary that prevents an observer from publishing progress or
+		// failure while the stop operation is in flight.
+		claimedRow, err = m.mutateWorkloadCAS(ctx, id, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), "", func(current *domain.Workload) error {
+			current.CancellationOwner = cancellationOwner
+			current.Error = reason
+			current.UpdatedAt = time.Now().UTC()
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, store.ErrWorkloadConflict) {
+				latest, getErr := m.store.GetWorkload(ctx, id)
+				if getErr == nil && (latest.Status == domain.WorkloadCancelled || latest.Status == domain.WorkloadSucceeded || latest.Status == domain.WorkloadFailed) {
+					return nil
+				}
+				if getErr == nil && latest.CancellationOwner == cancellationOwner &&
+					(latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || latest.Status == domain.WorkloadRunning || latest.Status == domain.WorkloadPendingApproval) {
+					// The same caller retried while its durable stop claim is still
+					// in flight. Continue the physical stop/release path so a prior
+					// cleanup-intent persistence failure can make progress.
+					claimedRow = latest
+				} else {
+					return err
+				}
 			} else {
 				return err
 			}
-		} else {
-			return err
 		}
 	}
 	w = claimedRow
@@ -11307,10 +11384,12 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 	pending := m.pendingStreams[id]
 	if pending != nil {
 		delete(m.pendingStreams, id)
-		delete(m.cancels, id)
 		m.stopPendingStreamTimer(pending)
 	}
 	m.mu.Unlock()
+	if target.ID == "" && w.Plan != nil {
+		target = m.targetByID(w.Plan.TargetID)
+	}
 	physicalHandle := w.Execution
 	physicalAdapter := adapter
 	physicalTarget := target
@@ -11357,20 +11436,10 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 		waitCancel()
 	}
 	if physicalHandle != nil {
+		if physicalAdapter == nil || physicalTarget.ID == "" {
+			return errors.New("cancellation awaits backend registration")
+		}
 		if cancelErr := m.cancelReservationBackend(context.WithoutCancel(ctx), reservation, physicalAdapter, physicalHandle, physicalTarget); cancelErr != nil {
-			// Release ownership only if the same durable revision is still ours;
-			// a concurrent terminal result remains authoritative.
-			_, releaseOwnerErr := m.mutateWorkloadCAS(ctx, id, workloadStatuses(w.Status), cancellationOwner, func(released *domain.Workload) error {
-				released.CancellationOwner = ""
-				released.UpdatedAt = time.Now().UTC()
-				return nil
-			})
-			m.mu.Lock()
-			delete(m.cancelling, id)
-			m.mu.Unlock()
-			if releaseOwnerErr != nil {
-				return fmt.Errorf("cancel backend execution: %w; cancellation claim cleanup failed: %v", cancelErr, releaseOwnerErr)
-			}
 			return fmt.Errorf("cancel backend execution: %w", cancelErr)
 		}
 		if reservation != nil {
@@ -11380,15 +11449,62 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 			m.confirmReservationBackendStopped(reservation)
 		}
 	}
+	// Release the token through a durable intent before publishing a terminal row.
+	if w.BudgetReservationToken != "" {
+		updated, cleanupErr := m.mutateWorkloadCAS(ctx, id, workloadStatuses(w.Status), cancellationOwner, func(current *domain.Workload) error {
+			current.BudgetCleanupToken = current.BudgetReservationToken
+			current.BudgetCleanupAttempt = current.BudgetReservationAttempt
+			return nil
+		})
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		if cleanupErr = m.retryBudgetCleanupIntent(ctx, updated); cleanupErr != nil {
+			return cleanupErr
+		}
+		w, err = m.store.GetWorkload(ctx, id)
+		if err != nil {
+			return err
+		}
+	}
+	// Persist the cause before terminal publication; a failed audit leaves the claim retryable.
+	payload, _ := json.Marshal(map[string]string{"actor": cancellationOwner, "reason": reason})
+	if auditErr := m.store.AppendAuditEvent(ctx, &domain.AuditEvent{ID: "cancellation-" + id, Timestamp: time.Now().UTC(), OwnerID: w.Request.OwnerID, WorkloadID: id, Type: "workload.cancellation_requested", Severity: "warn", Payload: payload}); auditErr != nil {
+		return auditErr
+	}
+	if reservation == nil {
+		// After restart only the durable leases remain. Never release another generation.
+		accelerators := targetAccelerators(target)
+		if w.Plan != nil && w.Plan.AcceleratorID != "" {
+			accelerators = append(accelerators, w.Plan.AcceleratorID)
+		}
+		if w.Decision.AcceleratorID != "" {
+			accelerators = append(accelerators, w.Decision.AcceleratorID)
+		}
+		for _, acceleratorID := range accelerators {
+			lease, leaseErr := m.store.GetAcceleratorLease(ctx, acceleratorID)
+			if errors.Is(leaseErr, store.ErrNotFound) {
+				continue
+			}
+			if leaseErr != nil {
+				return leaseErr
+			}
+			if lease != nil && lease.WorkloadID == id {
+				if leaseErr = m.store.ReleaseAcceleratorLease(ctx, acceleratorID, id, lease.FencingToken); leaseErr != nil {
+					return leaseErr
+				}
+			}
+		}
+	}
 	// Do not publish cancellation until the physical reservation/lease has
 	// been released or a durable terminal continuation has been recorded.
 	if reservation != nil {
-		if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, reservation, "cancel", "workload cancellation"); releaseErr != nil {
+		if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, reservation, "cancel", reason); releaseErr != nil {
 			return releaseErr
 		}
 	}
 	if pending != nil && (reservation == nil || pending.reservation != reservation) {
-		if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, pending.reservation, "cancel", "workload cancellation"); releaseErr != nil {
+		if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, pending.reservation, "cancel", reason); releaseErr != nil {
 			return releaseErr
 		}
 	}
@@ -11405,6 +11521,7 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 	cancelled, err := m.mutateWorkloadCAS(ctx, id, workloadStatuses(w.Status), cancellationOwner, func(current *domain.Workload) error {
 		current.Status = domain.WorkloadCancelled
 		current.CancellationOwner = ""
+		current.Error = reason
 		current.UpdatedAt = now
 		current.FinishedAt = &now
 		return nil
@@ -11412,7 +11529,7 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 	if err == nil {
 		w = cancelled
 		m.settleWorkloadBudget(ctx, w)
-		m.audit(ctx, w.Request.OwnerID, id, "workload.cancelled", "warn", nil)
+		m.audit(ctx, w.Request.OwnerID, id, "workload.cancelled", "warn", map[string]string{"actor": cancellationOwner, "reason": reason})
 		if w.Request.Notifications.OnFinish {
 			m.enqueueNotification(ctx, w, "workload.cancelled")
 		}
@@ -11431,6 +11548,17 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 		m.signal()
 	}
 	return err
+}
+
+// redriveCancellation needs no process-local reservation: durable claims survive
+// both store failures and restarts. CancelWithReason fences live callers under mu.
+func (m *Manager) redriveCancellation(ctx context.Context, w *domain.Workload) {
+	if w.CancellationOwner == "" || isTerminalWorkloadStatus(w.Status) {
+		return
+	}
+	if err := m.CancelWithReason(ctx, w.Request.ID, w.CancellationOwner, true, w.Error); err != nil {
+		m.log.Warn("cancellation reconciliation will retry", "workload_id", w.Request.ID, "error", err)
+	}
 }
 
 func (m *Manager) isCancelling(id string) bool {

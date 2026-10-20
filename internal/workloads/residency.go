@@ -1628,7 +1628,7 @@ func (m *Manager) modelHasQueuedDemand(ctx context.Context, model string) bool {
 		return true
 	}
 	for _, workload := range rows {
-		if workload.Status != domain.WorkloadQueued && workload.Status != domain.WorkloadWaiting {
+		if !queuedWorkload(workload) {
 			continue
 		}
 		m.mu.RLock()
@@ -2197,7 +2197,7 @@ func (m *Manager) targetHasQueuedDemand(ctx context.Context, targetID string) bo
 		return true
 	}
 	for _, workload := range rows {
-		if workload.Status != domain.WorkloadQueued && workload.Status != domain.WorkloadWaiting {
+		if !queuedWorkload(workload) {
 			continue
 		}
 		if workload.Decision.TargetID == targetID || workload.Plan != nil && workload.Plan.TargetID == targetID {

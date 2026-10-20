@@ -153,7 +153,7 @@ func AggregateFleet(now time.Time, window time.Duration, nodes []*domain.Node, t
 	for _, row := range rows {
 		w := row.Workload
 		r := trace.FromRow(row)
-		if !terminalFleetStatus(w.Status) {
+		if w.CancellationOwner == "" && !terminalFleetStatus(w.Status) {
 			q := queues[r.Model]
 			if q == nil {
 				q = &FleetQueue{Model: r.Model}

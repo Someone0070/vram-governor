@@ -54,6 +54,9 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	}
 	now := time.Now()
 	for _, w := range rows {
+		if w.CancellationOwner != "" {
+			continue
+		}
 		if w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadRunning {
 			continue
 		}

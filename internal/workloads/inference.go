@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 	"vram-governor/internal/domain"
@@ -579,6 +580,20 @@ func (m *Manager) compareAndSwapWorkload(ctx context.Context, w *domain.Workload
 	if m.draining.Load() && w.Request.EdgeRequestID != "" && owner == "" && !isTerminalWorkloadStatus(status) && isTerminalWorkloadStatus(w.Status) && w.Status != domain.WorkloadSucceeded {
 		return nil, ErrDraining
 	}
+	if w.Status == domain.WorkloadCancelled && status != domain.WorkloadCancelled {
+		actor := owner
+		if actor == "" {
+			actor = "controller/backend"
+		}
+		if strings.TrimSpace(w.Error) == "" {
+			w.Error = "cancelled by " + actor + ": backend reported cancellation without a reason"
+		}
+		payload, _ := json.Marshal(map[string]string{"actor": actor, "reason": w.Error})
+		if err := m.store.AppendAuditEvent(ctx, &domain.AuditEvent{ID: "cancelled-" + w.Request.ID, Timestamp: time.Now().UTC(), OwnerID: w.Request.OwnerID, WorkloadID: w.Request.ID, Type: "workload.cancelled", Severity: "warn", Payload: payload}); err != nil {
+			m.log.Error("cancellation audit persistence failed", "workload_id", w.Request.ID, "error", err)
+			return nil, err
+		}
+	}
 	return m.store.CompareAndSwapWorkload(ctx, w, revision, status, owner)
 }
 
@@ -588,7 +603,7 @@ func (m *Manager) cancelDisconnectedStream(ctx context.Context, w *domain.Worklo
 	if w.Request.EdgeRequestID != "" {
 		return nil
 	}
-	return m.Cancel(ctx, w.Request.ID, w.Request.OwnerID, false)
+	return m.CancelWithReason(ctx, w.Request.ID, w.Request.OwnerID, false, "HTTP stream client disconnected")
 }
 
 // Save complete data events before returning a pool victim to admission. A

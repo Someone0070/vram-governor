@@ -219,7 +219,7 @@ func (s *Server) comfyUIPrompt(w http.ResponseWriter, r *http.Request, p Princip
 		select {
 		case <-r.Context().Done():
 			// The browser left before the prompt was queued anywhere it can see.
-			_ = s.workloads.Cancel(context.Background(), row.Request.ID, p.OwnerID, false)
+			_ = s.workloads.CancelWithReason(context.Background(), row.Request.ID, p.OwnerID, false, "ComfyUI browser disconnected before prompt publication")
 			return
 		case <-time.After(250 * time.Millisecond):
 		}

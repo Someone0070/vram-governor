@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"mime"
@@ -63,14 +64,17 @@ func (s *Server) runSpeech(r *http.Request, p Principal, body workloads.SpeechRe
 	}
 	if row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadQueued {
 		if _, waitErr := s.waitForOpenAIAdmission(r.Context(), row.Request.ID, maxWait, nil); waitErr != nil {
-			_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
+			if r.Context().Err() != nil || errors.Is(waitErr, errOpenAIQueueWaitExceeded) {
+				_ = s.workloads.CancelWithReason(context.Background(), row.Request.ID, row.Request.OwnerID, false, "HTTP speech admission ended: "+waitErr.Error())
+			}
 			return nil, http.StatusServiceUnavailable, waitErr
 		}
 	}
-	row, err = s.workloads.Wait(r.Context(), row.Request.ID)
+	workloadID, ownerID := row.Request.ID, row.Request.OwnerID
+	row, err = s.workloads.Wait(r.Context(), workloadID)
 	if err != nil {
 		if r.Context().Err() != nil {
-			_ = s.workloads.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false)
+			_ = s.workloads.CancelWithReason(context.Background(), workloadID, ownerID, false, "HTTP speech client disconnected")
 		}
 		return nil, http.StatusServiceUnavailable, err
 	}

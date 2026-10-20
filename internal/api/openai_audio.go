@@ -46,7 +46,9 @@ func (s *Server) runWorkflowAndWait(r *http.Request, p Principal, template *work
 	}
 	row, err = s.workloads.Wait(r.Context(), row.Request.ID)
 	if err != nil {
-		_ = s.workloads.Cancel(context.Background(), req.ID, p.OwnerID, false)
+		if r.Context().Err() != nil {
+			_ = s.workloads.CancelWithReason(context.Background(), req.ID, p.OwnerID, false, "HTTP audio client disconnected")
+		}
 		return nil, creatorWorkloadResponse{}, http.StatusServiceUnavailable, err
 	}
 	if row.Status != domain.WorkloadSucceeded {

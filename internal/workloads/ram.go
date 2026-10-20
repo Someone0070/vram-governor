@@ -85,6 +85,9 @@ func (m *Manager) RAMHints(ctx context.Context, now time.Time, sizes map[string]
 	history := []planner.RAMUse{}
 	seen := map[string]bool{}
 	add := func(row store.TraceRow) error {
+		if row.Workload.CancellationOwner != "" {
+			return nil
+		}
 		r := trace.FromRow(row)
 		if n := len(row.Reservations); n > 0 {
 			r.TargetID = row.Reservations[n-1].TargetID
@@ -142,6 +145,9 @@ func (m *Manager) parkedRAM(rows []store.TraceRow, records []capability.Record, 
 	unknown := map[string]bool{}
 	for _, row := range rows {
 		w := row.Workload
+		if w.CancellationOwner != "" {
+			continue
+		}
 		m.mu.RLock()
 		session := m.streamSessions[w.Request.ID]
 		m.mu.RUnlock()
