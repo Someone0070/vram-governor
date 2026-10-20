@@ -40,3 +40,19 @@ func TestLiveProgressTurnsPromptProgressIntoComments(t *testing.T) {
 		t.Fatalf("live %+v sent %q", live, sent)
 	}
 }
+
+func TestResumedStreamCountsAssistantPrefillOnlyOnce(t *testing.T) {
+	m := &Manager{}
+	emit, stop := m.trackLiveProgress("resumed", json.RawMessage(`{"max_tokens":1000}`), func([]byte) error { return nil })
+	defer stop()
+	delta := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+	_ = emit(delta)
+	_ = emit(delta)
+	m.beginStreamPrompt("resumed")
+	_ = emit([]byte("data: {\"prompt_progress\":{\"total\":102,\"processed\":102}}\n\n"))
+	_ = emit(delta)
+	used, written := m.placementUsage(activePlacement{workloadID: "resumed", contextTokens: 1100, outputTokens: 1000})
+	if used != 103 || written != 3 {
+		t.Fatalf("used=%d written=%d; assistant prefill was counted twice", used, written)
+	}
+}

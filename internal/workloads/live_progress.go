@@ -16,6 +16,7 @@ import (
 type liveProgress struct {
 	tokens    atomic.Int64
 	maxTokens int64
+	prefilled atomic.Int64   // output already included in the resumed prompt
 	prompt    streamProgress // prompt reading, from llama.cpp's prompt_progress
 }
 
@@ -23,26 +24,43 @@ type liveProgress struct {
 type LiveProgressSnapshot struct {
 	Tokens, MaxTokens            int64
 	PromptProcessed, PromptTotal int64
+	PrefilledTokens              int64
 }
 
 type liveProgressTable struct {
 	byID sync.Map // workload id -> *liveProgress
 }
 
-var (
-	contentDelta   = []byte(`"content":"`)
-	reasoningDelta = []byte(`"reasoning_content":"`)
-	emptyContent   = []byte(`"content":""`)
-)
-
 // countStreamTokens estimates tokens in one forwarded SSE chunk: llama.cpp
 // sends about one token per delta.
 func countStreamTokens(chunk []byte) int64 {
-	n := bytes.Count(chunk, contentDelta) + bytes.Count(chunk, reasoningDelta) - bytes.Count(chunk, emptyContent)
-	if n < 0 {
-		return 0
+	var n int64
+	for _, line := range bytes.Split(chunk, []byte("\n")) {
+		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+		if !ok {
+			continue
+		}
+		var event struct {
+			Choices []struct {
+				Text  string
+				Delta struct {
+					Content   string
+					Reasoning string            `json:"reasoning_content"`
+					ToolCalls []json.RawMessage `json:"tool_calls"`
+				}
+			}
+		}
+		if json.Unmarshal(bytes.TrimSpace(data), &event) != nil {
+			continue
+		}
+		for _, c := range event.Choices {
+			if c.Text != "" || c.Delta.Content != "" || c.Delta.Reasoning != "" {
+				n++
+			}
+			n += int64(len(c.Delta.ToolCalls))
+		}
 	}
-	return int64(n)
+	return n
 }
 
 func requestOutputLimit(payload json.RawMessage) int64 {
@@ -98,5 +116,16 @@ func (m *Manager) LiveProgress(id string) (LiveProgressSnapshot, bool) {
 		return m.asyncProgress(id)
 	}
 	progress := value.(*liveProgress)
-	return LiveProgressSnapshot{Tokens: progress.tokens.Load(), MaxTokens: progress.maxTokens, PromptProcessed: progress.prompt.promptProcessed.Load(), PromptTotal: progress.prompt.promptTotal.Load()}, true
+	return LiveProgressSnapshot{Tokens: progress.tokens.Load(), MaxTokens: progress.maxTokens, PromptProcessed: progress.prompt.promptProcessed.Load(), PromptTotal: progress.prompt.promptTotal.Load(), PrefilledTokens: progress.prefilled.Load()}, true
+}
+
+// beginStreamPrompt avoids counting the assistant prefill twice once the
+// runtime reports the resumed prompt's full length.
+func (m *Manager) beginStreamPrompt(id string) {
+	if value, ok := m.liveProgress.byID.Load(id); ok {
+		p := value.(*liveProgress)
+		p.prefilled.Store(p.tokens.Load())
+		p.prompt.promptTotal.Store(0)
+		p.prompt.promptProcessed.Store(0)
+	}
 }

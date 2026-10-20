@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,13 +24,17 @@ import (
 // actual use plus its prompt and the growth expected before the LB could
 // react fits. A watchdog follows actual use; when the pool would fill before
 // a pause could free room (the route's measured writing rate times its
-// measured pause time), it pauses the job with the least invested work (only
-// jobs whose client is not streaming, so nothing was delivered yet): its run
+// measured pause time), it pauses the job with the least invested work at
+// a safe delta boundary, including streams: its run
 // is cancelled, llama.cpp moves its KV to the RAM prompt cache
 // (--cache-idle-slots), and the job returns to the queue. It starts again
 // once another job on the route has finished, and its prompt then comes back
 // from RAM instead of being read again. Nothing here is a fixed limit: the
 // margins come from what each route is measured doing.
+//
+// A stream keeps its client attached: before output it replays, and after
+// output it prefills the forwarded assistant text and sends only new deltas.
+// Tool calls are never split; reasoning-only streams are the last resort.
 
 var (
 	parkInterval = time.Second     // how often actual use is sampled
@@ -48,7 +54,7 @@ type runProgressSource interface {
 	RunProgress(runID string) (LiveProgressSnapshot, bool)
 }
 
-// runParker pauses a background run.
+// runParker pauses a backend run.
 type runParker interface {
 	ParkRun(runID string, target Target, model string) bool
 }
@@ -56,6 +62,7 @@ type runParker interface {
 type asyncRunRef struct {
 	adapter Adapter
 	runID   string
+	session *streamSession
 }
 
 // parkHold closes over-admission on a route after a pause until a job other
@@ -79,7 +86,8 @@ type parkWatch struct {
 	prevTokens map[string]int64            // workload -> tokens written at the last tick
 	prevSet    map[string]string           // target -> its jobs at the last tick
 	prevAt     map[string]time.Time
-	shared     map[string]time.Time // workload -> last seen running beside another job
+	answers    map[string][]answerSample // model -> recent finished output lengths
+	shared     map[string]time.Time      // workload -> last seen running beside another job
 }
 
 type parkRecord struct {
@@ -162,6 +170,7 @@ func (m *Manager) placementUsage(p activePlacement) (used int, written int64) {
 	}
 	if live.PromptTotal > 0 {
 		prompt = int(live.PromptTotal)
+		return prompt + int(max(int64(0), live.Tokens-live.PrefilledTokens)), live.Tokens
 	}
 	return prompt + int(live.Tokens), live.Tokens
 }
@@ -169,10 +178,11 @@ func (m *Manager) placementUsage(p activePlacement) (used int, written int64) {
 // poolAdmitLocked decides whether a request needing need tokens (prompt
 // tokens of it) fits target's pool for model. It reports whether the request
 // is admitted on actual use rather than reservations, or why it does not
-// fit; parkable says whether the request itself could be paused. Callers
-// hold placementMu.
-func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt int, parkable bool) (bool, string) {
-	reserved, used, running, pausable := 0, 0, 0, 0
+// fit. Streaming and background requests use the same admission rule.
+// Callers hold placementMu.
+func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt int, _ bool, models ...string) (bool, string) {
+	reserved, used, running := 0, 0, 0
+	model := ""
 	for _, active := range m.activePlacements {
 		if active.targetID != targetID {
 			continue
@@ -181,9 +191,7 @@ func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt 
 		u, _ := m.placementUsage(active)
 		used += u
 		running++
-		if active.parkable {
-			pausable++
-		}
+		model = active.model
 	}
 	if reason := m.throughputAllowsLocked(targetID, running); reason != "" {
 		return false, reason
@@ -191,15 +199,14 @@ func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt 
 	if reserved == 0 || reserved+need <= pool.PoolTokens {
 		return false, ""
 	}
-	// A job that cannot be paused itself (its client streams) is still let
-	// in when running jobs can be paused to make room for it.
-	if !parkable && pausable == 0 {
-		return false, fmt.Sprintf("context pool is full: %d of %d tokens reserved, %d more needed", reserved, pool.PoolTokens, need)
-	}
 	if hold, held := m.parkHolds[targetID]; held {
 		return false, fmt.Sprintf("context pool is full: a job was paused at %s; new jobs wait until one finishes", hold.at.Format(time.TimeOnly))
 	}
-	if growth := m.growthLocked(targetID, pool, running); used+prompt+growth > pool.PoolTokens {
+	if len(models) > 0 {
+		model = models[0]
+	}
+	growth := m.answerGrowthLocked(targetID, model, pool, running, need-prompt)
+	if used+prompt+growth > pool.PoolTokens {
 		return false, fmt.Sprintf("context pool is full: %d of %d tokens in use, %d more needed", used, pool.PoolTokens, prompt+growth)
 	}
 	return true, ""
@@ -250,6 +257,7 @@ type parkCandidate struct {
 	placement activePlacement
 	written   int64
 	writing   bool // past its prompt
+	reasoning bool // reasoning-only streams are the last resort
 }
 
 // checkOvercommittedPools pauses a job on every route whose pool would fill
@@ -358,10 +366,17 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 			if !job.placement.parkable {
 				continue
 			}
-			if _, ok := m.asyncRuns.Load(job.placement.workloadID); !ok {
+			value, ok := m.asyncRuns.Load(job.placement.workloadID)
+			if !ok {
 				continue
 			}
-			if victim == nil || invested(job) < invested(victim) {
+			ref := value.(asyncRunRef)
+			safe, reasoning := ref.pauseState()
+			if !safe {
+				continue
+			}
+			job.reasoning = reasoning
+			if victim == nil || victim.reasoning && !job.reasoning || victim.reasoning == job.reasoning && invested(job) < invested(victim) {
 				victim = job
 			}
 		}
@@ -404,7 +419,7 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 		}
 		m.parkHolds[order.target.ID] = parkHold{at: now, victim: order.victim.workloadID}
 		m.placementMu.Unlock()
-		if !parker.ParkRun(ref.runID, order.target, order.victim.model) {
+		if !ref.park(parker, order.target, order.victim.model) {
 			m.placementMu.Lock()
 			if hold := m.parkHolds[order.target.ID]; hold.victim == order.victim.workloadID {
 				delete(m.parkHolds, order.target.ID)
@@ -431,7 +446,7 @@ func (m *Manager) ranShared(workloadID string) bool {
 func (a *HTTPAdapter) RunProgress(runID string) (LiveProgressSnapshot, bool) {
 	a.runMu.Lock()
 	run := a.runs[runID]
-	a.runMu.Unlock()
+	defer a.runMu.Unlock()
 	if run == nil || run.done || run.progress == nil {
 		return LiveProgressSnapshot{}, false
 	}
@@ -439,7 +454,7 @@ func (a *HTTPAdapter) RunProgress(runID string) (LiveProgressSnapshot, bool) {
 	return LiveProgressSnapshot{Tokens: p.tokens.Load(), MaxTokens: p.maxTokens, PromptProcessed: p.promptProcessed.Load(), PromptTotal: p.promptTotal.Load()}, true
 }
 
-// ParkRun cancels a background run so that it ends as paused. Once llama.cpp
+// ParkRun cancels a backend run so that it ends as paused. Once llama.cpp
 // has stopped the slot, a one-token request follows: starting any task makes
 // llama.cpp move idle slots - the paused one now - to its RAM prompt cache
 // and free their KV (a full pool would otherwise purge them unsaved).
@@ -489,4 +504,96 @@ func (a *HTTPAdapter) processingSlots(endpoint string, target Target, model stri
 		}
 	}
 	return n
+}
+
+// answerSample follows recent traffic rather than the caller's output ceiling.
+type answerSample struct {
+	tokens int
+	at     time.Time
+}
+
+func (m *Manager) learnAnswer(workload *domain.Workload) {
+	if workload == nil {
+		return
+	}
+	tokens := int64(0)
+	if workload.Execution != nil && workload.Execution.Performance != nil {
+		tokens = workload.Execution.Performance.CompletionTokens
+	}
+	if live, ok := m.LiveProgress(workload.Request.ID); ok && live.Tokens > tokens {
+		tokens = live.Tokens
+	}
+	if tokens <= 0 {
+		return
+	}
+	model := workloadModel(workload)
+	w := &m.parkWatch
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.answers == nil {
+		w.answers = map[string][]answerSample{}
+	}
+	now := time.Now()
+	samples := w.answers[model]
+	first := 0
+	for first < len(samples) && now.Sub(samples[first].at) > curveStale {
+		first++
+	}
+	w.answers[model] = append(append([]answerSample(nil), samples[first:]...), answerSample{int(tokens), now})
+}
+
+// answerGrowthLocked leaves reaction room for current jobs and uses the
+// model's observed p90 for the newcomer, falling back to its writing rate.
+func (m *Manager) answerGrowthLocked(targetID, model string, pool ModelPool, running, limit int) int {
+	w := &m.parkWatch
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.initLocked()
+	rate := w.rateLocked(targetID, pool, running)
+	reaction := w.reactionLocked(targetID).Seconds()
+	perJob := pool.DecodeTPS * reaction
+	if running > 0 {
+		perJob = rate * reaction / float64(running)
+	}
+	var values []int
+	for _, sample := range w.answers[model] {
+		if time.Since(sample.at) <= curveStale {
+			values = append(values, sample.tokens)
+		}
+	}
+	if len(values) > 0 {
+		sort.Ints(values)
+		perJob = float64(values[int(math.Ceil(float64(len(values))*.9))-1])
+	}
+	if limit > 0 {
+		perJob = math.Min(perJob, float64(limit))
+	}
+	return int(math.Ceil(rate*reaction + perJob))
+}
+
+func (r asyncRunRef) pauseState() (bool, bool) {
+	if r.session == nil {
+		return true, false
+	}
+	r.session.mu.Lock()
+	defer r.session.mu.Unlock()
+	return r.session.pauseStateLocked()
+}
+
+func (r asyncRunRef) park(parker runParker, target Target, model string) bool {
+	if r.session == nil {
+		return parker.ParkRun(r.runID, target, model)
+	}
+	s := r.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	safe, _ := s.pauseStateLocked()
+	if !safe {
+		return false
+	}
+	if !parker.ParkRun(r.runID, target, model) {
+		return false
+	}
+	s.poolPaused = true
+	return true
 }

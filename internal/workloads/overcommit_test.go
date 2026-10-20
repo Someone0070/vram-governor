@@ -103,13 +103,13 @@ func TestPoolAdmitsOnActualUseWhenReservationsAreFull(t *testing.T) {
 	}
 }
 
-func TestPoolDoesNotOverAdmitWhenNothingCanBePaused(t *testing.T) {
+func TestPoolOverAdmitsWhenOnlyStreamsRun(t *testing.T) {
 	mgr, adapter, target, pool := overcommitFixture(t)
 	place(mgr, adapter, target, "chat", 8000, 90000, 100, false)
 	mgr.placementMu.Lock()
 	defer mgr.placementMu.Unlock()
-	if _, reason := mgr.poolAdmitLocked(target.ID, pool, 28000, 8000, false); reason == "" {
-		t.Fatal("a streaming job was over-admitted beside jobs that cannot be paused")
+	if over, reason := mgr.poolAdmitLocked(target.ID, pool, 28000, 8000, false); !over || reason != "" {
+		t.Fatalf("stream-only pool should admit on actual use: over=%v reason=%q", over, reason)
 	}
 	if over, reason := mgr.poolAdmitLocked(target.ID, pool, 28000, 8000, true); !over || reason != "" {
 		t.Fatalf("a pausable job should be over-admitted: over=%v reason=%q", over, reason)
@@ -327,5 +327,58 @@ func TestControllerRestartRerunsRequestBoundJobs(t *testing.T) {
 		}
 		cancel()
 		manager.Close()
+	}
+}
+
+func TestPoolLearnsAnswerGrowthPerModel(t *testing.T) {
+	mgr, adapter, target, pool := overcommitFixture(t)
+	place(mgr, adapter, target, "running", 8000, 90000, 100, true)
+	mgr.learnAnswer(&domain.Workload{Request: domain.WorkloadRequest{Payload: json.RawMessage(`{"model":"27b"}`)}, Execution: &domain.ExecutionHandle{Performance: &domain.ExecutionPerformance{CompletionTokens: 90000}}})
+	mgr.placementMu.Lock()
+	defer mgr.placementMu.Unlock()
+	if _, reason := mgr.poolAdmitLocked(target.ID, pool, 98000, 8000, false, "27b"); reason == "" {
+		t.Fatal("ignored the model's learned answer length")
+	}
+	if over, reason := mgr.poolAdmitLocked(target.ID, pool, 98000, 8000, false, "other"); !over || reason != "" {
+		t.Fatalf("another model inherited learning: %v %q", over, reason)
+	}
+}
+
+func TestPoolStreamOnlyConcurrencyUsesActualContext(t *testing.T) {
+	mgr, adapter, target, pool := overcommitFixture(t)
+	pool.PoolTokens = 92000
+	for i := 0; i < 8; i++ {
+		mgr.placementMu.Lock()
+		_, reason := mgr.poolAdmitLocked(target.ID, pool, 22000, 2000, false)
+		mgr.placementMu.Unlock()
+		if reason != "" {
+			t.Fatalf("stream %d blocked with room in actual use: %s", i+1, reason)
+		}
+		place(mgr, adapter, target, string(rune('a'+i)), 2000, 20000, 100, false)
+	}
+}
+
+func TestPoolWatchdogUsesReasoningOnlyAsLastResort(t *testing.T) {
+	mgr, adapter, target, _ := overcommitFixture(t)
+	for _, job := range []struct {
+		id        string
+		written   int64
+		reasoning bool
+	}{
+		{"content", 1000, false}, {"reasoning", 10, true}, {"big", 96000, false},
+	} {
+		place(mgr, adapter, target, job.id, 1000, 99000, job.written, true)
+		s := newStreamSession(func([]byte) error { return nil })
+		s.poolResumeSupported = true
+		field := "content"
+		if job.reasoning {
+			field = "reasoning_content"
+		}
+		s.recordForwardedLocked([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"partial\"}}]}\n\n"))
+		mgr.asyncRuns.Store(job.id, asyncRunRef{adapter: adapter, runID: "run-" + job.id, session: s})
+	}
+	mgr.checkOvercommittedPools(context.Background(), time.Now())
+	if len(adapter.parked) != 1 || adapter.parked[0] != "run-content" {
+		t.Fatalf("paused %v instead of content stream", adapter.parked)
 	}
 }

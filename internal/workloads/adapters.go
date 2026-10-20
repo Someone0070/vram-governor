@@ -1372,6 +1372,9 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 		}
 		a.runMu.Lock()
 		if run := a.runs[id]; run != nil {
+			if run.parked && requestErr != nil {
+				requestErr = &BackendError{TargetID: target.ID, Retryable: true, Message: parkedMessage}
+			}
 			run.done = true
 			run.err = requestErr
 			run.performance = performance
@@ -1827,7 +1830,7 @@ func (a *HTTPAdapter) Observe(ctx context.Context, req domain.WorkloadRequest, p
 			// client disconnect invokes Adapter.Cancel before releasing the
 			// lease.  Cleaning up here races that decision and can erase the
 			// original emitter before a queued victim is re-admitted.
-			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+			if backendParked(runErr) || errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 				return Observation{}, runErr
 			}
 			if releaseErr := a.releaseCheckpointBinding(ctx, h, target); releaseErr != nil {
