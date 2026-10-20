@@ -94,7 +94,7 @@ export function describeJob(job:Workload,data:Overview,typical:Typical,now:numbe
     view.line=`${clock(current)} of ${clock(total)} audio`;
     const rate=pace(job.request.id+":asr",current,now)||(current>0&&elapsed>1?current/elapsed:0);
     if(rate){
-      view.speed=`${rate>=10?rate.toFixed(0):rate.toFixed(1)}× realtime`;
+      view.speed=`${rate>=10?rate.toFixed(0):rate.toFixed(1)}× speed`;
       view.doneIn=Math.max(0,(total-current)/rate);
       view.doneNote="from this job's pace";
     }else view.doneNote="measuring its pace";
