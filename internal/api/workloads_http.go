@@ -1860,7 +1860,9 @@ func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait 
 		defer timer.Stop()
 		deadline = timer.C
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
+	// Every queued request polls the store; at 100 ms a burst of ~600 requests
+	// made 6,000 reads a second and exhausted PostgreSQL connections.
+	ticker := time.NewTicker(openAIQueuePoll)
 	defer ticker.Stop()
 	nextKeepalive := time.Now().Add(openAIQueueKeepalive)
 	for {
@@ -1890,6 +1892,9 @@ func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait 
 
 // openAIQueueKeepalive is how often a queued stream gets an SSE comment.
 var openAIQueueKeepalive = 15 * time.Second
+
+// openAIQueuePoll is how often a queued request rechecks its workload.
+var openAIQueuePoll = 500 * time.Millisecond
 
 var errOpenAIModelNotFound = errors.New("model does not exist; GET /v1/models lists the available models")
 

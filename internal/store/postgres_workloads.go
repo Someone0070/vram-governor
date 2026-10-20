@@ -232,6 +232,12 @@ func OpenPostgresWorkloadStore(ctx context.Context, dsn string) (*PostgresWorklo
 		_ = db.Close()
 		return nil, err
 	}
+	// Below PostgreSQL's max_connections (100, 3 reserved): a burst of ~600
+	// queued requests opened every slot and the server refused the rest,
+	// failing heartbeats and admissions. Callers wait for a connection instead.
+	db.SetMaxOpenConns(64)
+	db.SetMaxIdleConns(16)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	return &PostgresWorkloadStore{db: db, modelCapacityBeginTx: func(ctx context.Context) (modelCapacityTx, error) {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
