@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -200,7 +201,48 @@ func capabilityJSONValues(body []byte, model string, values map[string]string) {
 	}
 	visit(v)
 }
+
+// capabilityModelsDirPath finds a router model in --models-dir: either
+// <id>.gguf or a directory <id>/ holding the weights (first shard) beside
+// an mmproj file.
+func capabilityModelsDirPath(dir, model string) string {
+	if dir == "" || model == "" {
+		return ""
+	}
+	for _, candidate := range []string{filepath.Join(dir, model), filepath.Join(dir, model+".gguf")} {
+		st, err := os.Stat(candidate)
+		if err != nil {
+			continue
+		}
+		if st.Mode().IsRegular() {
+			return candidate
+		}
+		if !st.IsDir() {
+			continue
+		}
+		entries, err := os.ReadDir(candidate)
+		if err != nil {
+			continue
+		}
+		var weights []string
+		for _, entry := range entries {
+			name := strings.ToLower(entry.Name())
+			if strings.HasSuffix(name, ".gguf") && !strings.HasPrefix(name, "mmproj") {
+				weights = append(weights, entry.Name())
+			}
+		}
+		if len(weights) > 0 {
+			sort.Strings(weights)
+			return filepath.Join(candidate, weights[0])
+		}
+	}
+	return ""
+}
+
 func capabilityFile(path string) (capability.File, error) {
+	if path == "" {
+		return capability.File{}, fmt.Errorf("model path unknown")
+	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return capability.File{}, err
@@ -222,7 +264,7 @@ func capabilityJournal(ctx context.Context, unit string, start, end time.Time) (
 	if unit == "" {
 		return "", fmt.Errorf("journal unit unknown")
 	}
-	out, err := exec.CommandContext(ctx, "journalctl", "--no-pager", "-o", "cat", "--unit", unit, "--since", start.Format("2006-01-02 15:04:05.000000-0700"), "--until", end.Format("2006-01-02 15:04:05.000000-0700")).CombinedOutput()
+	out, err := exec.CommandContext(ctx, "journalctl", "--no-pager", "-o", "cat", "--unit", unit, "--since", fmt.Sprintf("@%d", start.Add(-time.Second).Unix()), "--until", fmt.Sprintf("@%d", end.Add(time.Second).Unix())).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("journal read: %w: %s", err, strings.TrimSpace(string(out)))
 	}

@@ -103,6 +103,9 @@ func (o *capabilityObserver) beginLocked(s LlamaCPPServerConfig, model string, o
 	if path == "" {
 		path = s.ModelPaths[model]
 	}
+	if path == "" {
+		path = capabilityModelsDirPath(r.values["models-dir"], model)
+	}
 	file, err := capabilityFile(path)
 	if err != nil {
 		a.observation.Incomplete = append(a.observation.Incomplete, "GGUF identity: "+err.Error())

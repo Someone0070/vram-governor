@@ -270,3 +270,27 @@ func TestCapabilityUncertainRequestWaitsForRuntime(t *testing.T) {
 		t.Fatal(o.completed)
 	}
 }
+
+func TestCapabilityModelsDirPathFindsFileOrDirectoryWeights(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "plain.gguf"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "vision"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"mmproj-vision.gguf", "vision-00002-of-00002.gguf", "vision-00001-of-00002.gguf"} {
+		if err := os.WriteFile(filepath.Join(dir, "vision", name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := capabilityModelsDirPath(dir, "plain"); got != filepath.Join(dir, "plain.gguf") {
+		t.Fatalf("plain: %q", got)
+	}
+	if got := capabilityModelsDirPath(dir, "vision"); got != filepath.Join(dir, "vision", "vision-00001-of-00002.gguf") {
+		t.Fatalf("vision: %q", got)
+	}
+	if got := capabilityModelsDirPath(dir, "missing"); got != "" {
+		t.Fatalf("missing: %q", got)
+	}
+}
