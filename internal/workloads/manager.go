@@ -11434,6 +11434,9 @@ func (s *streamSession) poolResumePlan(req domain.WorkloadRequest, plan *domain.
 	}
 	assistant := map[string]any{"role": "assistant", "content": c.Content.String()}
 	body["continue_final_message"] = "content"
+	// llama.cpp defaults add_generation_prompt to true and refuses it beside
+	// a continuation ("Cannot set both ..."): every resume failed.
+	body["add_generation_prompt"] = false
 	if c.Reasoning.Len() > 0 {
 		assistant["reasoning_content"] = c.Reasoning.String()
 		if c.Content.Len() == 0 {
@@ -11453,6 +11456,7 @@ func (s *streamSession) poolResumePlan(req domain.WorkloadRequest, plan *domain.
 		}
 		body["prompt"] = prompt + c.Text.String()
 		delete(body, "continue_final_message")
+		delete(body, "add_generation_prompt")
 	case WorkloadTypeResponses:
 		var input []any
 		switch value := body["input"].(type) {

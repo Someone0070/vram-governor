@@ -243,6 +243,10 @@ func TestPoolPausesAttachedStream(t *testing.T) {
 				if last["role"] != "assistant" {
 					t.Fatal("no assistant prefill")
 				}
+				// llama.cpp refuses a continuation beside add_generation_prompt=true.
+				if resumed["add_generation_prompt"] != false {
+					t.Fatalf("resume left add_generation_prompt on: %+v", resumed)
+				}
 				if phase == "content" && last["content"] != "ha" {
 					t.Fatalf("prefill %+v", last)
 				}

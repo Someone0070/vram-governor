@@ -2432,6 +2432,9 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 		}
 		body["messages"] = append(messages, map[string]any{"role": "assistant", "content": string(partial.AssistantContent)})
 		body["continue_final_message"] = true
+		// llama.cpp rejects a continuation beside its default
+		// add_generation_prompt=true.
+		body["add_generation_prompt"] = false
 	}
 	delete(body, "governor")
 	if a.kind == "openrouter" && target.Provider != "" {
