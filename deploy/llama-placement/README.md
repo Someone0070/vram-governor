@@ -83,14 +83,25 @@ current one runs. A per-model fit predicts every ratio:
 |---|---|
 | time per generated token | s·a + (1−s)·b + c when split |
 | time per prompt token | s·a' + (1−s)·b' |
-| pool tokens | min over GPUs of free bytes ÷ KV bytes per token |
+| pool hint | min over GPUs of (free bytes − fixed KV) ÷ growing KV bytes per token |
 
 On InternVL3.5-8B (4070 SUPER + 6900 XT) the fit is within 1.3% for
 generation, 6% for prompt and 5% for the pool. Some ratios collapse at layer
 boundaries no formula predicts (Gemma 4 26B: prompt 2180 tok/s at 56:44,
 134 at 52:48): a split far below the best measured one is excluded from the
-fit and its neighbourhood skipped. Every chosen placement is confirmed by a
-run and by a load at its pool with an image request.
+fit and its neighbourhood skipped. KV is sampled at two contexts to separate
+fixed sliding-window (SWA/iSWA) buffers from per-token growth. These estimates
+only rank candidates and seed the search: every eligible single-card or split
+placement gets a pool measured by real server loads, with MTP and its projector
+(including an image request) when present. The search doubles upward to the
+trained context or a failed load, then bisects to 256 tokens; load count grows
+logarithmically with context. It retains the router reserve, 1 GiB working room,
+and 10% pool headroom below the trained cap, and verifies the final setting.
+`--calibrate` and `--sweep` use the same search. Only the measured pool is checked against the
+minimum useful context: a linear KV estimate can understate Gemma's pool by
+several times, and compute buffers can grow non-linearly. Old skip records
+without a measured pool are re-judged on the next `--missing` run; measured
+records are retained.
 
 Results per role go to the calibration cache: `gpu0` and `gpu1` (each GPU
 alone) and `split` (models that need both GPUs, or a split with 30% more

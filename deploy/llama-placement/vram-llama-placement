@@ -443,6 +443,44 @@ def context_pool(model, path, placed, base, cards):
     return pool, slots, min(trained, pool), {}
 
 
+def measured_pool(fits, start, limit, floor=4096, confirmations=1):
+    """Search both sides of a hint; only successful loads establish a pool."""
+    limit = max(0, int(limit) // 256 * 256)
+    floor = min(floor, limit)
+    if not floor:
+        return 0
+    start = max(floor, min(limit, int(start) // 256 * 256))
+    low, high = 0, start
+    if fits(start):
+        low = start
+        while low < limit:
+            high = min(limit, low * 2)
+            if not fits(high):
+                break
+            low = high
+    else:
+        if start == floor or not fits(floor):
+            return 0
+        low = floor
+    # Doubling and bisection each take at most ceil(log2(limit / 256)) loads.
+    while high - low > 256:
+        middle = (low + high) // 2 // 256 * 256
+        if fits(middle):
+            low = middle
+        else:
+            high = middle
+    # A trained-context cap is not a memory edge; the VRAM reserve still applies.
+    pool = low
+    for attempt in range(4):
+        if pool < limit or attempt:
+            pool = max(floor, int(pool * 0.9) // 256 * 256)
+        if all(fits(pool) for _ in range(confirmations)):
+            return pool
+        if pool == floor:
+            break
+    return 0
+
+
 def mtp_key(model, path, cards, placed):
     return "mtp|" + calibration_key(model, path, cards) + "|" + placed.get("tensor-split", "")
 
@@ -450,15 +488,17 @@ def mtp_key(model, path, cards, placed):
 def with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra):
     """Apply the calibrated MTP pool, if this model has one."""
     options = base[model] if base.has_section(model) else {}
-    mtp = mtp_settings(read_gguf_metadata(path), os.path.getsize(path), options)
-    if not needs_measured_pool(path, placed, mtp) or extra or placed.get("n-gpu-layers", "99") != "99":
+    meta = read_gguf_metadata(path)
+    trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
+    mtp = mtp_settings(meta, os.path.getsize(path), options)
+    if placed.get("n-gpu-layers", "99") != "99":
         return pool, slots, max_request, extra, ""
     cached = load_calibration().get(mtp_key(model, path, cards, placed))
     if not cached:
         return pool, slots, max_request, extra, "; MTP uncalibrated (run --calibrate)" if mtp else "; pool not measured (run --calibrate)"
-    pool = min(pool, cached["pool"])
-    slots = max(1, min(slots, pool // 2048))
-    return pool, slots, min(max_request, pool), dict(extra, **mtp), "; MTP, measured pool" if mtp else "; measured pool"
+    pool = cached["pool"]
+    slots = cached.get("slots", max(1, min(slots, pool // 2048)))
+    return pool, slots, min(trained, pool), dict(mtp), "; MTP, measured pool" if mtp else "; measured pool"
 
 
 def split_candidates(need, capacities):
@@ -529,7 +569,17 @@ def calibrate(base, cards, context):
         fastest = max((r["tg"] for r in tried), default=0)
         for r in tried:
             try:
-                r["pool"] = context_pool(model, path, dict(placed, **{"tensor-split": r["tensor_split"]}), base, cards)[0]
+                candidate = dict(placed, **{"tensor-split": r["tensor_split"]})
+                hint, slots, _, extra = context_pool(model, path, candidate, base, cards)
+                trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
+                mtp = mtp_settings(meta, weights, options)
+
+                def fits(size):
+                    preset = dict(candidate, **mtp)
+                    preset.update({"ctx-size": str(size), "parallel": str(max(1, min(slots, size // 2048))), "kv-unified": "1", "fit": "off"})
+                    return loads_on_gpus(path, preset, options, capacities={n: t - RESERVE_MIB for n, t in cards})
+
+                r["pool"] = measured_pool(fits, hint, trained) if r["tg"] and gpu_layers == "99" else 0
             except Exception:
                 r["pool"] = 0
         # Prompt speed counts too: 27B Q5 at 42:58 generated at full speed but
@@ -547,45 +597,23 @@ def calibrate(base, cards, context):
             continue
         mtp = mtp_settings(read_gguf_metadata(path), os.path.getsize(path), options)
         placed, _ = placement(model, path, base, cards, MIN_CONTEXT)
-        if not needs_measured_pool(path, placed, mtp):
-            continue
         pool, slots, _, extra = context_pool(model, path, placed, base, cards)
-        if extra or placed.get("n-gpu-layers", "99") != "99":
+        if placed.get("n-gpu-layers", "99") != "99":
             continue
 
         def fits(size):
             preset = dict(placed, **mtp)
-            preset.update({"ctx-size": str(size), "parallel": str(max(1, min(slots, size // 2048))), "kv-unified": "1"})
-            ok = loads_on_gpus(path, preset, options)
+            preset.update({"ctx-size": str(size), "parallel": str(max(1, min(slots, size // 2048))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
+            ok = loads_on_gpus(path, preset, options, capacities={n: t - RESERVE_MIB for n, t in cards})
             print(f"{model}: MTP pool {size}: {'fits' if ok else 'does not fit'}", flush=True)
             return ok
 
-        best = pool if fits(pool) else 0
-        low, high = 8192, pool
-        while not best and high - low >= 4096:
-            size = (low + high) // 2 // 256 * 256
-            if fits(size):
-                low = size
-            else:
-                high = size
-        best = best or (low if low > 8192 or fits(low) else 0)
-        # The largest size that loads once is an edge, not a setting: the 27B
-        # Q6 at its full pool passed here and then ran out of memory in the
-        # router. Keep 10% headroom and require two clean runs.
-        verified = 0
-        for _ in range(3):
-            if not best:
-                break
-            best = max(8192, int(best * 0.9) // 256 * 256)
-            if fits(best) and fits(best):
-                verified = best
-                break
-            if best == 8192:
-                break
-        best = verified
+        meta = read_gguf_metadata(path)
+        trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
+        best = measured_pool(fits, pool, trained, floor=8192, confirmations=2)
         key = mtp_key(model, path, cards, placed)
         if best:
-            results[key] = {"pool": best}
+            results[key] = {"pool": best, "slots": max(1, min(slots, best // 2048))}
             print(f"{model}: MTP pool {best} (without MTP {pool})", flush=True)
         else:
             results.pop(key, None)
@@ -662,28 +690,15 @@ def sweep(base, cards, only):
         for placed in sweep_candidates(model, path, base, cards):
             label = placed["device"] + (" " + placed["tensor-split"] if placed.get("tensor-split") else "")
             estimate, slots, _, extra = context_pool(model, path, placed, base, cards)
-            if extra:
-                print(f"{model} [{label}]: would spill to the CPU, skipped", flush=True)
-                continue
 
             def fits(size):
                 preset = dict(placed, **mtp)
-                preset.update({"ctx-size": str(size), "parallel": str(max(1, min(8, size // 8192))), "kv-unified": "1"})
-                return loads_on_gpus(path, preset, options)
+                preset.update({"ctx-size": str(size), "parallel": str(max(1, min(8, size // 8192))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
+                return loads_on_gpus(path, preset, options, capacities={n: t - RESERVE_MIB for n, t in cards})
 
-            low, high, best = 8192, max(8192, estimate), 0
-            if fits(high):
-                best = high
-            else:
-                while high - low >= 4096:
-                    size = (low + high) // 2 // 256 * 256
-                    if fits(size):
-                        low = size
-                    else:
-                        high = size
-                best = low if low > 8192 or fits(low) else 0
-            pool = max(8192, int(best * 0.9) // 256 * 256) if best else 0
-            if not pool or not fits(pool):
+            trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
+            pool = measured_pool(fits, estimate, trained, floor=8192)
+            if not pool:
                 print(f"{model} [{label}]: does not load", flush=True)
                 continue
             slots = max(1, min(8, pool // 8192))
@@ -728,7 +743,7 @@ def _test_image():
 TEST_IMAGE = _test_image()
 
 
-def loads_on_gpus(path, preset, options):
+def loads_on_gpus(path, preset, options, memory=None, capacities=None):
     """Start llama-server with these preset keys: healthy with every layer on the GPUs?"""
     # -lv 4: the "offloaded N/M layers" line is debug-level output.
     args = [SERVER, "-m", path, "--host", "127.0.0.1", "--port", "8098", "--no-webui", "-lv", "4"]
@@ -736,8 +751,9 @@ def loads_on_gpus(path, preset, options):
     if projector:
         # The router loads the projector too; its buffers count.
         args += ["--mmproj", projector]
-    merged = dict(preset)
-    merged.update({k: v for k, v in options.items() if k not in OWN_KEYS})
+    merged = {k: v for k, v in options.items() if k not in OWN_KEYS}
+    # Probe the requested pool and placement, even if the base pins a size.
+    merged.update(preset)
     for key, value in merged.items():
         if key == "kv-unified":
             if value in ("1", "true", "on"):
@@ -781,6 +797,23 @@ def loads_on_gpus(path, preset, options):
             proc.kill()
             proc.wait()
         reader.join(timeout=5)
+    buffers = {}
+    for line in log:
+        match = re.search(r"(\S+) (?:(?:SWA|non-SWA) )?(model|KV|RS|compute|output) buffer size = +([0-9.]+) MiB", line)
+        if match:
+            device, kind, mib = match.groups()
+            kinds = buffers.setdefault(device, {})
+            kinds[kind] = kinds.get(kind, 0) + float(mib)
+    if projector:
+        clip = next((m.group(1) for line in log if (m := re.search(r"CLIP using (\S+) backend", line))), None)
+        if clip:
+            kinds = buffers.setdefault(clip, {})
+            kinds["projector"] = os.path.getsize(projector) / (1 << 20)
+    if memory is not None:
+        memory.update(buffers)
+    # The router reserve and 1 GiB working room must survive the real load.
+    if capacities is not None and any(sum(buffers.get(d, {}).values()) > capacities[d] - 1024 for d in preset["device"].split(",")):
+        healthy = False
     offloaded = [m.groups() for m in (re.search(r"offloaded (\d+)/(\d+) layers", line) for line in log) if m]
     return healthy and bool(offloaded) and all(a == b for a, b in offloaded)
 
