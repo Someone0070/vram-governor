@@ -799,9 +799,10 @@ def loads_on_gpus(path, preset, options):
 MAX_SEQ = 256  # llama.cpp's LLAMA_MAX_SEQ
 
 
-def slotcost_key(model, path):
+def slotcost_key(model, path, mtp=None):
+    # an MTP draft context keeps its own per-slot state: measured separately
     stat = os.stat(path)
-    return f"slotcost|{model}|{stat.st_size}|{int(stat.st_mtime)}"
+    return f"slotcost|{model}|{stat.st_size}|{int(stat.st_mtime)}" + ("|mtp" if mtp else "")
 
 
 _job_sizes = None
@@ -830,10 +831,10 @@ def job_sizes():
     return _job_sizes
 
 
-def sized_slots(model, path, pool, slots, max_request):
+def sized_slots(model, path, pool, slots, max_request, mtp=None):
     """(pool, slots) for the jobs this model serves, from a calibrated
     (pool, slots) and the model's measured per-slot cost."""
-    cost = load_calibration().get(slotcost_key(model, path))
+    cost = load_calibration().get(slotcost_key(model, path, mtp))
     if not cost:
         return pool, slots  # not measured yet: keep the calibrated point
     per_slot = cost.get("slot_tokens", 0)
@@ -899,7 +900,7 @@ def main():
                 meta = read_gguf_metadata(path)
                 trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
                 mtp = mtp_settings(meta, os.path.getsize(path), base[model] if base.has_section(model) else {})
-                pool, slots = sized_slots(model, path, swept["pool"], swept["slots"], min(trained, swept["pool"]))
+                pool, slots = sized_slots(model, path, swept["pool"], swept["slots"], min(trained, swept["pool"]), mtp)
                 max_request, extra = min(trained, pool), dict(mtp)
                 mtp_note = "; MTP" if mtp else ""
             else:

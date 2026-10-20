@@ -392,13 +392,16 @@ def estimate(config, measured, capacities):
     return {"pool": pool, "slots": slots, "tg1": tg1, "pp": pp, "jobs_per_min": 60 * slots / seconds if seconds else 0.0}
 
 
-def measure_slot_cost(model, path, options, port):
+def measure_slot_cost(model, path, options, port, mtp=None):
     """Tokens of pool one more slot costs: the recurrent state a hybrid model
     keeps per slot, over its KV bytes per token (0 for plain transformers).
     A CPU-only load is enough - the sizes do not depend on the device - so it
-    needs no GPU and takes seconds."""
+    needs no GPU and takes seconds. With MTP the draft context loads too: its
+    state and KV count like the main context's."""
     args = [P.SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-lv", "4",
             "-dev", "none", "-ngl", "0", "-c", str(TEST_CONTEXT), "-np", str(SERVER_SLOTS), "--kv-unified", "--no-warmup"]
+    for key, value in (mtp or {}).items():
+        args += ["--" + key, value]
     for key in ("cache-type-k", "cache-type-v"):
         if options.get(key):
             args += ["--" + key, options[key]]
@@ -431,11 +434,12 @@ def slot_costs(models, results):
     base.read(P.BASE)
     done = 0
     for model, path in models.items():
-        key = P.slotcost_key(model, path)
+        options = base[model] if base.has_section(model) else {}
+        mtp = P.mtp_settings(P.read_gguf_metadata(path), os.path.getsize(path), options)
+        key = P.slotcost_key(model, path, mtp)
         if key in results:
             continue
-        options = base[model] if base.has_section(model) else {}
-        tokens = measure_slot_cost(model, path, options, 8250)
+        tokens = measure_slot_cost(model, path, options, 8250, mtp)
         if tokens is None and options.get("embeddings") in ("1", "true", "on"):
             tokens = 0  # embedding models hold no recurrent state per slot
         if tokens is not None:
