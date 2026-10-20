@@ -835,7 +835,10 @@ func (m *instanceManager) advertisements() []wsproto.AdapterAdvertisement {
 		}
 		s := e.Spec
 		version := "llamacpp-instance-" + s.Hash()[:16]
-		out = append(out, wsproto.AdapterAdvertisement{ID: s.NodeID + "-inst-" + e.ID, Adapter: "llamacpp", Endpoint: e.Endpoint, AcceleratorIndex: indexes[0], CompanionAcceleratorIndexes: indexes[1:], Models: []string{s.ModelID}, ResidentModels: []string{s.ModelID}, Version: version, ModelFingerprint: s.Hash(), ContextLimit: s.MaxRequestTokens, Slots: s.Slots, CapacitySource: "instance-spec", CapabilitiesVerified: true, RuntimeArgs: instanceArgs(s, e.Port), CapabilityRevision: domain.CapabilityContractVersion, CapabilityGeneration: e.Generation, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion}, MaxAcceleratorsPerWorkload: len(s.Cards), ModelPools: map[string]wsproto.ModelPool{s.ModelID: {PoolTokens: s.Context, Slots: s.Slots, MaxRequestTokens: s.MaxRequestTokens}}})
+		// Like a multi-card router: one accelerator plus companions. A larger
+		// per-workload accelerator count exceeds the node ceiling and the controller
+		// rejects the whole node refresh.
+		out = append(out, wsproto.AdapterAdvertisement{ID: s.NodeID + "-inst-" + e.ID, Adapter: "llamacpp", Endpoint: e.Endpoint, AcceleratorIndex: indexes[0], CompanionAcceleratorIndexes: indexes[1:], Models: []string{s.ModelID}, ResidentModels: []string{s.ModelID}, Version: version, ModelFingerprint: s.Hash(), ContextLimit: s.MaxRequestTokens, Slots: s.Slots, CapacitySource: "instance-spec", CapabilitiesVerified: true, RuntimeArgs: instanceArgs(s, e.Port), CapabilityRevision: domain.CapabilityContractVersion, CapabilityGeneration: e.Generation, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion}, ModelPools: map[string]wsproto.ModelPool{s.ModelID: {PoolTokens: s.Context, Slots: s.Slots, MaxRequestTokens: s.MaxRequestTokens}}})
 	}
 	return out
 }

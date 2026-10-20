@@ -149,3 +149,20 @@ func TestInstanceAdvertisementAlwaysUsesFullTargetID(t *testing.T) {
 		t.Fatalf("ambiguous target ID: %+v", ads)
 	}
 }
+
+// A multi-card instance must look like a multi-card router to the
+// controller: one accelerator, the rest as companions, and no per-workload
+// accelerator count above the node ceiling (the controller rejected the
+// whole node refresh for a 3-card instance).
+func TestInstanceAdvertisementUsesCompanionCards(t *testing.T) {
+	m, s := instanceTestManager(t, 3)
+	id := s.InstanceID(1)
+	m.entries[id] = &instanceEntry{InstanceReport: domain.InstanceReport{ID: id, Generation: 1, Spec: s, State: "ready", Endpoint: "http://127.0.0.1:1234"}}
+	ads := m.advertisements()
+	if len(ads) != 1 {
+		t.Fatalf("advertisements: %+v", ads)
+	}
+	if ads[0].MaxAcceleratorsPerWorkload != 0 || len(ads[0].CompanionAcceleratorIndexes) != len(s.Cards)-1 {
+		t.Fatalf("multi-card instance advertised as max=%d companions=%v for cards %v", ads[0].MaxAcceleratorsPerWorkload, ads[0].CompanionAcceleratorIndexes, s.Cards)
+	}
+}
