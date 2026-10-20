@@ -2,7 +2,6 @@ package warmkeeper
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -99,25 +98,4 @@ func fetchAllRouterModels(ctx context.Context, client *http.Client, configured s
 	return out, nil
 }
 
-// hintMaxAge drops a hint the node agent stopped refreshing (the controller
-// resends it every minute while connected).
-const hintMaxAge = 3 * time.Minute
-
-// hinted reads the controller's list of models with queued work.
-func (k *Keeper) hinted() []string {
-	if k.cfg.HintPath == "" {
-		return nil
-	}
-	data, err := os.ReadFile(k.cfg.HintPath)
-	if err != nil {
-		return nil
-	}
-	var hint struct {
-		Models []string  `json:"models"`
-		At     time.Time `json:"at"`
-	}
-	if json.Unmarshal(data, &hint) != nil || k.now().Sub(hint.At) > hintMaxAge {
-		return nil
-	}
-	return hint.Models
-}
+const hintMaxAge = 5 * time.Minute

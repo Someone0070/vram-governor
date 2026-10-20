@@ -1450,6 +1450,14 @@ func (s *Server) handleHeartbeat(ctx context.Context, nodeID string, hb wsproto.
 }
 
 func (s *Server) handleTelemetry(ctx context.Context, nodeID string, tel wsproto.TelemetryPayload) {
+	if len(tel.RAM) > 0 && len(tel.RAM) <= 1<<20 && json.Valid(tel.RAM) {
+		s.telemetryMu.Lock()
+		if s.ramReports == nil {
+			s.ramReports = map[string]json.RawMessage{}
+		}
+		s.ramReports[nodeID] = append(json.RawMessage(nil), tel.RAM...)
+		s.telemetryMu.Unlock()
+	}
 	accels := make([]domain.Accelerator, 0, len(tel.Accelerators))
 	for _, a := range tel.Accelerators {
 		vendor := a.Vendor

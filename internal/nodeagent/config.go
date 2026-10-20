@@ -52,6 +52,7 @@ type Config struct {
 	// WarmHintPath receives the controller's list of models with queued work
 	// (vram-warm-keeper pins them in RAM first). Default: next to the
 	// command state, warm-hint.json.
+	WarmStatusPath string           `yaml:"warm_status_path"`
 	WarmHintPath   string           `yaml:"warm_hint_path"`
 	WarmRAM        WarmRAMConfig    `yaml:"warm_ram"`
 	Checkpoint     CheckpointConfig `yaml:"checkpoint"`

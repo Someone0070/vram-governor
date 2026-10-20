@@ -50,8 +50,8 @@ func (n *fakeNode) avail() int64 {
 }
 
 func (n *fakeNode) keeper(cfg Config) *Keeper {
-	if cfg.BudgetBytes == 0 {
-		cfg.BudgetBytes = 40 * gib
+	if cfg.BudgetBytes > 0 {
+		n.free = cfg.BudgetBytes + 16*gib
 	}
 	if cfg.FloorBytes == 0 {
 		cfg.FloorBytes = 16 * gib
@@ -73,9 +73,16 @@ func (n *fakeNode) keeper(cfg Config) *Keeper {
 		return &fakePin{n: n, path: path}, nil
 	})
 	k.now = func() time.Time { return n.now }
+	k.memTotal = func() (int64, error) { return 125 * gib, nil }
 	k.memAvail = func() (int64, error) { return n.avail(), nil }
 	k.stat = func(path string) (FileID, error) {
-		return FileID{Path: path, Size: n.sizes[filepath.Base(path)], Inode: n.inode[path]}, nil
+		inode := n.inode[path]
+		if inode == 0 {
+			for _, c := range path {
+				inode = inode*131 + uint64(c)
+			}
+		}
+		return FileID{Path: path, Device: 1, Size: n.sizes[filepath.Base(path)], Inode: inode}, nil
 	}
 	k.router = func(context.Context) ([]RouterModel, error) {
 		ids := make([]string, 0, len(n.sizes))
@@ -175,6 +182,9 @@ func TestKeeperNeedsHeadroomAndDoesNotSkipAhead(t *testing.T) {
 	for _, id := range []string{"small", "big"} {
 		delete(n.locked, "/cache/"+id)
 		delete(k.pins, id)
+		for key := range k.shared {
+			delete(k.shared, key)
+		}
 	}
 	n.use(k, "big", 3)
 	if got := pinnedIDs(k); len(got) != 0 {
@@ -299,15 +309,15 @@ func TestKeeperPressureProtectsAlwaysAndHintedOutsideBudget(t *testing.T) {
 	// A budget change must not make the queued pin an unprotected victim.
 	k.cfg.BudgetBytes = 4 * gib
 	n.free = 0
-	for _, victim := range []string{"old", "recent", "queued", "always"} {
+	for _, victim := range []string{"old", "recent", "queued"} {
 		before := len(k.pins)
 		n.use(k, "", 1)
 		if k.pins[victim] != nil || len(k.pins) != before-1 {
 			t.Fatalf("expected pressure to release %s, remaining pins = %v", victim, pinnedIDs(k))
 		}
 	}
-	if n.closes != 4 {
-		t.Fatalf("closed %d pins, want 4", n.closes)
+	if n.closes != 3 || k.pins["always"] == nil {
+		t.Fatalf("Always floor was not retained: closes=%d", n.closes)
 	}
 }
 
@@ -332,8 +342,8 @@ func TestKeeperPressureCooldownIsPerModel(t *testing.T) {
 
 func TestKeeperPressureBackoffAndAdmission(t *testing.T) {
 	n := newFake(t, map[string]int64{"a": 10 * gib})
-	k := n.keeper(Config{Always: []string{"a"}, HeadroomBytes: 4 * gib})
-	n.use(k, "", 1)
+	k := n.keeper(Config{HeadroomBytes: 4 * gib})
+	n.use(k, "a", 1)
 	for _, delay := range []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
 		n.free = 25 * gib
 		k.Tick(context.Background())

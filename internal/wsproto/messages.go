@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/planner"
 	checkpointRuntime "vram-governor/internal/runtime"
 )
 
@@ -457,11 +458,14 @@ const (
 	MsgWarmHint MsgType = "warm_hint"
 )
 
-// WarmHintPayload lists the models with work queued for the node, the
-// soonest first, so their files are in RAM before their jobs start.
+// WarmHintPayload ranks expected RAM benefit per node. Models preserves the
+// priority list for older keepers; Ranked carries values and their inputs.
 type WarmHintPayload struct {
-	Models []string  `json:"models"`
-	At     time.Time `json:"at"`
+	Models          []string         `json:"models"`
+	Ranked          []planner.RAMPin `json:"ranked"`
+	ParkedKVBytes   int64            `json:"parked_kv_bytes"`
+	ParkedKVUnknown bool             `json:"parked_kv_unknown,omitempty"`
+	At              time.Time        `json:"at"`
 }
 
 // Envelope is the outer frame for every message on the control channel.
@@ -957,6 +961,7 @@ type HeartbeatPayload struct {
 
 // TelemetryPayload carries GPU telemetry gathered from the active driver.
 type TelemetryPayload struct {
+	RAM          json.RawMessage        `json:"ram,omitempty"`
 	NodeID       string                 `json:"node_id"`
 	Accelerators []AcceleratorTelemetry `json:"accelerators"`
 	System       SystemTelemetry        `json:"system"`

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -112,12 +113,16 @@ func memInfo(key string) (int64, error) {
 }
 
 func statFile(path string) (FileID, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return FileID{}, err
+	}
 	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
+	if err := unix.Stat(resolved, &st); err != nil {
 		return FileID{}, err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return FileID{}, fmt.Errorf("%s is not a regular file", path)
 	}
-	return FileID{Path: path, Size: st.Size, Mtime: st.Mtim.Nano(), Inode: st.Ino}, nil
+	return FileID{Path: resolved, Device: uint64(st.Dev), Size: st.Size, Mtime: st.Mtim.Nano(), Inode: st.Ino}, nil
 }

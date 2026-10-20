@@ -82,6 +82,11 @@ func (s *Server) handleAdminFleet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	result.RAM, err = s.ramSnapshot(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "RAM inventory unavailable"})
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, result)
 }

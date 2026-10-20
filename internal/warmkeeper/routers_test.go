@@ -48,6 +48,7 @@ func TestKeeperPinsQueuedModelsFirst(t *testing.T) {
 	dir := t.TempDir()
 	hint := filepath.Join(dir, "warm-hint.json")
 	k := New(Config{BudgetBytes: 25 << 30, HintPath: hint}, nil, nil)
+	k.budget = 25 << 30
 	now := time.Now()
 	k.now = func() time.Time { return now }
 	k.models = map[string]*model{
@@ -62,6 +63,8 @@ func TestKeeperPinsQueuedModelsFirst(t *testing.T) {
 	if got := k.desired(); len(got) != 1 || got[0] != "queued-27b" {
 		t.Fatalf("a queued model must take the budget first: %v", got)
 	}
+	// Controller silence crosses the five minute freshness boundary.
+	now = now.Add(5 * time.Minute)
 	// a stale hint (the node agent stopped refreshing it) is ignored
 	data, _ = json.Marshal(map[string]any{"models": []string{"queued-27b"}, "at": now.Add(-10 * time.Minute)})
 	_ = os.WriteFile(hint, data, 0o644)

@@ -26,6 +26,7 @@ import (
 	"vram-governor/internal/safefile"
 	"vram-governor/internal/store"
 	"vram-governor/internal/workloads"
+	"vram-governor/internal/wsproto"
 )
 
 // Server wires together the controller's HTTP API, the node<->controller
@@ -90,6 +91,8 @@ type Server struct {
 	nodeConnections       map[string]*nodeConnection
 	telemetryMu           sync.RWMutex
 	telemetryHistory      map[string][]telemetrySnapshot
+	ramReports            map[string]json.RawMessage
+	ramHints              map[string]wsproto.WarmHintPayload
 	mux                   *http.ServeMux
 
 	modelReconnectDeadlines map[string]time.Time

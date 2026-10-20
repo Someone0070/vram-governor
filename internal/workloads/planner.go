@@ -13,6 +13,8 @@ import (
 )
 
 type plannerControl struct {
+	ramPlan      planner.Plan
+	ramPlanAt    time.Time
 	mu           sync.Mutex
 	mode         string
 	liveModels   []string
@@ -134,6 +136,10 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 	// Shadow and live modes share search; only the executor below may change
 	// placement, after the measured gain check.
 	plan := planner.Search(snapshot)
+	m.planner.mu.Lock()
+	m.planner.ramPlan = plan
+	m.planner.ramPlanAt = time.Now()
+	m.planner.mu.Unlock()
 	changed := false
 	for _, a := range plan.Actions {
 		if a.Kind != "keep" {

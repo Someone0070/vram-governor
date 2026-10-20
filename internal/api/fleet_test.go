@@ -15,7 +15,7 @@ import (
 func TestFleetAndTraceRequireAdmin(t *testing.T) {
 	srv, _, cancel := testServer(t)
 	defer cancel()
-	for _, path := range []string{"/v1/admin/trace", "/v1/admin/fleet?window=1h"} {
+	for _, path := range []string{"/v1/admin/trace", "/v1/admin/fleet?window=1h", "/v1/admin/ram"} {
 		for _, tc := range []struct {
 			token string
 			want  int
