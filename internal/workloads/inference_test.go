@@ -11,7 +11,7 @@ import (
 	"vram-governor/internal/store"
 )
 
-func TestPhase4aUnattachedEdgeExpiresAfterRestart(t *testing.T) {
+func TestPhase4aUnattachedEdgeIsHeldAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	backing := store.NewMemoryStore()
 	old := time.Now().Add(-time.Hour)
@@ -49,11 +49,30 @@ func TestPhase4aUnattachedEdgeExpiresAfterRestart(t *testing.T) {
 		t.Fatal("cancelled before window")
 	}
 	m.sweepInference(ctx, m.inference.recoveryReadyAt.Add(121*time.Second))
+	// The client left during the restart: the job still runs and its answer
+	// waits for the client's resend.
 	for _, id := range []string{"edge-queued", "edge-running"} {
 		row, _ = backing.GetWorkload(ctx, id)
-		if row.Status != domain.WorkloadCancelled {
-			t.Fatalf("unattached %s: %s", id, row.Status)
+		if row.Status == domain.WorkloadCancelled || row.HeldUntil == nil {
+			t.Fatalf("unattached %s: status=%s held=%v", id, row.Status, row.HeldUntil)
 		}
+	}
+}
+
+func TestPhase4aDrainDoesNotHoldEdgeAttachedAnswers(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	m := NewManager(quietLogger(), backing, time.Second)
+	req := domain.WorkloadRequest{ID: "streaming", OwnerID: "owner", PrincipalID: "principal", Plane: domain.PlaneOpenAI, EdgeRequestID: "edge-a", RequestFingerprint: "same-body"}
+	if _, _, err := backing.CreateWorkload(ctx, &domain.Workload{Request: req, Status: domain.WorkloadRunning, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	m.BeginDrain()
+	if err := m.HoldInference(ctx, "streaming"); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := backing.GetWorkload(ctx, "streaming"); row.HeldUntil != nil {
+		t.Fatal("drain held an answer whose client is still attached through the edge")
 	}
 }
 

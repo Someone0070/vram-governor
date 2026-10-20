@@ -183,6 +183,12 @@ func (m *Manager) Submit(ctx context.Context, req domain.WorkloadRequest) (*doma
 }
 
 func (m *Manager) HoldInference(ctx context.Context, id string) error {
+	// A drain cuts the edge's connection, not the client's: the edge
+	// reattaches by id. Holding here would let an identical request claim
+	// an answer whose client is still waiting.
+	if m.draining.Load() {
+		return nil
+	}
 	ttl, _ := m.retention()
 	_, err := m.mutateInference(ctx, id, func(w *domain.Workload) error {
 		if !durableInference(w.Request) || w.HeldConsumed || w.Status == domain.WorkloadCancelled || w.Status == domain.WorkloadFailed || w.Status == domain.WorkloadRejected {
@@ -240,7 +246,11 @@ func (m *Manager) sweepInference(ctx context.Context, now time.Time) {
 			m.inference.attached.Delete(w.Request.ID)
 		}
 		if !isTerminalWorkloadStatus(w.Status) && m.edgeAwaitingAttachment(w) && !now.Before(readyAt.Add(window)) {
-			_ = m.Cancel(ctx, w.Request.ID, w.Request.OwnerID, false)
+			// Nobody came back for it (the client left during the restart):
+			// run it anyway and hold the answer for the client's resend.
+			m.inference.attached.Store(w.Request.ID, struct{}{})
+			_ = m.HoldInference(ctx, w.Request.ID)
+			m.signal()
 			continue
 		}
 		if w.HeldUntil != nil && !now.Before(*w.HeldUntil) {
