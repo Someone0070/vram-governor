@@ -1674,16 +1674,20 @@ func targetExecutionFingerprint(target Target) string {
 	sort.Slice(snapshot.RuntimeProfiles, func(i, j int) bool {
 		return snapshot.RuntimeProfiles[i].ID < snapshot.RuntimeProfiles[j].ID
 	})
+	// The node's busy counters (requests running/queued on the runtime) are
+	// telemetry like Active: they change with every request, and fencing on
+	// them made every stream starting beside others see "target facts
+	// changed" and requeue, over and over.
+	snapshot.QueueRunning = 0
+	snapshot.QueuePending = 0
 	material, _ := json.Marshal(struct {
 		Target                 Target `json:"target"`
 		Authorization          string `json:"authorization"`
 		StandaloneVRAMSource   string `json:"standalone_vram_source"`
 		StandaloneVRAMVerified bool   `json:"standalone_vram_verified"`
-		QueueRunning           int    `json:"queue_running"`
-		QueuePending           int    `json:"queue_pending"`
 		IdleUnloadAfter        int64  `json:"idle_unload_after_ns"`
 		MinResidency           int64  `json:"min_residency_ns"`
-	}{snapshot, target.Authorization, target.StandaloneVRAMSource, target.StandaloneVRAMVerified, target.QueueRunning, target.QueuePending, int64(target.IdleUnloadAfter), int64(target.MinResidency)})
+	}{snapshot, target.Authorization, target.StandaloneVRAMSource, target.StandaloneVRAMVerified, int64(target.IdleUnloadAfter), int64(target.MinResidency)})
 	digest := sha256.Sum256(material)
 	return hex.EncodeToString(digest[:])
 }
