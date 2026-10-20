@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1044,6 +1045,9 @@ func TestNativeCheckpointPublicStreamMissingDoneFailsWithoutSuccess(t *testing.T
 	})
 	if terminal.Status != domain.WorkloadFailed {
 		t.Fatalf("missing-DONE workload ended %s: %s", terminal.Status, terminal.Error)
+	}
+	if lease, err := fixture.backing.GetAcceleratorLease(context.Background(), "native-node-gpu0"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing-DONE terminal workload retained its accelerator lease: lease=%+v err=%v", lease, err)
 	}
 	operations, err := fixture.backing.ListLLMCheckpointOperations(context.Background(), "victim-owner")
 	if err != nil {

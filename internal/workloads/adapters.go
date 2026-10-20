@@ -2270,6 +2270,17 @@ func (a *HTTPAdapter) Resume(ctx context.Context, req domain.WorkloadRequest, pl
 	return nil, ErrUnsupported
 }
 
+// checkpointResumeFailure carries the physical cleanup result back to the
+// manager. A cancelled reuse proof is not itself evidence that the resumed
+// generation stopped; only the signed cleanup can establish that boundary.
+type checkpointResumeFailure struct {
+	err        error
+	cleanupErr error
+}
+
+func (e *checkpointResumeFailure) Error() string { return e.err.Error() }
+func (e *checkpointResumeFailure) Unwrap() error { return e.err }
+
 func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, checkpoint string, target Target, lease SlotLease, command CheckpointCommand) (*domain.ExecutionHandle, error) {
 	if a.kind != "llama" {
 		return nil, ErrUnsupported
@@ -2365,12 +2376,16 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 		}
 		return errors.Join(cleanupErrs...)
 	}
+	failResume := func(handle *domain.ExecutionHandle, assigned SlotLease, cause error) (*domain.ExecutionHandle, error) {
+		cleanupErr := cleanupResumed(handle, assigned)
+		return handle, &checkpointResumeFailure{err: errors.Join(cause, cleanupErr), cleanupErr: cleanupErr}
+	}
 	assignedLease := lease
 	if err := coordinator.RestoreWithRuntimeProof(ctx, command, lease, checkpoint, nodeRuntime, proof); err != nil {
 		if nodeRuntime.AssignedSlotID >= 0 {
 			assignedLease.SlotID = nodeRuntime.AssignedSlotID
 		}
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	if nodeRuntime.AssignedSlotID >= 0 {
 		assignedLease.SlotID = nodeRuntime.AssignedSlotID
@@ -2379,7 +2394,7 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	// Bind the signed continuation conversation first, then open the one client
 	// stream that owns delivery to the original emitter.
 	if err := nodeRuntime.Resume(ctx, assignedLease, partial); err != nil {
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	// PartialOutput.Prefix is the runtime's assistant-token prefix, while the
 	// live handle's output is the raw SSE already sent to the client.  Resume
@@ -2395,7 +2410,7 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	}
 	var body map[string]any
 	if err := json.Unmarshal(payloadSource, &body); err != nil {
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
@@ -2409,11 +2424,11 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 		// Tool-call continuations cannot safely be reconstructed from a raw
 		// assistant byte prefix; fail closed instead of duplicating a call.
 		if partial.UnsafeToolCall || bytes.Contains(partial.AssistantContent, []byte(`"tool_calls"`)) || bytes.Contains(partial.AssistantContent, []byte(`"function_call"`)) {
-			return nil, errors.Join(fmt.Errorf("checkpoint continuation contains unsupported tool-call content"), cleanupResumed(nil, assignedLease))
+			return failResume(nil, assignedLease, fmt.Errorf("checkpoint continuation contains unsupported tool-call content"))
 		}
 		messages, ok := body["messages"].([]any)
 		if !ok {
-			return nil, errors.Join(fmt.Errorf("checkpoint continuation requires a messages array"), cleanupResumed(nil, assignedLease))
+			return failResume(nil, assignedLease, fmt.Errorf("checkpoint continuation requires a messages array"))
 		}
 		body["messages"] = append(messages, map[string]any{"role": "assistant", "content": string(partial.AssistantContent)})
 		body["continue_final_message"] = true
@@ -2424,7 +2439,7 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	// Restore has completed through the signed node channel. The returned
 	// handle now belongs to a real continuation goroutine and is observable /
@@ -2442,7 +2457,7 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	}
 	h, err := a.startLiveStream(ctx, req, plan, target, payload, resumeEmit, stitchedPrefix, slotID, conversationID, &partial)
 	if err != nil {
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	// Publish the immutable lease binding before the continuation command. The
 	// backend goroutine can emit immediately; publishing first closes the
@@ -2471,7 +2486,7 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	// result so a later cancel cannot remain queued behind an unresolved
 	// `checkpoint_continue` command.
 	if err := nodeRuntime.ContinueControllerStream(context.WithoutCancel(ctx), assignedLease, conversationID, partial.AssistantContent); err != nil {
-		return nil, errors.Join(err, cleanupResumed(h, assignedLease))
+		return failResume(h, assignedLease, err)
 	}
 	// Wait briefly for usage from this exact resumed conversation. A missing
 	// or unrelated slot counter is a hard failure; cancel and release before
@@ -2495,15 +2510,18 @@ verifyReuse:
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	// Keep the live handle on failure even when cleanup succeeds. The manager
+	// still owns the workload transition and controller lease; dropping the
+	// handle makes an interrupted reuse proof look like an unconfirmed stop.
 	if reuseErr != nil || reused <= 0 {
 		if reuseErr == nil {
 			reuseErr = fmt.Errorf("resumed conversation did not report attributable KV reuse")
 		}
-		return nil, errors.Join(reuseErr, cleanupResumed(h, assignedLease))
+		return failResume(h, assignedLease, reuseErr)
 	}
 	if coordinator.Operations != nil {
 		if err := coordinator.FinalizeRestoreContinuation(ctx, command, assignedLease, checkpoint, partial, reused); err != nil {
-			return nil, errors.Join(err, cleanupResumed(h, assignedLease))
+			return failResume(h, assignedLease, err)
 		}
 	}
 	return h, nil

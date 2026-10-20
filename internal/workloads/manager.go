@@ -654,11 +654,21 @@ func (m *Manager) cancelReservationBackend(ctx context.Context, reservation *tar
 // the manager waits for that return, the node may terminalize the consumed
 // snapshot before the cancel boundary runs; cancellation then becomes an
 // uncertain cleanup rather than the one authoritative stop.  The watcher
-// below cancels the resume context first and sends the signed cancel while the
-// restore operation still owns its resumable reference.
+// below cancels the resume context so the adapter can send the signed cancel
+// while the restore operation still owns its resumable reference.
 type resumeProtocolCleanupResult struct {
 	confirmed bool
 	err       error
+}
+
+// checkpointResumeCleanup transfers the adapter's signed stop result without
+// issuing a second Cancel against a binding it may already have released.
+func checkpointResumeCleanup(err error) resumeProtocolCleanupResult {
+	var failure *checkpointResumeFailure
+	if errors.As(err, &failure) {
+		return resumeProtocolCleanupResult{confirmed: failure.cleanupErr == nil, err: failure.cleanupErr}
+	}
+	return resumeProtocolCleanupResult{}
 }
 
 type resumedProtocolFailure struct {
@@ -674,7 +684,7 @@ func resumeWithLeaseWatchingProtocol(ctx context.Context, adapter LeaseAwareChec
 	httpAdapter, watchable := adapter.(*HTTPAdapter)
 	if !watchable {
 		handle, err := adapter.ResumeWithLease(ctx, req, plan, checkpoint, target, lease, command)
-		return handle, err, resumeProtocolCleanupResult{}
+		return handle, err, checkpointResumeCleanup(err)
 	}
 	resumeCtx, stopResume := context.WithCancel(ctx)
 	defer stopResume()
@@ -690,19 +700,19 @@ func resumeWithLeaseWatchingProtocol(ctx context.Context, adapter LeaseAwareChec
 	defer deadline.Stop()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
-	var cleanup resumeProtocolCleanupResult
+	protocolFailed := false
 	for {
 		select {
 		case result := <-resultCh:
-			return result.handle, result.err, cleanup
+			return result.handle, result.err, checkpointResumeCleanup(result.err)
 		case <-deadline.C:
 			stopResume()
-			return nil, fmt.Errorf("checkpoint ResumeWithLease did not terminate after bounded protocol cleanup"), cleanup
+			return nil, fmt.Errorf("checkpoint ResumeWithLease did not terminate after bounded protocol cleanup"), resumeProtocolCleanupResult{}
 		case <-ticker.C:
-			if cleanup.err != nil || cleanup.confirmed {
+			if protocolFailed {
 				continue
 			}
-			handle, failed := httpAdapter.resumedProtocolFailure(req.ID, target, lease, command, checkpoint)
+			_, failed := httpAdapter.resumedProtocolFailure(req.ID, target, lease, command, checkpoint)
 			if !failed {
 				continue
 			}
@@ -710,10 +720,9 @@ func resumeWithLeaseWatchingProtocol(ctx context.Context, adapter LeaseAwareChec
 			// this prevents a concurrent VerifyKVReuse from winning the node
 			// phase race and consuming the snapshot before cancellation.
 			stopResume()
-			cleanup.err = httpAdapter.Cancel(context.WithoutCancel(ctx), handle, target)
-			if cleanup.err == nil {
-				cleanup.confirmed = true
-			}
+			// ResumeWithLease owns physical cleanup. Cancelling here as well
+			// races its release and snapshot deletion, even with the same fence.
+			protocolFailed = true
 		}
 	}
 }
@@ -3318,6 +3327,22 @@ func (m *Manager) recoverCheckpointCleanupIntents(ctx context.Context) {
 	}
 	for _, op := range rows {
 		if op == nil || (op.CleanupState != "armed" && op.CleanupState != "pending" && op.CleanupState != "failed" && op.CleanupState != "stopped" && op.CleanupState != "owned") {
+			continue
+		}
+		// A live execution owns its pending resume cleanup until it hands the
+		// reservation to recovery. The handle may still be inside reuse
+		// verification; a missing published handle is not a controller crash.
+		// mu and placementMu are taken one after the other, never nested.
+		m.mu.RLock()
+		reservation := m.reservations[op.WorkloadID]
+		m.mu.RUnlock()
+		owned := false
+		if reservation != nil {
+			m.placementMu.Lock()
+			owned = !reservation.released && !reservation.releaseRequested && reservation.checkpointOperationID == op.ID && reservation.lease != nil && reservation.lease.AcceleratorID == op.CleanupAcceleratorID && uint64(reservation.lease.FencingToken) == op.CleanupFence
+			m.placementMu.Unlock()
+		}
+		if owned {
 			continue
 		}
 		// Outer-CAS recovery rows are reconciled by
@@ -9585,7 +9610,7 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	}
 	m.beginStreamPrompt(id)
 	handle, err = startStream()
-	if handle != nil {
+	if handle != nil && !resumeCleanup.confirmed {
 		if httpAdapter, ok := adapter.(*HTTPAdapter); ok && httpAdapter.kind == "llama" {
 			m.asyncRuns.Store(id, asyncRunRef{adapter: adapter, runID: handle.ExternalID, session: session})
 		}
@@ -9610,8 +9635,8 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	}
 	if err != nil {
 		if resumeCleanup.confirmed {
-			// The bounded watcher cancelled the malformed resumed generation
-			// before ResumeWithLease returned. Its cleanup owns the signed stop;
+			// ResumeWithLease completed the signed cleanup before returning
+			// its failure. The adapter owns that physical stop boundary;
 			// let the outer defer release the controller fence and publish the
 			// visible protocol failure without issuing a second Cancel.
 			return nil, err
@@ -10121,7 +10146,7 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 			handle, err = adapter.Start(runCtx, w.Request, w.Plan, target)
 		}
 	}
-	if handle != nil {
+	if handle != nil && !resumeCleanup.confirmed {
 		m.rememberReservationBackend(reservation, adapter, target, handle)
 		m.rememberAsyncRun(id, adapter, handle)
 		if resumingCheckpoint {
@@ -10145,7 +10170,7 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 	if err != nil {
 		if resumeCleanup.confirmed {
 			// ResumeWithLease was interrupted after its live stream reported a
-			// protocol failure. The watcher completed the signed cancel, so the
+			// protocol failure. The adapter completed the signed cancel, so the
 			// defer may release the controller fence without a second adapter call.
 			return
 		}
