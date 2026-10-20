@@ -1,0 +1,80 @@
+package api
+
+import (
+	"net/http"
+	"time"
+
+	"vram-governor/internal/store"
+	"vram-governor/internal/trace"
+)
+
+func (s *Server) handleAdminTrace(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	backing, ok := s.workloadStore.(store.TraceStore)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "trace store unavailable"})
+		return
+	}
+	since := time.Time{}
+	until := time.Now().UTC()
+	for key, dest := range map[string]*time.Time{"since": &since, "until": &until} {
+		if value := r.URL.Query().Get(key); value != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": key + " must be RFC3339"})
+				return
+			}
+			*dest = parsed
+		}
+	}
+	if !until.After(since) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "until must be after since"})
+		return
+	}
+	// Declare a trailer before streaming: failed exports must not look complete.
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Trailer", "X-Trace-Complete")
+	if err := trace.Export(r.Context(), backing, since, until, w); err != nil {
+		w.Header().Set("X-Trace-Complete", "false")
+		s.log.Warn("trace export interrupted", "error", err)
+		return
+	}
+	w.Header().Set("X-Trace-Complete", "true")
+}
+func (s *Server) handleAdminFleet(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	window := time.Hour
+	switch r.URL.Query().Get("window") {
+	case "", "1h":
+	case "6h":
+		window = 6 * time.Hour
+	case "24h":
+		window = 24 * time.Hour
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "window must be 1h, 6h or 24h"})
+		return
+	}
+	backing, ok := s.workloadStore.(store.TraceStore)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "fleet store unavailable"})
+		return
+	}
+	nodes, err := s.nodes.ListNodes(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "fleet inventory unavailable"})
+		return
+	}
+	result, err := s.workloads.FleetSnapshot(r.Context(), backing, nodes, time.Now().UTC(), window)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "fleet snapshot unavailable"})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, result)
+}

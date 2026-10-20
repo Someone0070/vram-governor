@@ -6,14 +6,15 @@ import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTarget
 import { describeJob, interrupted, JobTable, typicalByModel } from "./jobs";
 import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
 import type { FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target } from "./types";
+import { FleetPage } from "./fleet";
 import "./residency.css";
 import "./console.css";
 
-type Route = {view:"farm"|"jobs"|"models"|"settings"}|{view:"rig";id:string;tab:RigTab};
+type Route = {view:"farm"|"fleet"|"jobs"|"models"|"settings"}|{view:"rig";id:string;tab:RigTab};
 function parseRoute(hash:string):Route{
   const [view,id,tab]=hash.replace(/^#\/?/,"").split("/");
   if(view==="rig"&&id)return {view:"rig",id,tab:(rigTabs.some(([k])=>k===tab)?tab:"stats") as RigTab};
-  if(view==="jobs"||view==="models"||view==="settings")return {view};
+  if(view==="fleet"||view==="jobs"||view==="models"||view==="settings")return {view};
   return {view:"farm"};
 }
 function useRoute():[Route,(hash:string)=>void]{
@@ -170,7 +171,7 @@ function Admin(){
   const both=()=>{refresh();refreshPlugs()};
   const node=route.view==="rig"?data.nodes.find(n=>n.id===route.id):undefined;
   const jobFilter=location.hash.split("/")[1]||"active";
-  const nav:[string,string,boolean][]=[["Farm","#farm",route.view==="farm"||route.view==="rig"],["Jobs","#jobs",route.view==="jobs"],["Models","#models",route.view==="models"]];
+  const nav:[string,string,boolean][]=[["Farm","#farm",route.view==="farm"||route.view==="rig"],["Fleet","#fleet",route.view==="fleet"],["Jobs","#jobs",route.view==="jobs"],["Models","#models",route.view==="models"]];
   return <div className="vg-admin c-root">
     <header className="c-header"><a href="#farm" className="c-logo"><span>VG</span><b>VRAM GOVERNOR</b></a>
       <nav>{nav.map(([label,hash,on])=><a className={on?"on":""} href={hash} key={label}>{label}</a>)}<i className="sep"/><a href="/chat/">Chat</a>{data.targets.some(t=>t.comfy_ui)&&<a href="/comfy/" target="_blank" rel="noreferrer">ComfyUI ↗</a>}<i className="sep"/><a className={route.view==="settings"?"on":""} href="#settings">Settings</a></nav>
@@ -178,6 +179,7 @@ function Admin(){
     <main className="c-main">{error&&<p className="c-bad banner">{error}</p>}
       {route.view==="farm"&&<FarmPage data={data} plugs={plugs} typical={typical} now={now} go={go}/>}
       {route.view==="rig"&&(node?<RigPage node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} tab={route.tab} typical={typical} now={now} refresh={both} go={go}/>:<div className="c-empty">{data.nodes.length?"That rig is not registered.":"Loading…"} <button className="c-btn ghost" onClick={()=>go("#farm")}>Back to the farm</button></div>)}
+      {route.view==="fleet"&&<FleetPage/>}
       {route.view==="jobs"&&<JobsPage data={data} typical={typical} now={now} filter={jobFilter} go={go}/>}
       {route.view==="models"&&<ModelsPage data={data} go={go} refresh={refresh}/>}
       {route.view==="settings"&&<SettingsPage data={data} integrations={integrations} enrollments={enrollmentData.nodes||[]} refreshEnrollments={refreshEnrollments} refresh={refresh}/>}

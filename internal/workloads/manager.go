@@ -145,6 +145,7 @@ type Manager struct {
 	passWaiters     map[string]int
 	companions      companionLeases
 	speeds          learnedSpeeds
+	traceLog        traceWriter
 	capabilityLog   capabilityWriter
 	acceleratorVRAM map[string]int64 // last telemetry VRAM per GPU (guarded by mu)
 }
@@ -6009,6 +6010,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				return admitCandidateNext
 			}
 			w = updatedWorkload
+			m.recordTraceAdmission(ctx, w, target)
 			// The linked claim is now owned by the durable running workload. Mark
 			// the transfer before any subsequent audit/stream/lifecycle branch so
 			// those branches cannot release it a second time or leak it on close.
@@ -9089,6 +9091,7 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 	}
 	m.placementMu.Unlock()
 	if stillActive {
+		m.recordTraceRelease(m.lifecycleContext(), reservation.workloadID)
 		m.mu.Lock()
 		if current := m.reservations[reservation.workloadID]; current == reservation {
 			delete(m.reservations, reservation.workloadID)
@@ -9178,6 +9181,7 @@ func (m *Manager) finishReleasedReservation(reservation *targetReservation) {
 		m.noteTargetCapacityReleasedLocked(reservation.targetID)
 	}
 	m.placementMu.Unlock()
+	m.recordTraceRelease(m.lifecycleContext(), reservation.workloadID)
 	m.mu.Lock()
 	if current := m.reservations[reservation.workloadID]; current == reservation {
 		delete(m.reservations, reservation.workloadID)

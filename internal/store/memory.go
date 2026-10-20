@@ -22,6 +22,8 @@ import (
 // MemoryStore is the concurrency-safe development implementation of the full
 // controller store. Production uses PostgresWorkloadStore.
 type MemoryStore struct {
+	reporting         memoryReporting
+	traceFacts        map[string][]TraceReservation
 	capabilityRecords []capability.Record
 	mu                sync.RWMutex
 	nodes             map[string]*domain.Node
@@ -842,6 +844,7 @@ func (m *MemoryStore) CreateWorkload(ctx context.Context, w *domain.Workload) (*
 	if existing, ok := m.workloads[w.Request.ID]; ok {
 		return cloneWorkload(existing), false, nil
 	}
+	m.indexTraceWorkloadLocked(m.workloads[w.Request.ID], cloneWorkload(w))
 	m.workloads[w.Request.ID] = cloneWorkload(w)
 	return cloneWorkload(w), true, nil
 }
@@ -864,6 +867,7 @@ func (m *MemoryStore) UpdateWorkload(ctx context.Context, w *domain.Workload) (*
 	}
 	updated := cloneWorkload(w)
 	updated.Revision = current.Revision + 1
+	m.indexTraceWorkloadLocked(m.workloads[w.Request.ID], updated)
 	m.workloads[w.Request.ID] = updated
 	return cloneWorkload(updated), nil
 }
@@ -883,6 +887,7 @@ func (m *MemoryStore) CompareAndSwapWorkload(ctx context.Context, w *domain.Work
 	}
 	updated := cloneWorkload(w)
 	updated.Revision = current.Revision + 1
+	m.indexTraceWorkloadLocked(m.workloads[w.Request.ID], updated)
 	m.workloads[w.Request.ID] = updated
 	return cloneWorkload(updated), nil
 }
@@ -1341,6 +1346,7 @@ func (m *MemoryStore) CreateResidencyTransition(ctx context.Context, transition 
 		return cloneTransition(existing), false, nil
 	}
 	stored := cloneTransition(transition)
+	m.indexTraceLoadLocked(m.transitions[transition.ID], stored)
 	m.transitions[transition.ID] = stored
 	m.transitionKeys[transition.IdempotencyKey] = transition.ID
 	return cloneTransition(stored), true, nil
@@ -1384,6 +1390,7 @@ func (m *MemoryStore) AllocateResidencyTransition(ctx context.Context, transitio
 	if allocated.FencingToken <= highwater {
 		allocated.FencingToken = highwater + 1
 	}
+	m.indexTraceLoadLocked(m.transitions[allocated.ID], allocated)
 	m.transitions[allocated.ID] = allocated
 	m.transitionKeys[allocated.IdempotencyKey] = allocated.ID
 	return cloneTransition(allocated), true, nil
@@ -1439,6 +1446,7 @@ func (m *MemoryStore) AllocateResidencyTransitionWithLease(ctx context.Context, 
 	allocated.LeaseOriginWorkloadID = lease.WorkloadID
 	allocated.LeaseOriginFencingToken = lease.FencingToken
 	allocated.LeaseOriginAllocated = true
+	m.indexTraceLoadLocked(m.transitions[allocated.ID], allocated)
 	m.transitions[allocated.ID] = allocated
 	m.transitionKeys[allocated.IdempotencyKey] = allocated.ID
 	return cloneTransition(allocated), true, nil
@@ -1489,6 +1497,7 @@ func (m *MemoryStore) CompareAndSwapResidencyTransition(ctx context.Context, tra
 	}
 	updated := cloneTransition(transition)
 	updated.Revision = expectedRevision + 1
+	m.indexTraceLoadLocked(m.transitions[updated.ID], updated)
 	m.transitions[updated.ID] = updated
 	return cloneTransition(updated), nil
 }
@@ -1515,6 +1524,7 @@ func (m *MemoryStore) UpdateResidencyTransition(ctx context.Context, transition 
 		}
 	}
 	stored := cloneTransition(transition)
+	m.indexTraceLoadLocked(m.transitions[transition.ID], stored)
 	m.transitions[transition.ID] = stored
 	return cloneTransition(stored), nil
 }
@@ -1937,6 +1947,7 @@ func (m *MemoryStore) ReserveAndLinkBudgetClaim(ctx context.Context, principalID
 		updated.BudgetReservationCurrency = existing.Currency
 		updated.Revision++
 		updated.UpdatedAt = time.Now().UTC()
+		m.indexTraceWorkloadLocked(m.workloads[workloadID], updated)
 		m.workloads[workloadID] = updated
 		return cloneBudget(existing), cloneWorkload(updated), true, false, nil
 	}
@@ -1972,6 +1983,7 @@ func (m *MemoryStore) ReserveAndLinkBudgetClaim(ctx context.Context, principalID
 	updated.Revision++
 	updated.UpdatedAt = now
 	m.budgets[workloadID] = reservation
+	m.indexTraceWorkloadLocked(m.workloads[workloadID], updated)
 	m.workloads[workloadID] = updated
 	return cloneBudget(reservation), cloneWorkload(updated), true, true, nil
 }
