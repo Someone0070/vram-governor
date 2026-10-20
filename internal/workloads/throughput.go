@@ -56,6 +56,7 @@ func slower(a, b *tpsStat) bool {
 }
 
 type curveJob struct {
+	model   string
 	id      string
 	written int64
 	writing bool
@@ -94,7 +95,11 @@ func (w *parkWatch) sampleCurveLocked(targetID string, jobs []curveJob, now time
 		if curve[len(jobs)] == nil {
 			curve[len(jobs)] = &tpsStat{}
 		}
-		curve[len(jobs)].add(float64(written)/now.Sub(at).Seconds(), now)
+		sample := float64(written) / now.Sub(at).Seconds()
+		curve[len(jobs)].add(sample, now)
+		if w.persistCurve != nil {
+			w.persistCurve(targetID, jobs[0].model, len(jobs), sample, now)
+		}
 	}
 	for _, job := range jobs {
 		w.prevTokens[job.id] = job.written

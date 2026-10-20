@@ -82,12 +82,14 @@ type parkWatch struct {
 	latency map[string]time.Duration // target -> measured pause-to-freed time
 	parks   map[string]parkRecord    // workload -> its pauses
 	// throughput curve (throughput.go)
-	curves     map[string]map[int]*tpsStat // target -> job count -> combined tok/s
-	prevTokens map[string]int64            // workload -> tokens written at the last tick
-	prevSet    map[string]string           // target -> its jobs at the last tick
-	prevAt     map[string]time.Time
-	answers    map[string][]answerSample // model -> recent finished output lengths
-	shared     map[string]time.Time      // workload -> last seen running beside another job
+	curves          map[string]map[int]*tpsStat // target -> job count -> combined tok/s
+	prevTokens      map[string]int64            // workload -> tokens written at the last tick
+	prevSet         map[string]string           // target -> its jobs at the last tick
+	prevAt          map[string]time.Time
+	answers         map[string][]answerSample // model -> recent finished output lengths
+	peakConcurrency map[string]int
+	persistCurve    func(string, string, int, float64, time.Time)
+	shared          map[string]time.Time // workload -> last seen running beside another job
 }
 
 type parkRecord struct {
@@ -328,13 +330,21 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 		jobs := make([]curveJob, 0, len(state.jobs))
 		writing := 0
 		for _, job := range state.jobs {
-			jobs = append(jobs, curveJob{id: job.placement.workloadID, written: job.written, writing: job.writing})
+			jobs = append(jobs, curveJob{id: job.placement.workloadID, model: job.placement.model, written: job.written, writing: job.writing})
 			running[job.placement.workloadID] = true
 			if job.writing {
 				writing++
 			}
 		}
 		w.sampleCurveLocked(targetID, jobs, now)
+		if w.peakConcurrency == nil {
+			w.peakConcurrency = map[string]int{}
+		}
+		for _, job := range state.jobs {
+			if len(state.jobs) > w.peakConcurrency[job.placement.workloadID] {
+				w.peakConcurrency[job.placement.workloadID] = len(state.jobs)
+			}
+		}
 		if len(state.jobs) > 1 {
 			if w.shared == nil {
 				w.shared = map[string]time.Time{}
@@ -399,6 +409,7 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 	for id, seen := range w.shared {
 		if now.Sub(seen) > time.Hour {
 			delete(w.shared, id)
+			delete(w.peakConcurrency, id)
 		}
 	}
 	w.mu.Unlock()

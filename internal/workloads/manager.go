@@ -143,6 +143,7 @@ type Manager struct {
 	passWaiters     map[string]int
 	companions      companionLeases
 	speeds          learnedSpeeds
+	capabilityLog   capabilityWriter
 	acceleratorVRAM map[string]int64 // last telemetry VRAM per GPU (guarded by mu)
 }
 
@@ -261,7 +262,7 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 	if leaseTTL <= 0 {
 		leaseTTL = 30 * time.Second
 	}
-	return &Manager{
+	m := &Manager{
 		log: log, store: backing, leaseTTL: leaseTTL, startedAt: time.Now().UTC(),
 		adapters: make(map[string]Adapter), targets: make(map[string]Target), retiredTargets: make(map[string]Target), targetGenerations: make(map[string]uint64),
 		cancels: make(map[string]context.CancelFunc), cancelling: make(map[string]struct{}), pendingStreams: make(map[string]*pendingStream), streamSessions: make(map[string]*streamSession), subscribers: make(map[chan domain.AuditEvent]struct{}),
@@ -288,6 +289,8 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 		modelCapacityPolicies:          make(map[string]int),
 		recoveryWake:                   make(chan struct{}, 1),
 	}
+	m.loadCapabilitySpeeds()
+	return m
 }
 
 func (m *Manager) RegisterAdapter(adapter Adapter) {
@@ -7869,6 +7872,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		if lease := m.targetLeases[target.ID]; lease != nil {
 			m.targetActive[target.ID]++
 			m.activePlacements[workloadID] = placement
+			m.noteCapabilityConcurrencyLocked(placement.targetID)
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
 			m.residencyAdmissionMu.Unlock()
@@ -7899,6 +7903,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			}
 			placement.sharedObserved = true
 			m.activePlacements[workloadID] = placement
+			m.noteCapabilityConcurrencyLocked(placement.targetID)
 			profileKey, classes, runtimeVersions := m.sharingProfileKeyLocked(placement)
 			exactProfileKey := m.sharingExactProfileKeyLocked(placement, profileKey)
 			m.placementMu.Unlock()
@@ -7987,6 +7992,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		m.targetActive[target.ID] = 1
 		m.targetLeases[target.ID] = lease
 		m.activePlacements[workloadID] = placement
+		m.noteCapabilityConcurrencyLocked(placement.targetID)
 		m.placementMu.Unlock()
 		targetFence.Unlock()
 		m.residencyAdmissionMu.Unlock()

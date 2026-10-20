@@ -15,16 +15,18 @@ import (
 	"sync"
 	"time"
 
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 )
 
 // MemoryStore is the concurrency-safe development implementation of the full
 // controller store. Production uses PostgresWorkloadStore.
 type MemoryStore struct {
-	mu       sync.RWMutex
-	nodes    map[string]*domain.Node
-	engines  map[string]*domain.EngineInstance       // by engine ID
-	profiles map[string][]*domain.PerformanceProfile // by node ID
+	capabilityRecords []capability.Record
+	mu                sync.RWMutex
+	nodes             map[string]*domain.Node
+	engines           map[string]*domain.EngineInstance       // by engine ID
+	profiles          map[string][]*domain.PerformanceProfile // by node ID
 
 	jobs                  map[string]*domain.Job                            // by job ID
 	workItems             map[string]map[string]map[string]*domain.WorkItem // job -> item -> operation version

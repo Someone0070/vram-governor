@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/nodetransport"
 	checkpointRuntime "vram-governor/internal/runtime"
@@ -529,6 +530,15 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch env.Type {
+		case wsproto.MsgLoadObservation:
+			var observation capability.LoadObservation
+			if err := json.Unmarshal(env.Payload, &observation); err != nil {
+				s.log.Warn("invalid load observation", "node_id", reg.NodeID)
+				continue
+			}
+			if err := s.recordCapability(ctx, reg.NodeID, observation); err != nil {
+				s.log.Warn("load observation unavailable", "node_id", reg.NodeID, "error", err)
+			}
 		case wsproto.MsgHeartbeat:
 			var heartbeat struct {
 				wsproto.HeartbeatPayload

@@ -184,10 +184,13 @@ func (c WarmRAMConfig) Validate() error {
 // discovery verifies model, context, and parallel slot capacity; the explicit
 // values are conservative fallbacks for older or locked-down servers.
 type LlamaCPPServerConfig struct {
-	ID               string `yaml:"id"`
-	Endpoint         string `yaml:"endpoint"`
-	PublicEndpoint   string `yaml:"public_endpoint"`
-	AcceleratorIndex int    `yaml:"accelerator_index"`
+	JournalUnit              string         `yaml:"journal_unit"`
+	PresetFile               string         `yaml:"preset_file"`
+	DeviceAcceleratorIndexes map[string]int `yaml:"device_accelerator_indexes"`
+	ID                       string         `yaml:"id"`
+	Endpoint                 string         `yaml:"endpoint"`
+	PublicEndpoint           string         `yaml:"public_endpoint"`
+	AcceleratorIndex         int            `yaml:"accelerator_index"`
 	// CompanionAcceleratorIndexes lists further GPUs this server uses (a
 	// router splitting models across cards).
 	CompanionAcceleratorIndexes []int                  `yaml:"companion_accelerator_indexes"`

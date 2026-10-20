@@ -441,11 +441,12 @@ type MsgType string
 
 const (
 	// Node -> Controller
-	MsgRegister     MsgType = "register"
-	MsgHeartbeat    MsgType = "heartbeat"
-	MsgTelemetry    MsgType = "telemetry"
-	MsgCapabilities MsgType = "capabilities"
-	MsgEvent        MsgType = "event"
+	MsgRegister        MsgType = "register"
+	MsgHeartbeat       MsgType = "heartbeat"
+	MsgTelemetry       MsgType = "telemetry"
+	MsgLoadObservation MsgType = "load_observation"
+	MsgCapabilities    MsgType = "capabilities"
+	MsgEvent           MsgType = "event"
 
 	// Controller -> Node
 	MsgAck           MsgType = "ack"

@@ -38,6 +38,7 @@ func (m *Manager) observeSpeed(workload *domain.Workload, target Target) {
 		return
 	}
 	performance := workload.Execution.Performance
+	m.persistCapabilitySpeed(workload, target)
 	if performance.DecodeTPS <= 0 || performance.PromptTPS <= 0 || performance.CompletionTokens < 16 {
 		return // too short to say anything about speed
 	}

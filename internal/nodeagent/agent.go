@@ -109,7 +109,8 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, logSnapshots ...fun
 		log.Error("node command recovery initialization failed; refusing controller connection", "error", "startup recovery could not be completed")
 		return
 	}
-
+	commands.capabilityOnce.Do(func() { commands.capability = newCapabilityObserver(cfg.NodeID) })
+	commands.capability.startLoop(ctx, cfg)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -226,6 +227,10 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 	}
 	establishedAt := time.Now()
 	sessionCtx, cancelSession := context.WithCancel(ctx)
+	commands.capabilityOnce.Do(func() { commands.capability = newCapabilityObserver(cfg.NodeID) })
+	observer := commands.capability
+	sessionCtx = context.WithValue(sessionCtx, capabilityObserverKey{}, observer)
+	observer.startLoop(ctx, cfg)
 	defer cancelSession()
 
 	errCh := make(chan error, 2)
@@ -301,7 +306,22 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 					errCh <- err
 					return
 				}
+			case <-observer.ready:
+				observation, ok := observer.next()
+				if !ok {
+					continue
+				}
+				if err := sendEnvelope(sessionCtx, conn, wsproto.MsgLoadObservation, observation); err != nil {
+					observer.wake()
+					errCh <- err
+					return
+				}
+				observer.sent()
 			case telemetry := <-telemetryCh:
+				observer.mu.Lock()
+				observer.telemetry = append([]wsproto.AcceleratorTelemetry(nil), telemetry.Accelerators...)
+				observer.telemetryAt = time.Now()
+				observer.mu.Unlock()
 				if err := sendEnvelope(sessionCtx, conn, wsproto.MsgTelemetry, telemetry); err != nil {
 					errCh <- err
 					return

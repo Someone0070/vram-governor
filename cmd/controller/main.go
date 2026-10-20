@@ -406,6 +406,9 @@ func main() {
 	}
 }
 
+// importCalibrationPath is a one-shot maintenance mode: no listener starts.
+var importCalibrationPath string
+
 // prepareController parses command-line options and validates the complete
 // configuration before any listener, database connection, or worker starts.
 // Deployment tooling uses -check-config as a side-effect-free preflight.

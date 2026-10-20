@@ -35,8 +35,10 @@ import (
 )
 
 type commandProcessor struct {
-	cfg *Config
-	log *slog.Logger
+	capability     *capabilityObserver
+	capabilityOnce sync.Once
+	cfg            *Config
+	log            *slog.Logger
 	// handleMu serializes independent signed command requests without being
 	// held by the processor's state mutex during a runtime call.  A managed
 	// checkpoint driver can synchronously re-enter Handle for the signed
@@ -4325,9 +4327,17 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 			// confirmed absent, so this is a definite failure, not an uncertain
 			// state to wait out until the command expires.
 			if load && observedState == llamaStateUnloaded && (sawTransitional || time.Since(mutatedAt) > 3*time.Second) && routerModelLoadFailed(ctx, server, model) {
+				if observer, _ := ctx.Value(capabilityObserverKey{}).(*capabilityObserver); observer != nil {
+					observer.finishAsync(server, model, "failed", "")
+				}
 				return nil, "model failed to load in the runtime"
 			}
 			if observedState != llamaStateTransitional && (observedState == llamaStateLoaded) == load {
+				if load {
+					if observer, _ := ctx.Value(capabilityObserverKey{}).(*capabilityObserver); observer != nil {
+						observer.finishAsync(server, model, "loaded", "")
+					}
+				}
 				if p.warmRAM != nil {
 					if err := p.warmRAM.ReleaseModelFor(targetID, model); err != nil {
 						if load || p.warmRAM.HasEntryFor(targetID, model) {
@@ -5052,6 +5062,14 @@ func (p *commandProcessor) routerTarget(targetID string) (LlamaCPPServerConfig, 
 	return LlamaCPPServerConfig{}, false
 }
 
+type routerMutationHTTPError struct {
+	status int
+	detail string
+}
+
+func (e *routerMutationHTTPError) Error() string {
+	return fmt.Sprintf("router mutation returned status %d: %s", e.status, e.detail)
+}
 func mutateRouterModel(ctx context.Context, endpoint, model string, load bool) error {
 	path := "/models/unload"
 	if load {
@@ -5069,7 +5087,8 @@ func mutateRouterModel(ctx context.Context, endpoint, model string, load bool) e
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("router mutation returned status %d", response.StatusCode)
+		detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return &routerMutationHTTPError{status: response.StatusCode, detail: strings.TrimSpace(string(detail))}
 	}
 	return nil
 }
@@ -5089,7 +5108,20 @@ func mutateRuntimeModel(ctx context.Context, server LlamaCPPServerConfig, model 
 	if !server.RouterManaged {
 		return fmt.Errorf("runtime lifecycle was discovered but no allowlisted mutation protocol is configured")
 	}
-	return mutateRouterModel(ctx, server.Endpoint, model, load)
+	observer, _ := ctx.Value(capabilityObserverKey{}).(*capabilityObserver)
+	if load && observer != nil {
+		observer.start(server, model, false)
+	}
+	err := mutateRouterModel(ctx, server.Endpoint, model, load)
+	if load && err != nil && observer != nil {
+		var rejected *routerMutationHTTPError
+		if errors.As(err, &rejected) {
+			observer.finishAsync(server, model, "failed", err.Error())
+		} else {
+			observer.requestError(server, model, err.Error())
+		}
+	}
+	return err
 }
 
 func isOllamaServer(ctx context.Context, server LlamaCPPServerConfig) bool {

@@ -12,6 +12,8 @@ func (s *Server) routes(dashboardFS http.FileSystem) {
 	s.mux.HandleFunc("GET /nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /nodes/{id}", s.handleGetNode)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /v1/admin/capability", s.handleCapability)
+	s.mux.HandleFunc("GET /v1/admin/capability/predict", s.handleCapabilityPredict)
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealthz)
 	s.mux.HandleFunc("POST /auth/session", s.handleCreateSession)
 	s.mux.HandleFunc("GET /auth/whoami", s.handleWhoAmI)
