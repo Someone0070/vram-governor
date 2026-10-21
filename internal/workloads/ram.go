@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"time"
 
 	"vram-governor/internal/capability"
@@ -89,8 +90,16 @@ func (m *Manager) RAMHints(ctx context.Context, now time.Time, sizes map[string]
 	}
 	plan.Holds, plan.Assignments = holds, assignments
 	views := planner.Views(records)
-	history := []planner.RAMUse{}
-	seen := map[string]bool{}
+	// The history is kept between ticks and only rows finished since the last
+	// walk are read: re-reading 24 h of workload bodies every 3 s took 77% of
+	// the controller's CPU and ~8 GB of allocation per 30 s in production.
+	m.ramHistory.mu.Lock()
+	defer m.ramHistory.mu.Unlock()
+	if m.ramHistory.seen == nil {
+		m.ramHistory.seen = map[string]bool{}
+	}
+	seen := m.ramHistory.seen
+	fresh := []planner.RAMUse{}
 	add := func(row store.TraceRow) error {
 		if row.Workload.CancellationOwner != "" {
 			return nil
@@ -110,12 +119,31 @@ func (m *Manager) RAMHints(ctx context.Context, now time.Time, sizes map[string]
 		if u.Work <= 0 {
 			u.Work = float64(max(1, r.ContextTokens, r.MaxOutput))
 		}
-		history = append(history, u)
+		fresh = append(fresh, u)
 		return nil
 	}
 	since := now.Add(-ramHistoryWindow)
-	if err := trace.Walk(ctx, backing, since, now, add); err != nil {
-		return nil, err
+	walkFrom := since
+	if !m.ramHistory.walked.IsZero() && m.ramHistory.walked.After(since) {
+		walkFrom = m.ramHistory.walked
+	}
+	if walkFrom.Before(now) {
+		if err := trace.Walk(ctx, backing, walkFrom, now, add); err != nil {
+			return nil, err
+		}
+		m.ramHistory.walked = now
+	}
+	kept := m.ramHistory.uses[:0]
+	for _, u := range m.ramHistory.uses {
+		if !u.Arrival.Before(since) {
+			kept = append(kept, u)
+		}
+	}
+	m.ramHistory.uses = append(kept, fresh...)
+	history := append([]planner.RAMUse(nil), m.ramHistory.uses...)
+	if len(seen) > 4*len(m.ramHistory.uses)+1024 {
+		// Forget ids that aged out with their uses.
+		m.ramHistory.seen = map[string]bool{}
 	}
 	active, err := backing.ListFleetActive(ctx)
 	if err != nil {
@@ -212,4 +240,12 @@ func (m *Manager) parkedRAM(rows []store.TraceRow, records []capability.Record, 
 		bytes[node] += int64(math.Ceil(float64(max(int64(1), prompt+tokens)) * perToken))
 	}
 	return bytes, unknown
+}
+
+// ramHistoryCache holds the decayed-demand history between RAM hint ticks.
+type ramHistoryCache struct {
+	mu     sync.Mutex
+	uses   []planner.RAMUse
+	seen   map[string]bool
+	walked time.Time
 }

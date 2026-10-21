@@ -77,3 +77,38 @@ func TestRAMHintsUseBoundedHistoryAndAccountParkedKV(t *testing.T) {
 		t.Fatalf("unmeasured parked KV assumed zero: %+v err=%v", hints, err)
 	}
 }
+
+type ramSinceStore struct {
+	*store.MemoryStore
+	sinces []time.Time
+}
+
+func (s *ramSinceStore) ListTracePage(ctx context.Context, since, until time.Time, cursor store.TraceCursor, limit int) ([]store.TraceRow, error) {
+	if cursor == (store.TraceCursor{}) {
+		s.sinces = append(s.sinces, since)
+	}
+	return s.MemoryStore.ListTracePage(ctx, since, until, cursor, limit)
+}
+
+// Each RAM hint tick reads only rows finished since the previous tick and
+// keeps the earlier history in memory: re-reading the whole window every 3 s
+// used 77% of the controller's CPU in production.
+func TestRAMHintsReadHistoryIncrementally(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	backing := &ramSinceStore{MemoryStore: store.NewMemoryStore()}
+	m := NewManager(quietLogger(), backing, time.Second)
+	defer m.Close()
+	m.RegisterAdapter(NewMockAdapter())
+	m.RegisterTarget(Target{ID: "route", NodeID: "node", Adapter: "mock", Enabled: true, AcceleratorID: "node-gpu0", Models: []string{"big"}})
+	if _, err := m.RAMHints(ctx, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(3 * time.Second)
+	if _, err := m.RAMHints(ctx, later, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(backing.sinces) != 2 || !backing.sinces[1].Equal(now) {
+		t.Fatalf("second tick did not resume from the first: %v", backing.sinces)
+	}
+}

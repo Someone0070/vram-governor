@@ -26,6 +26,7 @@ import (
 type Manager struct {
 	promptCache       promptCacheState
 	planner           plannerControl
+	ramHistory        ramHistoryCache
 	instances         instanceControlState
 	probes            probeControlState
 	inference         inferenceState
