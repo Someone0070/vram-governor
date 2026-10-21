@@ -623,6 +623,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			}
 			if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
 				s.handleTelemetry(ctx, reg.NodeID, tel)
+				s.observeProgressRuntimeVRAM(reg.NodeID, env.Payload)
 			}) {
 				return
 			}

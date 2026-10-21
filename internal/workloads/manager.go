@@ -24,6 +24,7 @@ import (
 )
 
 type Manager struct {
+	progress          progressWatch
 	promptCache       promptCacheState
 	planner           plannerControl
 	ramHistory        ramHistoryCache
@@ -3212,12 +3213,13 @@ func (m *Manager) Start(ctx context.Context) {
 	// Reserve the loop wait-group slots before publishing that startup is
 	// complete. Close may race this boundary, but it will either wait for the
 	// reserved goroutines or observe the closed state and skip their launch.
-	m.loopWG.Add(3)
+	m.loopWG.Add(4)
 	m.lifecycleStarting = false
 	m.lifecycleMu.Unlock()
 	go func() { defer m.loopWG.Done(); m.loop(recoveryCtx) }()
 	go func() { defer m.loopWG.Done(); m.notificationLoop(recoveryCtx) }()
 	go func() { defer m.loopWG.Done(); m.plannerLoop(recoveryCtx) }()
+	go func() { defer m.loopWG.Done(); m.progressLoop(recoveryCtx) }()
 	go m.residencyRecoveryLoop(recoveryCtx)
 	go m.slowWatchdogLoop(recoveryCtx)
 	go m.parkWatchdogLoop(recoveryCtx)
@@ -5467,11 +5469,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	})
 
 	affinityTarget, affinityWait := "", false
-	if boundTarget == "" {
+	if boundTarget == "" && !m.progressWorkloadSafe(w) {
 		eligible := make([]Target, 0, len(targets))
 		for _, target := range targets {
 			_, circuitOpen := m.providerCircuitOpen(target.ID)
-			if target.Adapter != w.Request.Adapter || target.Cloud && w.Request.Egress == domain.EgressLocalOnly || m.runtimeUnavailable(target, req.Model) || circuitOpen || m.targetRetryCoolingDown(w, target) || m.plannerAdmissionBlocked(target, req.Model) {
+			if target.Adapter != w.Request.Adapter || target.Cloud && w.Request.Egress == domain.EgressLocalOnly || m.runtimeUnavailable(target, req.Model) || circuitOpen || m.targetRetryCoolingDown(w, target) || (!m.progressWorkloadSafe(w) && m.plannerAdmissionBlocked(target, req.Model)) {
 				continue
 			}
 			if req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
@@ -5545,7 +5547,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": provider retry cooldown until "+retryAt.UTC().Format(time.RFC3339)))
 			continue
 		}
-		if retryAt, open := m.providerCircuitOpen(target.ID); open {
+		if retryAt, open := m.providerCircuitOpen(target.ID); open && !m.progressWorkloadSafe(w) {
 			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": provider circuit open until "+retryAt.UTC().Format(time.RFC3339)))
 			continue
 		}
@@ -5559,7 +5561,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			}
 			continue
 		}
-		if boundTarget == "" && target.ID != affinityTarget && slowerRouteOnFastestGPUs(fastest, target, speedViews, w.Request, req) {
+		if !m.progressWorkloadSafe(w) && boundTarget == "" && target.ID != affinityTarget && slowerRouteOnFastestGPUs(fastest, target, speedViews, w.Request, req) {
 			blockers = append(blockers, coded(domain.BlockerCapacity, fmt.Sprintf("%s: waiting for the faster route %s, which shares its GPUs", target.ID, fastest.ID)))
 			continue
 		}
@@ -5660,7 +5662,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			m.residencyAdmissionMu.Unlock()
 		}
 		target = m.targetByID(target.ID)
-		if m.plannerAdmissionBlocked(target, req.Model) {
+		if !m.progressWorkloadSafe(w) && m.plannerAdmissionBlocked(target, req.Model) {
 			unlockAdmission()
 			blockers = append(blockers, target.ID+": planner is draining placement")
 			continue

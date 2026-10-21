@@ -98,6 +98,9 @@ func (m *Manager) unresolvedResidencyBlocker(ctx context.Context, target Target,
 // Provider rate limits remain authoritative for cloud routes; a local hint must
 // not hide a newly free slot from a workload that was waiting for capacity.
 func (m *Manager) targetRetryCoolingDown(w *domain.Workload, target Target) bool {
+	if m.progressWorkloadSafe(w) {
+		return false
+	}
 	retryAt := w.TargetRetryAfter[target.ID]
 	if !retryAt.After(time.Now()) {
 		return false

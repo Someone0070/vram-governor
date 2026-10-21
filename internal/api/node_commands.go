@@ -1606,7 +1606,7 @@ func (s *Server) sendNodeCommand(ctx context.Context, command *domain.NodeComman
 	if command.Command == "load_model" && s.workloads != nil {
 		targetID, _ := command.Args["target_id"].(string)
 		model, _ := command.Args["model"].(string)
-		if err := s.workloads.ValidateModelLoadCards(ctx, targetID, model); err != nil {
+		if err := s.workloads.ValidateModelLoadCommandCards(ctx, targetID, model, command.IdempotencyKey); err != nil {
 			return err
 		}
 	}

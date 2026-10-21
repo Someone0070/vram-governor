@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"vram-governor/internal/store"
@@ -41,6 +43,28 @@ func (s *Server) handleAdminTrace(w http.ResponseWriter, r *http.Request) {
 	if err := trace.Export(r.Context(), backing, since, until, w); err != nil {
 		w.Header().Set("X-Trace-Complete", "false")
 		s.log.Warn("trace export interrupted", "error", err)
+		return
+	}
+	// The audit API supports at most 1000 events per read. Isolate watchdog
+	// events by owner so workload traffic cannot displace progress evidence.
+	events, err := s.workloadStore.ListAuditEvents(r.Context(), "progress-watchdog", 1000)
+	if err != nil {
+		w.Header().Set("X-Trace-Complete", "false")
+		return
+	}
+	encoder := json.NewEncoder(w)
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
+		if event.Timestamp.Before(since) || !event.Timestamp.Before(until) || !strings.HasPrefix(event.Type, "progress.") {
+			continue
+		}
+		if err := encoder.Encode(map[string]any{"type": "progress", "event": event}); err != nil {
+			w.Header().Set("X-Trace-Complete", "false")
+			return
+		}
+	}
+	if len(events) == 1000 && events[len(events)-1].Timestamp.After(since) {
+		w.Header().Set("X-Trace-Complete", "false")
 		return
 	}
 	w.Header().Set("X-Trace-Complete", "true")

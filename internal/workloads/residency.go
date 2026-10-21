@@ -749,8 +749,10 @@ func (m *Manager) ensureModelResident(ctx context.Context, target Target, model 
 // production admission path re-read the target and retain the same fences
 // through reserve, model enforcement, final validation, and runnability.
 func (m *Manager) ensureModelResidentLocked(ctx context.Context, target Target, model string, workload *domain.Workload, lease *domain.AcceleratorLease) ([]string, error) {
-	if err := m.ensureMeasuredCapacity(ctx, target, model); err != nil {
-		return nil, err
+	if !m.progressSafe(target.Adapter, model) {
+		if err := m.ensureMeasuredCapacity(ctx, target, model); err != nil {
+			return nil, err
+		}
 	}
 	if hasExact(target.ResidentModels, model) {
 		return nil, nil
@@ -772,9 +774,18 @@ func (m *Manager) ensureModelResidentLocked(ctx context.Context, target Target, 
 	var transitionIDs []string
 	var evicted []string
 	capacityScheduling := multiResidentAdmissionConfigured(target)
+	if m.progressSafe(target.Adapter, model) {
+		if err := m.progressFreeMemory(ctx, target, model, workload.Request.ID); err != nil {
+			return nil, err
+		}
+		capacityScheduling = false
+	}
 	maxResident := target.MaxResidentModels
 	if !capacityScheduling && maxResident <= 0 {
 		maxResident = 1
+	}
+	if m.progressSafe(target.Adapter, model) {
+		maxResident = 0
 	}
 	priority := requestedPriority(workload)
 	if maxResident > 0 {
@@ -1196,6 +1207,9 @@ func (m *Manager) checkExclusiveUnmeasuredPlacement(target Target, excludeWorklo
 }
 
 func (m *Manager) checkResidentCapacityExcluding(ctx context.Context, target Target, requested, excludeWorkloadID string) error {
+	if m.progressSafe(target.Adapter, requested) {
+		return m.progressFreeMemory(ctx, target, requested, excludeWorkloadID)
+	}
 	total, reserve, hardCap, capacityErr := targetCapacityBytes(target)
 	if capacityErr != nil {
 		return capacityErr
@@ -1794,7 +1808,7 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 		}
 	}
 	if to == domain.ResidencyHotVRAM {
-		if err := m.checkLoadCards(ctx, target, model); err != nil {
+		if err := m.checkLoadCards(ctx, target, model, workloadID); err != nil {
 			return nil, err
 		}
 	}
@@ -1886,7 +1900,7 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 		}
 	}
 	if err == nil && to == domain.ResidencyHotVRAM {
-		err = m.checkLoadCards(runCtx, target, model)
+		err = m.checkLoadCards(runCtx, target, model, workloadID)
 	}
 	if err == nil {
 		localNode := target.AcceleratorID != "" && !target.Cloud && m.nodes != nil
@@ -2318,6 +2332,8 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 	if err := m.acceptSucceededResidencyTransition(ctx, transition, target, nil, 0, targetGeneration); err != nil {
 		return transition, err
 	}
+	// Authoritative cache reclaim supersedes all earlier process/card samples.
+	m.progress.runtimeReclaimed.Store(target.ID, time.Now().UTC())
 	m.auditActor(ctx, workload.Request.OwnerID, "", workload.Request.ID, "residency.transition.succeeded", "info", transition)
 	return transition, nil
 }

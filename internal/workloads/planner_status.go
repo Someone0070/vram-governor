@@ -2,6 +2,8 @@ package workloads
 
 import (
 	"context"
+	"sort"
+	"strings"
 	"time"
 	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
@@ -14,6 +16,7 @@ func (m *Manager) PlannerStatus(ctx context.Context) (map[string]any, error) {
 			runtime = *cached
 		}
 		result := plannerStatusBase(runtime)
+		result["progress"] = m.ProgressStatus()
 		result["healthy"] = false
 		result["health_reason"] = "planner state unavailable"
 		return result, nil
@@ -22,6 +25,7 @@ func (m *Manager) PlannerStatus(ctx context.Context) (map[string]any, error) {
 	health := m.plannerHealthLocked()
 	m.planner.mu.Unlock()
 	result := plannerStatusBase(runtime)
+	result["progress"] = m.ProgressStatus()
 	for key, value := range health {
 		result[key] = value
 	}
@@ -62,5 +66,14 @@ func (m *Manager) PlannerStatus(ctx context.Context) (map[string]any, error) {
 }
 
 func plannerStatusBase(runtime store.PlannerRuntime) map[string]any {
-	return map[string]any{"mode": runtime.Mode, "disk_mode": runtime.DiskMode, "objective": runtime.Objective.Effective(), "live_models": runtime.LiveModels, "shadow_models": runtime.ShadowModels, "prediction_error": 0.0, "scored_decisions": 0, "in_flight_actions": []store.PlannerAction{}, "last_actions": []store.PlannerAction{}, "current_plan": nil}
+	reasons := []string{}
+	if runtime.Mode == "off" {
+		for model, reason := range runtime.ShadowModels {
+			if strings.HasPrefix(reason, "progress watchdog:") {
+				reasons = append(reasons, model+": "+reason)
+			}
+		}
+	}
+	sort.Strings(reasons)
+	return map[string]any{"mode_reason": strings.Join(reasons, "; "), "mode": runtime.Mode, "disk_mode": runtime.DiskMode, "objective": runtime.Objective.Effective(), "live_models": runtime.LiveModels, "shadow_models": runtime.ShadowModels, "prediction_error": 0.0, "scored_decisions": 0, "in_flight_actions": []store.PlannerAction{}, "last_actions": []store.PlannerAction{}, "current_plan": nil}
 }

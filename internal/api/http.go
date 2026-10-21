@@ -21,6 +21,7 @@ func (s *Server) routes(dashboardFS http.FileSystem) {
 	s.mux.HandleFunc("GET /v1/admin/ram", s.handleAdminRAM)
 	s.mux.HandleFunc("GET /v1/admin/disk", s.handleAdminDisk)
 	s.mux.HandleFunc("GET /v1/admin/capability", s.handleCapability)
+	s.mux.HandleFunc("GET /v1/admin/progress", s.handleProgress)
 	s.mux.HandleFunc("GET /v1/admin/planner", s.handlePlanner)
 	s.mux.HandleFunc("POST /v1/admin/planner", s.handlePlannerUpdate)
 	s.mux.HandleFunc("GET /v1/admin/planner/decisions", s.handlePlannerDecisions)

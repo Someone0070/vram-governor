@@ -9,6 +9,7 @@ import (
 
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
+	"vram-governor/internal/workloads"
 	"vram-governor/internal/wsproto"
 )
 
@@ -93,11 +94,26 @@ func (s *Server) settleCommandLedger(ctx context.Context, original *domain.NodeC
 	if result == nil || result.ID != original.ID || result.NodeID != original.NodeID || result.Uncertain || result.OK != (status.Status == "succeeded") {
 		return nil, false, fmt.Errorf("unresolved: invalid ledger result")
 	}
-	if result.OK {
+	// Residency mutations carry an additional semantic binding. Other command
+	// kinds are correlated by the authenticated ledger's exact ID/key pair and
+	// their own projection validator (runtime profiles retain their CAS claim).
+	if result.OK && residencyMutation(original.Command) {
 		fingerprint := wsproto.ResidencyCommandFingerprint(original.NodeID, original.Command, original.IdempotencyKey, original.Args)
 		if result.Result["command_fingerprint"] != fingerprint || result.Result["command_id"] != original.ID || result.Result["idempotency_key"] != original.IdempotencyKey {
 			return nil, false, fmt.Errorf("unresolved: ledger result binding mismatch")
 		}
+	}
+	var profileClaim *workloads.RuntimeProfileResultClaim
+	if result.OK && original.Command == "switch_runtime_profile" {
+		if s.workloads == nil {
+			return nil, false, fmt.Errorf("runtime profile manager unavailable")
+		}
+		var err error
+		profileClaim, err = s.workloads.ClaimRuntimeProfileResult(original.IdempotencyKey, original.NodeID, result.Result)
+		if err != nil {
+			return nil, false, err
+		}
+		defer profileClaim.Release()
 	}
 	for {
 		current, err := s.workloadStore.GetNodeCommand(ctx, original.ID)
@@ -130,6 +146,18 @@ func (s *Server) settleCommandLedger(ctx context.Context, original *domain.NodeC
 		}
 		if err != nil {
 			return nil, false, err
+		}
+		if profileClaim != nil {
+			if err := profileClaim.Project(result.Result); err != nil {
+				return nil, false, err
+			}
+		}
+		if result.OK && original.Command == "refresh_capabilities" {
+			body, _ := json.Marshal(result.Result)
+			var capabilities wsproto.CapabilitiesPayload
+			if json.Unmarshal(body, &capabilities) == nil {
+				s.registerAdapterAdvertisements(original.NodeID, capabilities.Adapters)
+			}
 		}
 		if s.workloads != nil {
 			s.workloads.NotifyResidencyRecovery()

@@ -10,9 +10,12 @@ import (
 // This is a final dispatch guard, including planner and rollback callers which
 // do not go through demand admission's foreign-target reclaim path. Reclaim
 // must finish authoritatively before a load can cross the node boundary.
-func (m *Manager) checkLoadCards(ctx context.Context, target Target, model string) error {
+func (m *Manager) checkLoadCards(ctx context.Context, target Target, model string, excludeWorkloadID ...string) error {
 	if target.Cloud || target.AcceleratorID == "" {
 		return nil
+	}
+	if m.progressSafe(target.Adapter, model) {
+		return m.progressFreeMemory(ctx, target, model, excludeWorkloadID...)
 	}
 	rows, err := m.store.ListModelResidencies(ctx)
 	if err != nil {
@@ -36,6 +39,9 @@ func (m *Manager) checkLoadCards(ctx context.Context, target Target, model strin
 			}
 		}
 		for _, resident := range models {
+			if !m.residentOccupiesCard(ctx, t, resident) {
+				continue
+			}
 			if t.ID == target.ID && resident == model {
 				continue
 			}
@@ -140,6 +146,40 @@ func (m *Manager) ValidateModelLoadCards(ctx context.Context, targetID, model st
 	target := m.targetByID(targetID)
 	if target.ID == "" {
 		return nil
+	}
+	return m.checkLoadCards(ctx, target, model)
+}
+
+// ValidateModelLoadCommandCards permits only the exact queued admission's own
+// reservation at the final signed-command boundary. A reservation is not an
+// active stream; an unrelated/raw command cannot borrow this exclusion.
+func (m *Manager) ValidateModelLoadCommandCards(ctx context.Context, targetID, model, commandKey string) error {
+	target := m.targetByID(targetID)
+	if target.ID == "" {
+		return nil
+	}
+	if !m.progressSafe(target.Adapter, model) || commandKey == "" {
+		return m.checkLoadCards(ctx, target, model)
+	}
+	transitions, err := m.store.ListTargetResidencyTransitions(ctx, targetID, model)
+	if err != nil {
+		return err
+	}
+	for _, tr := range transitions {
+		if tr.IdempotencyKey != commandKey || tr.WorkloadID == "" || tr.ToTier != domain.ResidencyHotVRAM || !tr.LeaseOriginAllocated || (tr.Status != domain.ResidencyTransitionRunning && tr.Status != domain.ResidencyTransitionPlanned) {
+			continue
+		}
+		w, err := m.store.GetWorkload(ctx, tr.WorkloadID)
+		if err != nil || !queuedWorkload(w) {
+			continue
+		}
+		m.mu.RLock()
+		r := m.reservations[tr.WorkloadID]
+		owns := r != nil && r.targetID == targetID && r.lease != nil && r.lease.AcceleratorID == tr.LeaseOriginAcceleratorID && r.lease.WorkloadID == tr.LeaseOriginWorkloadID && r.lease.FencingToken == tr.LeaseOriginFencingToken
+		m.mu.RUnlock()
+		if owns {
+			return m.checkLoadCards(ctx, target, model, tr.WorkloadID)
+		}
 	}
 	return m.checkLoadCards(ctx, target, model)
 }

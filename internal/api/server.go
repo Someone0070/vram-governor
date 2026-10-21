@@ -678,6 +678,7 @@ func (s *Server) SetWorkloadManager(manager *workloads.Manager, backing ...store
 	if manager != nil {
 		manager.ConfigureInferenceRetention(s.heldAnswerTTL(), time.Duration(s.cfg.HoldUnattachedSeconds)*time.Second)
 		manager.SetNodeControl(s.executeNodeCommand)
+		s.configureProgress()
 		manager.SetGPUPerformanceControl(s.executeNodeCommand)
 		s.warmHintOnce.Do(func() { go s.warmHintLoop() })
 	}

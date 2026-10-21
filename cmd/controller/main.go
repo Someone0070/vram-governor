@@ -226,6 +226,7 @@ func main() {
 	}
 	srv := api.NewServer(cfg, log, controllerStore, serverJobs, dashboard.FS())
 	srv.SetWorkloadManager(workloadMgr, workloadStore)
+	workloadMgr.SetProgressExit(os.Exit)
 	if checkpointCoordinator != nil {
 		checkpointCoordinator.SetRecoveryEvidenceQuery(func(ctx context.Context, op *store.LLMCheckpointOperation) (workloads.RecoveryObservation, error) {
 			if op == nil {

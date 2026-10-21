@@ -51,7 +51,9 @@ func TestRuntimeSnapshotUsesHistoryAndCapabilityMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.RegisterTarget(Target{ID: "speech-n", NodeID: "n", Adapter: "speech", AcceleratorID: "n-gpu0", Models: []string{"whisper"}, Enabled: true, Slots: 1, StandaloneVRAMMB: 4000})
+	m.RegisterTarget(Target{ID: "speech-n", NodeID: "n", Adapter: "speech", AcceleratorID: "n-gpu0", Models: []string{"whisper"}, Enabled: true, Slots: 1, StandaloneVRAMMB: 4000, StandaloneVRAMVerified: true})
+	// Historical load size does not prove present residency; attribute the live process.
+	m.ObserveRuntimeVRAM("n", []RuntimeVRAMObservation{{TargetID: "speech-n", AcceleratorID: "n-gpu0", Model: "whisper", PID: 19, VRAMUsedMB: 6000, SampledAt: time.Now().Add(-time.Millisecond)}})
 	start, end := time.Now().Add(-time.Minute), time.Now().Add(-40*time.Second)
 	payload, _ := json.Marshal(map[string]string{"model": "whisper", "operation": "transcribe", "artifact": "audio"})
 	for _, w := range []*domain.Workload{
@@ -185,7 +187,8 @@ func TestRuntimeIdleComfyExecutorLoads27BOnThreeCards(t *testing.T) {
 	}))
 	defer server.Close()
 	m.RegisterAdapter(NewHTTPAdapter("comfy", "comfy", server.Client()))
-	m.RegisterTarget(Target{ID: "comfy-6900xt", Adapter: "comfy", NodeID: "n", AcceleratorID: "n-gpu2", Endpoint: server.URL, RuntimeProtocol: managedComfyProtocol, CapabilityVersion: "managed-comfy-v1", CapabilityRevision: domain.CapabilityContractVersion, SupportsAcceleratorReclaim: true, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsAcceleratorReclaim: true}, Enabled: true, Slots: 1, StandaloneVRAMMB: 10000})
+	m.RegisterTarget(Target{ID: "comfy-6900xt", Adapter: "comfy", NodeID: "n", AcceleratorID: "n-gpu2", Endpoint: server.URL, RuntimeProtocol: managedComfyProtocol, CapabilityVersion: "managed-comfy-v1", CapabilityRevision: domain.CapabilityContractVersion, SupportsAcceleratorReclaim: true, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsAcceleratorReclaim: true}, Enabled: true, Slots: 1, StandaloneVRAMMB: 10000, StandaloneVRAMVerified: true, Models: []string{"runtime-cache"}, ResidentModels: []string{"runtime-cache"}})
+	m.ObserveRuntimeVRAM("n", []RuntimeVRAMObservation{{TargetID: "comfy-6900xt", AcceleratorID: "n-gpu2", Model: "runtime-cache", PID: 20, VRAMUsedMB: 10000, SampledAt: time.Now().Add(-time.Millisecond)}})
 	if err := m.SetPlannerRuntime(context.Background(), "live", []string{"27B", "comfy:*"}); err != nil {
 		t.Fatal(err)
 	}

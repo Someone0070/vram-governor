@@ -89,6 +89,9 @@ func (m *Manager) plannerPreferred(model string) string {
 // plannerAdmissionBlocked fences only a draining placement. The mode check
 // makes shadow an immediate admission kill switch, including during node I/O.
 func (m *Manager) plannerAdmissionBlocked(t Target, model string) bool {
+	if m.progressSafe(t.Adapter, model) {
+		return false
+	}
 	if class := runtimeClass(t.Adapter); class != "" {
 		model = runtimeModel(class)
 	}
@@ -465,6 +468,11 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	a := rows[len(rows)-1]
+	for _, step := range a.Steps {
+		if m.progressPlannerHeld(step.Placement.ID, step.Placement.Model) {
+			return true, nil
+		}
+	}
 	if !a.Rollback && !m.plannerActionLive(a) {
 		// Completed node commands are observed below; undo a move whose new copy
 		// has not loaded yet. Parked jobs remain queued with their resume state.

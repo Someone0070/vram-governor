@@ -20,6 +20,9 @@ import (
 
 // Config is the controller's configuration file shape (configs/controller.yaml).
 type Config struct {
+	Alerts struct {
+		WebhookURL string `yaml:"webhook_url"`
+	} `yaml:"alerts"`
 	// Exact deterministic answers: default TTL 1h, default LRU budget 64 MiB.
 	DuplicateCacheTTL     string `yaml:"duplicate_cache_ttl"`
 	DuplicateCacheBytes   int64  `yaml:"duplicate_cache_bytes"`
@@ -177,6 +180,9 @@ func LoadConfig(path string) (*Config, error) {
 	var c Config
 	if err := yaml.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if value := os.Getenv("VG_ALERT_WEBHOOK"); value != "" {
+		c.Alerts.WebhookURL = value
 	}
 	if c.ListenAddr == "" {
 		c.ListenAddr = ":8080"

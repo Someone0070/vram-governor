@@ -225,7 +225,14 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 			s.Jobs = append(s.Jobs, planner.Job{ID: fmt.Sprintf("runtime-queue:%s:%d", t.ID, i), Model: p.Model, PlacementID: t.ID, TargetID: t.ID, Service: capability.Measure(targetDurations[t.ID]), ServiceSeconds: medianRuntime(targetDurations[t.ID], -1), Running: running})
 		}
 		s.Candidates = append(s.Candidates, p)
-		if !state.Paused || t.QueueRunning > 0 || t.Active > 0 {
+		resident := false
+		for _, model := range t.ResidentModels {
+			if m.residentOccupiesCard(ctx, t, model) {
+				resident = true
+				break
+			}
+		}
+		if (!state.Paused && resident) || t.QueueRunning > 0 || t.Active > 0 {
 			s.Placements = append(s.Placements, p)
 		}
 	}
