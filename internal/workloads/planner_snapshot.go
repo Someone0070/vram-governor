@@ -55,19 +55,18 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 	}
 	now := time.Now()
-	history, err := m.store.ListRecentWorkloads(ctx, time.Time{})
+	history, err := m.plannerHistory(ctx, len(rows))
 	if err != nil {
 		return s, err
 	}
 	outputSamples := map[string][]float64{}
 	bytesSamples := map[string][]float64{}
 	arrivals := map[string][]time.Time{}
-	for _, w := range history {
-		r := trace.FromRow(store.TraceRow{Workload: w})
+	for _, r := range history {
 		if r.Model == "" {
 			continue
 		}
-		arrivals[r.Model] = append(arrivals[r.Model], w.CreatedAt)
+		arrivals[r.Model] = append(arrivals[r.Model], r.Arrival)
 		if r.CompletionTokens > 0 {
 			outputSamples[r.Model] = append(outputSamples[r.Model], float64(r.CompletionTokens))
 		}
@@ -151,12 +150,23 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	m.planner.mu.Lock()
 	after := m.planner.capAfter
 	m.planner.mu.Unlock()
+	targetCount := len(m.Targets())
+	capacity := max(1, (len(rows)+targetCount)*max(1, targetCount))
 	var fresh []capability.Record
+	next := 0
 	if backing, ok := m.store.(store.CapabilityStore); ok {
-		if err := store.WalkCapability(ctx, backing, store.CapabilityQuery{After: after}, func(r capability.Record) { fresh = append(fresh, r) }); err != nil {
+		if err := store.WalkCapability(ctx, backing, store.CapabilityQuery{After: after}, func(r capability.Record) {
+			if len(fresh) < capacity {
+				fresh = append(fresh, r)
+			} else {
+				fresh[next] = r
+				next = (next + 1) % capacity
+			}
+		}); err != nil {
 			return s, err
 		}
 	}
+	sort.Slice(fresh, func(i, j int) bool { return fresh[i].Sequence < fresh[j].Sequence })
 	m.planner.mu.Lock()
 	for _, r := range fresh {
 		if r.Sequence > m.planner.capAfter {
@@ -164,7 +174,16 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			m.planner.capAfter = r.Sequence
 		}
 	}
-	records := m.planner.capRecords
+	if len(m.planner.capRecords) > capacity {
+		m.planner.capViews = nil
+		m.planner.capRecords = append([]capability.Record(nil), m.planner.capRecords[len(m.planner.capRecords)-capacity:]...)
+	}
+	records := append([]capability.Record(nil), m.planner.capRecords...)
+	views := m.planner.capViews
+	if len(fresh) > 0 || views == nil {
+		views = planner.Views(records)
+		m.planner.capViews = views
+	}
 	stale := true
 	residencies, transitions := m.planner.residencies, m.planner.transitions
 	m.planner.mu.Unlock()
@@ -173,16 +192,76 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		if residencies, err = m.store.ListModelResidencies(ctx); err != nil {
 			return s, err
 		}
-		if transitions, err = m.store.ListResidencyTransitions(ctx, -1); err != nil {
+		if transitions, err = m.store.ListResidencyTransitions(ctx, capacity); err != nil {
 			return s, err
 		}
 		m.planner.mu.Lock()
 		m.planner.residencies, m.planner.transitions, m.planner.factsAt = residencies, transitions, time.Now()
 		m.planner.mu.Unlock()
 	}
-	views := planner.Views(records)
 	warm := map[string]bool{}
 	targets := m.Targets()
+	if budget := planner.BudgetFromContext(ctx); budget != nil && budget.Deadline().IsZero() {
+		budget.LimitWindow(max(time.Since(m.planner.passStarted), planner.ClockResolution()) * time.Duration(max(1, len(targets)+len(rows)+len(records))))
+	}
+	var instances []*domain.ModelInstance
+	if backing, ok := m.store.(store.InstanceStore); ok {
+		instances, err = backing.ListInstances(ctx)
+		if err != nil {
+			return s, err
+		}
+	}
+	scatter, err := m.plannerPredictionScatter(ctx)
+	if err != nil {
+		return s, err
+	}
+	s.PredictionScatter = scatter
+	m.addPlannerCacheAffinity(&s, rows, now)
+	sort.Slice(s.Jobs, func(i, j int) bool { return s.Jobs[i].ID < s.Jobs[j].ID })
+	sort.Slice(s.Nodes, func(i, j int) bool { return s.Nodes[i].ID < s.Nodes[j].ID })
+	for i := range s.Nodes {
+		sort.Slice(s.Nodes[i].Cards, func(a, b int) bool { return s.Nodes[i].Cards[a].ID < s.Nodes[i].Cards[b].ID })
+	}
+	sort.Slice(instances, func(i, j int) bool { return instances[i].ID < instances[j].ID })
+	sort.Slice(residencies, func(i, j int) bool { return residencies[i].ID < residencies[j].ID })
+	sort.Slice(transitions, func(i, j int) bool { return transitions[i].ID < transitions[j].ID })
+	m.planner.mu.Lock()
+	key := plannerFactDigest(struct {
+		Unavailable map[string]bool
+		Nodes       []planner.Node
+		Jobs        []planner.Job
+		Targets     []Target
+		Instances   []*domain.ModelInstance
+		Residencies []*domain.ModelResidency
+		Transitions []*domain.ResidencyTransition
+		Capability  int64
+		Disks       map[string]planner.DiskInventory
+		Invalid     map[string]bool
+		Runtimes    map[string]runtimePlacementState
+		Objective   planner.Objective
+		DiskMode    string
+		Scatter     capability.Distribution
+	}{diskUnavailable, s.Nodes, s.Jobs, targets, instances, residencies, transitions, m.planner.capAfter, m.planner.disks, m.planner.diskInvalid, m.planner.runtimes, s.Objective, m.planner.diskMode, scatter})
+	cached := m.planner.snapshotCache
+	hit := key == m.planner.snapshotKey
+	for _, tr := range transitions {
+		if tr.FinishedAt == nil {
+			hit = false
+		}
+	}
+	for _, v := range instances {
+		if v.State != "ready" && v.State != "stopped" && v.State != "failed" {
+			hit = false
+		}
+	}
+	if hit {
+		cached.EvaluationCost = m.planner.evaluationSamples
+		cached.QueueChange = m.planner.queueIntervals
+	}
+	m.planner.mu.Unlock()
+	if hit {
+		return planner.Canonical(cached), nil
+	}
 	byTarget := map[string]Target{}
 	for _, t := range targets {
 		byTarget[t.ID] = t
@@ -201,6 +280,9 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 	}
 	for _, t := range targets {
+		if planner.BudgetFromContext(ctx).Check() {
+			break
+		}
 		if !t.Enabled || t.Cloud || t.Quarantined || len(targetAccelerators(t)) == 0 {
 			continue
 		}
@@ -300,7 +382,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 	}
 	m.planner.mu.Lock()
-	s.QueueChange = capability.Measure(m.planner.queueIntervals)
+	s.QueueChange = m.planner.queueIntervals
 	m.planner.mu.Unlock()
 	if s.QueueChange.Count == 0 {
 		s.QueueChange = capability.Measure(arrivalGaps)
@@ -315,7 +397,12 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	if window > 0 {
 		deadline = time.Now().Add(time.Duration(window * float64(time.Second)))
 	}
-	generated := planner.CandidatesUntil(s.Nodes, views, s.Jobs, warm, deadline)
+	var generated []planner.Placement
+	if budget := planner.BudgetFromContext(ctx); budget != nil {
+		generated = planner.CandidatesWithin(s.Nodes, views, s.Jobs, warm, budget)
+	} else {
+		generated = planner.CandidatesUntil(s.Nodes, views, s.Jobs, warm, deadline)
+	}
 	for i := range generated {
 		p := &generated[i]
 		var values []float64
@@ -338,11 +425,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	}
 	// Durable instances can be starting before their first target advertisement.
 	// Include their exact spec without resolving or starting anything on a node.
-	if backing, ok := m.store.(store.InstanceStore); ok {
-		instances, err := backing.ListInstances(ctx)
-		if err != nil {
-			return s, err
-		}
+	{
 		for _, instance := range instances {
 			if instance.Spec.Probe || instance.State == "stopped" || instance.State == "failed" {
 				continue
@@ -433,26 +516,26 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		s.Candidates = filtered
 	}
 	m.planner.mu.Lock()
-	s.EvaluationCost = capability.Measure(m.planner.evaluationSamples)
+	s.EvaluationCost = m.planner.evaluationSamples
 	digestSnapshot := s
 	digestSnapshot.EvaluationCost = capability.Distribution{}
 	digest := planner.Digest(digestSnapshot)
 	if digest != m.planner.observedDigest {
 		if !m.planner.queueChangedAt.IsZero() {
-			m.planner.queueIntervals = append(m.planner.queueIntervals, now.Sub(m.planner.queueChangedAt).Seconds())
+			m.planner.queueIntervals = capability.Pool(m.planner.queueIntervals, capability.Distribution{Mean: now.Sub(m.planner.queueChangedAt).Seconds(), Count: 1})
 		}
 		m.planner.observedDigest = digest
 		m.planner.queueChangedAt = now
 	}
-	if len(m.planner.queueIntervals) > 0 {
-		s.QueueChange = capability.Measure(m.planner.queueIntervals)
+	if m.planner.queueIntervals.Count > 0 {
+		s.QueueChange = m.planner.queueIntervals
 	}
 	m.planner.mu.Unlock()
-	scatter, e := m.plannerPredictionScatter(ctx)
-	if e != nil {
-		return s, e
-	}
-	s.PredictionScatter = scatter
-	m.addPlannerCacheAffinity(&s, rows, now)
+	s = planner.Canonical(s)
+	m.planner.mu.Lock()
+	m.planner.snapshotCache = s
+	m.planner.snapshotKey = key
+	m.planner.mu.Unlock()
 	return planner.Canonical(s), nil
+
 }

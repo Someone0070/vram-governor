@@ -6,46 +6,69 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
+	"vram-governor/internal/trace"
 )
 
 type runtimePlacementState = store.RuntimePlacementState
 
 type plannerControl struct {
+	statusRuntime  atomic.Pointer[store.PlannerRuntime]
 	diskMode       string
 	disks          map[string]planner.DiskInventory
 	diskInvalid    map[string]bool
 	observedDigest string
 
+	passStarted       time.Time
+	passCompleted     time.Time
+	passExpected      time.Duration
+	passCost          capability.Distribution
+	passError         string
+	passStop          string
+	decisionReadMu    sync.Mutex
+	decisionReadBytes uint64
+	decisionReadTime  time.Duration
+	scoresLoaded      bool
+	pendingScores     map[string]store.PlannerDecision
+	scatterAfter      time.Time
+	scatterIDs        map[string]bool
+	scatterRatios     []float64
+	scatterMu         sync.Mutex
+	snapshotKey       string
+	snapshotCache     planner.Snapshot
+	capViews          []planner.CapabilityView
+	historyAfter      time.Time
+	historyRows       map[string]trace.Record
+	runtimeFacts      map[string]runtimeSample
+	historyMu         sync.Mutex
 	objective         planner.Objective
-	evaluationSamples []float64
-	queueIntervals    []float64
+	evaluationSamples capability.Distribution
+	queueIntervals    capability.Distribution
 	queueChangedAt    time.Time
 
-	runtimeHistory   []*domain.Workload
-	runtimeHistoryAt time.Time
-	runtimes         map[string]runtimePlacementState
-	ramPlan          planner.Plan
-	ramPlanAt        time.Time
-	mu               sync.Mutex
-	mode             string
-	liveModels       []string
-	shadowModels     map[string]string
-	failures         map[string]int
-	preferred        map[string]string
-	active           []store.PlannerAction
-	unusable         map[string]bool
-	passMu           sync.Mutex
-	kick             chan struct{}
-	lastDigest       string
-	// Capability rows are append-only: keep them and read only new ones.
+	runtimes     map[string]runtimePlacementState
+	ramPlan      planner.Plan
+	ramPlanAt    time.Time
+	mu           sync.Mutex
+	mode         string
+	liveModels   []string
+	shadowModels map[string]string
+	failures     map[string]int
+	preferred    map[string]string
+	active       []store.PlannerAction
+	unusable     map[string]bool
+	passMu       sync.Mutex
+	kick         chan struct{}
+	lastDigest   string
+	// A bounded working set of capability observations, read incrementally.
 	capRecords []capability.Record
 	capAfter   int64
-	// Residency facts change slowly; reread them at most every factsTTL.
+	// Current residency facts and a queue-sized transition sample.
 	factsAt     time.Time
 	residencies []*domain.ModelResidency
 	transitions []*domain.ResidencyTransition
@@ -126,7 +149,12 @@ func (m *Manager) setPlannerSettings(ctx context.Context, mode string, models []
 	return nil
 }
 func (m *Manager) PlannerMode() string {
-	m.planner.mu.Lock()
+	if !m.planner.mu.TryLock() {
+		if v := m.planner.statusRuntime.Load(); v != nil {
+			return v.Mode
+		}
+		return "shadow"
+	}
 	defer m.planner.mu.Unlock()
 	if m.planner.mode == "" {
 		return "shadow"
@@ -149,9 +177,11 @@ func (m *Manager) plannerLoop(ctx context.Context) {
 		}
 	}
 }
-func (m *Manager) plannerPass(ctx context.Context) error {
+func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	m.planner.passMu.Lock()
 	defer m.planner.passMu.Unlock()
+	ctx, finishPass := m.beginPlannerPass(ctx)
+	defer func() { finishPass(passErr) }()
 	if _, err := m.advancePlannerActions(ctx); err != nil {
 		return err
 	}
@@ -175,6 +205,8 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 	if len(snapshot.Jobs) == 0 {
 		return nil
 	}
+	m.plannerProgress()
+	snapshot = m.plannerEligibleSnapshot(snapshot)
 	digest := planner.Digest(snapshot)
 	m.planner.mu.Lock()
 	same := m.planner.lastDigest == digest
@@ -182,19 +214,24 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 	if same {
 		return nil
 	}
-	startedBaseline := time.Now()
-	keep := planner.Keep(snapshot)
-	if snapshot.EvaluationCost.Count == 0 {
-		snapshot.EvaluationCost = capability.Measure([]float64{time.Since(startedBaseline).Seconds()})
+	budget := planner.BudgetFromContext(ctx)
+	if budget.Deadline().IsZero() {
+		window := max(time.Since(m.planner.passStarted), planner.ClockResolution()) * time.Duration(max(1, len(snapshot.Candidates)+len(snapshot.Placements)+len(snapshot.Jobs)))
+		budget.LimitWindow(window)
 	}
-	snapshot = m.plannerEligibleSnapshot(snapshot)
-	// Shadow and live modes share search; only the executor below may change
-	// placement, after the measured gain check.
+	startedBaseline := time.Now()
+	keep := planner.KeepWithin(snapshot, budget)
+	if snapshot.EvaluationCost.Count == 0 {
+		snapshot.EvaluationCost = capability.Measure([]float64{max(time.Since(startedBaseline), planner.ClockResolution()).Seconds()})
+	}
 	started := time.Now()
-	plan := planner.Search(snapshot)
+	plan := planner.SearchWithin(snapshot, budget, keep)
+	m.planner.mu.Lock()
+	m.planner.passStop = budget.Reason()
+	m.planner.mu.Unlock()
 	if plan.Evaluations > 0 {
 		m.planner.mu.Lock()
-		m.planner.evaluationSamples = append(m.planner.evaluationSamples, time.Since(started).Seconds()/float64(plan.Evaluations))
+		m.planner.evaluationSamples = capability.Pool(m.planner.evaluationSamples, capability.Distribution{Mean: max(time.Since(started), planner.ClockResolution()).Seconds() / float64(plan.Evaluations), Count: 1})
 		m.planner.mu.Unlock()
 	}
 	m.planner.mu.Lock()
@@ -217,6 +254,13 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 		changed = changed || !found
 	}
 	if !changed {
+		m.planner.mu.Lock()
+		if plan.BudgetStop == "" {
+			m.planner.lastDigest = digest
+		} else {
+			m.planner.lastDigest = ""
+		}
+		m.planner.mu.Unlock()
 		return nil
 	}
 	now := time.Now().UTC()
@@ -231,9 +275,15 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 	if err := backing.SavePlannerDecision(ctx, decision); err != nil {
 		return err
 	}
+	m.rememberPlannerScore(decision)
 	m.planner.mu.Lock()
-	m.planner.lastDigest = digest
+	if plan.BudgetStop == "" {
+		m.planner.lastDigest = digest
+	} else {
+		m.planner.lastDigest = ""
+	}
 	m.planner.mu.Unlock()
+	m.plannerProgress()
 	if err := m.acceptPlannerDecision(ctx, backing, decision, snapshot); err != nil {
 		return err
 	}
@@ -241,10 +291,27 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 	return nil
 }
 func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) error {
-	decisions, err := backing.ListPendingPlannerDecisions(ctx)
-	if err != nil {
-		return err
+	if !m.planner.scoresLoaded {
+		decisions, err := m.plannerDecisionBatch(ctx, backing, time.Time{})
+		if err != nil {
+			return err
+		}
+		for _, d := range decisions {
+			if d.ActualSeconds != nil || d.ActualFinishedAt != nil {
+				continue
+			}
+			m.rememberPlannerScore(d)
+		}
+		if planner.BudgetFromContext(ctx).Stop() {
+			return nil
+		}
+		m.planner.scoresLoaded = true
 	}
+	decisions := make([]store.PlannerDecision, 0, len(m.planner.pendingScores))
+	for _, d := range m.planner.pendingScores {
+		decisions = append(decisions, d)
+	}
+	completed := map[string]*domain.Workload{}
 	for _, d := range decisions {
 		complete := true
 		last := d.At
@@ -254,9 +321,14 @@ func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) 
 				complete = false
 				break
 			}
-			w, err := m.store.GetWorkload(ctx, id)
-			if err != nil {
-				return err
+			w := completed[id]
+			if w == nil {
+				var err error
+				w, err = m.store.GetWorkload(ctx, id)
+				if err != nil {
+					return err
+				}
+				completed[id] = w
 			}
 			switch w.Status {
 			case domain.WorkloadSucceeded, domain.WorkloadFailed, domain.WorkloadCancelled, domain.WorkloadRejected:
@@ -273,10 +345,43 @@ func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) 
 			}
 		}
 		if complete {
-			if err := backing.ScorePlannerDecision(ctx, d.ID, last, last.Sub(d.At).Seconds(), failed); err != nil {
+			actual := last.Sub(d.At).Seconds()
+			if err := backing.ScorePlannerDecision(ctx, d.ID, last, actual, failed); err != nil {
 				return err
 			}
+			delete(m.planner.pendingScores, d.ID)
+			m.planner.mu.Lock()
+			if d.At.Before(m.planner.scatterAfter) && failed == 0 && actual > 0 && d.PredictedMakespan > 0 && d.KeepMakespan > 0 {
+				m.planner.scatterRatios = append(m.planner.scatterRatios, actual/d.PredictedMakespan)
+			}
+			m.planner.mu.Unlock()
 		}
 	}
 	return nil
+}
+
+// Only scalar prediction and job identity survive scoring. Full journal plans
+// are read once on recovery, rather than copied on every admission signal.
+// passMu owns this map; no background scoring goroutines accumulate.
+func (m *Manager) rememberPlannerScore(d store.PlannerDecision) {
+	for _, id := range d.JobIDs {
+		if strings.HasPrefix(id, "runtime-queue:") {
+			return
+		}
+	}
+	if m.planner.pendingScores == nil {
+		m.planner.pendingScores = map[string]store.PlannerDecision{}
+	}
+	m.planner.pendingScores[d.ID] = store.PlannerDecision{ID: d.ID, At: d.At, JobIDs: append([]string(nil), d.JobIDs...), KeepMakespan: d.KeepMakespan, PredictedMakespan: d.PredictedMakespan}
+	capacity := max(1, len(d.JobIDs)+len(m.Targets()))
+	for len(m.planner.pendingScores) > capacity {
+		oldest := ""
+		var at time.Time
+		for id, entry := range m.planner.pendingScores {
+			if oldest == "" || entry.At.Before(at) {
+				oldest, at = id, entry.At
+			}
+		}
+		delete(m.planner.pendingScores, oldest)
+	}
 }

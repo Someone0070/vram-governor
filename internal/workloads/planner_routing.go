@@ -8,7 +8,9 @@ import (
 // A model can have several preferred replicas. Use the assignment for this
 // request, not the last model-wide preference written by the executor.
 func (m *Manager) plannerAssignedTarget(ctx context.Context, id, model string) string {
-	m.planner.mu.Lock()
+	if !m.planner.mu.TryLock() {
+		return ""
+	}
 	live := m.plannerLiveLocked(model)
 	var chosen planner.Placement
 	if live {

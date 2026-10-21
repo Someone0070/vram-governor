@@ -1,0 +1,83 @@
+package workloads
+
+import (
+	"context"
+	"math"
+	"time"
+	"vram-governor/internal/capability"
+	"vram-governor/internal/planner"
+)
+
+func (m *Manager) plannerHealthyLocked(now time.Time) bool {
+	return m.planner.passError == "" && (m.planner.passStarted.IsZero() || m.planner.passExpected <= 0 || now.Sub(m.planner.passStarted) <= m.planner.passExpected)
+}
+func (m *Manager) PlannerHealth() map[string]any {
+	if !m.planner.mu.TryLock() {
+		return map[string]any{"healthy": false, "health_reason": "planner state unavailable"}
+	}
+	defer m.planner.mu.Unlock()
+	return m.plannerHealthLocked()
+}
+func (m *Manager) plannerHealthLocked() map[string]any {
+	healthy := m.plannerHealthyLocked(time.Now())
+	reason := m.planner.passError
+	if !healthy && reason == "" {
+		reason = "pass exceeded measured expected duration"
+	}
+	return map[string]any{"healthy": healthy, "health_reason": reason, "pass_started_at": m.planner.passStarted, "last_completed_at": m.planner.passCompleted, "expected_pass_seconds": m.planner.passExpected.Seconds(), "budget_stop": m.planner.passStop}
+}
+func (m *Manager) beginPlannerPass(ctx context.Context) (context.Context, func(error)) {
+	now := time.Now()
+	resources := planner.HostResources()
+	resourceTime := max(time.Since(now), planner.ClockResolution())
+	targets := len(m.Targets())
+	m.planner.mu.Lock()
+	expected := m.planner.passCost.Mean + math.Sqrt(m.planner.passCost.PredictiveVariance())
+	if expected <= 0 {
+		expected = m.planner.queueIntervals.Mean
+		if expected <= 0 {
+			expected = (resourceTime * time.Duration(max(1, targets))).Seconds()
+		}
+	}
+	m.planner.passStarted = now
+	m.planner.passExpected = time.Duration(expected * float64(time.Second))
+	window := m.planner.queueIntervals.Mean
+	m.planner.mu.Unlock()
+	budget := planner.BeginMeasuredPass(ctx, resources)
+	if window > 0 {
+		budget.LimitWindow(time.Duration(window * float64(time.Second)))
+	}
+	ctx = planner.WithPassBudget(ctx, budget)
+	return ctx, func(err error) {
+		elapsed := max(time.Since(now), planner.ClockResolution()).Seconds()
+		m.planner.mu.Lock()
+		defer m.planner.mu.Unlock()
+		m.planner.passStarted = time.Time{}
+		m.planner.passCompleted = time.Now()
+		m.planner.passCost = capability.Pool(m.planner.passCost, capability.Distribution{Mean: elapsed, Count: 1})
+		m.planner.passExpected = time.Duration(m.planner.passCost.Mean * float64(time.Second))
+		if budget.Reason() != "" {
+			m.planner.passStop = budget.Reason()
+		}
+		m.planner.passError = ""
+		if err != nil {
+			m.planner.passError = err.Error()
+		}
+	}
+}
+
+// A completed stage measures additional pass cost. Extend the forecast only
+// at stage completion; a stalled stage cannot refresh its own health deadline.
+func (m *Manager) plannerProgress() {
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	remaining := m.planner.passCost.Mean + math.Sqrt(m.planner.passCost.PredictiveVariance())
+	if remaining <= 0 {
+		remaining = m.planner.evaluationSamples.Mean
+	}
+	if remaining <= 0 {
+		remaining = planner.ClockResolution().Seconds()
+	}
+	elapsed := time.Since(m.planner.passStarted)
+	m.planner.passExpected = elapsed + max(elapsed, time.Duration(remaining*float64(time.Second)))
+}

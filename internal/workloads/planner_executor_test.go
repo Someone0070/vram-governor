@@ -195,6 +195,9 @@ func TestPlannerRestartReconcilesCompletedStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending, _ := b.ListPlannerActions(ctx, true, 0)
+	if len(pending) == 0 {
+		t.Fatalf("no action: health=%v plan=%+v", m.PlannerHealth(), m.planner.ramPlan)
+	}
 	before := pending[0]
 	if _, err := m.advancePlannerActions(ctx); err != nil {
 		t.Fatal(err)

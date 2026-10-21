@@ -3,16 +3,40 @@ package workloads
 import (
 	"context"
 	"time"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 )
 
 func (m *Manager) PlannerStatus(ctx context.Context) (map[string]any, error) {
-	runtime := m.PlannerRuntime()
+	if !m.planner.mu.TryLock() {
+		runtime := store.PlannerRuntime{Mode: "shadow", DiskMode: "shadow", Objective: planner.Throughput}
+		if cached := m.planner.statusRuntime.Load(); cached != nil {
+			runtime = *cached
+		}
+		result := plannerStatusBase(runtime)
+		result["healthy"] = false
+		result["health_reason"] = "planner state unavailable"
+		return result, nil
+	}
+	runtime := m.plannerRuntimeLocked()
+	health := m.plannerHealthLocked()
+	m.planner.mu.Unlock()
+	result := plannerStatusBase(runtime)
+	for key, value := range health {
+		result[key] = value
+	}
+	if health["healthy"] == false {
+		return result, nil
+	}
 	margin, n, err := m.PlannerPredictionError(ctx)
 	if err != nil {
 		return nil, err
 	}
-	result := map[string]any{"mode": runtime.Mode, "disk_mode": runtime.DiskMode, "objective": runtime.Objective.Effective(), "live_models": runtime.LiveModels, "shadow_models": runtime.ShadowModels, "prediction_error": margin, "scored_decisions": n, "in_flight_actions": []store.PlannerAction{}, "last_actions": []store.PlannerAction{}, "current_plan": nil}
+	result["prediction_error"] = margin
+	result["scored_decisions"] = n
+	for key, value := range m.PlannerHealth() {
+		result[key] = value
+	}
 	if backing, ok := m.store.(store.PlannerExecutorStore); ok {
 		pending, err := backing.ListPlannerActions(ctx, true, 0)
 		if err != nil {
@@ -35,4 +59,8 @@ func (m *Manager) PlannerStatus(ctx context.Context) (map[string]any, error) {
 		}
 	}
 	return result, nil
+}
+
+func plannerStatusBase(runtime store.PlannerRuntime) map[string]any {
+	return map[string]any{"mode": runtime.Mode, "disk_mode": runtime.DiskMode, "objective": runtime.Objective.Effective(), "live_models": runtime.LiveModels, "shadow_models": runtime.ShadowModels, "prediction_error": 0.0, "scored_decisions": 0, "in_flight_actions": []store.PlannerAction{}, "last_actions": []store.PlannerAction{}, "current_plan": nil}
 }

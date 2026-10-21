@@ -71,11 +71,17 @@ func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[strin
 
 // CandidatesUntil shares the measured queue-stability window with search.
 func CandidatesUntil(nodes []Node, views []CapabilityView, jobs []Job, warm map[string]bool, deadline time.Time) []Placement {
+	return candidatesWithin(nodes, views, jobs, warm, deadline, nil)
+}
+func CandidatesWithin(nodes []Node, views []CapabilityView, jobs []Job, warm map[string]bool, b *PassBudget) []Placement {
+	return candidatesWithin(nodes, views, jobs, warm, b.Deadline(), b)
+}
+func candidatesWithin(nodes []Node, views []CapabilityView, jobs []Job, warm map[string]bool, deadline time.Time, b *PassBudget) []Placement {
 	out := []Placement{}
 	originalViews := views
 	views = expandCardViewsUntil(nodes, views, deadline)
 	for vi, v := range views {
-		if !deadline.IsZero() && time.Now().After(deadline) {
+		if b.Check() || (!deadline.IsZero() && time.Now().After(deadline)) {
 			break
 		}
 		node := ""

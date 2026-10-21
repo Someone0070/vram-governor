@@ -18,6 +18,9 @@ func plannerFixture(t *testing.T) (*Manager, *store.MemoryStore) {
 	ctx := context.Background()
 	backing := store.NewMemoryStore()
 	m := NewManager(quietLogger(), backing, time.Second)
+	// This execution fixture models admission signals one second apart. Resource
+	// exhaustion is exercised separately with explicitly exhausted budgets.
+	m.planner.queueIntervals = capability.Measure([]float64{time.Second.Seconds()})
 	if _, err := backing.UpsertNode(ctx, &domain.Node{ID: "n", Accelerators: []domain.Accelerator{{ID: "n-gpu0", VRAMTotalMB: 12000, VRAMFreeMB: 12000}, {ID: "n-gpu1", VRAMTotalMB: 16000, VRAMFreeMB: 16000}, {ID: "n-gpu2", VRAMTotalMB: 11000, VRAMFreeMB: 11000}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +61,7 @@ func plannerFixture(t *testing.T) (*Manager, *store.MemoryStore) {
 	}
 	for i := 0; i < 7; i++ {
 		id := fmt.Sprintf("job-%d", i)
-		_, _, err := backing.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: id, OwnerID: "owner", Adapter: "llamacpp", Payload: json.RawMessage(`{"model":"27B","max_tokens":1000}`), Bounds: domain.WorkloadBounds{MaxOutput: 1000}}, Status: domain.WorkloadWaiting, CreatedAt: time.Now()})
+		_, _, err := backing.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: id, OwnerID: "owner", Adapter: "llamacpp", Payload: json.RawMessage(`{"model":"27B","max_tokens":1000}`), Bounds: domain.WorkloadBounds{MaxOutput: 1000}}, Status: domain.WorkloadWaiting, CreatedAt: time.Now().Add(-time.Duration(7-i) * time.Second)})
 		if err != nil {
 			t.Fatal(err)
 		}

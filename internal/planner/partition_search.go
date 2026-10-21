@@ -1,7 +1,6 @@
 package planner
 
 import (
-	"fmt"
 	"math"
 	"sort"
 )
@@ -9,11 +8,35 @@ import (
 // assignReplicas shares each model queue by expected finish, recomputing the
 // measured aggregate curve after every insertion. A replica is node-local.
 func assignReplicas(s Snapshot, selected []Placement) Plan {
+	keys := make([]string, len(selected))
+	if s.replicaCosts != nil {
+		for i, p := range selected {
+			if s.replicaCosts.uniform[p.Model] {
+				keys[i] = placementKey(p)
+			}
+		}
+	}
 	gs := make([]group, len(selected))
 	for i, p := range selected {
 		gs[i].model = p.Model
 	}
+	copies := map[string]int{}
+	for _, p := range selected {
+		copies[p.Model]++
+	}
 	for _, j := range s.Jobs {
+		if s.budget.Stop() {
+			break
+		}
+		if copies[j.Model] == 1 {
+			for i, p := range selected {
+				if p.Model == j.Model && valid(s, p, []Job{j}) && !(j.Running && (p.RuntimeClass != "" || p.Fetch != nil) && p.ID != j.PlacementID) {
+					gs[i].jobs = append(gs[i].jobs, j)
+					break
+				}
+			}
+			continue
+		}
 		bestIndex := -1
 		finish := math.Inf(1)
 		for i, p := range selected {
@@ -23,7 +46,16 @@ func assignReplicas(s Snapshot, selected []Placement) Plan {
 			if j.Running && (p.RuntimeClass != "" || p.Fetch != nil) && p.ID != j.PlacementID {
 				continue
 			}
-			jobs := append(append([]Job(nil), gs[i].jobs...), j)
+			costKey := replicaCostKey{keys[i], len(gs[i].jobs) + 1}
+			if keys[i] != "" {
+				if cached, ok := s.replicaCosts.costs[costKey]; ok {
+					if cached < finish {
+						finish, bestIndex = cached, i
+					}
+					continue
+				}
+			}
+			jobs := append(gs[i].jobs, j)
 			start := p.LoadSeconds
 			if p.Fetch != nil {
 				start += p.Fetch.Seconds
@@ -44,6 +76,9 @@ func assignReplicas(s Snapshot, selected []Placement) Plan {
 			}
 			assignments, _, _ := bestDrainFor(p, jobs, start, s.Objective)
 			for _, a := range assignments {
+				if a.JobID == j.ID && keys[i] != "" {
+					s.replicaCosts.costs[costKey] = a.Finish
+				}
 				if a.JobID == j.ID && a.Finish < finish {
 					finish, bestIndex = a.Finish, i
 				}
@@ -118,8 +153,17 @@ func searchCore(s Snapshot, budget int) Plan {
 		return p
 	}
 	s = Canonical(s)
-	baseline := Keep(s)
+	s.replicaCosts = newReplicaCosts(s.Jobs)
+	var baseline Plan
+	if s.incumbent != nil {
+		baseline = *s.incumbent
+	} else {
+		baseline = Keep(s)
+	}
 	best := baseline
+	if s.budget.Check() {
+		return baseline
+	}
 	selected := planPlacements(best)
 	var candidates []Placement
 	for _, g := range groups(s) {
@@ -165,13 +209,17 @@ func searchCore(s Snapshot, budget int) Plan {
 		return placementKey(candidates[i]) < placementKey(candidates[j])
 	})
 	evaluations := 0
-	allowed := func() bool { return budget <= 0 || evaluations < budget }
+	allowed := func() bool { return !s.budget.Check() && (budget <= 0 || evaluations < budget) }
 	compare := func(ps []Placement) bool {
-		if !allowed() {
+		if !allowed() || !s.budget.StartUnit() {
 			return false
 		}
 		trial := assignReplicas(s, ps)
 		evaluations++
+		s.budget.FinishUnit()
+		if s.budget.Stop() {
+			return false
+		}
 		trial.ExplorationValue = explorationValue(s, baseline, trial)
 		if len(trial.Unplaced) < len(best.Unplaced) || len(trial.Unplaced) == len(best.Unplaced) && (trial.ExpectedCost-trial.ExplorationValue < best.ExpectedCost-best.ExplorationValue || trial.ExpectedCost-trial.ExplorationValue == best.ExpectedCost-best.ExplorationValue && trial.MeanCompletion < best.MeanCompletion) {
 			best, selected = trial, ps
@@ -214,9 +262,13 @@ func searchCore(s Snapshot, budget int) Plan {
 		}
 		visit(0, nil)
 	} else {
+		if !allowed() {
+			return baseline
+		}
+		proposals := proposalOrder(s, candidates, baseline.Makespan)
 		for allowed() {
 			improved := false
-			for _, proposal := range proposalOrder(s, candidates, baseline.Makespan) {
+			for _, proposal := range proposals {
 				if !allowed() {
 					break
 				}
@@ -257,10 +309,7 @@ func searchCore(s Snapshot, budget int) Plan {
 		best = baseline
 	}
 	best.ExpectedGain, best.ExpectedLoss = ChangeValue(baseline, best)
-	for i := range best.Actions {
-		a := &best.Actions[i]
-		a.Reason = fmt.Sprintf("%s %s on %s: objective=%s expected %.3f s vs keep %.3f s; expected gain %.3f s loss %.3f s; information value %.3f s", a.Kind, a.Model, a.To, s.Objective.Effective(), best.ExpectedCost, baseline.ExpectedCost, best.ExpectedGain, best.ExpectedLoss, best.ExplorationValue)
-	}
+	explainActions(s, baseline, &best)
 	explainRuntimeActions(s, baseline, &best)
 	best.Evaluations = evaluations
 	return annotateEvidence(s, best)

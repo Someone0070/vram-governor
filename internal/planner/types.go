@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
+	"slices"
 	"sort"
 	"vram-governor/internal/capability"
 )
@@ -47,6 +49,7 @@ type Speed struct {
 	PromptTPS   float64 `json:"prompt_tps"`
 }
 type Placement struct {
+	budget      *PassBudget
 	Fetch       *DiskFetch                         `json:"fetch,omitempty"`
 	Memory      map[string]capability.Distribution `json:"memory_distributions,omitempty"`
 	Config      capability.Config                  `json:"config"`
@@ -105,6 +108,9 @@ func (o Objective) Effective() Objective {
 }
 
 type Snapshot struct {
+	replicaCosts      *replicaCostCache
+	incumbent         *Plan
+	budget            *PassBudget
 	Disks             []DiskInventory                    `json:"disks,omitempty"`
 	Objective         Objective                          `json:"objective"`
 	EvaluationCost    capability.Distribution            `json:"evaluation_cost"`
@@ -146,6 +152,7 @@ type Hold struct {
 	Finish    float64   `json:"finish"`
 }
 type Plan struct {
+	BudgetStop       string             `json:"budget_stop,omitempty"`
 	Objective        Objective          `json:"objective"`
 	ExpectedCost     float64            `json:"expected_cost"`
 	CostSpread       float64            `json:"cost_spread"`
@@ -169,9 +176,7 @@ type Plan struct {
 
 // Canonical copies caller-owned slices before imposing stable search order.
 func Canonical(s Snapshot) Snapshot {
-	b, _ := json.Marshal(s)
-	var out Snapshot
-	_ = json.Unmarshal(b, &out)
+	out := cloneSnapshot(s)
 	sort.Slice(out.Disks, func(i, j int) bool { return out.Disks[i].NodeID < out.Disks[j].NodeID })
 	for i := range out.Disks {
 		d := &out.Disks[i]
@@ -225,4 +230,53 @@ func placementKey(p Placement) string {
 	}{p.Model, p.NodeID, p.ID, p.Cards, p.Slots, p.Context, p.MaxContext})
 	return string(b)
 }
-func Same(a, b Placement) bool { return placementKey(a) == placementKey(b) }
+func Same(a, b Placement) bool {
+	return a.Model == b.Model && a.NodeID == b.NodeID && a.ID == b.ID && a.Slots == b.Slots && a.Context == b.Context && a.MaxContext == b.MaxContext && slices.Equal(a.Cards, b.Cards)
+}
+
+// cloneSnapshot copies mutable storage directly. JSON round trips used to
+// allocate strings, maps and reflection state for every search evaluation.
+func cloneSnapshot(s Snapshot) Snapshot {
+	s.Nodes = slices.Clone(s.Nodes)
+	for i := range s.Nodes {
+		s.Nodes[i].Cards = slices.Clone(s.Nodes[i].Cards)
+	}
+	clonePlacements := func(ps []Placement) []Placement {
+		ps = slices.Clone(ps)
+		for i := range ps {
+			p := &ps[i]
+			p.Cards = slices.Clone(p.Cards)
+			p.Curve = slices.Clone(p.Curve)
+			p.Memory = maps.Clone(p.Memory)
+			p.Rates = maps.Clone(p.Rates)
+			p.VRAMMiB = maps.Clone(p.VRAMMiB)
+			p.Config.Flags = maps.Clone(p.Config.Flags)
+			p.Config.Devices = slices.Clone(p.Config.Devices)
+			if p.Fetch != nil {
+				f := *p.Fetch
+				p.Fetch = &f
+			}
+		}
+		return ps
+	}
+	s.Placements = clonePlacements(s.Placements)
+	s.Candidates = clonePlacements(s.Candidates)
+	s.Jobs = slices.Clone(s.Jobs)
+	for i := range s.Jobs {
+		s.Jobs[i].PromptByPlacement = maps.Clone(s.Jobs[i].PromptByPlacement)
+		s.Jobs[i].EligibleTargets = slices.Clone(s.Jobs[i].EligibleTargets)
+	}
+	s.ArrivalRates = maps.Clone(s.ArrivalRates)
+	s.Disks = slices.Clone(s.Disks)
+	for i := range s.Disks {
+		d := &s.Disks[i]
+		d.Files = slices.Clone(d.Files)
+		d.Directories = slices.Clone(d.Directories)
+		d.Copies = slices.Clone(d.Copies)
+		d.Sources = slices.Clone(d.Sources)
+		for j := range d.Sources {
+			d.Sources[j].Files = slices.Clone(d.Sources[j].Files)
+		}
+	}
+	return s
+}

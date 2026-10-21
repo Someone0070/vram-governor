@@ -21,6 +21,9 @@ func groups(s Snapshot) []group {
 		g := group{model: model, jobs: jobs}
 		seen := map[string]bool{}
 		for _, p := range append(append([]Placement(nil), s.Placements...), s.Candidates...) {
+			if s.budget.Stop() {
+				break
+			}
 			key := placementKey(p)
 			if p.Model == model && !seen[key] && valid(s, p, jobs) {
 				g.candidates = append(g.candidates, p)
@@ -152,6 +155,20 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 		for _, j := range s.Jobs {
 			runningHere = runningHere || j.Running && j.PlacementID == old.ID
 		}
+		destination := ""
+		if runningHere {
+			for gi, g := range gs {
+				for _, j := range g.jobs {
+					if j.Running && j.PlacementID == old.ID && chosen[gi].ID != "" && chosen[gi].Model == old.Model && !Same(old, chosen[gi]) {
+						destination = chosen[gi].ID
+						break
+					}
+				}
+			}
+			if destination == "" && !selectedCurrentChosen(old, chosen) {
+				kept[i] = true
+			}
+		}
 		if old.RuntimeClass != "" || !runningHere {
 			conflict := false
 			for _, p := range chosen {
@@ -194,7 +211,7 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 		if running {
 			kind = "park-and-move"
 		}
-		out.Actions = append(out.Actions, Action{Kind: kind, Model: old.Model, From: old.ID, Start: releaseStart, Finish: releases[i]})
+		out.Actions = append(out.Actions, Action{Kind: kind, Model: old.Model, From: old.ID, To: destination, Start: releaseStart, Finish: releases[i]})
 	}
 	available := map[string]float64{}
 	for _, n := range s.Nodes {
@@ -314,6 +331,9 @@ func Keep(s Snapshot) Plan {
 		return p
 	}
 	s = Canonical(s)
+	if p, ok := keepColdQueue(s); ok {
+		return p
+	}
 	gs := []group{}
 	chosen := []Placement{}
 	pending := map[string][]Job{}
@@ -351,6 +371,11 @@ func Keep(s Snapshot) Plan {
 	sort.Strings(models)
 	for _, model := range models {
 		for _, j := range pending[model] {
+			if s.budget.Stop() {
+				gs = append(gs, group{model: model, jobs: []Job{j}})
+				chosen = append(chosen, Placement{})
+				continue
+			}
 			bestIndex := -1
 			bestFinish := math.Inf(1)
 			var bestPlacement Placement
@@ -462,4 +487,41 @@ func selectedCurrentChosen(p Placement, chosen []Placement) bool {
 		}
 	}
 	return false
+}
+
+// A cold, single-model queue can be drained as a whole for each route. The
+// previous baseline re-evaluated every growing prefix for every queued job,
+// even though all of those prefixes selected the same nonresident route.
+func keepColdQueue(s Snapshot) (Plan, bool) {
+	if len(s.Jobs) == 0 {
+		return Plan{}, false
+	}
+	model := s.Jobs[0].Model
+	for _, j := range s.Jobs {
+		if j.Running || j.Model != model {
+			return Plan{}, false
+		}
+	}
+	for _, p := range s.Placements {
+		if p.Model == model {
+			return Plan{}, false
+		}
+	}
+	best := budgetIncumbent(s)
+	for _, p := range s.Candidates {
+		if s.budget.Check() {
+			break
+		}
+		if p.Model != model || !valid(s, p, s.Jobs) {
+			continue
+		}
+		trial := evaluate(s, []group{{model: model, jobs: s.Jobs}}, []Placement{p})
+		if s.budget.Stop() {
+			break
+		}
+		if better(trial, best) {
+			best = trial
+		}
+	}
+	return annotateEvidence(s, best), true
 }

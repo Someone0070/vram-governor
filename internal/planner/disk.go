@@ -1,7 +1,6 @@
 package planner
 
 import (
-	"fmt"
 	"math"
 	"path"
 	"sort"
@@ -283,6 +282,12 @@ func searchDisk(s Snapshot, budget int) Plan {
 	if !hasFetch {
 		return baseline
 	}
+	if budget > 0 {
+		budget -= baseline.Evaluations
+		if budget <= 0 {
+			return baseline
+		}
+	}
 	best := searchCore(s, budget)
 	best.Evaluations += baseline.Evaluations
 	if !ShouldChange(baseline, best) || !safeMoves(s, best) {
@@ -294,12 +299,7 @@ func searchDisk(s Snapshot, budget int) Plan {
 		}
 	}
 	best.ExpectedGain, best.ExpectedLoss = ChangeValue(baseline, best)
-	for i := range best.Actions {
-		a := &best.Actions[i]
-		if a.Kind == "fetch" {
-			a.Reason = fmt.Sprintf("fetch including %.3fs transfer improves queue finish %.3fs -> %.3fs; objective=%s expected %.3fs -> %.3fs; gain %.3fs loss %.3fs", a.Finish-a.Start, baseline.Makespan, best.Makespan, s.Objective.Effective(), baseline.ExpectedCost, best.ExpectedCost, best.ExpectedGain, best.ExpectedLoss)
-		}
-	}
+	explainActions(s, baseline, &best)
 	return annotateEvidence(s, best)
 }
 

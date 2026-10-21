@@ -63,37 +63,16 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 	if !hasRuntime {
 		return nil
 	}
-	m.planner.mu.Lock()
-	history := m.planner.runtimeHistory
-	stale := true
-	m.planner.mu.Unlock()
-	if stale {
-		recent, err := m.store.ListRecentWorkloads(ctx, time.Time{})
-		if err != nil {
-			return err
-		}
-		history = nil
-		for _, w := range recent {
-			if runtimeClass(w.Request.Adapter) != "" && w.Status == domain.WorkloadSucceeded {
-				history = append(history, w)
-			}
-		}
-		m.planner.mu.Lock()
-		m.planner.runtimeHistory = history
-		m.planner.runtimeHistoryAt = time.Now()
-		m.planner.mu.Unlock()
-	}
 	durations := map[string][]float64{}
 	targetDurations := map[string][]float64{}
-	for _, w := range history {
-		if runtimeClass(w.Request.Adapter) == "" || w.Status != domain.WorkloadSucceeded || w.StartedAt == nil || w.FinishedAt == nil {
-			continue
-		}
-		if seconds := w.FinishedAt.Sub(*w.StartedAt).Seconds(); seconds > 0 {
-			durations[runtimeHistoryKey(w)] = append(durations[runtimeHistoryKey(w)], seconds)
-			targetDurations[w.Decision.TargetID] = append(targetDurations[w.Decision.TargetID], seconds)
+	m.planner.mu.Lock()
+	for _, fact := range m.planner.runtimeFacts {
+		if fact.seconds > 0 {
+			durations[fact.key] = append(durations[fact.key], fact.seconds)
+			targetDurations[fact.target] = append(targetDurations[fact.target], fact.seconds)
 		}
 	}
+	m.planner.mu.Unlock()
 	for _, w := range rows {
 		class := runtimeClass(w.Request.Adapter)
 		if class == "" || (w.Status != domain.WorkloadRunning && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadQueued) {
@@ -254,6 +233,9 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 }
 
 func (m *Manager) plannerPlacementLiveLocked(p planner.Placement) bool {
+	if !m.plannerHealthyLocked(time.Now()) {
+		return false
+	}
 	if p.RuntimeClass == "" {
 		return p.ControlUnavailable == "" && m.plannerLiveLocked(p.Model)
 	}

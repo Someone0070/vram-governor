@@ -25,6 +25,8 @@ func (m *Manager) setPlannerRuntimeLocked(v store.PlannerRuntime) {
 	m.planner.preferred = v.Preferred
 	m.planner.factsAt = time.Time{}
 	m.planner.lastDigest = ""
+	snapshot := m.plannerRuntimeLocked()
+	m.planner.statusRuntime.Store(&snapshot)
 }
 func (m *Manager) applyPlannerRuntime(v store.PlannerRuntime) {
 	m.planner.mu.Lock()
@@ -35,6 +37,9 @@ func (m *Manager) applyPlannerRuntime(v store.PlannerRuntime) {
 func (m *Manager) PlannerRuntime() store.PlannerRuntime {
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
+	return m.plannerRuntimeLocked()
+}
+func (m *Manager) plannerRuntimeLocked() store.PlannerRuntime {
 	v := store.PlannerRuntime{DiskMode: m.planner.diskMode, Objective: m.planner.objective.Effective(), Runtimes: map[string]runtimePlacementState{}, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), ShadowModels: map[string]string{}, Failures: map[string]int{}, Preferred: map[string]string{}}
 	if v.DiskMode == "" {
 		v.DiskMode = "shadow"
@@ -57,7 +62,7 @@ func (m *Manager) PlannerRuntime() store.PlannerRuntime {
 	return v
 }
 func (m *Manager) plannerLiveLocked(model string) bool {
-	if m.planner.mode != "live" || m.planner.shadowModels[model] != "" {
+	if !m.plannerHealthyLocked(time.Now()) || m.planner.mode != "live" || m.planner.shadowModels[model] != "" {
 		return false
 	}
 	if runtimeModelClass(model) != "" {
@@ -71,7 +76,9 @@ func (m *Manager) plannerLive(model string) bool {
 	return m.plannerLiveLocked(model)
 }
 func (m *Manager) plannerPreferred(model string) string {
-	m.planner.mu.Lock()
+	if !m.planner.mu.TryLock() {
+		return ""
+	}
 	defer m.planner.mu.Unlock()
 	if !m.plannerLiveLocked(model) && !(runtimeModelClass(model) != "" && m.plannerPlacementLiveLocked(planner.Placement{ID: m.planner.preferred[model], Model: model, RuntimeClass: runtimeModelClass(model)})) {
 		return ""
@@ -85,7 +92,9 @@ func (m *Manager) plannerAdmissionBlocked(t Target, model string) bool {
 	if class := runtimeClass(t.Adapter); class != "" {
 		model = runtimeModel(class)
 	}
-	m.planner.mu.Lock()
+	if !m.planner.mu.TryLock() {
+		return false
+	}
 	defer m.planner.mu.Unlock()
 	if !m.plannerPlacementLiveLocked(planner.Placement{ID: t.ID, Model: model, RuntimeClass: runtimeClass(t.Adapter)}) {
 		return false
@@ -153,27 +162,48 @@ func (m *Manager) plannerPredictionScatter(ctx context.Context) (capability.Dist
 	if !ok {
 		return capability.Distribution{}, nil
 	}
-	rows, err := backing.ListPlannerDecisions(ctx, time.Time{}, -1)
-	if scored, ok := m.store.(store.PlannerExecutorStore); ok {
-		rows, err = scored.ListScoredPlannerDecisions(ctx)
-	}
+	targetCount := len(m.Targets())
+	m.planner.scatterMu.Lock()
+	defer m.planner.scatterMu.Unlock()
+	m.planner.mu.Lock()
+	since := m.planner.scatterAfter
+	m.planner.mu.Unlock()
+	rows, err := m.plannerDecisionBatch(ctx, backing, since)
 	if err != nil {
 		return capability.Distribution{}, err
 	}
-	values := []float64{}
-	for _, d := range rows {
-		if d.ActualSeconds == nil || *d.ActualSeconds <= 0 || d.FailedJobs != 0 {
-			continue
-		}
-		// A decision that predicted nothing (no work, or placements without
-		// speed evidence read as 0 s) carries no information about accuracy;
-		// counting it as 100% wrong pinned the margin at 1 and the live
-		// planner never acted.
-		if d.PredictedMakespan <= 0 || d.KeepMakespan <= 0 {
-			continue
-		}
-		values = append(values, *d.ActualSeconds/d.PredictedMakespan)
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	if m.planner.scatterIDs == nil {
+		m.planner.scatterIDs = map[string]bool{}
 	}
+	for _, d := range rows {
+		if d.At.After(m.planner.scatterAfter) {
+			m.planner.scatterAfter = d.At
+		}
+		if d.ActualSeconds == nil || *d.ActualSeconds <= 0 || d.FailedJobs != 0 || d.PredictedMakespan <= 0 || d.KeepMakespan <= 0 || m.planner.scatterIDs[d.ID] {
+			continue
+		}
+		m.planner.scatterRatios = append(m.planner.scatterRatios, *d.ActualSeconds/d.PredictedMakespan)
+		m.planner.scatterIDs[d.ID] = true
+	}
+	// Ratios are small summaries, never retained plans. The rolling sample has
+	// one slot per current measured capability/target and admitted job.
+	capacity := max(1, len(m.planner.capRecords)+targetCount+len(m.planner.ramPlan.Assignments))
+	if len(m.planner.scatterRatios) > capacity && !since.IsZero() {
+		m.planner.scatterRatios = append([]float64(nil), m.planner.scatterRatios[len(m.planner.scatterRatios)-capacity:]...)
+	}
+	// Only records at the cursor need deduplication. Older late scores enter via
+	// scorePlanner; their full historical plans are never fetched again.
+	ids := map[string]bool{}
+	for _, d := range rows {
+		if d.At.Equal(m.planner.scatterAfter) && m.planner.scatterIDs[d.ID] {
+			ids[d.ID] = true
+		}
+	}
+	m.planner.scatterIDs = ids
+	values := append([]float64(nil), m.planner.scatterRatios...)
+
 	n := len(values)
 	// A plan is chosen by comparing two predictions from the same model, so a
 	// consistent bias (the planner ran 20% optimistic in production) cancels
@@ -257,6 +287,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 	if !planner.ShouldChange(before, after) {
 		return nil
 	}
+	m.plannerProgress()
 	preferred := map[string]string{}
 	for _, h := range d.Plan.Holds {
 		if m.plannerPlacementLive(h.Placement) {

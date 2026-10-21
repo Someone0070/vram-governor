@@ -57,6 +57,9 @@ func proposalOrder(s Snapshot, candidates []Placement, horizon float64) []partit
 	for i, p := range candidates {
 		out = append(out, partitionProposal{i, -1, values[i].rank})
 		for j := i + 1; j < len(candidates); j++ {
+			if s.budget.Stop() {
+				break
+			}
 			q := candidates[j]
 			if overlap(p, q) {
 				continue

@@ -53,11 +53,19 @@ func drain(p Placement, jobs []Job, start float64, limit int, first map[string]f
 	if p.RuntimeClass != "" {
 		return drainRuntime(p, jobs, start, limit)
 	}
-	pending := append([]Job(nil), jobs...)
-	active := []work{}
-	out := []Assignment{}
+	pending := jobs
+	active := make([]work, 0, min(limit, len(jobs)))
+	out := make([]Assignment, 0, len(jobs))
 	now := start
+	promptRates, decodeRates := make([]float64, min(limit, len(jobs))+1), make([]float64, min(limit, len(jobs))+1)
+	for n := 1; n < len(promptRates); n++ {
+		promptRates[n] = Rate(p, n, true) / float64(n)
+		decodeRates[n] = Rate(p, n, false) / float64(n)
+	}
 	for len(pending) > 0 || len(active) > 0 {
+		if p.budget.Stop() {
+			return nil, math.Inf(1)
+		}
 		used := 0
 		for _, w := range active {
 			used += max(w.job.Context, int(math.Ceil(w.job.PromptTokens+w.job.OutputTokens)))
@@ -89,10 +97,10 @@ func drain(p Placement, jobs []Job, start float64, limit int, first map[string]f
 		}
 		pr, dr := 0.0, 0.0
 		if np > 0 {
-			pr = Rate(p, np, true) / float64(np)
+			pr = promptRates[np]
 		}
 		if nd > 0 {
-			dr = Rate(p, nd, false) / float64(nd)
+			dr = decodeRates[nd]
 		}
 		dt := math.Inf(1)
 		for _, w := range active {
@@ -127,7 +135,7 @@ func drain(p Placement, jobs []Job, start float64, limit int, first map[string]f
 				if first != nil {
 					first[w.job.ID] = w.first
 					if w.job.OutputTokens > 0 {
-						first[w.job.ID] = math.Min(now, w.first+1/Rate(p, max(1, nd), false)*float64(max(1, nd)))
+						first[w.job.ID] = math.Min(now, w.first+1/decodeRates[max(1, nd)])
 					}
 				}
 			} else {
@@ -145,8 +153,10 @@ func bestDrain(p Placement, jobs []Job, start float64) ([]Assignment, float64) {
 }
 
 func bestDrainFor(p Placement, jobs []Job, start float64, objective Objective) ([]Assignment, float64, map[string]float64) {
-	jobs = append([]Job(nil), jobs...)
-	sort.SliceStable(jobs, func(i, j int) bool {
+	if p.budget.Check() {
+		return nil, math.Inf(1), nil
+	}
+	less := func(i, j int) bool {
 		a, b := jobs[i], jobs[j]
 		if a.Running != b.Running {
 			return a.Running
@@ -168,7 +178,11 @@ func bestDrainFor(p Placement, jobs []Job, start float64, objective Objective) (
 			return a.Priority > b.Priority
 		}
 		return a.ID < b.ID
-	})
+	}
+	if !sort.SliceIsSorted(jobs, less) {
+		jobs = append([]Job(nil), jobs...)
+		sort.SliceStable(jobs, less)
+	}
 	var best []Assignment
 	var bestFirst map[string]float64
 	bestCost := math.Inf(1)
@@ -194,6 +208,9 @@ func bestDrainFor(p Placement, jobs []Job, start float64, objective Objective) (
 	}
 	sort.Ints(counts)
 	for _, n := range counts {
+		if p.budget.Stop() {
+			break
+		}
 		first := map[string]float64{}
 		a, f := drain(p, jobs, start, n, first)
 		sum := 0.0

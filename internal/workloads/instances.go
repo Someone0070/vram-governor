@@ -11,6 +11,7 @@ import (
 	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
+	"vram-governor/internal/trace"
 )
 
 type instanceControlState struct {
@@ -552,6 +553,9 @@ func (m *Manager) refreshInstanceHolds(ctx context.Context) ([]*domain.ModelInst
 	current := m.instances.epoch
 	m.mu.RUnlock()
 	if epoch == current {
+		if err := m.releaseIdleContestedInstancesLocked(ctx, rows); err != nil {
+			return nil, err
+		}
 		m.setInstanceHolds(rows)
 	}
 	return rows, nil
@@ -571,6 +575,84 @@ func (m *Manager) releaseOwnedInstanceLeases(ctx context.Context, spec domain.In
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// Admission owns this rule, independently of planner mode and health. The
+// admission fence remains held from fresh demand through the durable drain CAS.
+// Card holds remain until the node confirms stop; running work is never evicted.
+func (m *Manager) releaseIdleContestedInstancesLocked(ctx context.Context, instances []*domain.ModelInstance) error {
+	work, err := m.store.ListControllerWorkloads(ctx)
+	if err != nil {
+		return err
+	}
+	targets := m.Targets()
+	demand := map[string]bool{}
+	for _, w := range work {
+		if w.Status == domain.WorkloadQueued || w.Status == domain.WorkloadWaiting || w.Status == domain.WorkloadRunning {
+			demand[trace.FromRow(store.TraceRow{Workload: w}).Model] = true
+		}
+	}
+	backing, err := m.instanceStore()
+	if err != nil {
+		return err
+	}
+	for _, v := range instances {
+		if v.Spec.Probe || v.State == "stopped" || v.State == "failed" || v.DesiredState == "stopped" || demand[v.Spec.ModelID] {
+			continue
+		}
+		if m.instanceCardsBusy(v.Spec) {
+			continue
+		}
+		wanted := false
+		for _, w := range work {
+			if w.CancellationOwner != "" || (w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting) {
+				continue
+			}
+			r := trace.FromRow(store.TraceRow{Workload: w})
+			if r.Model == "" || r.Model == v.Spec.ModelID {
+				continue
+			}
+			for _, t := range targets {
+				if !t.Enabled || t.Cloud || t.Quarantined || t.NodeID != v.NodeID || t.Adapter != w.Request.Adapter || !cardsOverlap(v.Spec.Cards, targetAccelerators(t)) {
+					continue
+				}
+				if w.Request.PinnedTargetID != "" && w.Request.PinnedTargetID != t.ID {
+					continue
+				}
+				if !containsString(t.Models, r.Model) && !containsString(t.Models, "*") && t.ModelPools[r.Model].PoolTokens <= 0 {
+					continue
+				}
+				need := max(r.ContextTokens, int(r.PromptTokens)+r.MaxOutput)
+				if pool, ok := modelPool(t, r.Model); ok {
+					if pool.MaxRequestTokens > 0 && need > pool.MaxRequestTokens {
+						continue
+					}
+					if pool.PoolTokens > 0 && need > pool.PoolTokens {
+						continue
+					}
+				} else if t.ContextLimit > 0 && need > t.ContextLimit {
+					continue
+				}
+				wanted = true
+				break
+			}
+			if wanted {
+				break
+			}
+		}
+		if !wanted {
+			continue
+		}
+		revision := v.Revision
+		v.DesiredState = "stopped"
+		v.State = "draining"
+		if err := backing.UpdateInstance(ctx, v, revision); err != nil {
+			return err
+		}
+		m.log.Info("release idle instance for queued model", "instance", v.ID, "model", v.Spec.ModelID)
+		m.signal()
 	}
 	return nil
 }
