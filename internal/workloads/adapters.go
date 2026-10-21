@@ -30,6 +30,7 @@ import (
 )
 
 type HTTPAdapter struct {
+	promptCache      *promptCacheState
 	name             string
 	version          string
 	kind             string
@@ -360,7 +361,8 @@ func inspectSSEBlock(block []byte) streamEventInfo {
 					FunctionCall json.RawMessage   `json:"function_call"`
 				} `json:"delta"`
 			} `json:"choices"`
-			Usage json.RawMessage `json:"usage"`
+			Usage   json.RawMessage `json:"usage"`
+			Timings json.RawMessage `json:"timings"`
 		}
 		if json.Unmarshal(data, &event) != nil {
 			continue
@@ -375,7 +377,7 @@ func inspectSSEBlock(block []byte) streamEventInfo {
 			}
 		}
 		if len(event.Usage) > 0 && string(event.Usage) != "null" {
-			info.usage, _ = json.Marshal(map[string]json.RawMessage{"usage": event.Usage})
+			info.usage, _ = json.Marshal(map[string]json.RawMessage{"usage": event.Usage, "timings": event.Timings})
 		}
 	}
 	return info
@@ -755,6 +757,15 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 			}
 		}
 	}
+	var cacheFinish = func([]byte, bool) {}
+	defer func() { cacheFinish(nil, false) }()
+	if a.kind == "llama" {
+		var body map[string]any
+		if json.Unmarshal(payload, &body) == nil {
+			cacheFinish = a.preparePromptCache(req, target, body)
+			payload, _ = json.Marshal(body)
+		}
+	}
 	if a.kind == "comfy" {
 		var body map[string]any
 		if json.Unmarshal(payload, &body) == nil {
@@ -797,6 +808,7 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 		message := fmt.Sprintf("%s backend returned %d: %s", a.kind, status, truncate(result, limit))
 		return nil, &BackendError{TargetID: target.ID, Status: status, Retryable: status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500, RetryAfter: parseRetryAfter(headers.Get("Retry-After")), Message: message}
 	}
+	cacheFinish(result, true)
 	h := &domain.ExecutionHandle{StartedAt: startedAt.wall.UTC()}
 	if a.kind == "comfy" {
 		var accepted struct {
@@ -847,8 +859,10 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 		body["stream"] = false
 	}
 	delete(body, "governor")
+	cacheFinish := a.preparePromptCache(req, target, body)
 	payload, err := json.Marshal(body)
 	if err != nil {
+		cacheFinish(nil, false)
 		return nil, err
 	}
 	startedAt := a.clockNow()
@@ -873,6 +887,7 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 		} else {
 			result, status, _, requestErr = a.request(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
 		}
+		cacheFinish(result, requestErr == nil && status >= 200 && status < 300)
 		finishedAt := a.clockNow()
 		backendID := ""
 		if requestErr == nil && status >= 200 && status < 300 {
@@ -1009,6 +1024,8 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 	if a.kind == "openrouter" && target.Provider != "" {
 		body["provider"] = map[string]any{"order": []string{target.Provider}, "allow_fallbacks": false}
 	}
+	cacheFinish := a.preparePromptCache(req, target, body)
+	defer func() { cacheFinish(nil, false) }()
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -1055,6 +1072,7 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 	if !done {
 		return handle, fmt.Errorf("stream ended before terminal data: [DONE]: %w", io.ErrUnexpectedEOF)
 	}
+	cacheFinish(usageBody, true)
 	handle.Performance = a.measuredPerformance(startedAt, a.clockNow(), firstToken, usageBody, "gateway_wall_clock_stream")
 	return handle, nil
 }
@@ -1270,6 +1288,10 @@ func (a *HTTPAdapter) StartStreamWithLease(ctx context.Context, req domain.Workl
 }
 
 func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, payload []byte, emit func([]byte) error, prefix []byte, slotID int, conversationID string, stitchBase *PartialOutput) (*domain.ExecutionHandle, error) {
+	var body map[string]any
+	_ = json.Unmarshal(payload, &body)
+	cacheFinish := a.preparePromptCache(req, target, body)
+	payload, _ = json.Marshal(body)
 	startedAt := a.clockNow()
 	id := newID("http-run-stream")
 	runCtx, cancel := context.WithCancel(ctx)
@@ -1364,9 +1386,11 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 			})
 			finishedAt = a.clockNow()
 			if requestErr == nil {
+				cacheFinish(usageBody, true)
 				performance = a.measuredPerformance(startedAt, finishedAt, firstToken, usageBody, "gateway_wall_clock_live_stream")
 			}
 		}
+		cacheFinish(nil, false)
 		if requestErr != nil && ctx.Err() != nil && errors.Is(requestErr, context.Canceled) {
 			requestErr = ctx.Err()
 		}

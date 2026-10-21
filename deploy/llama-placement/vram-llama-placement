@@ -743,7 +743,7 @@ def _test_image():
 TEST_IMAGE = _test_image()
 
 
-def loads_on_gpus(path, preset, options, memory=None, capacities=None):
+def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_probe=None):
     """Start llama-server with these preset keys: healthy with every layer on the GPUs?"""
     # -lv 4: the "offloaded N/M layers" line is debug-level output.
     args = [SERVER, "-m", path, "--host", "127.0.0.1", "--port", "8098", "--no-webui", "-lv", "4"]
@@ -755,9 +755,11 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None):
     # Probe the requested pool and placement, even if the base pins a size.
     merged.update(preset)
     for key, value in merged.items():
-        if key == "kv-unified":
+        if key in ("kv-unified", "swa-full", "cache-idle-slots"):
             if value in ("1", "true", "on"):
                 args.append("--" + key)
+            elif key == "cache-idle-slots":
+                args.append("--no-cache-idle-slots")
         else:
             args += ["--" + key, value]
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -787,6 +789,30 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None):
             try:
                 request = urllib.request.Request("http://127.0.0.1:8098" + endpoint, data=body, headers={"Content-Type": "application/json"})
                 healthy = urllib.request.urlopen(request, timeout=300).status == 200 and proc.poll() is None
+            except Exception:
+                healthy = False
+        if healthy and reuse_probe is not None:
+            try:
+                # Stable system first: llama.cpp checkpoints immediately before
+                # user-message batches, including hybrid recurrent state.
+                instruction = " shared" * reuse_probe["length"]
+                samples = []
+                for index, suffix in enumerate(("first data", "different data")):
+                    body = json.dumps({"messages": [{"role": "system", "content": instruction}, {"role": "user", "content": suffix}], "max_tokens": reuse_probe["warm_tokens"] if index == 0 else 1, "ignore_eos": True, "temperature": 0, "cache_prompt": True, "id_slot": 0}).encode()
+                    request = urllib.request.Request("http://127.0.0.1:8098/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(request, timeout=300) as response:
+                        samples.append(json.load(response))
+                if samples[0].get("usage", {}).get("completion_tokens", 0) < reuse_probe["warm_tokens"]:
+                    raise ValueError("probe did not advance far enough to exercise prefix rewind")
+                response = samples[-1]
+                timings = response.get("timings", {})
+                usage = response.get("usage", {})
+                cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", timings.get("cache_n", 0))
+                elapsed = timings.get("prompt_ms")
+                if elapsed is None or elapsed <= 0:
+                    healthy = False
+                else:
+                    reuse_probe["result"].update(prompt_ms=elapsed, cached_tokens=cached, prompt_tokens=usage.get("prompt_tokens", 0), flags=dict(preset))
             except Exception:
                 healthy = False
     finally:
@@ -892,6 +918,72 @@ def sized_slots(model, path, pool, slots, max_request, mtp=None):
     return best[2], best[1]
 
 
+
+def measured_prefix_settings(model, path, placed, options, cards, allow_probe=True):
+    """Choose at generation time; running routers are never touched.
+    Probe the real chat template twice. The second request changes only user
+    data. SWA/hybrid user-boundary checkpoints and full SWA compete on measured
+    prefill time, and the existing load/buffer oracle rejects memory regressions.
+    A cached result is bound to file, build, placement and context configuration.
+    """
+    meta = read_gguf_metadata(path)
+    arch = meta.get("general.architecture", "")
+    window = int(meta.get(arch + ".attention.sliding_window", 0) or 0)
+    hybrid = any("ssm" in key or "recurrent" in key for key in meta)
+    if not window and not hybrid:
+        return {}
+    pinned = ("swa-full", "ctx-checkpoints", "checkpoint-min-step", "slot-prompt-similarity")
+    if any(key in options for key in pinned):
+        return {}  # operator settings remain authoritative
+    # Use observed prompt length when available, otherwise probe at the model's
+    # current per-slot context share. No model-name-specific policies.
+    sizes = sorted(job_sizes().get(os.path.realpath(path), []))
+    budget = int(placed["ctx-size"]) // max(1, int(placed["parallel"]))
+    length = min(budget // 2, sizes[len(sizes) // 2] // 2 if sizes else budget // 4)
+    if length < 64:
+        return {}
+    # Advance beyond the reuse boundary: one output token cannot test SWA eviction.
+    warm_tokens = min(max(window + 1, length // 2), budget - length - 64)
+    if warm_tokens < max(1, window + 1):
+        return {}
+    build = subprocess.run([SERVER, "--version"], capture_output=True, text=True, timeout=15)
+    stat = os.stat(path)
+    identity = json.dumps([stat.st_size, stat.st_mtime_ns, placed, build.stdout, build.stderr, length, warm_tokens], sort_keys=True)
+    key = "prefix-reuse|v1|" + model + "|" + identity
+    calibration = load_calibration()
+    if key in calibration:
+        return calibration[key].get("flags", {})
+    if not allow_probe:
+        return {}
+    # Each candidate must prove both a safe load and useful actual cache reuse.
+    baseline = {}
+    checkpoints = {"ctx-checkpoints": "8", "checkpoint-min-step": "0"}
+    retained = dict(checkpoints, **{"cache-idle-slots": "0"})
+    candidates = [baseline, checkpoints, retained]
+    if window:
+        candidates += [dict(retained, **{"swa-full": "1"})]
+    capacity = {name: total - RESERVE_MIB for name, total in cards}
+    measured = []
+    for flags in candidates:
+        result, memory = {}, {}
+        preset = dict(placed, **flags)
+        if loads_on_gpus(path, preset, options, memory=memory, capacities=capacity,
+                         reuse_probe={"length": length, "warm_tokens": warm_tokens, "result": result}):
+            # Unknown device buffers must not certify fit.
+            if all(memory.get(device) for device in preset["device"].split(",")):
+                measured.append((result.get("prompt_ms", float("inf")), flags, result))
+    if not measured:
+        return {}
+    measured.sort(key=lambda row: row[0])
+    _, chosen, evidence = measured[0]
+    # A zero cached-token response does not prove reuse, regardless of wall time.
+    if evidence.get("cached_tokens", 0) <= 0:
+        chosen = {}
+    calibration[key] = {"flags": chosen, "measurement": evidence, "candidates": measured}
+    save_calibration(calibration)
+    return chosen
+
+
 def main():
     dry_run = "--dry-run" in sys.argv
     base = configparser.ConfigParser(interpolation=None, strict=False)
@@ -954,6 +1046,12 @@ def main():
             note += f"; pool {pool} tokens, {slots} slots, up to {max_request} per request" + mtp_note
         except Exception as error:
             note += f"; no context pool ({error})"
+        if "ctx-size" in placed:
+            options = base[model] if base.has_section(model) else {}
+            try:
+                placed.update(measured_prefix_settings(model, path, placed, options, cards, allow_probe=not dry_run))
+            except Exception as error:
+                note += f"; prefix reuse unmeasured ({error})"
         merged = dict(placed)
         merged.update(sections.pop(model, {}))
         lines += [f"; {note}", f"[{model}]"] + [f"{k} = {v}" for k, v in merged.items()] + [""]

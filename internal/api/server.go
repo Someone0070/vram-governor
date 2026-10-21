@@ -32,6 +32,7 @@ import (
 // Server wires together the controller's HTTP API, the node<->controller
 // websocket endpoint, the node registry (store), and the liveness monitor.
 type Server struct {
+	answers              answerCache
 	adapterRefreshMu     sync.Mutex
 	adapterRefreshErrors map[string]string
 	capabilityMu         sync.Mutex

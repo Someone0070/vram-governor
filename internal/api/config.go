@@ -19,6 +19,9 @@ import (
 
 // Config is the controller's configuration file shape (configs/controller.yaml).
 type Config struct {
+	// Exact deterministic answers: default TTL 1h, default LRU budget 64 MiB.
+	DuplicateCacheTTL     string `yaml:"duplicate_cache_ttl"`
+	DuplicateCacheBytes   int64  `yaml:"duplicate_cache_bytes"`
 	CoreSocketPath        string `yaml:"core_socket_path"`
 	HoldUnattachedSeconds int    `yaml:"hold_unattached_seconds"`
 	HeldAnswerTTL         string `yaml:"held_answer_ttl"`

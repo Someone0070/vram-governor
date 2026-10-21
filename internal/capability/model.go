@@ -51,8 +51,15 @@ func Fit(observations []LoadObservation, identity Identity, cards []string, conf
 			samples = append(samples, o)
 			distinct[[2]int{o.Config.Context, o.Config.Slots}] = true
 			c.Fixed += b.Model + b.Output + b.Compute
-			c.PerToken += b.KV / float64(o.Config.Context)
-			c.PerSlot += (b.RS + b.SWAKV) / float64(o.Config.Slots)
+			kv, state := b.KV, b.RS+b.SWAKV
+			// Full SWA allocates sliding-layer KV across context positions,
+			// rather than a fixed sliding window per sequence.
+			if normalizeCapabilityBool(o.Config.Flags["swa-full"]) == "true" {
+				kv += b.SWAKV
+				state = b.RS
+			}
+			c.PerToken += kv / float64(o.Config.Context)
+			c.PerSlot += state / float64(o.Config.Slots)
 		}
 		c.Count = len(samples)
 		if c.Count == 0 {

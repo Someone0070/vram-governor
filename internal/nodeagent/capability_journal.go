@@ -88,7 +88,7 @@ func capabilityConfig(values map[string]string) capability.Config {
 	c := capability.Config{Flags: map[string]string{}}
 	c.Context, _ = strconv.Atoi(values["ctx-size"])
 	c.Slots, _ = strconv.Atoi(values["parallel"])
-	for _, key := range []string{"mtp", "model-draft", "spec-type", "draft-max", "draft-min", "spec-draft-n-max", "spec-draft-n-min", "flash-attn", "cache-type-k", "cache-type-v", "swa-full", "kv-unified", "split-mode", "n-gpu-layers", "mmproj-device"} {
+	for _, key := range []string{"mtp", "model-draft", "spec-type", "draft-max", "draft-min", "spec-draft-n-max", "spec-draft-n-min", "flash-attn", "cache-type-k", "cache-type-v", "swa-full", "ctx-checkpoints", "checkpoint-min-step", "cache-ram", "cache-idle-slots", "slot-prompt-similarity", "kv-unified", "split-mode", "n-gpu-layers", "mmproj-device"} {
 		if v, ok := values[key]; ok {
 			c.Flags[key] = v
 		}

@@ -24,6 +24,7 @@ import (
 )
 
 type Manager struct {
+	promptCache      promptCacheState
 	planner          plannerControl
 	instances        instanceControlState
 	probes           probeControlState
@@ -303,6 +304,9 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 }
 
 func (m *Manager) RegisterAdapter(adapter Adapter) {
+	if a, ok := adapter.(*HTTPAdapter); ok {
+		a.promptCache = &m.promptCache
+	}
 	m.mu.Lock()
 	m.adapters[adapter.Name()] = adapter
 	controlConfigured := m.nodeControl != nil
@@ -4123,6 +4127,7 @@ func (m *Manager) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			m.logCacheSummary(time.Now())
 			m.sweepInference(ctx, time.Now())
 			m.retryBudgetIntents(ctx)
 			m.retryAcceleratorLeaseCleanupIntents(ctx)
@@ -5394,6 +5399,34 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		return targets[i].ID < targets[j].ID
 	})
 
+	affinityTarget, affinityWait := "", false
+	if boundTarget == "" {
+		eligible := make([]Target, 0, len(targets))
+		for _, target := range targets {
+			_, circuitOpen := m.providerCircuitOpen(target.ID)
+			if target.Adapter != w.Request.Adapter || target.Cloud && w.Request.Egress == domain.EgressLocalOnly || m.runtimeUnavailable(target) || circuitOpen || m.targetRetryCoolingDown(w, target) || m.plannerAdmissionBlocked(target, req.Model) {
+				continue
+			}
+			if req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
+				continue
+			}
+			if pool, pooled := modelPool(target, req.Model); pooled {
+				if req.ContextTokens > pool.MaxRequestTokens {
+					continue
+				}
+			} else if _, fits := contextSlack(target, req.ContextTokens); !fits {
+				continue
+			}
+			if m.inventoryBlocker(ctx, target, req) != "" {
+				continue
+			}
+			eligible = append(eligible, target)
+		}
+		affinityTarget, affinityWait = m.prefixAffinity(w.Request, eligible, targetEstimates, time.Now(), w.CreatedAt)
+	}
+	if affinityTarget != "" {
+		sort.SliceStable(targets, func(i, j int) bool { return targets[i].ID == affinityTarget && targets[j].ID != affinityTarget })
+	}
 	fastest := m.fastestPooledRoute(targets, w, req)
 	var blockers []string
 	loadFailures := 0
@@ -5411,6 +5444,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	stickyTargetRegistered := boundTarget == ""
 	creatorProfileMatched := false
 	for _, target := range targets {
+		if affinityWait && target.ID != affinityTarget {
+			continue
+		}
 		comfyProof := comfySchemaProof{}
 		if target.ID == boundTarget {
 			stickyTargetRegistered = true
@@ -5456,7 +5492,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			}
 			continue
 		}
-		if boundTarget == "" && slowerRouteOnFastestGPUs(fastest, target, speedViews, w.Request, req) {
+		if boundTarget == "" && target.ID != affinityTarget && slowerRouteOnFastestGPUs(fastest, target, speedViews, w.Request, req) {
 			blockers = append(blockers, coded(domain.BlockerCapacity, fmt.Sprintf("%s: waiting for the faster route %s, which shares its GPUs", target.ID, fastest.ID)))
 			continue
 		}

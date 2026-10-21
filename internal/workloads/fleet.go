@@ -47,18 +47,19 @@ type FleetLoad struct {
 	MedianSeconds float64 `json:"median_seconds"`
 }
 type Fleet struct {
-	RAM           any            `json:"ram"`
-	Planner       map[string]any `json:"planner,omitempty"`
-	Since         time.Time      `json:"since"`
-	Until         time.Time      `json:"until"`
-	Cards         []FleetCard    `json:"cards"`
-	Queue         []FleetQueue   `json:"queue"`
-	SwitchGaps    []FleetGap     `json:"switch_gaps"`
-	SwitchMedian  *float64       `json:"switch_median_seconds"`
-	SwitchP90     *float64       `json:"switch_p90_seconds"`
-	FailureCounts map[string]int `json:"failure_counts"`
-	Failures      []FleetFailure `json:"failures"`
-	Loads         []FleetLoad    `json:"loads"`
+	PromptCache   map[string]CacheMetrics `json:"prompt_cache"`
+	RAM           any                     `json:"ram"`
+	Planner       map[string]any          `json:"planner,omitempty"`
+	Since         time.Time               `json:"since"`
+	Until         time.Time               `json:"until"`
+	Cards         []FleetCard             `json:"cards"`
+	Queue         []FleetQueue            `json:"queue"`
+	SwitchGaps    []FleetGap              `json:"switch_gaps"`
+	SwitchMedian  *float64                `json:"switch_median_seconds"`
+	SwitchP90     *float64                `json:"switch_p90_seconds"`
+	FailureCounts map[string]int          `json:"failure_counts"`
+	Failures      []FleetFailure          `json:"failures"`
+	Loads         []FleetLoad             `json:"loads"`
 }
 
 // FleetSnapshot uses one clock reading supplied by the caller. Historical reads
@@ -108,7 +109,11 @@ func (m *Manager) FleetSnapshot(ctx context.Context, backing store.TraceStore, n
 			rows = append(rows, row)
 		}
 	}
-	return AggregateFleet(now, window, nodes, targets, rows, loads), nil
+	result := AggregateFleet(now, window, nodes, targets, rows, loads)
+	if m != nil {
+		result.PromptCache = m.CacheMetrics(now, window)
+	}
+	return result, nil
 }
 
 type fleetInterval struct {

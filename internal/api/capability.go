@@ -77,18 +77,19 @@ func (s *Server) recordCapability(ctx context.Context, nodeID string, o capabili
 }
 
 type capabilityView struct {
-	Nodes            []planner.Node          `json:"nodes,omitempty"`
-	Targets          []planner.Placement     `json:"targets,omitempty"`
-	CombinedCurve    []capability.SpeedPoint `json:"combined_speed_curve,omitempty"`
-	Model            string                  `json:"model"`
-	Identity         capability.Identity     `json:"identity"`
-	Cards            []string                `json:"cards"`
-	Config           capability.Config       `json:"config"`
-	Fit              capability.Model        `json:"fit"`
-	ObservationCount int                     `json:"observation_count"`
-	LoadTime         map[string]float64      `json:"load_time_by_tier"`
-	SpeedCurve       []capability.SpeedPoint `json:"speed_curve"`
-	Score            capability.RollingScore `json:"rolling_prediction_score"`
+	PrefixReuse      capability.PrefixReuseChoice `json:"prefix_reuse"`
+	Nodes            []planner.Node               `json:"nodes,omitempty"`
+	Targets          []planner.Placement          `json:"targets,omitempty"`
+	CombinedCurve    []capability.SpeedPoint      `json:"combined_speed_curve,omitempty"`
+	Model            string                       `json:"model"`
+	Identity         capability.Identity          `json:"identity"`
+	Cards            []string                     `json:"cards"`
+	Config           capability.Config            `json:"config"`
+	Fit              capability.Model             `json:"fit"`
+	ObservationCount int                          `json:"observation_count"`
+	LoadTime         map[string]float64           `json:"load_time_by_tier"`
+	SpeedCurve       []capability.SpeedPoint      `json:"speed_curve"`
+	Score            capability.RollingScore      `json:"rolling_prediction_score"`
 }
 
 func (s *Server) capabilityViews(ctx context.Context) ([]capabilityView, error) {
@@ -98,6 +99,7 @@ func (s *Server) capabilityViews(ctx context.Context) ([]capabilityView, error) 
 	}
 	groups := map[string][]capability.LoadObservation{}
 	scores := map[string][]capability.Score{}
+	var allLoads []capability.LoadObservation
 	var speeds []capability.SpeedObservation
 	err := store.WalkCapability(ctx, backing, store.CapabilityQuery{}, func(r capability.Record) {
 		if r.Speed != nil {
@@ -107,6 +109,7 @@ func (s *Server) capabilityViews(ctx context.Context) ([]capabilityView, error) 
 			return
 		}
 		o := *r.Load
+		allLoads = append(allLoads, o)
 		k := o.Identity.Key() + "|" + capability.CardKey(o.Cards) + "|" + o.Config.FlagKey()
 		groups[k] = append(groups[k], o)
 		if r.Score != nil {
@@ -135,7 +138,7 @@ func (s *Server) capabilityViews(ctx context.Context) ([]capabilityView, error) 
 				related = append(related, v)
 			}
 		}
-		out = append(out, capabilityView{CombinedCurve: planner.CombinedCurve(related), Model: o.Model, Identity: o.Identity, Cards: o.Cards, Config: o.Config, Fit: capability.Fit(rows, o.Identity, o.Cards, o.Config), ObservationCount: len(rows), LoadTime: capability.LoadTimes(rows), SpeedCurve: capability.SpeedCurve(related), Score: capability.Rolling(scores[k])})
+		out = append(out, capabilityView{PrefixReuse: capability.ChoosePrefixReuse(allLoads, o.Identity, o.Cards, o.Config, o.FreeMiB), CombinedCurve: planner.CombinedCurve(related), Model: o.Model, Identity: o.Identity, Cards: o.Cards, Config: o.Config, Fit: capability.Fit(rows, o.Identity, o.Cards, o.Config), ObservationCount: len(rows), LoadTime: capability.LoadTimes(rows), SpeedCurve: capability.SpeedCurve(related), Score: capability.Rolling(scores[k])})
 	}
 	// Include inventory even when only a few card sets have memory fits.
 	// plansim reads this through planner.CapabilityView for both policies.

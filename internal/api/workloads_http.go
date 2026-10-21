@@ -621,6 +621,21 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		writeOpenAIErrorCode(w, http.StatusNotFound, fmt.Sprintf("the model %q does not exist; GET /v1/models lists the available models", envelope.Model), "invalid_request_error", "model_not_found")
 		return
 	}
+	cacheKey := answerKey(p.ID, r.URL.Path, originalBody)
+	cacheTTL, cacheLimit := s.answerCacheLimits()
+	if row == nil && delivered == nil {
+		if answer, hit := s.answers.get(cacheKey); hit {
+			s.workloads.RecordDuplicateCacheHit(envelope.Model)
+			w.Header().Set("X-VRAM-Cache", "HIT")
+			if envelope.Stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+			} else {
+				w.Header().Set("Content-Type", "application/json")
+			}
+			_, _ = w.Write(answer)
+			return
+		}
+	}
 	// A queued stream gets its 200 and SSE comments while it waits, so the
 	// client and proxies in between do not time out a long queue. Once the
 	// headers are out, failures are reported in the stream.
@@ -779,10 +794,20 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")
 		started := headersSent
+		var cacheBody []byte
+		cacheOverflow := false
 		_, streamErr := s.workloads.AttachInferenceStream(r.Context(), row.Request.ID, delivered, func(chunk []byte) error {
 			if !started {
 				w.WriteHeader(http.StatusOK)
 				started = true
+			}
+			if cacheKey != "" && !cacheOverflow {
+				if int64(len(cacheBody)+len(chunk)+len(cacheKey)) > cacheLimit {
+					cacheOverflow = true
+					cacheBody = nil
+				} else {
+					cacheBody = append(cacheBody, chunk...)
+				}
 			}
 			written, err := w.Write(chunk)
 			if err == nil && written != len(chunk) {
@@ -819,6 +844,9 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		if !started {
 			w.WriteHeader(http.StatusOK)
 		}
+		if responseComplete && !deliveryFailed && !cacheOverflow && delivered == nil {
+			s.answers.put(cacheKey, cacheBody, cacheTTL, cacheLimit)
+		}
 		return
 	}
 	id := row.Request.ID
@@ -834,6 +862,7 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{"message": row.Error, "type": "backend_error"}})
 		return
 	}
+	s.answers.put(cacheKey, row.InlineOutput, cacheTTL, cacheLimit)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if n, err := w.Write(row.InlineOutput); err != nil || n != len(row.InlineOutput) {

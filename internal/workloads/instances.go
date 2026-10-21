@@ -71,6 +71,27 @@ func (m *Manager) ResolveInstance(ctx context.Context, s domain.InstanceSpec, ke
 	if out.Spec.NodeID != s.NodeID || out.Spec.ModelID != s.ModelID || !slices.Equal(out.Spec.Cards, s.Cards) || out.Spec.Context != s.Context || out.Spec.Slots != s.Slots || out.Spec.MTP != s.MTP || out.Identity.GGUF.Path != out.Spec.ModelPath || out.Identity.GGUF.Size <= 0 {
 		return out, fmt.Errorf("resolved instance identity mismatch")
 	}
+	// Select only a measured fit. Existing routers/instances are never restarted.
+	if backing, ok := m.store.(store.CapabilityStore); ok {
+		var rows []capability.LoadObservation
+		err := store.WalkCapability(ctx, backing, store.CapabilityQuery{Identity: out.Identity.Key(), CardSet: capability.CardKey(out.Spec.Cards), Kind: "load"}, func(r capability.Record) {
+			if r.Load != nil {
+				rows = append(rows, *r.Load)
+			}
+		})
+		if err != nil {
+			return out, err
+		}
+		choice := capability.ChoosePrefixReuse(rows, out.Identity, out.Spec.Cards, out.Spec.CapabilityConfig(), out.FreeMiB)
+		if _, explicit := s.ExtraArgs["swa-full"]; !explicit && choice.SWAFull {
+			args := map[string]string{}
+			for k, v := range out.Spec.ExtraArgs {
+				args[k] = v
+			}
+			args["swa-full"] = "true"
+			out.Spec.ExtraArgs = args
+		}
+	}
 	return out, nil
 }
 func (m *Manager) PredictInstance(ctx context.Context, r domain.ResolvedInstance) (capability.Prediction, error) {
