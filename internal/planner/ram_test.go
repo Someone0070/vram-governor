@@ -46,7 +46,7 @@ func TestRAMDemandPlanAttributionAndMeasuredMedian(t *testing.T) {
 	}
 	out := RankRAM(now, now.Add(-time.Hour), s, plan, nil, uses, nil)
 	one, two := out["one"][0], out["two"][0]
-	if two.Probability != 1 || one.Probability >= 1 || two.Value <= one.Value || two.HorizonSeconds != 20 || !two.EstimatedLoad {
+	if two.Probability != 1 || one.Probability >= 1 || two.Work <= one.Work || two.HorizonSeconds != 20 || !two.EstimatedLoad {
 		t.Fatalf("one=%+v two=%+v", one, two)
 	}
 	// A planned load beyond the use horizon must not be treated as certain.
@@ -58,11 +58,11 @@ func TestRAMDemandPlanAttributionAndMeasuredMedian(t *testing.T) {
 	}
 }
 
-func TestRAMDemandFallbackUsesMeasuredFileSizes(t *testing.T) {
+func TestRAMDemandMissingLoadEvidenceDoesNotInventSpeed(t *testing.T) {
 	now := time.Now()
 	s := Snapshot{Candidates: []Placement{{ID: "a", NodeID: "n", Model: "small"}, {ID: "b", NodeID: "n", Model: "large"}}, Jobs: []Job{{ID: "s", Model: "small", OutputTokens: 100}, {ID: "l", Model: "large", OutputTokens: 100}}}
 	out := RankRAM(now, now.Add(-time.Hour), s, Plan{}, nil, nil, map[string]map[string]int64{"n": {"small": 1 << 20, "large": 10 << 30}})["n"]
-	if len(out) != 2 || out[0].Model != "large" || out[0].Bytes != 10<<30 || !out[0].EstimatedLoad || out[0].SavedSeconds <= out[1].SavedSeconds {
+	if len(out) != 2 || out[0].SavedSeconds != 0 || out[1].SavedSeconds != 0 || !out[0].EstimatedLoad || !out[1].EstimatedLoad {
 		t.Fatalf("size fallback=%+v", out)
 	}
 }

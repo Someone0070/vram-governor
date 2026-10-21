@@ -63,7 +63,7 @@ func TestReplayBusyPeriodsAndUnplaceable(t *testing.T) {
 }
 
 func TestReplayArrivalDuringLoadPreservesPaidSwitch(t *testing.T) {
-	p := planner.Placement{ID: "p", NodeID: "n", Model: "m", Cards: []string{"a"}, Slots: 2, Context: 1000, DecodeTPS: 10, LoadSeconds: 10}
+	p := planner.Placement{ID: "p", NodeID: "n", Model: "m", Cards: []string{"a"}, Slots: 2, Context: 1000, DecodeTPS: 10, LoadSeconds: 10, Curve: []planner.Speed{{Concurrency: 1, DecodeTPS: 10}, {Concurrency: 2, DecodeTPS: 20}}}
 	fleet := planner.Snapshot{Nodes: []planner.Node{{ID: "n", Cards: []planner.Card{{ID: "a"}}}}, Candidates: []planner.Placement{p}}
 	arrivals := []trace.Arrival{{Model: "m", MaxOutput: 100}, {Model: "m", Offset: 5 * time.Second, MaxOutput: 100}}
 	got, err := Replay(fleet, arrivals, "planner")

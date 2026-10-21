@@ -1,0 +1,1395 @@
+{
+  "date": "2026-10-20",
+  "onto": "cc1f13f",
+  "replayed": "aa14d61",
+  "gofmt": {
+    "exit": 0,
+    "unformatted": []
+  },
+  "vet": {
+    "command": "go vet ./internal/... ./cmd/...",
+    "exit": 0
+  },
+  "linux_vet": {
+    "command": "GOOS=linux go vet ./internal/nodeagent/",
+    "exit": 0
+  },
+  "tests": {
+    "command": "go test ./internal/... ./cmd/... -count=1 (with -json for failure reporting)",
+    "exit": 1,
+    "failures": [
+      {
+        "package": "vram-governor/internal/runtime/llamacpp",
+        "test": "TestSnapshotNameAndPathAreBounded"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestReclaimReportsMeasuredColdStateWithTheFence"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestReclaimRefusesWhileComfyHasWork"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestReclaimNeverClaimsColdWithoutMeasuringIt"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfySafeBoundaryAndResume"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyYieldAndResume"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyCheckpointReferenceIsFreshPerEpoch"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyCancelConfirmsBackendStop"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyCancelDoesNotInterruptExactRunningPrompt"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyCancelDuringAcceptancePreservesUncertainCustody"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyPayloadMismatchCannotResumeIdempotencyKey"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyChunkCommitFailureIsNotAcknowledgedOrRepeated"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyLostPromptResponseIsNeverResubmitted"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyAcceptedThenServerErrorIsNeverResubmitted"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfySubmissionIntentFaultPreventsPromptPost"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyCheckpointCommitFailureStaysUncertain"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyResumePersistFailureRollsBackMemory"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyCancelCommitFailureIsNotAcknowledged"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyStopTimeoutStaysUncertain"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/missing-arrays"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/null-running"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/malformed-tuple"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/invalid-exact-history"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/present-nonterminal-history"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyRejectsCorruptDurableSnapshot"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyRejectsConcurrentStateOwner"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyStateOwnerLockReleasesAfterAbruptExit"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyStateBudgetCannotAcknowledgeUnrecoverableSnapshot"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyNearQuotaAcceptedSnapshotRecoversAndDeduplicates"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyRestartFailsUnconfirmedRun"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyRequiresAuthorization"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryObjectInfoPreservesSchema"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoverySystemStatsPreservesDeviceStats"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRequiresAuthorization"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsQueryBodyAndUnsupportedRoutes"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryUsesFixedBackendPathAndIsolatesCredentials//object_info"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryUsesFixedBackendPathAndIsolatesCredentials//system_stats"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryUsesFixedBackendPathAndIsolatesCredentials"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base?token=private/object_info"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base?token=private/system_stats"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base?/object_info"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base?/system_stats"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base#fragment/object_info"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base#fragment/system_stats"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://user:secret@comfy.invalid/base/object_info"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://user:secret@comfy.invalid/base/system_stats"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsBaseURLComponents"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsRedirectWithoutFollowing"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsOversizedBodies//object_info"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsOversizedBodies//system_stats"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsOversizedBodies"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-1"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-2"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-4"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-8"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-3"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-4#01"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-26"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsInvalidJSON"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryRejectsNon2xx"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryUsesBoundedRequestContext"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryHonorsParentDeadline"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestComfyDiscoveryLeavesSharedClientUnchanged"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyUpgradesLegacyTerminalStateWithoutPayloadHash"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyCancelProvesStopAfterRestartWhenComfyIdle"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyExecutionErrorFailsWithComfyReason/completed=true"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyExecutionErrorFailsWithComfyReason/completed=false"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyExecutionErrorFailsWithComfyReason"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyPromptValidationRejectionFails"
+      },
+      {
+        "package": "vram-governor/internal/comfyharness",
+        "test": "TestManagedComfyUnrecognizedBadRequestStaysUncertain"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestCapabilityExactlyOnePerTransition"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/warm_model/warm_ram"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/offload_model/warm_ram"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/demote_model/warm_ram"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/protect_warm_model/warm_ram"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/reverify_warm_model/warm_ram"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/warm_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/offload_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/demote_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/protect_warm_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/cleanup_warm_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/reverify_warm_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestSignedReverifyValidationCloseFailureRetainsPendingAcrossRestart"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestReconnectReconcileReducedBudgetPreservesRecency"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmIdentityDriftCloseFailurePersistsPendingAcrossRestartAndCleanupRetry"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLivePendingWrongResourceQueryThroughHandle"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestLivePendingRuntimeIdentityDriftThroughHandle"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmCommandFailedLRUVictimCleanupRestoresReadiness"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/warm_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/offload_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/demote_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/protect_warm_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/reverify_warm_model"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceGatewayRoutingAndStates"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceGatewayFlushesBeforeUpstreamFinishes"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceGatewayAdvertisementAndOff"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceLedgerIgnoresOldRelayFields"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceGatewaySharesListenerAcrossInstances"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceResolvesDevicesAndProportionalSplit"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceRefusesResidentAndLoadingRouters"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceLedgerChecksumAndCancelBeforeStart"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceSnapshotCannotBlockHeartbeatWriter"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceAdvertisementAlwaysUsesFullTargetID"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestInstanceAdvertisementUsesCompanionCards"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestDurableCheckpointProofIssuanceAcceptsFreshExerciseAfterExpiry"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestGenerateProductionCheckpointProofManagedLifecycleAndDiscovery"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestDiscoverAdaptersCleanProofBootstrapReleasesSlotAndSurvivesRebuild"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestCommandProcessorCheckpointPhaseFenceSequenceAndReplay"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMKnownBrokenControl"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMValidationCloseFailureRetainsCleanupHandle"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMLRUCloseFailureInvokesSideEffectAndRetainsVictim"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMDeterministicPressureRollbackAndCleanup"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMHotReloadInvalidatesWarmClaim"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMHeadroomDoesNotDoubleCountExistingPinnedBytes"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMTargetScopedIdentityAndReverification"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMInjectedBackendVerifiesIdentityAndCleanup"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMIdentityDriftCloseFailureRetainsCleanupHandle"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestWarmRAMReverifyIdentityDriftCloseFailureRetainsCleanupHandle"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestProductionCheckpointOrderAndKVReuse"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointDoesNotAdvertiseProbeOnlyAndPreservesOriginalOnSaveFault"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/assign"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/pause"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/save"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/stop"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/release"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/restore_reload"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/restore_restore"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/restore_reuse"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/restore_resume"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestSnapshotStoreRejectsTraversalSymlinkAndQuota"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestSnapshotStoreQuotaAccountingFailsClosedAtMaxInt64"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestSnapshotStoreQuotaAccountingUsesDeclaredExternalSizeAfterRestart"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestSnapshotStoreCorruptExternalMetadataFailsClosedForScanOwnerAndReplacement"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestSnapshotStoreDeleteRejectsActiveReferenceAndPreservesRestartRestore"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestSnapshotStorePutOverwriteGuardsAndSameOwnerIdempotence"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointRecoveryKeepsReadyFalseOnUnresolvedOperation"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestCheckpointRecoveryRejectsMismatchedNodeEvidence"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestNativeCommandProcessorAuthorizesExactCompensationCancel"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestNativeHTTPCheckpointCASConflictAdoptsDurably"
+      },
+      {
+        "package": "vram-governor/internal/api",
+        "test": "TestHTTPAdapterNodeCommandCheckpointContinuationE2E"
+      },
+      {
+        "package": "vram-governor/internal/api",
+        "test": "TestNativeCheckpointNormalCompletionReleasesDurableSlot"
+      },
+      {
+        "package": "vram-governor/internal/api",
+        "test": "TestNativeCheckpointPublicStreamMissingDoneFailsWithoutSuccess"
+      },
+      {
+        "package": "vram-governor/internal/api",
+        "test": "TestNativeCheckpointPublicStreamIgnoresDuplicateDoneAndPostDoneContent"
+      },
+      {
+        "package": "vram-governor/internal/api",
+        "test": "TestNativeNodeCheckpointResumedExplicitCancelSignsCancelAndRelease"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle/confirmed_cleanup"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle/unconfirmed_cleanup"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle/confirmed_cleanup_after_protocol_failure"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle/unconfirmed_cleanup_after_protocol_failure"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle"
+      },
+      {
+        "package": "vram-governor/internal/api",
+        "test": "TestOpenAIPublicCheckpointPolicyMatrix"
+      }
+    ],
+    "additional_failure_names": [],
+    "missing_documented_failure_names": [],
+    "merged_regressions": [
+      {
+        "package": "vram-governor/internal/planner",
+        "test": "TestMeasuredDiskPartitionReplicasShareFetch/throughput"
+      },
+      {
+        "package": "vram-governor/internal/planner",
+        "test": "TestMeasuredDiskPartitionReplicasShareFetch/latency"
+      },
+      {
+        "package": "vram-governor/internal/planner",
+        "test": "TestMeasuredDiskPartitionReplicasShareFetch"
+      },
+      {
+        "package": "vram-governor/internal/planner",
+        "test": "TestMeasuredDiskTransferScatterPricesRisk"
+      },
+      {
+        "package": "vram-governor/internal/planner",
+        "test": "TestMeasuredDiskCompletedPartialHasNoDurationFloor"
+      },
+      {
+        "package": "vram-governor/internal/workloads",
+        "test": "TestDiskSnapshotLivenessInvalidationRequiresNewReport"
+      },
+      {
+        "package": "vram-governor/internal/nodeagent",
+        "test": "TestModelDiskThroughputPoolsMeasuredSamples"
+      },
+      {
+        "package": "vram-governor/internal/api",
+        "test": "TestPlannerCombinedDiskObjectiveUpdate"
+      }
+    ]
+  },
+  "test_preservation": {
+    "main": 1345,
+    "m2": 1331,
+    "merged": 1368,
+    "legitimate_renames": {
+      "TestRAMDemandFallbackUsesMeasuredFileSizes": "TestRAMDemandMissingLoadEvidenceDoesNotInventSpeed",
+      "TestPlannerBigContextSmallestFit": "TestPlannerBigContextUsesExpectedFinish",
+      "TestPlannerThreeFailuresAutomaticallyShadowModel": "TestPlannerFailureCountsDoNotDisableHealthyReplicas",
+      "TestPlannerThreeActualLoadFailuresReturnToShadow": "TestPlannerActualLoadFailuresPreserveWorkingReplicas",
+      "TestPlannerStrictGainMarginAndStartupRestoresSteering": "TestPlannerExpectedGainAndStartupRestoresSteering",
+      "TestPhase4bNodeLossExhaustsDifferentPlacements": "TestPhase4bNodeLossWaitsForDifferentPlacements"
+    },
+    "missing": [],
+    "added_untracked_tests": [
+      "internal/nodeagent/model_disk_measured_test.go:TestModelDiskThroughputPoolsMeasuredSamples",
+      "internal/planner/disk_measured_test.go:TestMeasuredDiskPartitionReplicasShareFetch",
+      "internal/planner/disk_measured_test.go:TestMeasuredDiskTransferScatterPricesRisk",
+      "internal/planner/disk_measured_test.go:TestMeasuredDiskCompletedPartialHasNoDurationFloor"
+    ]
+  },
+  "utf8_valid": true,
+  "rebase": {
+    "completed": false,
+    "reason": "git add cannot create E:/Anti Gravity/Load_Balancer_Plus/.git/worktrees/lbp-wt-m1/index.lock: Permission denied; actual common Git directory is outside writable root",
+    "new_commits": 0,
+    "continue_result": {
+      "exit": 1,
+      "stdout": "internal/api/config.go: needs merge\ninternal/api/planner.go: needs merge\ninternal/planner/search.go: needs merge\ninternal/planner/types.go: needs merge\ninternal/store/planner_executor.go: needs merge\ninternal/workloads/planner.go: needs merge\ninternal/workloads/planner_executor.go: needs merge\ninternal/workloads/planner_snapshot.go: needs merge\ninternal/workloads/planner_status.go: needs merge\nYou must edit all merge conflicts and then\nmark them as resolved using git add\n",
+      "stderr": ""
+    }
+  },
+  "latest_revalidation": {
+    "at": "2026-10-21T02:08:38.690Z",
+    "go_version": "go1.23.4 windows/amd64",
+    "gofmt": {
+      "files": 61,
+      "exit": 0,
+      "changed": []
+    },
+    "vet": {
+      "exit": 0,
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "linux_vet": {
+      "exit": 0,
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "tests": {
+      "exit": 1,
+      "failing_names": [
+        {
+          "package": "vram-governor/internal/runtime/llamacpp",
+          "test": "TestSnapshotNameAndPathAreBounded"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestReclaimReportsMeasuredColdStateWithTheFence"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestReclaimRefusesWhileComfyHasWork"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestReclaimNeverClaimsColdWithoutMeasuringIt"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfySafeBoundaryAndResume"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyYieldAndResume"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyCheckpointReferenceIsFreshPerEpoch"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyCancelConfirmsBackendStop"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyCancelDoesNotInterruptExactRunningPrompt"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyCancelDuringAcceptancePreservesUncertainCustody"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyPayloadMismatchCannotResumeIdempotencyKey"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyChunkCommitFailureIsNotAcknowledgedOrRepeated"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyLostPromptResponseIsNeverResubmitted"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyAcceptedThenServerErrorIsNeverResubmitted"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfySubmissionIntentFaultPreventsPromptPost"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyCheckpointCommitFailureStaysUncertain"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyResumePersistFailureRollsBackMemory"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyCancelCommitFailureIsNotAcknowledged"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyStopTimeoutStaysUncertain"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/missing-arrays"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/null-running"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/malformed-tuple"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/invalid-exact-history"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel/present-nonterminal-history"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyMalformedQueueOrHistoryCannotConfirmCancel"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyRejectsCorruptDurableSnapshot"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyRejectsConcurrentStateOwner"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyStateOwnerLockReleasesAfterAbruptExit"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyStateBudgetCannotAcknowledgeUnrecoverableSnapshot"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyNearQuotaAcceptedSnapshotRecoversAndDeduplicates"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyRestartFailsUnconfirmedRun"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyRequiresAuthorization"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryObjectInfoPreservesSchema"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoverySystemStatsPreservesDeviceStats"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRequiresAuthorization"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsQueryBodyAndUnsupportedRoutes"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryUsesFixedBackendPathAndIsolatesCredentials//object_info"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryUsesFixedBackendPathAndIsolatesCredentials//system_stats"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryUsesFixedBackendPathAndIsolatesCredentials"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base?token=private/object_info"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base?token=private/system_stats"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base?/object_info"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base?/system_stats"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base#fragment/object_info"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://comfy.invalid/base#fragment/system_stats"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://user:secret@comfy.invalid/base/object_info"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsBaseURLComponents/http://user:secret@comfy.invalid/base/system_stats"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsBaseURLComponents"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsRedirectWithoutFollowing"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsOversizedBodies//object_info"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsOversizedBodies//system_stats"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsOversizedBodies"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-1"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-2"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-4"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-8"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-3"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-4#01"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsInvalidJSON/payload-26"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsInvalidJSON"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryRejectsNon2xx"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryUsesBoundedRequestContext"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryHonorsParentDeadline"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestComfyDiscoveryLeavesSharedClientUnchanged"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyUpgradesLegacyTerminalStateWithoutPayloadHash"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyCancelProvesStopAfterRestartWhenComfyIdle"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyExecutionErrorFailsWithComfyReason/completed=true"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyExecutionErrorFailsWithComfyReason/completed=false"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyExecutionErrorFailsWithComfyReason"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyPromptValidationRejectionFails"
+        },
+        {
+          "package": "vram-governor/internal/comfyharness",
+          "test": "TestManagedComfyUnrecognizedBadRequestStaysUncertain"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestCapabilityExactlyOnePerTransition"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestProductionCheckpointOrderAndKVReuse"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointDoesNotAdvertiseProbeOnlyAndPreservesOriginalOnSaveFault"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/assign"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/pause"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/save"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/stop"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/release"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/restore_reload"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/restore_restore"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/restore_reuse"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary/restore_resume"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointFaultMatrixEveryLifecycleBoundary"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestSnapshotStoreRejectsTraversalSymlinkAndQuota"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestSnapshotStoreQuotaAccountingFailsClosedAtMaxInt64"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestSnapshotStoreQuotaAccountingUsesDeclaredExternalSizeAfterRestart"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestSnapshotStoreCorruptExternalMetadataFailsClosedForScanOwnerAndReplacement"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestSnapshotStoreDeleteRejectsActiveReferenceAndPreservesRestartRestore"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestSnapshotStorePutOverwriteGuardsAndSameOwnerIdempotence"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointRecoveryKeepsReadyFalseOnUnresolvedOperation"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestCheckpointRecoveryRejectsMismatchedNodeEvidence"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/warm_model/warm_ram"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/offload_model/warm_ram"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/demote_model/warm_ram"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/protect_warm_model/warm_ram"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions/reverify_warm_model/warm_ram"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleCanonicalResidencyQueryMatrixAllActions"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/warm_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/offload_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/demote_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/protect_warm_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/cleanup_warm_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix/reverify_warm_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLiveHandleAllEightResidencyActionsDurableMatrix"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestSignedReverifyValidationCloseFailureRetainsPendingAcrossRestart"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestReconnectReconcileReducedBudgetPreservesRecency"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmIdentityDriftCloseFailurePersistsPendingAcrossRestartAndCleanupRetry"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLivePendingWrongResourceQueryThroughHandle"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestLivePendingRuntimeIdentityDriftThroughHandle"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmCommandFailedLRUVictimCleanupRestoresReadiness"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/warm_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/offload_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/demote_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/protect_warm_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions/reverify_warm_model"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestReconcilePendingPersistsCanonicalReplayForAllResidencyActions"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestNativeCommandProcessorAuthorizesExactCompensationCancel"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestNativeHTTPCheckpointCASConflictAdoptsDurably"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceGatewayRoutingAndStates"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceGatewayFlushesBeforeUpstreamFinishes"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceGatewayAdvertisementAndOff"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceLedgerIgnoresOldRelayFields"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceGatewaySharesListenerAcrossInstances"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceResolvesDevicesAndProportionalSplit"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceRefusesResidentAndLoadingRouters"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceLedgerChecksumAndCancelBeforeStart"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceSnapshotCannotBlockHeartbeatWriter"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceAdvertisementAlwaysUsesFullTargetID"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestInstanceAdvertisementUsesCompanionCards"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestDurableCheckpointProofIssuanceAcceptsFreshExerciseAfterExpiry"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestGenerateProductionCheckpointProofManagedLifecycleAndDiscovery"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestDiscoverAdaptersCleanProofBootstrapReleasesSlotAndSurvivesRebuild"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestCommandProcessorCheckpointPhaseFenceSequenceAndReplay"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMKnownBrokenControl"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMValidationCloseFailureRetainsCleanupHandle"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMLRUCloseFailureInvokesSideEffectAndRetainsVictim"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMDeterministicPressureRollbackAndCleanup"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMHotReloadInvalidatesWarmClaim"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMHeadroomDoesNotDoubleCountExistingPinnedBytes"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMTargetScopedIdentityAndReverification"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMInjectedBackendVerifiesIdentityAndCleanup"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMIdentityDriftCloseFailureRetainsCleanupHandle"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestWarmRAMReverifyIdentityDriftCloseFailureRetainsCleanupHandle"
+        },
+        {
+          "package": "vram-governor/internal/api",
+          "test": "TestHTTPAdapterNodeCommandCheckpointContinuationE2E"
+        },
+        {
+          "package": "vram-governor/internal/api",
+          "test": "TestNativeCheckpointNormalCompletionReleasesDurableSlot"
+        },
+        {
+          "package": "vram-governor/internal/api",
+          "test": "TestNativeCheckpointPublicStreamMissingDoneFailsWithoutSuccess"
+        },
+        {
+          "package": "vram-governor/internal/api",
+          "test": "TestNativeCheckpointPublicStreamIgnoresDuplicateDoneAndPostDoneContent"
+        },
+        {
+          "package": "vram-governor/internal/api",
+          "test": "TestNativeNodeCheckpointResumedExplicitCancelSignsCancelAndRelease"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle/confirmed_cleanup"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle/unconfirmed_cleanup"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle/confirmed_cleanup_after_protocol_failure"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle/unconfirmed_cleanup_after_protocol_failure"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestResumeWithLeaseCancellationDuringReuseKeepsHandle"
+        },
+        {
+          "package": "vram-governor/internal/api",
+          "test": "TestOpenAIPublicCheckpointPolicyMatrix"
+        }
+      ],
+      "additional_failure_names": [],
+      "missing_documented_failure_names": [],
+      "output_sha256": "f5fe0a5d75c0a86eb38adddf577eec2eee8b8d8111f35ffaad0a07368ddf9b6d",
+      "merged_regression_passes": [
+        {
+          "package": "vram-governor/internal/planner",
+          "test": "TestMeasuredDiskPartitionReplicasShareFetch"
+        },
+        {
+          "package": "vram-governor/internal/planner",
+          "test": "TestMeasuredDiskTransferScatterPricesRisk"
+        },
+        {
+          "package": "vram-governor/internal/planner",
+          "test": "TestMeasuredDiskCompletedPartialHasNoDurationFloor"
+        },
+        {
+          "package": "vram-governor/internal/workloads",
+          "test": "TestDiskSnapshotLivenessInvalidationRequiresNewReport"
+        },
+        {
+          "package": "vram-governor/internal/nodeagent",
+          "test": "TestModelDiskThroughputPoolsMeasuredSamples"
+        },
+        {
+          "package": "vram-governor/internal/api",
+          "test": "TestPlannerCombinedDiskObjectiveUpdate"
+        }
+      ]
+    },
+    "test_preservation": {
+      "main": 1345,
+      "m2": 1331,
+      "merged": 1368,
+      "missing": []
+    },
+    "non_ascii_differences": [],
+    "rebase": {
+      "completed": false,
+      "git_add_exit": 128,
+      "git_continue_exit": 1,
+      "reason": "Permission denied creating linked-worktree index.lock outside writable root",
+      "new_commits": 0
+    }
+  }
+}

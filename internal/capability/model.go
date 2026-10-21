@@ -71,12 +71,12 @@ func Fit(observations []LoadObservation, identity Identity, cards []string, conf
 		c.PerToken /= n
 		c.PerSlot /= n
 		c.Method = "structural"
-		c.Confidence = 0.35
+		c.Confidence = 1 / (1 + 1/math.Sqrt(n))
 		if len(distinct) >= 3 {
 			if beta, ok := leastSquares(samples, d); ok {
 				c.Fixed, c.PerToken, c.PerSlot = beta[0], beta[1], beta[2]
 				c.Method = "least_squares"
-				c.Confidence = math.Min(0.99, 0.75+float64(len(distinct)-3)*0.03)
+				c.Confidence = 1 / (1 + 1/math.Sqrt(float64(len(distinct))))
 			}
 		}
 		var sum float64
@@ -85,7 +85,7 @@ func Fit(observations []LoadObservation, identity Identity, cards []string, conf
 			sum += e * e
 		}
 		c.ResidualMiB = math.Sqrt(sum / n)
-		c.Confidence /= 1 + c.ResidualMiB/math.Max(c.Fixed, 1)
+		c.Confidence /= 1 + c.ResidualMiB/math.Max(c.Fixed, math.SmallestNonzeroFloat64)
 		m.Devices[d] = c
 	}
 	return m
@@ -110,7 +110,12 @@ func leastSquares(rows []LoadObservation, device string) ([3]float64, bool) {
 				p = j
 			}
 		}
-		if math.Abs(a[p][i]) < 1e-9 {
+		scale := 0.0
+		for k := i; k < len(a[p])-1; k++ {
+			scale = math.Max(scale, math.Abs(a[p][k]))
+		}
+		roundoff := math.Nextafter(scale, math.Inf(1)) - scale
+		if math.Abs(a[p][i]) <= roundoff {
 			return [3]float64{}, false
 		}
 		a[i], a[p] = a[p], a[i]
@@ -130,7 +135,7 @@ func leastSquares(rows []LoadObservation, device string) ([3]float64, bool) {
 	}
 	b := [3]float64{a[0][3], a[1][3], a[2][3]}
 	for i, v := range b {
-		if v < -1e-6 || math.IsNaN(v) || math.IsInf(v, 0) {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 			return b, false
 		}
 		b[i] = math.Max(0, v)
@@ -143,7 +148,8 @@ func (m Model) Fits(c Config, free map[string]float64, headroom float64) Predict
 		available, ok := free[d]
 		known := b.Count > 0 && c.Context > 0 && c.Slots > 0 && ok && headroom >= 0
 		v := b.Fixed + b.PerToken*float64(c.Context) + b.PerSlot*float64(c.Slots)
-		dp := DevicePrediction{MiB: v, Known: known, Fits: known && v+headroom <= available, Confidence: b.Confidence}
+		distribution := Distribution{Mean: v, Spread: b.ResidualMiB, Count: b.Count}
+		dp := DevicePrediction{Distribution: distribution, MiB: v, Known: known, Fits: known && v+headroom <= available, Confidence: b.Confidence}
 		for _, limit := range m.Limits {
 			f, has := limit.FreeMiB[d]
 			if has && ok && available <= f && c.Context >= limit.Config.Context && c.Slots >= limit.Config.Slots {
@@ -162,11 +168,11 @@ func (m Model) Fits(c Config, free map[string]float64, headroom float64) Predict
 	return p
 }
 
-// A finite upper bound keeps zero-growth fits useful and the API bounded.
+// The machine integer range bounds zero-growth fits without a policy ceiling.
 func (m Model) maximum(c Config, free map[string]float64, headroom float64, context bool) int {
-	lo, hi := 0, 1<<30
+	lo, hi := 0, int(^uint(0)>>1)
 	for lo < hi {
-		mid := lo + (hi-lo+1)/2
+		mid := lo + (hi-lo)/2 + (hi-lo)%2
 		q := c
 		if context {
 			q.Context = mid
@@ -265,12 +271,14 @@ func Rolling(scores []Score) RollingScore {
 }
 
 type SpeedPoint struct {
-	Model       string  `json:"model"`
-	TargetID    string  `json:"target_id"`
-	Concurrency int     `json:"concurrency"`
-	PromptTPS   float64 `json:"prompt_tps"`
-	DecodeTPS   float64 `json:"decode_tps"`
-	Count       int     `json:"count"`
+	Model       string       `json:"model"`
+	TargetID    string       `json:"target_id"`
+	Concurrency int          `json:"concurrency"`
+	PromptTPS   float64      `json:"prompt_tps"`
+	DecodeTPS   float64      `json:"decode_tps"`
+	Count       int          `json:"count"`
+	Decode      Distribution `json:"decode_distribution"`
+	Prompt      Distribution `json:"prompt_distribution"`
 }
 
 func SpeedCurve(rows []SpeedObservation) []SpeedPoint {
@@ -293,6 +301,18 @@ func SpeedCurve(rows []SpeedObservation) []SpeedPoint {
 	}
 	out := []SpeedPoint{}
 	for _, p := range m {
+		var decode, prompt []float64
+		for _, o := range rows {
+			if !o.Curve && o.Model == p.Model && o.TargetID == p.TargetID && o.Concurrency == p.Concurrency {
+				if o.DecodeTPS > 0 {
+					decode = append(decode, o.DecodeTPS)
+				}
+				if o.PromptTPS > 0 {
+					prompt = append(prompt, o.PromptTPS)
+				}
+			}
+		}
+		p.Decode, p.Prompt = Measure(decode), Measure(prompt)
 		p.PromptTPS /= float64(p.Count)
 		p.DecodeTPS /= float64(p.Count)
 		out = append(out, p)

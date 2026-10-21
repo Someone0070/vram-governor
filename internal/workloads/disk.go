@@ -20,6 +20,7 @@ func (m *Manager) ObserveDisk(inv planner.DiskInventory) {
 		m.planner.disks = map[string]planner.DiskInventory{}
 	}
 	m.planner.disks[inv.NodeID] = copy
+	delete(m.planner.diskInvalid, inv.NodeID)
 	m.planner.lastDigest = ""
 	m.planner.mu.Unlock()
 	m.signal()
@@ -85,7 +86,7 @@ func (m *Manager) DiskPlans(ctx context.Context, hints map[string]wsproto.WarmHi
 		for fi := range inv.Files {
 			f := &inv.Files[fi]
 			for _, pin := range hints[inv.NodeID].Ranked {
-				if pin.Model == f.Model && pin.ArrivalRate*pin.HorizonSeconds >= 1 {
+				if pin.Model == f.Model && pin.ArrivalRate > 0 && pin.HorizonSeconds > 0 {
 					f.DemandWithinHorizon = true
 				}
 			}
@@ -124,7 +125,7 @@ func (m *Manager) DiskPlans(ctx context.Context, hints map[string]wsproto.WarmHi
 			desired.Demand = appendUnique(desired.Demand, j.Model)
 		}
 		for _, pin := range hints[node].Ranked {
-			if pin.ArrivalRate*pin.HorizonSeconds >= 1 {
+			if pin.ArrivalRate > 0 && pin.HorizonSeconds > 0 {
 				desired.Demand = appendUnique(desired.Demand, pin.Model)
 			}
 		}

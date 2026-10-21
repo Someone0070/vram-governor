@@ -17,6 +17,13 @@ function PredictionScore(){
   return <section className="c-card"><div className="c-card-h"><h2>Capability prediction score</h2><span className="c-sub">measured predictions · updated every 30 s</span></div>{rows.length?<div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model</th><th>Score</th></tr></thead><tbody>{rows.map((row,i)=><tr key={row.model+i}><td>{row.model}</td><td>{Object.entries(row.score).filter(([,v])=>typeof v==="number"||typeof v==="boolean").map(([key,value])=><span className="c-chip" key={key}>{key.replaceAll("_"," ")}: {typeof value==="number"?Number(value.toFixed(3)):String(value)}</span>)}</td></tr>)}</tbody></table></div>:<div className="c-empty">No scored predictions yet.</div>}</section>;
 }
 
+function PlannerObjective(){
+ const [objective,setObjective]=useState<string>(""),[pending,setPending]=useState(false),[error,setError]=useState("");
+ useEffect(()=>{let active=true;fetch("/v1/admin/planner",{credentials:"same-origin"}).then(async r=>{if(!r.ok)throw new Error("Could not read planner objective");return r.json()}).then(v=>{if(active)setObjective(v.objective)}).catch(e=>{if(active)setError(String(e))});return()=>{active=false}},[]);
+ async function change(value:string){setPending(true);setError("");try{const r=await fetch("/v1/admin/planner",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({objective:value})});const v=await r.json();if(!r.ok)throw new Error(v.error||"Could not update planner");setObjective(v.objective)}catch(e){setError(String(e))}finally{setPending(false)}}
+ return <section className="c-card"><div className="c-card-h"><div><h2>Planner objective</h2><span className="c-sub">{objective==="latency"?"Fastest response to each query":"Finish the queue as soon as possible"}</span></div><div className="c-seg" role="group" aria-label="Planner objective">{[["throughput","Throughput"],["latency","Latency"]].map(([value,label])=><button key={value} disabled={pending||!objective} className={objective===value?"on":""} aria-pressed={objective===value} onClick={()=>void change(value)}>{label}</button>)}</div></div>{error&&<p role="alert" className="c-bad banner">{error}</p>}</section>;
+}
+
 export function FleetPage(){
   const [window,setWindow]=useState("1h");
   const {data,error}=usePoll<Fleet>("/v1/admin/fleet?window="+window,empty,5000);
@@ -24,6 +31,7 @@ export function FleetPage(){
   return <>
     <div className="c-head"><div><h1>Fleet</h1><div className="c-sub">Reservation time, model switches and demand · updated every 5 s{data.until?" · "+when(data.until):""}</div></div><div className="c-seg" role="group" aria-label="Reporting window">{["1h","6h","24h"].map(w=><button key={w} className={w===window?"on":""} onClick={()=>setWindow(w)}>{w}</button>)}</div></div>
     {error&&<p className="c-bad banner">{error}</p>}
+    <PlannerObjective/>
     <div className="c-strip">{[["Switch median",seconds(data.switch_median_seconds)],["Switch p90",seconds(data.switch_p90_seconds)],["Switches",data.switch_gaps.length],["Failures / cancellations",total]].map(([label,value])=><div key={label}><span className="c-lbl">{label}</span><span className="c-big">{value}</span></div>)}</div>
     <section className="c-card"><div className="c-card-h"><h2>Cards</h2><span className="c-sub">busy = time with at least one running reservation / selected window</span></div><div className="c-scroll"><table className="c-tbl"><thead><tr><th>Accelerator</th><th>Busy share</th><th>Models and targets now</th><th>VRAM used / free</th><th>Switch median / p90</th></tr></thead><tbody>{data.cards.map(c=><tr key={c.id}><td><b>{c.name}</b><div className="c-step">{c.id}</div></td><td><Bar value={c.busy_share} label={Math.round(c.busy_share*100)+"% busy"}/> {Math.round(c.busy_share*100)}%</td><td>{c.models.join(", ")||"Idle"}<div className="c-step">{c.targets.join(", ")}</div></td><td className="c-mono">{gb(c.used_vram_mb)} / {gb(c.free_vram_mb)}</td><td>{seconds(c.switch_median_seconds)} / {seconds(c.switch_p90_seconds)}</td></tr>)}</tbody></table>{!data.cards.length&&<div className="c-empty">No accelerators reported.</div>}</div></section>
     <div className="c-two">

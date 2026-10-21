@@ -58,7 +58,7 @@ func (m *MemoryStore) ListScoredPlannerDecisions(ctx context.Context) ([]Planner
 	defer m.mu.RUnlock()
 	out := []PlannerDecision{}
 	for _, d := range m.plannerDecisions {
-		if d.Mode != "live" && d.ActualSeconds != nil && *d.ActualSeconds > 0 && d.FailedJobs == 0 {
+		if d.ActualSeconds != nil && *d.ActualSeconds > 0 && d.FailedJobs == 0 {
 			out = append(out, copyPlanner(d))
 		}
 	}
@@ -68,11 +68,8 @@ func (m *MemoryStore) ListScoredPlannerDecisions(ctx context.Context) ([]Planner
 		}
 		return out[i].At.After(out[j].At)
 	})
-	if len(out) > 50 {
-		out = out[:50]
-	}
 	return out, ctx.Err()
 }
 func (p *PostgresWorkloadStore) ListScoredPlannerDecisions(ctx context.Context) ([]PlannerDecision, error) {
-	return p.plannerRows(ctx, `SELECT body FROM planner_decisions WHERE actual_finished_at IS NOT NULL AND COALESCE(body->>'mode','shadow') <> 'live' AND (body->>'actual_seconds')::double precision > 0 AND COALESCE((body->>'failed_jobs')::integer,0)=0 ORDER BY at DESC,id DESC LIMIT 50`)
+	return p.plannerRows(ctx, `SELECT body FROM planner_decisions WHERE actual_finished_at IS NOT NULL AND (body->>'actual_seconds')::double precision > 0 AND COALESCE((body->>'failed_jobs')::integer,0)=0 ORDER BY at DESC,id DESC`)
 }

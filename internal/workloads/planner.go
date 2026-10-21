@@ -16,8 +16,16 @@ import (
 type runtimePlacementState = store.RuntimePlacementState
 
 type plannerControl struct {
-	diskMode         string
-	disks            map[string]planner.DiskInventory
+	diskMode       string
+	disks          map[string]planner.DiskInventory
+	diskInvalid    map[string]bool
+	observedDigest string
+
+	objective         planner.Objective
+	evaluationSamples []float64
+	queueIntervals    []float64
+	queueChangedAt    time.Time
+
 	runtimeHistory   []*domain.Workload
 	runtimeHistoryAt time.Time
 	runtimes         map[string]runtimePlacementState
@@ -43,9 +51,11 @@ type plannerControl struct {
 	transitions []*domain.ResidencyTransition
 }
 
-const plannerFactsTTL = 30 * time.Second
-
 func (m *Manager) ConfigurePlanner(mode string, models ...string) error {
+	return m.ConfigurePlannerObjective(mode, planner.Throughput, models...)
+}
+
+func (m *Manager) ConfigurePlannerObjective(mode string, objective planner.Objective, models ...string) error {
 	if backing, ok := m.store.(store.PlannerExecutorStore); ok {
 		v, err := backing.GetPlannerRuntime(context.Background())
 		if err == nil {
@@ -56,10 +66,19 @@ func (m *Manager) ConfigurePlanner(mode string, models ...string) error {
 			return err
 		}
 	}
-	return m.SetPlannerRuntime(context.Background(), mode, models)
+	return m.SetPlannerRuntime(context.Background(), mode, models, objective)
 }
 
-func (m *Manager) SetPlannerRuntime(ctx context.Context, mode string, models []string) error {
+func (m *Manager) SetPlannerRuntime(ctx context.Context, mode string, models []string, objectives ...planner.Objective) error {
+	return m.setPlannerSettings(ctx, mode, models, nil, objectives...)
+}
+
+// SetPlannerSettings persists a combined admin update in one transaction.
+func (m *Manager) SetPlannerSettings(ctx context.Context, mode string, models []string, diskMode *string, objective planner.Objective) error {
+	return m.setPlannerSettings(ctx, mode, models, diskMode, objective)
+}
+
+func (m *Manager) setPlannerSettings(ctx context.Context, mode string, models []string, diskMode *string, objectives ...planner.Objective) error {
 	if mode == "" {
 		mode = "shadow"
 	}
@@ -79,6 +98,25 @@ func (m *Manager) SetPlannerRuntime(ctx context.Context, mode string, models []s
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
 	v.DiskMode = m.planner.diskMode
+	if diskMode != nil {
+		v.DiskMode = *diskMode
+	}
+	if v.DiskMode == "" {
+		v.DiskMode = "shadow"
+	}
+	if v.DiskMode != "off" && v.DiskMode != "shadow" && v.DiskMode != "live" {
+		return fmt.Errorf("workloads.planner.disk_mode must be off, shadow or live")
+	}
+	v.Objective = m.planner.objective.Effective()
+	if len(objectives) > 0 {
+		if !objectives[0].Valid() {
+			return fmt.Errorf("workloads.planner.objective must be throughput or latency")
+		}
+		v.Objective = objectives[0]
+	}
+	v.ShadowModels = m.planner.shadowModels
+	v.Failures = m.planner.failures
+	v.Preferred = m.planner.preferred
 	v.Runtimes = m.planner.runtimes
 	if err := backing.SavePlannerRuntime(ctx, v); err != nil {
 		return err
@@ -144,11 +182,21 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 	if same {
 		return nil
 	}
+	startedBaseline := time.Now()
 	keep := planner.Keep(snapshot)
+	if snapshot.EvaluationCost.Count == 0 {
+		snapshot.EvaluationCost = capability.Measure([]float64{time.Since(startedBaseline).Seconds()})
+	}
 	snapshot = m.plannerEligibleSnapshot(snapshot)
 	// Shadow and live modes share search; only the executor below may change
 	// placement, after the measured gain check.
+	started := time.Now()
 	plan := planner.Search(snapshot)
+	if plan.Evaluations > 0 {
+		m.planner.mu.Lock()
+		m.planner.evaluationSamples = append(m.planner.evaluationSamples, time.Since(started).Seconds()/float64(plan.Evaluations))
+		m.planner.mu.Unlock()
+	}
 	m.planner.mu.Lock()
 	m.planner.ramPlan = plan
 	m.planner.ramPlanAt = time.Now()

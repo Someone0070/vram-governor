@@ -259,7 +259,7 @@ func TestPlannerLiveModelsAndMeasuredMargin(t *testing.T) {
 		t.Fatalf("measured gain was not accepted: %+v", pending)
 	}
 }
-func TestPlannerThreeFailuresAutomaticallyShadowModel(t *testing.T) {
+func TestPlannerFailureCountsDoNotDisableHealthyReplicas(t *testing.T) {
 	m, b, _ := plannerExecutorFixture(t)
 	ctx := context.Background()
 	for i := 0; i < 3; i++ {
@@ -271,7 +271,7 @@ func TestPlannerThreeFailuresAutomaticallyShadowModel(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if m.plannerLive("27B") || !m.plannerLive("other") {
+	if !m.plannerLive("27B") || !m.plannerLive("other") {
 		t.Fatalf("runtime=%+v", m.PlannerRuntime())
 	}
 	restored := NewManager(quietLogger(), b, time.Second)
@@ -279,8 +279,8 @@ func TestPlannerThreeFailuresAutomaticallyShadowModel(t *testing.T) {
 	if err := restored.ConfigurePlanner("live"); err != nil {
 		t.Fatal(err)
 	}
-	if restored.plannerLive("27B") {
-		t.Fatal("automatic shadow did not survive restart")
+	if !restored.plannerLive("27B") {
+		t.Fatal("failure count disabled model on restart")
 	}
 }
 func TestPlannerResidencyReservationExcludesEveryCard(t *testing.T) {

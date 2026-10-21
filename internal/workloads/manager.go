@@ -5369,7 +5369,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	if class := runtimeClass(w.Request.Adapter); class != "" {
 		plannedModel = runtimeModel(class)
 	}
-	plannedTarget := m.plannerPreferred(plannedModel)
+	plannedTarget := m.plannerAssignedTarget(ctx, w.Request.ID, plannedModel)
 	occupied := m.gpuOccupiedByOthers(targets)
 	sort.SliceStable(targets, func(i, j int) bool {
 		if boundTarget != "" && (targets[i].ID == boundTarget) != (targets[j].ID == boundTarget) {

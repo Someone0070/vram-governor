@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"vram-governor/internal/capability"
 )
 
 // DiskIdentity hashes the first and last MiB; source mtime is preserved on copy.
@@ -45,25 +46,27 @@ type DiskCopy struct {
 	Error string    `json:"error,omitempty"`
 }
 type DiskInventory struct {
-	ControlError    string          `json:"control_error,omitempty"`
-	NodeID          string          `json:"node_id"`
-	At              time.Time       `json:"at"`
-	Files           []DiskFile      `json:"files"`
-	Directories     []DiskDirectory `json:"directories"`
-	Sources         []DiskSource    `json:"sources"`
-	Copies          []DiskCopy      `json:"copies"`
-	BytesPerSecond  float64         `json:"bytes_per_second"`
-	InstanceGateway bool            `json:"instance_gateway"`
+	ControlError    string                  `json:"control_error,omitempty"`
+	NodeID          string                  `json:"node_id"`
+	At              time.Time               `json:"at"`
+	Files           []DiskFile              `json:"files"`
+	Directories     []DiskDirectory         `json:"directories"`
+	Sources         []DiskSource            `json:"sources"`
+	Copies          []DiskCopy              `json:"copies"`
+	Throughput      capability.Distribution `json:"throughput_distribution"`
+	BytesPerSecond  float64                 `json:"bytes_per_second"`
+	InstanceGateway bool                    `json:"instance_gateway"`
 }
 type DiskFetch struct {
-	NodeID     string       `json:"node_id"`
-	Model      string       `json:"model"`
-	SourceID   string       `json:"source_id"`
-	SourcePath string       `json:"source_path"`
-	Directory  string       `json:"directory"`
-	Name       string       `json:"name"`
-	Identity   DiskIdentity `json:"identity"`
-	Seconds    float64      `json:"seconds"`
+	NodeID     string                  `json:"node_id"`
+	Model      string                  `json:"model"`
+	SourceID   string                  `json:"source_id"`
+	SourcePath string                  `json:"source_path"`
+	Directory  string                  `json:"directory"`
+	Name       string                  `json:"name"`
+	Identity   DiskIdentity            `json:"identity"`
+	Duration   capability.Distribution `json:"duration_distribution"`
+	Seconds    float64                 `json:"seconds"`
 }
 
 // DiskEvictions orders cold files by age. The node repeats local safety checks.
@@ -141,7 +144,7 @@ func scheduleDisk(s Snapshot, chosen []Placement) (map[string]float64, []Action,
 			continue
 		}
 		inv, ok := inventories[p.NodeID]
-		if !ok || !positive(f.Seconds) || f.Identity.Size <= 0 {
+		if !ok || (f.Seconds < 0 || math.IsNaN(f.Seconds) || math.IsInf(f.Seconds, 0)) || f.Identity.Size <= 0 {
 			return nil, nil, false
 		}
 		remaining := f.Identity.Size
@@ -209,7 +212,12 @@ func AttachDisk(s Snapshot) Snapshot {
 			continue
 		}
 		var best *DiskFetch
-		if positive(inv.BytesPerSecond) {
+		rate := inv.Throughput
+		if rate.Mean <= 0 && positive(inv.BytesPerSecond) {
+			// Older scalar reports have no scatter statistics; retain explicit uncertainty.
+			rate = capability.Distribution{Mean: inv.BytesPerSecond, Spread: inv.BytesPerSecond}
+		}
+		if positive(rate.Mean) {
 			for _, src := range inv.Sources {
 				if !src.Reachable {
 					continue
@@ -222,14 +230,15 @@ func AttachDisk(s Snapshot) Snapshot {
 						if dir.InventoryOnly {
 							continue
 						}
-						f := DiskFetch{NodeID: p.NodeID, Model: p.Model, SourceID: src.ID, SourcePath: file.Path, Directory: dir.Path, Name: diskReportedBase(file.Path), Identity: file.Identity, Seconds: float64(file.Identity.Size) / inv.BytesPerSecond}
+						f := DiskFetch{NodeID: p.NodeID, Model: p.Model, SourceID: src.ID, SourcePath: file.Path, Directory: dir.Path, Name: diskReportedBase(file.Path), Identity: file.Identity, Seconds: float64(file.Identity.Size) * rate.InverseMean()}
 						remaining := file.Identity.Size
 						for _, c := range inv.Copies {
 							if c.Fetch.Model == f.Model && c.Fetch.Identity == f.Identity && c.Fetch.Directory == f.Directory && (c.State == "copying" || c.State == "paused") {
 								remaining = max(0, file.Identity.Size-c.Bytes)
-								f.Seconds = math.Max(0.001, float64(remaining)/inv.BytesPerSecond)
+								f.Seconds = float64(remaining) * rate.InverseMean()
 							}
 						}
+						f.Duration = capability.Distribution{Mean: f.Seconds, Spread: f.Seconds * math.Sqrt(rate.PredictiveVariance()) / rate.Mean}
 						if _, ok := DiskEvictions(inv, dir.Path, remaining, map[string]bool{p.Model: true}); ok && (best == nil || f.Seconds < best.Seconds) {
 							copy := f
 							best = &copy
@@ -258,6 +267,9 @@ func withoutFetch(s Snapshot) Snapshot {
 	return s
 }
 
+// Disk alternatives use the same partition search and expected-utility rule.
+// The no-fetch optimum remains the counterfactual, so a copy cannot justify
+// itself by appearing in its own baseline. No separate fixed work allowance.
 func searchDisk(s Snapshot, budget int) Plan {
 	s = Canonical(s)
 	baseline := searchCore(withoutFetch(s), budget)
@@ -272,88 +284,22 @@ func searchDisk(s Snapshot, budget int) Plan {
 		return baseline
 	}
 	best := searchCore(s, budget)
-	// Additional copies serve queued work while the original runs undisturbed.
-	assignment := map[string]string{}
-	placements := map[string]Placement{}
-	for _, p := range append(append([]Placement{}, s.Placements...), s.Candidates...) {
-		placements[p.ID+"/"+p.Model] = p
-	}
-	for _, a := range baseline.Assignments {
-		assignment[a.JobID] = a.PlacementID
-	}
-	eval := func(assigned map[string]string) Plan {
-		gs := []group{}
-		chosen := []Placement{}
-		index := map[string]int{}
-		for _, j := range s.Jobs {
-			key := assigned[j.ID] + "/" + j.Model
-			i, ok := index[key]
-			if !ok {
-				i = len(gs)
-				index[key] = i
-				gs = append(gs, group{model: j.Model})
-				chosen = append(chosen, placements[key])
-			}
-			gs[i].jobs = append(gs[i].jobs, j)
-		}
-		for i, p := range chosen {
-			if p.ID != "" && !valid(s, p, gs[i].jobs) {
-				return Plan{Unplaced: []string{"invalid-disk-group"}, Makespan: math.Inf(1)}
-			}
-		}
-		return evaluate(s, gs, chosen)
-	}
-	current := baseline
-	limit := budget
-	if limit <= 0 {
-		limit = 2000
-	}
-	evaluations := 0
-	for _, j := range s.Jobs {
-		if j.Running {
-			continue
-		}
-		for _, p := range s.Candidates {
-			if evaluations >= limit {
-				break
-			}
-			if p.Model != j.Model || !valid(s, p, []Job{j}) {
-				continue
-			}
-			trial := map[string]string{}
-			for k, v := range assignment {
-				trial[k] = v
-			}
-			trial[j.ID] = p.ID
-			plan := eval(trial)
-			evaluations++
-			if better(plan, current) {
-				assignment = trial
-				current = plan
-			}
-		}
-	}
-	if better(current, best) {
-		best = current
-	}
-	if len(best.Unplaced) > len(baseline.Unplaced) || (len(best.Unplaced) == len(baseline.Unplaced) && best.Makespan >= baseline.Makespan-1e-7) {
-		return baseline
-	}
-	if !safeMoves(s, best) {
+	best.Evaluations += baseline.Evaluations
+	if !ShouldChange(baseline, best) || !safeMoves(s, best) {
 		return baseline
 	}
 	for _, a := range best.Actions {
-		if a.Kind == "fetch" && !(modelFinish(s, best, a.Model) < modelFinish(s, baseline, a.Model)-1e-7) {
+		if a.Kind == "fetch" && !(modelFinish(s, best, a.Model) < modelFinish(s, baseline, a.Model)) {
 			return baseline
 		}
 	}
+	best.ExpectedGain, best.ExpectedLoss = ChangeValue(baseline, best)
 	for i := range best.Actions {
 		a := &best.Actions[i]
 		if a.Kind == "fetch" {
-			a.Reason = fmt.Sprintf("fetch including %.3fs transfer improves queue finish %.3fs -> %.3fs", a.Finish-a.Start, baseline.Makespan, best.Makespan)
+			a.Reason = fmt.Sprintf("fetch including %.3fs transfer improves queue finish %.3fs -> %.3fs; objective=%s expected %.3fs -> %.3fs; gain %.3fs loss %.3fs", a.Finish-a.Start, baseline.Makespan, best.Makespan, s.Objective.Effective(), baseline.ExpectedCost, best.ExpectedCost, best.ExpectedGain, best.ExpectedLoss)
 		}
 	}
-	best.Evaluations += evaluations
 	return annotateEvidence(s, best)
 }
 

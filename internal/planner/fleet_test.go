@@ -6,7 +6,7 @@ import (
 )
 
 func TestPlannerCapabilityFitWarmCostsAndAggregateSpeed(t *testing.T) {
-	view := CapabilityView{Model: "m", Cards: []string{"n-gpu0"}, Config: capability.Config{Slots: 2, Context: 1000}, Fit: capability.Model{Devices: map[string]capability.Coefficients{"n-gpu0": {Fixed: 100, PerToken: 1, PerSlot: 10, Count: 3}}}, LoadTime: map[string]float64{"disk": 20, "ram": 3}, SpeedCurve: []capability.SpeedPoint{{Model: "m", Concurrency: 1, DecodeTPS: 10, PromptTPS: 100}, {Model: "m", Concurrency: 2, DecodeTPS: 8, PromptTPS: 80}}}
+	view := CapabilityView{Model: "m", Cards: []string{"n-gpu0"}, Config: capability.Config{Slots: 2, Context: 1000}, Fit: capability.Model{Devices: map[string]capability.Coefficients{"n-gpu0": {Fixed: 100, PerToken: 1, PerSlot: 10, Count: 3}}}, LoadTime: map[string]float64{"disk": 20, "ram": 3}, SpeedCurve: []capability.SpeedPoint{{Model: "m", Concurrency: 1, DecodeTPS: 10, PromptTPS: 100, Count: 2}, {Model: "m", Concurrency: 2, DecodeTPS: 8, PromptTPS: 80, Count: 2}}}
 	nodes := []Node{{ID: "n", Cards: []Card{{ID: "n-gpu0", TotalMiB: 1120}}}}
 	jobs := []Job{{ID: "a", Model: "m", OutputTokens: 100, Context: 100}, {ID: "b", Model: "m", OutputTokens: 100, Context: 100}}
 	ps := Candidates(nodes, []CapabilityView{view}, jobs, map[string]bool{"n/m": true})
@@ -33,8 +33,8 @@ func TestPlannerCombinedCurveRequiresMeasurements(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		rows = append(rows, capability.SpeedObservation{Model: "m", TargetID: "p", Concurrency: 2, DecodeTPS: 12, Curve: true})
 	}
-	if len(CombinedCurve(rows)) != 0 {
-		t.Fatal("trusted sparse curve")
+	if points := CombinedCurve(rows); len(points) != 1 || points[0].Decode.Count != 4 {
+		t.Fatal("sparse observations lost", points)
 	}
 	rows = append(rows, capability.SpeedObservation{Model: "m", TargetID: "p", Concurrency: 2, DecodeTPS: 12, Curve: true})
 	points := CombinedCurve(rows)

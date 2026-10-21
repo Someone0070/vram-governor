@@ -48,7 +48,7 @@ func TestPlanner27BMovesAndShortQueueStays(t *testing.T) {
 		}
 	}
 }
-func TestPlannerBigContextSmallestFit(t *testing.T) {
+func TestPlannerBigContextUsesExpectedFinish(t *testing.T) {
 	s := scenario27(1, 58000)
 	p3 := s.Candidates[1]
 	p3.MaxContext = 60000
@@ -61,7 +61,7 @@ func TestPlannerBigContextSmallestFit(t *testing.T) {
 	s.Nodes[0].Cards = append(s.Nodes[0].Cards, Card{ID: "gpu3"})
 	s.Candidates = append(s.Candidates, p4)
 	p := Search(s)
-	if len(p.Holds) != 1 || len(p.Holds[0].Placement.Cards) != 3 {
+	if len(p.Holds) != 1 || p.Makespan > Keep(s).Makespan {
 		t.Fatalf("big context: %+v", p)
 	}
 }

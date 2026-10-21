@@ -6,21 +6,28 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sort"
+	"vram-governor/internal/capability"
 )
 
 type Card struct {
-	ID             string  `json:"id"`
-	TotalMiB       float64 `json:"total_mib"`
-	FreeMiB        float64 `json:"free_mib"`
-	Holder         string  `json:"holder,omitempty"`
-	Blocked        bool    `json:"blocked,omitempty"`
-	AvailableAfter float64 `json:"available_after,omitempty"`
+	FixedOverhead  capability.Distribution `json:"fixed_overhead"`
+	ID             string                  `json:"id"`
+	TotalMiB       float64                 `json:"total_mib"`
+	FreeMiB        float64                 `json:"free_mib"`
+	Holder         string                  `json:"holder,omitempty"`
+	Blocked        bool                    `json:"blocked,omitempty"`
+	AvailableAfter float64                 `json:"available_after,omitempty"`
 }
 type Node struct {
 	ID    string `json:"id"`
 	Cards []Card `json:"cards"`
 }
 type Job struct {
+	PromptSize        capability.Distribution `json:"prompt_size"`
+	OutputSize        capability.Distribution `json:"output_size"`
+	WorkUnknown       bool                    `json:"work_unknown,omitempty"`
+	PromptByPlacement map[string]float64      `json:"prompt_by_placement,omitempty"`
+	Service           capability.Distribution `json:"service_distribution"`
 	// Runtime jobs use wall time from finished work, rather than token rates.
 	EligibleTargets []string `json:"eligible_targets,omitempty"`
 	ServiceSeconds  float64  `json:"service_seconds,omitempty"`
@@ -40,7 +47,18 @@ type Speed struct {
 	PromptTPS   float64 `json:"prompt_tps"`
 }
 type Placement struct {
-	Fetch              *DiskFetch         `json:"fetch,omitempty"`
+	Fetch       *DiskFetch                         `json:"fetch,omitempty"`
+	Memory      map[string]capability.Distribution `json:"memory_distributions,omitempty"`
+	Config      capability.Config                  `json:"config"`
+	Decode      capability.Distribution            `json:"decode_distribution"`
+	Prompt      capability.Distribution            `json:"prompt_distribution"`
+	Load        capability.Distribution            `json:"load_distribution"`
+	Unload      capability.Distribution            `json:"unload_distribution"`
+	Park        capability.Distribution            `json:"park_distribution"`
+	Resume      capability.Distribution            `json:"resume_distribution"`
+	Rates       map[int]RateDistribution           `json:"rate_distributions,omitempty"`
+	Exploration bool                               `json:"exploration,omitempty"`
+
 	ControlUnavailable string             `json:"control_unavailable,omitempty"`
 	RuntimeClass       string             `json:"runtime_class,omitempty"`
 	VRAMMiB            map[string]float64 `json:"vram_mib,omitempty"`
@@ -67,12 +85,37 @@ type Placement struct {
 	ResumeSeconds      float64            `json:"resume_seconds"`
 	LoadingSeconds     float64            `json:"loading_seconds"`
 }
+type RateDistribution struct {
+	Decode capability.Distribution `json:"decode"`
+	Prompt capability.Distribution `json:"prompt"`
+}
+type Objective string
+
+const (
+	Throughput Objective = "throughput"
+	Latency    Objective = "latency"
+)
+
+func (o Objective) Valid() bool { return o == Throughput || o == Latency }
+func (o Objective) Effective() Objective {
+	if o == Latency {
+		return Latency
+	}
+	return Throughput
+}
+
 type Snapshot struct {
-	Disks      []DiskInventory `json:"disks,omitempty"`
-	Nodes      []Node          `json:"nodes"`
-	Placements []Placement     `json:"placements"`
-	Candidates []Placement     `json:"candidates"`
-	Jobs       []Job           `json:"jobs"`
+	Disks             []DiskInventory                    `json:"disks,omitempty"`
+	Objective         Objective                          `json:"objective"`
+	EvaluationCost    capability.Distribution            `json:"evaluation_cost"`
+	QueueChange       capability.Distribution            `json:"queue_change_seconds"`
+	PredictionScatter capability.Distribution            `json:"prediction_scatter"`
+	ArrivalRates      map[string]capability.Distribution `json:"arrival_rates,omitempty"`
+
+	Nodes      []Node      `json:"nodes"`
+	Placements []Placement `json:"placements"`
+	Candidates []Placement `json:"candidates"`
+	Jobs       []Job       `json:"jobs"`
 }
 type Assignment struct {
 	JobID       string  `json:"job_id"`
@@ -103,6 +146,17 @@ type Hold struct {
 	Finish    float64   `json:"finish"`
 }
 type Plan struct {
+	Objective        Objective          `json:"objective"`
+	ExpectedCost     float64            `json:"expected_cost"`
+	CostSpread       float64            `json:"cost_spread"`
+	ExpectedGain     float64            `json:"expected_gain"`
+	ExpectedLoss     float64            `json:"expected_loss"`
+	ExplorationValue float64            `json:"exploration_value"`
+	MeanFirstToken   float64            `json:"mean_first_token"`
+	P90FirstToken    float64            `json:"p90_first_token"`
+	P90Completion    float64            `json:"p90_completion"`
+	FirstTokens      map[string]float64 `json:"first_tokens,omitempty"`
+
 	PredictionUnknown bool         `json:"prediction_unknown,omitempty"`
 	Holds             []Hold       `json:"holds"`
 	Assignments       []Assignment `json:"assignments"`
@@ -139,7 +193,6 @@ func Canonical(s Snapshot) Snapshot {
 	sort.Slice(out.Nodes, func(i, j int) bool { return out.Nodes[i].ID < out.Nodes[j].ID })
 	for _, ps := range [][]Placement{out.Placements, out.Candidates} {
 		for i := range ps {
-			sort.Strings(ps[i].Cards)
 			sort.Slice(ps[i].Curve, func(a, b int) bool { return ps[i].Curve[a].Concurrency < ps[i].Curve[b].Concurrency })
 		}
 		sort.Slice(ps, func(i, j int) bool { return placementKey(ps[i]) < placementKey(ps[j]) })
@@ -157,6 +210,9 @@ func Canonical(s Snapshot) Snapshot {
 	return out
 }
 func Digest(s Snapshot) string {
+	s.ArrivalRates = nil
+	s.EvaluationCost = capability.Distribution{}
+	s.QueueChange = capability.Distribution{}
 	b, _ := json.Marshal(Canonical(s))
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"vram-governor/internal/domain"
 	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 	"vram-governor/internal/wsproto"
@@ -135,4 +136,46 @@ func TestDiskDispatchShadowAndOffNeverMutate(t *testing.T) {
 	if got := m.DiskDispatch(desired); len(got.Fetches) != 0 || len(got.Evictions) != 0 {
 		t.Fatal("planner off dispatched mutations")
 	}
+}
+
+func TestDiskSnapshotLivenessInvalidationRequiresNewReport(t *testing.T) {
+	m, b := plannerFixture(t)
+	defer m.Close()
+	ctx := context.Background()
+	m.ObserveDisk(planner.DiskInventory{NodeID: "n", At: time.Now(), InstanceGateway: true, Files: []planner.DiskFile{{Model: "27B"}}})
+	assertCandidate := func(want bool) {
+		t.Helper()
+		s, err := m.PlannerSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, p := range s.Candidates {
+			if p.ID == "n-route3" {
+				found = true
+			}
+		}
+		if found != want {
+			t.Fatalf("candidate=%v want=%v", found, want)
+		}
+	}
+	assertCandidate(true)
+	nodes, err := b.ListNodes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := nodes[0]
+	n.Observed.Connectivity = domain.ConnectivityLost
+	if _, err := b.UpsertNode(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	assertCandidate(false)
+	assertCandidate(false)
+	n.Observed.Connectivity = domain.ConnectivityConnected
+	if _, err := b.UpsertNode(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	assertCandidate(false)
+	m.ObserveDisk(planner.DiskInventory{NodeID: "n", At: time.Now(), InstanceGateway: true, Files: []planner.DiskFile{{Model: "27B"}}})
+	assertCandidate(true)
 }

@@ -6,6 +6,11 @@ import (
 )
 
 func speedKnown(p Placement, jobs []Job) bool {
+	for _, j := range jobs {
+		if j.WorkUnknown {
+			return false
+		}
+	}
 	if p.RuntimeClass != "" {
 		for _, j := range jobs {
 			if !positive(j.ServiceSeconds) {

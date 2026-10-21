@@ -689,7 +689,7 @@ func (s *Server) SetWorkloadManager(manager *workloads.Manager, backing ...store
 	}
 	if manager != nil {
 		manager.ConfigureInstances(s.recoveryCtx, s.cfg.Workloads.ProbesEnabled)
-		if err := manager.ConfigurePlanner(s.cfg.Workloads.Planner.Mode, s.cfg.Workloads.Planner.LiveModels...); err != nil {
+		if err := manager.ConfigurePlannerObjective(s.cfg.Workloads.Planner.Mode, s.cfg.Workloads.Planner.Objective.Effective(), s.cfg.Workloads.Planner.LiveModels...); err != nil {
 			s.log.Error("configure planner", "error", err)
 		}
 		if err := manager.ConfigureDisk(s.recoveryCtx, s.cfg.Workloads.Planner.DiskMode); err != nil {

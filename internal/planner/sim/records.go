@@ -84,7 +84,7 @@ func (e Evidence) duration(r trace.Record, p *planner.Placement, n int) float64 
 				scale = v
 			}
 		}
-		return max(.000001, raw*scale)
+		return raw * scale
 	}
 	samples := e.Samples[p.ID][outcome(r)]
 	if len(samples) == 0 {
@@ -98,7 +98,7 @@ func (e Evidence) duration(r trace.Record, p *planner.Placement, n int) float64 
 		}
 	}
 	if len(samples) > 0 {
-		return max(.000001, quantile(samples, .5))
+		return quantile(samples, .5)
 	}
 	// Prospective jobs without completions use their request bound only when
 	// never served. A measured zero-output failure is an opaque service.
@@ -252,7 +252,7 @@ func ReplayRecords(e Evidence, records []trace.Record, policy string) (Metrics, 
 		// Completions precede arrivals at equal timestamps (half-open intervals).
 		remaining := active[:0]
 		for _, a := range active {
-			if a.finish <= now+1e-8 {
+			if a.finish <= math.Nextafter(now, math.Inf(1)) {
 				r := rows[a.row]
 				arrival := r.Arrival.Sub(origin).Seconds()
 				result.Jobs = append(result.Jobs, JobResult{r.ID, r.Model, a.p.ID, a.p.Cards, arrival, a.start, a.finish, a.start - arrival, a.finish - a.start})
@@ -262,11 +262,11 @@ func ReplayRecords(e Evidence, records []trace.Record, policy string) (Metrics, 
 		}
 		active = remaining
 		rescale(now)
-		if len(active) == 0 && len(pending) == 0 && period >= 0 && (nextArrival == len(rows) || rows[nextArrival].Arrival.Sub(origin).Seconds() > now+1e-8) {
+		if len(active) == 0 && len(pending) == 0 && period >= 0 && (nextArrival == len(rows) || rows[nextArrival].Arrival.Sub(origin).Seconds() > math.Nextafter(now, math.Inf(1))) {
 			result.BusyPeriods = append(result.BusyPeriods, BusyPeriod{period, now, now - period})
 			period = -1
 		}
-		for nextArrival < len(rows) && rows[nextArrival].Arrival.Sub(origin).Seconds() <= now+1e-8 {
+		for nextArrival < len(rows) && rows[nextArrival].Arrival.Sub(origin).Seconds() <= math.Nextafter(now, math.Inf(1)) {
 			i := nextArrival
 			nextArrival++
 			if rows[i].Status == "rejected" && rows[i].StartedAt == nil {
@@ -285,7 +285,6 @@ func ReplayRecords(e Evidence, records []trace.Record, policy string) (Metrics, 
 		}
 		// FIFO admissions; independent cards may pass a blocked head of queue.
 		rest := pending[:0]
-		improvementBudget := 256
 		for _, i := range pending {
 			best := -1
 			bestFinish := math.Inf(1)
@@ -325,7 +324,7 @@ func ReplayRecords(e Evidence, records []trace.Record, policy string) (Metrics, 
 					// The core planner can prefer less batching. Do not admit a new job if
 					// its measured concurrency point makes the entire drain slower than
 					// finishing the current batch and then serving it alone.
-					if concurrentFinish > serialStart+o.durations[1]+1e-8 {
+					if concurrentFinish > math.Nextafter(serialStart+o.durations[1], math.Inf(1)) {
 						ready = serialStart
 						conflictReady = serialStart
 						n = 1
@@ -363,17 +362,16 @@ func ReplayRecords(e Evidence, records []trace.Record, policy string) (Metrics, 
 					choices[p.ID] = oi
 					starts[p.ID] = ready + setup
 					loads[p.ID] = setup
-					blocked[p.ID] = conflictReady > now+1e-8
+					blocked[p.ID] = conflictReady > math.Nextafter(now, math.Inf(1))
 				}
-				if finish < bestFinish-1e-8 {
+				if finish < math.Nextafter(bestFinish, math.Inf(-1)) {
 					best, bestFinish, bestStart, load = oi, finish, ready+setup, setup
-					deferred = conflictReady > now+1e-8
+					deferred = conflictReady > math.Nextafter(now, math.Inf(1))
 				}
 			}
-			if policy == "planner" && !deferred && improvementBudget > 0 && len(dispatch.Candidates) > 0 {
+			if policy == "planner" && !deferred && len(dispatch.Candidates) > 0 {
 				var decision planner.Plan
-				decision = planner.SearchWithBudget(dispatch, min(32, improvementBudget))
-				improvementBudget -= decision.Evaluations
+				decision = planner.Search(dispatch)
 				if len(decision.Assignments) > 0 {
 					as := decision.Assignments[0]
 					best = choices[as.PlacementID]

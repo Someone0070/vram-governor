@@ -1,7 +1,6 @@
 package planner
 
 import (
-	"fmt"
 	"math"
 	"sort"
 )
@@ -28,27 +27,6 @@ func groups(s Snapshot) []group {
 				seen[key] = true
 			}
 		}
-		// A context which no current copy can serve must acquire the smallest
-		// predicted card set that holds it, leaving larger sets for other models.
-		currentFits := false
-		for _, p := range s.Placements {
-			if p.Model == model && valid(s, p, jobs) {
-				currentFits = true
-			}
-		}
-		if !currentFits && len(g.candidates) > 0 {
-			smallest := len(g.candidates[0].Cards)
-			for _, p := range g.candidates {
-				smallest = min(smallest, len(p.Cards))
-			}
-			fit := g.candidates[:0]
-			for _, p := range g.candidates {
-				if len(p.Cards) == smallest {
-					fit = append(fit, p)
-				}
-			}
-			g.candidates = fit
-		}
 		sort.Slice(g.candidates, func(i, j int) bool { return placementKey(g.candidates[i]) < placementKey(g.candidates[j]) })
 		out = append(out, g)
 	}
@@ -70,7 +48,7 @@ func groups(s Snapshot) []group {
 }
 func valid(s Snapshot, p Placement, jobs []Job) bool {
 	for _, old := range s.Placements {
-		if runtimeRunning(s, old) && overlap(old, p) && !Same(old, p) {
+		if overlap(old, p) && !Same(old, p) && (runtimeRunning(s, old) || old.UnloadSeconds < 0) {
 			return false
 		}
 	}
@@ -135,10 +113,10 @@ func better(a, b Plan) bool {
 	if len(a.Unplaced) != len(b.Unplaced) {
 		return len(a.Unplaced) < len(b.Unplaced)
 	}
-	if math.Abs(a.Makespan-b.Makespan) > 1e-7 {
-		return a.Makespan < b.Makespan
+	if a.ExpectedCost != b.ExpectedCost {
+		return a.ExpectedCost < b.ExpectedCost
 	}
-	return a.MeanCompletion < b.MeanCompletion-1e-7
+	return a.MeanCompletion < b.MeanCompletion
 }
 func selectedCurrent(s Snapshot, p Placement) bool {
 	for _, v := range s.Placements {
@@ -153,7 +131,7 @@ func selectedCurrent(s Snapshot, p Placement) bool {
 // sets run together. Displaced running jobs release their old cards only after
 // loading, parking and unloading, so moves cannot borrow busy cards for free.
 func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
-	out := Plan{Holds: []Hold{}, Assignments: []Assignment{}, Actions: []Action{}, Unplaced: []string{}}
+	out := Plan{FirstTokens: map[string]float64{}, Holds: []Hold{}, Assignments: []Assignment{}, Actions: []Action{}, Unplaced: []string{}}
 	diskReady, diskActions, diskOK := scheduleDisk(s, chosen)
 	if !diskOK {
 		for _, j := range s.Jobs {
@@ -170,7 +148,11 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 				kept[i] = true
 			}
 		}
-		if old.RuntimeClass != "" {
+		runningHere := false
+		for _, j := range s.Jobs {
+			runningHere = runningHere || j.Running && j.PlacementID == old.ID
+		}
+		if old.RuntimeClass != "" || !runningHere {
 			conflict := false
 			for _, p := range chosen {
 				if p.ID != "" && overlap(old, p) && !Same(old, p) {
@@ -182,6 +164,10 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 			}
 		}
 		if kept[i] {
+			if !selectedCurrentChosen(old, chosen) {
+				out.Holds = append(out.Holds, Hold{Placement: old})
+				out.Actions = append(out.Actions, Action{Kind: "keep", Model: old.Model, To: old.ID})
+			}
 			continue
 		}
 		running := false
@@ -275,7 +261,10 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 			setup += p.ResumeSeconds
 			kind = "park-and-move"
 		}
-		a, finish := bestDrain(p, g.jobs, start+setup)
+		a, finish, first := bestDrainFor(p, g.jobs, start+setup, s.Objective)
+		for id, t := range first {
+			out.FirstTokens[id] = t
+		}
 		if math.IsInf(finish, 1) {
 			for _, j := range g.jobs {
 				out.Unplaced = append(out.Unplaced, j.ID)
@@ -315,7 +304,7 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 		out.MeanCompletion /= float64(len(out.Assignments))
 	}
 	sort.Strings(out.Unplaced)
-	return out
+	return finishObjective(s, out)
 }
 
 // Keep predicts draining resident models without moving their card sets.
@@ -466,163 +455,11 @@ func Keep(s Snapshot) Plan {
 	return annotateEvidence(s, evaluate(s, gs, chosen))
 }
 
-// Search uses a deterministic work budget rather than reading a wall clock.
-// Bounding token-event evaluations keeps the core pure and avoids different
-// decisions when identical snapshots run under different controller load.
-// The operation allowance targets 50 ms; small fleets exhaust improvement
-// first. It is a work bound, not a machine-dependent wall-clock guarantee.
-func Search(s Snapshot) Plan { return SearchWithBudget(s, 0) }
-
-// SearchWithBudget additionally caps candidate evaluations for event replay.
-// A non-positive limit uses the normal adaptive work allowance.
-func SearchWithBudget(s Snapshot, maxEvaluations int) Plan {
-	return searchDisk(s, maxEvaluations)
-}
-
-func searchCore(s Snapshot, maxEvaluations int) Plan {
-	if p, ok := unknownResidentPlan(s); ok {
-		return p
-	}
-	s = Canonical(s)
-	gs := groups(s)
-	chosen := make([]Placement, len(gs))
-	evaluations := 0
-	work := max(1, len(s.Jobs)*len(s.Jobs)*max(1, len(gs)))
-	budget := max(len(gs), max(16, min(2000, 200000/work)))
-	if maxEvaluations > 0 {
-		budget = min(budget, maxEvaluations)
-	}
-	for i, g := range gs {
-		best := evaluate(s, gs, chosen)
-		stopAt := evaluations + max(1, (budget-evaluations)/max(1, len(gs)-i))
-		for _, p := range g.candidates {
-			if evaluations >= min(stopAt, budget) {
-				break
-			}
-			trial := append([]Placement(nil), chosen...)
-			trial[i] = p
-			v := evaluate(s, gs, trial)
-			evaluations++
-			if better(v, best) {
-				chosen, best = trial, v
-			}
+func selectedCurrentChosen(p Placement, chosen []Placement) bool {
+	for _, q := range chosen {
+		if Same(p, q) {
+			return true
 		}
 	}
-	best := evaluate(s, gs, chosen)
-	baseline := Keep(s)
-	if better(baseline, best) { // Preserve a non-regressing resident starting point.
-		for i, g := range gs {
-			for _, p := range g.candidates {
-				if selectedCurrent(s, p) {
-					chosen[i] = p
-					break
-				}
-			}
-		}
-		best = evaluate(s, gs, chosen)
-	}
-	for evaluations < budget {
-		improved := false
-		for i, g := range gs {
-			for _, p := range g.candidates {
-				if evaluations >= budget {
-					break
-				}
-				trial := append([]Placement(nil), chosen...)
-				trial[i] = p
-				v := evaluate(s, gs, trial)
-				evaluations++
-				if better(v, best) {
-					chosen, best = trial, v
-					improved = true
-				}
-			}
-		}
-		// Exchange the card sets of two models when neither individual move
-		// improves on its own. Candidate-specific speeds and memory still apply.
-		for i := 0; i < len(gs) && evaluations < budget; i++ {
-			for j := i + 1; j < len(gs) && evaluations < budget; j++ {
-				for _, left := range gs[i].candidates {
-					if !overlap(left, chosen[j]) {
-						continue
-					}
-					for _, right := range gs[j].candidates {
-						if evaluations >= budget {
-							break
-						}
-						if !overlap(right, chosen[i]) || overlap(left, right) {
-							continue
-						}
-						trial := append([]Placement(nil), chosen...)
-						trial[i], trial[j] = left, right
-						v := evaluate(s, gs, trial)
-						evaluations++
-						if better(v, best) {
-							chosen, best = trial, v
-							improved = true
-						}
-					}
-				}
-			}
-		}
-		// Swap model order too: a short retained placement may need to drain
-		// before a long queued model can acquire its cards.
-		for i := 0; i < len(gs) && evaluations < budget; i++ {
-			for j := i + 1; j < len(gs) && evaluations < budget; j++ {
-				tg := append([]group(nil), gs...)
-				tp := append([]Placement(nil), chosen...)
-				tg[i], tg[j] = tg[j], tg[i]
-				tp[i], tp[j] = tp[j], tp[i]
-				v := evaluate(s, tg, tp)
-				evaluations++
-				if better(v, best) {
-					gs, chosen, best = tg, tp, v
-					improved = true
-				}
-			}
-		}
-		if !improved {
-			break
-		}
-	}
-	if better(baseline, best) || !safeMoves(s, best) {
-		best = baseline
-	}
-	for i := range best.Actions {
-		a := &best.Actions[i]
-		count := 0
-		for _, j := range s.Jobs {
-			if j.Model == a.Model {
-				count++
-			}
-		}
-		finishFor := func(plan Plan) float64 {
-			v := 0.0
-			for _, as := range plan.Assignments {
-				for _, j := range s.Jobs {
-					if as.JobID == j.ID && j.Model == a.Model {
-						v = math.Max(v, as.Finish)
-						break
-					}
-				}
-			}
-			return v
-		}
-		destination := a.To
-		if destination == "" {
-			for _, h := range best.Holds {
-				if h.Placement.Model == a.Model {
-					destination = h.Placement.ID
-					break
-				}
-			}
-		}
-		if destination == "" {
-			destination = a.From
-		}
-		a.Reason = fmt.Sprintf("%s %s on %s: drains %d jobs in %.1f s vs %.1f s keeping placement; switch costs %.1f s", a.Kind, a.Model, destination, count, finishFor(best), finishFor(baseline), a.Finish-a.Start)
-	}
-	explainRuntimeActions(s, baseline, &best)
-	best.Evaluations = evaluations
-	return annotateEvidence(s, best)
+	return false
 }

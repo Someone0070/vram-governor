@@ -58,12 +58,19 @@ func (m *Manager) ResolveInstance(ctx context.Context, s domain.InstanceSpec, ke
 	if err := s.Validate(false); err != nil {
 		return out, err
 	}
+	s, freed, err := m.freedInstanceParameters(ctx, s)
+	if err != nil {
+		return out, err
+	}
 	result, err := m.instanceCommand(ctx, s.NodeID, "resolve_instance", map[string]any{"spec": s}, key)
 	if err != nil {
 		return out, err
 	}
 	if err = instanceDecode(result, &out); err != nil {
 		return out, err
+	}
+	if len(freed) > 0 {
+		out.FreeMiB = freed
 	}
 	if err = out.Spec.Validate(true); err != nil {
 		return out, err

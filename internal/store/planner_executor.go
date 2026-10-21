@@ -17,6 +17,7 @@ type RuntimePlacementState struct {
 
 type PlannerRuntime struct {
 	DiskMode     string                           `json:"disk_mode"`
+	Objective    planner.Objective                `json:"objective"`
 	Runtimes     map[string]RuntimePlacementState `json:"runtimes,omitempty"`
 	Preferred    map[string]string                `json:"preferred,omitempty"`
 	Mode         string                           `json:"mode"`

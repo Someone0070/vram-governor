@@ -8,6 +8,11 @@ import (
 // Rate is combined throughput. Exact trusted curve points take precedence;
 // elsewhere measured batching efficiency scales the single-stream speed.
 func Rate(p Placement, n int, prompt bool) float64 {
+	if n > 0 {
+		if d := RateEstimate(p, n, prompt); (d.Count > 0 || d.Spread > 0) && d.Mean > 0 {
+			return 1 / d.InverseMean()
+		}
+	}
 	if n <= 0 {
 		return 0
 	}
@@ -25,25 +30,26 @@ func Rate(p Placement, n int, prompt bool) float64 {
 	if prompt {
 		v = p.PromptTPS
 	}
-	efficiency := p.Efficiency
-	if efficiency <= 0 {
-		efficiency = 1
+	if n == 1 || p.Efficiency <= 0 {
+		return v
 	}
-	if n == 1 {
-		efficiency = 1
-	}
-	return v * float64(min(n, p.Slots)) * efficiency
+	return v * float64(min(n, p.Slots)) * p.Efficiency
 }
 
 type work struct {
 	job            Job
 	prompt, output float64
 	start          float64
+	first          float64
 }
 
 // Drain models continuous batching, separate prompt/decode phases, and the
 // shared context pool. Its event boundaries are phase changes and completions.
 func Drain(p Placement, jobs []Job, start float64, limit int) ([]Assignment, float64) {
+	return drain(p, jobs, start, limit, nil)
+}
+
+func drain(p Placement, jobs []Job, start float64, limit int, first map[string]float64) ([]Assignment, float64) {
 	if p.RuntimeClass != "" {
 		return drainRuntime(p, jobs, start, limit)
 	}
@@ -62,7 +68,11 @@ func Drain(p Placement, jobs []Job, start float64, limit int) ([]Assignment, flo
 			if used+need > p.Context {
 				break
 			}
-			active = append(active, work{j, math.Max(0, j.PromptTokens), math.Max(0, j.OutputTokens), now})
+			prompt := j.PromptTokens
+			if cached, ok := j.PromptByPlacement[p.ID]; ok {
+				prompt = cached
+			}
+			active = append(active, work{job: j, prompt: math.Max(0, prompt), output: math.Max(0, j.OutputTokens), start: now, first: now})
 			pending = pending[1:]
 			used += need
 		}
@@ -71,7 +81,7 @@ func Drain(p Placement, jobs []Job, start float64, limit int) ([]Assignment, flo
 		}
 		np, nd := 0, 0
 		for _, w := range active {
-			if w.prompt > 1e-8 {
+			if w.prompt > 0 {
 				np++
 			} else {
 				nd++
@@ -86,9 +96,9 @@ func Drain(p Placement, jobs []Job, start float64, limit int) ([]Assignment, flo
 		}
 		dt := math.Inf(1)
 		for _, w := range active {
-			if w.prompt > 1e-8 && pr > 0 {
+			if w.prompt > 0 && pr > 0 {
 				dt = math.Min(dt, w.prompt/pr)
-			} else if w.prompt <= 1e-8 && dr > 0 {
+			} else if w.prompt <= 0 && dr > 0 {
 				dt = math.Min(dt, w.output/dr)
 			}
 		}
@@ -98,13 +108,28 @@ func Drain(p Placement, jobs []Job, start float64, limit int) ([]Assignment, flo
 		now += dt
 		next := active[:0]
 		for _, w := range active {
-			if w.prompt > 1e-8 {
-				w.prompt = math.Max(0, w.prompt-pr*dt)
+			if w.prompt > 0 {
+				if pr > 0 && w.prompt/pr <= dt {
+					w.prompt = 0
+					w.first = now
+				} else {
+					w.prompt = math.Max(0, w.prompt-pr*dt)
+				}
 			} else {
-				w.output = math.Max(0, w.output-dr*dt)
+				if dr > 0 && w.output/dr <= dt {
+					w.output = 0
+				} else {
+					w.output = math.Max(0, w.output-dr*dt)
+				}
 			}
-			if w.prompt <= 1e-8 && w.output <= 1e-8 {
+			if w.prompt <= 0 && w.output <= 0 {
 				out = append(out, Assignment{w.job.ID, p.ID, w.start, now})
+				if first != nil {
+					first[w.job.ID] = w.first
+					if w.job.OutputTokens > 0 {
+						first[w.job.ID] = math.Min(now, w.first+1/Rate(p, max(1, nd), false)*float64(max(1, nd)))
+					}
+				}
 			} else {
 				next = append(next, w)
 			}
@@ -115,6 +140,11 @@ func Drain(p Placement, jobs []Job, start float64, limit int) ([]Assignment, flo
 }
 
 func bestDrain(p Placement, jobs []Job, start float64) ([]Assignment, float64) {
+	a, f, _ := bestDrainFor(p, jobs, start, Throughput)
+	return a, f
+}
+
+func bestDrainFor(p Placement, jobs []Job, start float64, objective Objective) ([]Assignment, float64, map[string]float64) {
 	jobs = append([]Job(nil), jobs...)
 	sort.SliceStable(jobs, func(i, j int) bool {
 		a, b := jobs[i], jobs[j]
@@ -140,10 +170,15 @@ func bestDrain(p Placement, jobs []Job, start float64) ([]Assignment, float64) {
 		return a.ID < b.ID
 	})
 	var best []Assignment
+	var bestFirst map[string]float64
+	bestCost := math.Inf(1)
 	finish := math.Inf(1)
 	mean := math.Inf(1)
 	maximum := min(p.Slots, len(jobs))
-	limits := map[int]bool{1: true, maximum: true}
+	limits := map[int]bool{}
+	for n := 1; n <= maximum; n++ {
+		limits[n] = true
+	}
 	for _, point := range p.Curve {
 		for _, n := range []int{point.Concurrency - 1, point.Concurrency, point.Concurrency + 1} {
 			if n >= 1 && n <= maximum {
@@ -159,14 +194,20 @@ func bestDrain(p Placement, jobs []Job, start float64) ([]Assignment, float64) {
 	}
 	sort.Ints(counts)
 	for _, n := range counts {
-		a, f := Drain(p, jobs, start, n)
+		first := map[string]float64{}
+		a, f := drain(p, jobs, start, n, first)
 		sum := 0.0
 		for _, v := range a {
 			sum += v.Finish
 		}
-		if f < finish-1e-7 || (math.Abs(f-finish) < 1e-7 && sum < mean) {
+		cost := f
+		if objective.Effective() == Latency {
+			cost = latencyCost(a, first)
+		}
+		if cost < bestCost || (cost == bestCost && sum < mean) {
+			bestCost, bestFirst = cost, first
 			best, finish, mean = a, f, sum
 		}
 	}
-	return best, finish
+	return best, finish, bestFirst
 }

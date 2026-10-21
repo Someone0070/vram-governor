@@ -114,15 +114,16 @@ func TestDiskAttachReachabilityThroughputAndResume(t *testing.T) {
 	f := *s.Candidates[0].Fetch
 	s.Candidates[0].Fetch = nil
 	inv := &s.Disks[0]
+	// A legacy scalar report has explicit unidentified scatter.
 	inv.BytesPerSecond = 100
 	inv.Sources = []DiskSource{{ID: f.SourceID, Reachable: true, Files: []DiskFile{{Model: "m", Path: f.SourcePath, Identity: f.Identity}}}}
 	got := AttachDisk(s)
-	if len(got.Candidates) != 1 || got.Candidates[0].Fetch.Seconds != 10 {
+	if len(got.Candidates) != 1 || got.Candidates[0].Fetch.Seconds != 20 {
 		t.Fatal(got)
 	}
 	inv.Copies = []DiskCopy{{Fetch: f, Bytes: 500, State: "paused"}}
 	got = AttachDisk(s)
-	if got.Candidates[0].Fetch.Seconds != 5 {
+	if got.Candidates[0].Fetch.Seconds != 10 {
 		t.Fatal(got)
 	}
 	inv.BytesPerSecond = 0

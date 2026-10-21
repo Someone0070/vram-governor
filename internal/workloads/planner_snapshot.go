@@ -16,13 +16,14 @@ import (
 // PlannerSnapshot reads facts only. It never resolves instances through node
 // commands, acquires a lease, or calls admission/lifecycle adapters.
 func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error) {
-	s := planner.Snapshot{}
+	s := planner.Snapshot{Objective: m.PlannerRuntime().Objective.Effective(), ArrivalRates: map[string]capability.Distribution{}}
 	// Only open work matters, and this runs on every admission signal: never
 	// read the whole workloads table here.
 	rows, err := m.store.ListControllerWorkloads(ctx)
 	if err != nil {
 		return s, err
 	}
+	diskUnavailable := map[string]bool{}
 	nodes := m.nodes
 	if nodes == nil {
 		nodes, _ = m.store.(store.NodeStore)
@@ -37,6 +38,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			return s, err
 		}
 		for _, n := range inventory {
+			diskUnavailable[n.ID] = n.Observed.Connectivity != "" && n.Observed.Connectivity != domain.ConnectivityConnected
 			pn := planner.Node{ID: n.ID}
 			for _, c := range n.Accelerators {
 				card := planner.Card{ID: c.ID, TotalMiB: float64(c.VRAMTotalMB), FreeMiB: float64(c.VRAMFreeMB)}
@@ -53,6 +55,38 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 	}
 	now := time.Now()
+	history, err := m.store.ListRecentWorkloads(ctx, time.Time{})
+	if err != nil {
+		return s, err
+	}
+	outputSamples := map[string][]float64{}
+	bytesSamples := map[string][]float64{}
+	arrivals := map[string][]time.Time{}
+	for _, w := range history {
+		r := trace.FromRow(store.TraceRow{Workload: w})
+		if r.Model == "" {
+			continue
+		}
+		arrivals[r.Model] = append(arrivals[r.Model], w.CreatedAt)
+		if r.CompletionTokens > 0 {
+			outputSamples[r.Model] = append(outputSamples[r.Model], float64(r.CompletionTokens))
+		}
+		if r.PromptTokens > 0 && r.Shape.PromptBytes > 0 {
+			bytesSamples[r.Model] = append(bytesSamples[r.Model], float64(r.PromptTokens)/float64(r.Shape.PromptBytes))
+		}
+	}
+	var arrivalGaps []float64
+	for model, times := range arrivals {
+		sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+		var rates []float64
+		for i := 1; i < len(times); i++ {
+			if gap := times[i].Sub(times[i-1]).Seconds(); gap > 0 {
+				rates = append(rates, 1/gap)
+				arrivalGaps = append(arrivalGaps, gap)
+			}
+		}
+		s.ArrivalRates[model] = planner.ArrivalRate(now, times)
+	}
 	for _, w := range rows {
 		if w.CancellationOwner != "" {
 			continue
@@ -69,12 +103,12 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 		output := float64(r.MaxOutput)
 		if output <= 0 {
-			output = defaultReservedOutputTokens
+			output = capability.Measure(outputSamples[r.Model]).Mean
 		}
 		m.parkWatch.mu.Lock()
 		sum, count := 0.0, 0
 		for _, v := range m.parkWatch.answers[r.Model] {
-			if now.Sub(v.at) <= curveStale {
+			if !v.at.After(now) {
 				sum += float64(v.tokens)
 				count++
 			}
@@ -87,10 +121,10 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		if prompt <= 0 {
 			prompt = math.Max(0, float64(r.ContextTokens-r.MaxOutput))
 			if prompt == 0 {
-				prompt = math.Ceil(float64(r.Shape.PromptBytes) / 4)
+				prompt = math.Ceil(float64(r.Shape.PromptBytes) * capability.Measure(bytesSamples[r.Model]).Mean)
 			}
 		}
-		j := planner.Job{ID: r.ID, Model: r.Model, PromptTokens: prompt, OutputTokens: output, Context: int(math.Ceil(prompt + output)), Priority: r.Priority, Running: w.Status == domain.WorkloadRunning, PlacementID: r.TargetID}
+		j := planner.Job{OutputSize: capability.Measure(outputSamples[r.Model]), PromptSize: capability.Measure(bytesSamples[r.Model]).Scale(float64(r.Shape.PromptBytes)), WorkUnknown: prompt == 0 && r.Shape.PromptBytes > 0, ID: r.ID, Model: r.Model, PromptTokens: prompt, OutputTokens: output, Context: int(math.Ceil(prompt + output)), Priority: r.Priority, Running: w.Status == domain.WorkloadRunning, PlacementID: r.TargetID}
 		if j.Running {
 			live, ok := m.LiveProgress(r.ID)
 			if !ok {
@@ -102,9 +136,10 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 				}
 			}
 			if ok {
-				j.OutputTokens = math.Max(1, output-float64(live.Tokens))
+				j.OutputTokens = math.Max(0, output-float64(live.Tokens))
 				j.Context = max(j.Context, int(math.Ceil(math.Max(prompt, float64(live.PromptTotal))+float64(live.Tokens)+j.OutputTokens)))
 				if live.PromptTotal > 0 {
+					j.WorkUnknown = false
 					j.PromptTokens = math.Max(0, float64(live.PromptTotal-live.PromptProcessed))
 				} else {
 					j.PromptTokens = 0
@@ -130,7 +165,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 	}
 	records := m.planner.capRecords
-	stale := time.Since(m.planner.factsAt) > plannerFactsTTL
+	stale := true
 	residencies, transitions := m.planner.residencies, m.planner.transitions
 	m.planner.mu.Unlock()
 	if stale {
@@ -138,7 +173,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		if residencies, err = m.store.ListModelResidencies(ctx); err != nil {
 			return s, err
 		}
-		if transitions, err = m.store.ListResidencyTransitions(ctx, 1000); err != nil {
+		if transitions, err = m.store.ListResidencyTransitions(ctx, -1); err != nil {
 			return s, err
 		}
 		m.planner.mu.Lock()
@@ -184,22 +219,29 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			}
 			pool, ok := modelPool(t, model)
 			if !ok {
-				pool = ModelPool{Slots: max(1, t.Slots), PoolTokens: t.ContextLimit * max(1, t.Slots), MaxRequestTokens: t.ContextLimit}
+				pool = ModelPool{Slots: t.Slots, PoolTokens: t.ContextLimit * t.Slots, MaxRequestTokens: t.ContextLimit}
 			}
-			p := planner.Placement{ID: t.ID, NodeID: t.NodeID, Model: model, Cards: targetAccelerators(t), Slots: pool.Slots, Context: pool.PoolTokens, MaxContext: pool.MaxRequestTokens, DecodeTPS: pool.DecodeTPS, PromptTPS: pool.PromptTPS, Efficiency: 1, UnloadSeconds: 1, ParkSeconds: parkLatency0.Seconds(), ResumeSeconds: parkLatency0.Seconds()}
+			p := planner.Placement{ID: t.ID, NodeID: t.NodeID, Model: model, Cards: targetAccelerators(t), Slots: pool.Slots, Context: pool.PoolTokens, MaxContext: pool.MaxRequestTokens, DecodeTPS: pool.DecodeTPS, PromptTPS: pool.PromptTPS, Efficiency: 0}
 			tier := "disk"
 			if warm[t.NodeID+"/"+model] {
 				tier = "ram"
 			}
 			p = m.plannerEstimates(p, views, records, tier)
+			var pooledUnloads []float64
+			for _, samples := range unloads {
+				pooledUnloads = append(pooledUnloads, samples...)
+			}
+			p = planner.SwitchCosts(p, pooledUnloads, nil)
 			if values := unloads[t.ID]; len(values) > 0 {
-				sort.Float64s(values)
-				p.UnloadSeconds = values[len(values)/2]
+				p.Unload = capability.Measure(values)
+				p.UnloadSeconds = p.Unload.Mean
 			}
 			m.parkWatch.mu.Lock()
 			if n, ok := m.parkWatch.latency[t.ID]; ok {
 				p.ParkSeconds = n.Seconds()
+				p.Park = capability.Measure([]float64{n.Seconds()})
 				p.ResumeSeconds = n.Seconds()
+				p.Resume = p.Park
 			}
 			m.parkWatch.mu.Unlock()
 			s.Candidates = append(s.Candidates, p)
@@ -257,12 +299,30 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			c.Blocked = !recognized
 		}
 	}
-	generated := planner.Candidates(s.Nodes, views, s.Jobs, warm)
+	m.planner.mu.Lock()
+	s.QueueChange = capability.Measure(m.planner.queueIntervals)
+	m.planner.mu.Unlock()
+	if s.QueueChange.Count == 0 {
+		s.QueueChange = capability.Measure(arrivalGaps)
+	}
+	window := s.QueueChange.Mean
+	if window <= 0 {
+		for _, w := range rows {
+			window = math.Max(window, now.Sub(w.CreatedAt).Seconds())
+		}
+	}
+	deadline := time.Time{}
+	if window > 0 {
+		deadline = time.Now().Add(time.Duration(window * float64(time.Second)))
+	}
+	generated := planner.CandidatesUntil(s.Nodes, views, s.Jobs, warm, deadline)
 	for i := range generated {
 		p := &generated[i]
-		p.UnloadSeconds = 1
-		p.ParkSeconds = parkLatency0.Seconds()
-		p.ResumeSeconds = parkLatency0.Seconds()
+		var values []float64
+		for _, observed := range unloads {
+			values = append(values, observed...)
+		}
+		*p = planner.SwitchCosts(*p, values, nil)
 	}
 	for _, p := range generated {
 		covered := false
@@ -296,8 +356,13 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			if found {
 				continue
 			}
-			p := planner.Placement{ID: instance.TargetID, NodeID: instance.NodeID, Model: instance.Spec.ModelID, Cards: append([]string(nil), instance.Spec.Cards...), Slots: instance.Spec.Slots, Context: instance.Spec.Context, MaxContext: instance.Spec.Context, UnloadSeconds: 1, ParkSeconds: parkLatency0.Seconds(), ResumeSeconds: parkLatency0.Seconds(), Efficiency: 1}
+			p := planner.Placement{ID: instance.TargetID, NodeID: instance.NodeID, Model: instance.Spec.ModelID, Cards: append([]string(nil), instance.Spec.Cards...), Slots: instance.Spec.Slots, Context: instance.Spec.Context, MaxContext: instance.Spec.Context, Efficiency: 1}
 			p = m.plannerEstimates(p, views, records, "disk")
+			var pooled []float64
+			for _, samples := range unloads {
+				pooled = append(pooled, samples...)
+			}
+			p = planner.SwitchCosts(p, pooled, nil)
 			if instance.State != "ready" {
 				p.LoadingSeconds = math.Max(0, p.LoadSeconds-now.Sub(instance.UpdatedAt).Seconds())
 				if p.LoadSeconds < 0 {
@@ -324,10 +389,16 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	staleDisk := map[string]bool{}
 	m.planner.mu.Lock()
 	for _, inv := range m.planner.disks {
-		if time.Since(inv.At) < 30*time.Second {
+		// Inventory is fenced by the current controller session and node
+		// liveness, rather than an unrelated optimization TTL.
+		if !inv.At.Before(m.startedAt) && !diskUnavailable[inv.NodeID] && !m.planner.diskInvalid[inv.NodeID] {
 			s.Disks = append(s.Disks, inv)
 		} else {
 			staleDisk[inv.NodeID] = true
+			if m.planner.diskInvalid == nil {
+				m.planner.diskInvalid = map[string]bool{}
+			}
+			m.planner.diskInvalid[inv.NodeID] = true
 		}
 	}
 	diskMode := m.planner.diskMode
@@ -361,5 +432,27 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 		s.Candidates = filtered
 	}
+	m.planner.mu.Lock()
+	s.EvaluationCost = capability.Measure(m.planner.evaluationSamples)
+	digestSnapshot := s
+	digestSnapshot.EvaluationCost = capability.Distribution{}
+	digest := planner.Digest(digestSnapshot)
+	if digest != m.planner.observedDigest {
+		if !m.planner.queueChangedAt.IsZero() {
+			m.planner.queueIntervals = append(m.planner.queueIntervals, now.Sub(m.planner.queueChangedAt).Seconds())
+		}
+		m.planner.observedDigest = digest
+		m.planner.queueChangedAt = now
+	}
+	if len(m.planner.queueIntervals) > 0 {
+		s.QueueChange = capability.Measure(m.planner.queueIntervals)
+	}
+	m.planner.mu.Unlock()
+	scatter, e := m.plannerPredictionScatter(ctx)
+	if e != nil {
+		return s, e
+	}
+	s.PredictionScatter = scatter
+	m.addPlannerCacheAffinity(&s, rows, now)
 	return planner.Canonical(s), nil
 }

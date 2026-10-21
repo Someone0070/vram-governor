@@ -88,7 +88,7 @@ func TestPlannerInstanceUsesPhase2AndReconcilesWithoutCreatingAgain(t *testing.T
 	}
 }
 
-func TestPlannerThreeActualLoadFailuresReturnToShadow(t *testing.T) {
+func TestPlannerActualLoadFailuresPreserveWorkingReplicas(t *testing.T) {
 	m, b, a := plannerExecutorFixture(t)
 	a.failTarget = "n-route3"
 	ctx := context.Background()
@@ -107,7 +107,7 @@ func TestPlannerThreeActualLoadFailuresReturnToShadow(t *testing.T) {
 			t.Fatalf("%+v", result)
 		}
 	}
-	if m.plannerLive("27B") {
+	if !m.plannerLive("27B") {
 		t.Fatalf("runtime %+v", m.PlannerRuntime())
 	}
 	if !m.plannerResident(ctx, planner.Placement{ID: "n-route2", Model: "27B"}) {
@@ -119,7 +119,7 @@ func TestPlannerThreeActualLoadFailuresReturnToShadow(t *testing.T) {
 	}
 }
 
-func TestPlannerStrictGainMarginAndStartupRestoresSteering(t *testing.T) {
+func TestPlannerExpectedGainAndStartupRestoresSteering(t *testing.T) {
 	m, b, _ := plannerExecutorFixture(t)
 	ctx := context.Background()
 	snapshot, err := m.PlannerSnapshot(ctx)
@@ -134,8 +134,8 @@ func TestPlannerStrictGainMarginAndStartupRestoresSteering(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, _ := b.ListPlannerActions(ctx, true, 0)
-	if len(rows) != 0 {
-		t.Fatal("equal margin must not act")
+	if len(rows) != 1 {
+		t.Fatal("positive expected gain was refused without sample history")
 	}
 	d.ID = "gain"
 	d.PredictedMakespan = 79

@@ -54,7 +54,7 @@ func materialize(base planner.Snapshot, plan planner.Plan, elapsed float64) plan
 	actions := append([]planner.Action(nil), plan.Actions...)
 	sort.SliceStable(actions, func(i, j int) bool { return actions[i].Start < actions[j].Start })
 	for _, a := range actions {
-		if a.Start > elapsed+1e-8 {
+		if a.Start > math.Nextafter(elapsed, math.Inf(1)) {
 			continue
 		}
 		if a.From != "" {
@@ -128,11 +128,20 @@ func Replay(fleet planner.Snapshot, arrivals []trace.Arrival, policy string) (Me
 	countedSwitches := map[string]bool{}
 	replan := true
 	for {
-		for nextArrival < len(a) && a[nextArrival].Offset.Seconds() <= now+1e-8 {
+		for nextArrival < len(a) && a[nextArrival].Offset.Seconds() <= math.Nextafter(now, math.Inf(1)) {
 			v := a[nextArrival]
 			output := v.MaxOutput
 			if output <= 0 {
-				output = 512
+				sum, count := 0, 0
+				for _, observed := range a {
+					if observed.Model == v.Model && observed.MaxOutput > 0 {
+						sum += observed.MaxOutput
+						count++
+					}
+				}
+				if count > 0 {
+					output = int(math.Ceil(float64(sum) / float64(count)))
+				}
 			}
 			j := planner.Job{ID: fmt.Sprintf("arrival-%06d", nextArrival), Model: v.Model, PromptTokens: float64(max(0, v.PromptTokens)), OutputTokens: float64(output), Context: int(max(0, v.PromptTokens)) + output, Priority: v.Priority}
 			tasks = append(tasks, &task{job: j, arrival: now, started: -1})
@@ -197,7 +206,7 @@ func Replay(fleet planner.Snapshot, arrivals []trace.Arrival, policy string) (Me
 				continue
 			}
 			start := planAt + as.Start
-			if start > now+1e-8 {
+			if start > math.Nextafter(now, math.Inf(1)) {
 				next = math.Min(next, start)
 				continue
 			}
@@ -219,7 +228,7 @@ func Replay(fleet planner.Snapshot, arrivals []trace.Arrival, policy string) (Me
 				if t.job.Model != p.Model {
 					continue
 				}
-				if t.job.PromptTokens > 1e-8 {
+				if t.job.PromptTokens > 0 {
 					np++
 				} else {
 					nd++
@@ -236,7 +245,7 @@ func Replay(fleet planner.Snapshot, arrivals []trace.Arrival, policy string) (Me
 				if t.job.Model != p.Model {
 					continue
 				}
-				if t.job.PromptTokens > 1e-8 && pr > 0 {
+				if t.job.PromptTokens > 0 && pr > 0 {
 					rates[t.job.ID] = [2]float64{pr, 0}
 					next = math.Min(next, now+t.job.PromptTokens/pr)
 				} else if dr > 0 {
@@ -252,20 +261,20 @@ func Replay(fleet planner.Snapshot, arrivals []trace.Arrival, policy string) (Me
 		}
 		for _, action := range plan.Actions {
 			start, end := planAt+action.Start, planAt+action.Finish
-			if start <= now+1e-8 && action.To != "" && action.Kind != "keep" {
+			if start <= math.Nextafter(now, math.Inf(1)) && action.To != "" && action.Kind != "keep" {
 				key := fmt.Sprintf("%s/%s/%.9f", action.Model, action.To, start)
 				if !countedSwitches[key] {
 					countedSwitches[key] = true
 					result.Switches++
 				}
 			}
-			if start > now+1e-8 {
+			if start > math.Nextafter(now, math.Inf(1)) {
 				next = math.Min(next, start)
 			}
-			if end > now+1e-8 {
+			if end > math.Nextafter(now, math.Inf(1)) {
 				next = math.Min(next, end)
 			}
-			if start <= now+1e-8 && end > now+1e-8 {
+			if start <= math.Nextafter(now, math.Inf(1)) && end > math.Nextafter(now, math.Inf(1)) {
 				placements := base.Placements
 				for _, h := range plan.Holds {
 					placements = append(append([]planner.Placement(nil), placements...), h.Placement)
@@ -295,9 +304,17 @@ func Replay(fleet planner.Snapshot, arrivals []trace.Arrival, policy string) (Me
 		}
 		for id, r := range rates {
 			t := byID[id]
-			t.job.PromptTokens = math.Max(0, t.job.PromptTokens-r[0]*dt)
-			t.job.OutputTokens = math.Max(0, t.job.OutputTokens-r[1]*dt)
-			if t.job.PromptTokens < 1e-8 && t.job.OutputTokens < 1e-8 {
+			if r[0] > 0 && t.job.PromptTokens/r[0] <= dt {
+				t.job.PromptTokens = 0
+			} else {
+				t.job.PromptTokens = math.Max(0, t.job.PromptTokens-r[0]*dt)
+			}
+			if r[1] > 0 && t.job.OutputTokens/r[1] <= dt {
+				t.job.OutputTokens = 0
+			} else {
+				t.job.OutputTokens = math.Max(0, t.job.OutputTokens-r[1]*dt)
+			}
+			if t.job.PromptTokens <= 0 && t.job.OutputTokens <= 0 {
 				t.done = true
 				replan = true
 			}

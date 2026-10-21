@@ -12,7 +12,7 @@ func (m *Manager) PlannerStatus(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := map[string]any{"mode": runtime.Mode, "disk_mode": runtime.DiskMode, "live_models": runtime.LiveModels, "shadow_models": runtime.ShadowModels, "prediction_error": margin, "scored_decisions": n, "in_flight_actions": []store.PlannerAction{}, "last_actions": []store.PlannerAction{}, "current_plan": nil}
+	result := map[string]any{"mode": runtime.Mode, "disk_mode": runtime.DiskMode, "objective": runtime.Objective.Effective(), "live_models": runtime.LiveModels, "shadow_models": runtime.ShadowModels, "prediction_error": margin, "scored_decisions": n, "in_flight_actions": []store.PlannerAction{}, "last_actions": []store.PlannerAction{}, "current_plan": nil}
 	if backing, ok := m.store.(store.PlannerExecutorStore); ok {
 		pending, err := backing.ListPlannerActions(ctx, true, 0)
 		if err != nil {

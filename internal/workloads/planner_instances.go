@@ -3,6 +3,8 @@ package workloads
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/planner"
@@ -65,7 +67,22 @@ func (m *Manager) plannerInstanceStep(ctx context.Context, a *store.PlannerActio
 	// Candidate IDs are predictions, not durable instance IDs. The Phase 2 API
 	// resolves the exact node spec; an existing spec above closes the crash gap
 	// between CreateInstance and the next journal update.
-	spec := domain.InstanceSpec{NodeID: p.NodeID, ModelID: p.Model, Cards: p.Cards, Context: p.Context, Slots: p.Slots, MaxRequestTokens: p.MaxContext}
+	spec := domain.InstanceSpec{NodeID: p.NodeID, ModelID: p.Model, Cards: p.Cards, Context: p.Context, Slots: p.Slots, MaxRequestTokens: p.MaxContext, MTP: p.Config.MTPState() == "true", CacheTypeK: p.Config.Flags["cache-type-k"], CacheTypeV: p.Config.Flags["cache-type-v"], FlashAttention: p.Config.Flags["flash-attn"]}
+	if p.Config.TensorSplit != "" {
+		for _, value := range strings.Split(p.Config.TensorSplit, ",") {
+			n, e := strconv.ParseFloat(value, 64)
+			if e != nil || n <= 0 {
+				return false, fmt.Errorf("invalid measured tensor split")
+			}
+			spec.TensorSplit = append(spec.TensorSplit, n)
+		}
+	}
+	spec.ExtraArgs = map[string]string{}
+	for _, key := range []string{"swa-full", "kv-unified"} {
+		if value, ok := p.Config.Flags[key]; ok {
+			spec.ExtraArgs[key] = value
+		}
+	}
 	resolved, err := m.ResolveInstance(ctx, spec, a.ID+":resolve")
 	if err != nil {
 		return false, err

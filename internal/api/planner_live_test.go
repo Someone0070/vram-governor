@@ -23,7 +23,7 @@ func TestPlannerRuntimeAdminPersistsAndFleetShowsIt(t *testing.T) {
 	}{
 		{"", `{"mode":"live"}`, 401}, {"alice-token", `{"mode":"live"}`, 403},
 		{"admin-token", `{"mode":"bad"}`, 400}, {"admin-token", `{"mode":"live","live_models":[""]}`, 400},
-		{"admin-token", `{"mode":"live"} {}`, 400}, {"admin-token", `{"mode":"live","live_models":["27B"]}`, 200},
+		{"admin-token", `{"mode":"live"} {}`, 400}, {"admin-token", `{"mode":"live","live_models":["27B"],"objective":"latency"}`, 200},
 	} {
 		r := httptest.NewRequest(http.MethodPost, "/v1/admin/planner", strings.NewReader(tc.body))
 		r.RemoteAddr = "127.0.0.1:1234"
@@ -41,7 +41,7 @@ func TestPlannerRuntimeAdminPersistsAndFleetShowsIt(t *testing.T) {
 	}
 	backing := s.workloadStore.(store.PlannerExecutorStore)
 	saved, err := backing.GetPlannerRuntime(context.Background())
-	if err != nil || saved.Mode != "live" {
+	if err != nil || saved.Mode != "live" || saved.Objective != "latency" {
 		t.Fatalf("%+v %v", saved, err)
 	}
 	restored := workloads.NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)), s.workloadStore, time.Second)
@@ -49,7 +49,7 @@ func TestPlannerRuntimeAdminPersistsAndFleetShowsIt(t *testing.T) {
 	if err = restored.ConfigurePlanner("off"); err != nil {
 		t.Fatal(err)
 	}
-	if restored.PlannerRuntime().Mode != "live" || restored.PlannerRuntime().LiveModels[0] != "27B" {
+	if restored.PlannerRuntime().Mode != "live" || restored.PlannerRuntime().Objective != "latency" || restored.PlannerRuntime().LiveModels[0] != "27B" {
 		t.Fatal(restored.PlannerRuntime())
 	}
 	for _, path := range []string{"/v1/admin/planner", "/v1/admin/fleet"} {
@@ -64,7 +64,7 @@ func TestPlannerRuntimeAdminPersistsAndFleetShowsIt(t *testing.T) {
 		if path == "/v1/admin/fleet" {
 			result = result["planner"].(map[string]any)
 		}
-		for _, key := range []string{"mode", "live_models", "current_plan", "in_flight_actions", "last_actions", "prediction_error"} {
+		for _, key := range []string{"objective", "mode", "live_models", "current_plan", "in_flight_actions", "last_actions", "prediction_error"} {
 			if _, ok := result[key]; !ok {
 				t.Fatalf("missing %s in %s", key, w.Body.String())
 			}

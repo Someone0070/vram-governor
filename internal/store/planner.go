@@ -76,7 +76,7 @@ func (m *MemoryStore) ListPlannerDecisions(ctx context.Context, since time.Time,
 		}
 		return out[i].At.After(out[j].At)
 	})
-	if len(out) > plannerLimit(limit) {
+	if limit >= 0 && len(out) > plannerLimit(limit) {
 		out = out[:plannerLimit(limit)]
 	}
 	return out, ctx.Err()
@@ -152,6 +152,9 @@ func (p *PostgresWorkloadStore) plannerRows(ctx context.Context, query string, a
 	return out, rows.Err()
 }
 func (p *PostgresWorkloadStore) ListPlannerDecisions(ctx context.Context, since time.Time, limit int) ([]PlannerDecision, error) {
+	if limit < 0 {
+		return p.plannerRows(ctx, `SELECT body FROM planner_decisions WHERE at >= $1 ORDER BY at DESC,id DESC`, since)
+	}
 	return p.plannerRows(ctx, `SELECT body FROM planner_decisions WHERE at >= $1 ORDER BY at DESC,id DESC LIMIT $2`, since, plannerLimit(limit))
 }
 func (p *PostgresWorkloadStore) ListPendingPlannerDecisions(ctx context.Context) ([]PlannerDecision, error) {

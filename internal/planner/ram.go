@@ -33,7 +33,7 @@ type RAMPin struct {
 // RankRAM is pure. A Poisson model uses exponentially decayed arrivals,
 // normalized over the observation window. Unassigned work is apportioned
 // across eligible nodes. The horizon is the median positive gap between
-// consecutive uses; models without two uses get a five minute bootstrap.
+// consecutive uses; unobserved gaps use the measured observation exposure.
 func RankRAM(now, since time.Time, snapshot Snapshot, plan Plan, views []CapabilityView, history []RAMUse, sizes map[string]map[string]int64) map[string][]RAMPin {
 	placements := map[string]Placement{}
 	eligible := map[string]map[string]bool{}
@@ -89,10 +89,22 @@ func RankRAM(now, since time.Time, snapshot Snapshot, plan Plan, views []Capabil
 	for model, nodes := range eligible {
 		h := horizon[model]
 		if h <= 0 {
-			h = 300
+			var gaps []float64
+			for _, observed := range horizon {
+				if observed > 0 {
+					gaps = append(gaps, observed)
+				}
+			}
+			h = median(gaps)
+			if h <= 0 {
+				h = math.Max(0, now.Sub(since).Seconds())
+			}
+			if h <= 0 {
+				continue
+			}
 		}
 		tau := h / math.Ln2
-		exposure := tau * -math.Expm1(-math.Max(1, now.Sub(since).Seconds())/tau)
+		exposure := tau * -math.Expm1(-math.Max(0, now.Sub(since).Seconds())/tau)
 		totalWeight, totalWork := 0.0, 0.0
 		nodeWeight := map[string]float64{}
 		for _, u := range byModel[model] {
@@ -166,17 +178,14 @@ func RankRAM(now, since time.Time, snapshot Snapshot, plan Plan, views []Capabil
 					ram = math.Max(ram, v.LoadTime["ram"])
 				}
 				estimated := disk <= 0 || ram <= 0
-				// Estimate 500 MiB/s from disk, 3 GiB/s from RAM. A missing size
-				// uses a 1 GiB bootstrap until capability evidence arrives.
-				size := float64(bytes)
-				if size <= 0 {
-					size = 1 << 30
-				}
 				if disk <= 0 {
-					disk = size / (500 * (1 << 20))
+					disk, _ = LoadEstimate(model, p.Cards, views, "disk")
 				}
 				if ram <= 0 {
-					ram = size / (3 * (1 << 30))
+					ram, _ = LoadEstimate(model, p.Cards, views, "ram")
+				}
+				if disk <= 0 || ram <= 0 {
+					continue
 				}
 				saving := math.Max(0, disk-ram)
 				if saving > best.SavedSeconds {

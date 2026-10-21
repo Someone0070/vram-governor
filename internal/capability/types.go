@@ -127,10 +127,11 @@ type SpeedObservation struct {
 	Curve       bool    `json:"curve"`
 }
 type DevicePrediction struct {
-	MiB        float64 `json:"mib"`
-	Fits       bool    `json:"fits"`
-	Known      bool    `json:"known"`
-	Confidence float64 `json:"confidence"`
+	Distribution Distribution `json:"distribution"`
+	MiB          float64      `json:"mib"`
+	Fits         bool         `json:"fits"`
+	Known        bool         `json:"known"`
+	Confidence   float64      `json:"confidence"`
 }
 type Prediction struct {
 	Devices    map[string]DevicePrediction `json:"devices"`

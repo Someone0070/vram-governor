@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"time"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 )
 
@@ -16,7 +17,7 @@ func (s *Server) handlePlanner(w http.ResponseWriter, r *http.Request) {
 	if s.workloads != nil {
 		mode = s.workloads.PlannerMode()
 	}
-	result := map[string]any{"mode": mode, "enabled": mode != "off", "latest_plan": nil, "reasons": []string{}, "predicted_gain_seconds": 0}
+	result := map[string]any{"mode": mode, "objective": planner.Throughput, "enabled": mode != "off", "latest_plan": nil, "reasons": []string{}, "predicted_gain_seconds": 0}
 	if backing, ok := s.workloadStore.(store.PlannerStore); ok {
 		rows, err := backing.ListPlannerDecisions(r.Context(), time.Time{}, 1)
 		if err != nil {
@@ -77,9 +78,10 @@ func (s *Server) handlePlannerUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		DiskMode   *string  `json:"disk_mode"`
-		Mode       string   `json:"mode"`
-		LiveModels []string `json:"live_models"`
+		DiskMode   *string           `json:"disk_mode"`
+		Objective  planner.Objective `json:"objective"`
+		Mode       string            `json:"mode"`
+		LiveModels []string          `json:"live_models"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
 	decoder.DisallowUnknownFields()
@@ -91,21 +93,21 @@ func (s *Server) handlePlannerUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "expected one JSON object"})
 		return
 	}
-	if body.DiskMode != nil {
-		if err := s.workloads.SetDiskMode(r.Context(), *body.DiskMode); err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
-			return
-		}
-		if body.Mode == "" {
-			s.handlePlanner(w, r)
-			return
-		}
-	}
+	current := s.workloads.PlannerRuntime()
 	if body.Mode == "" {
-		writeJSON(w, 400, map[string]string{"error": "mode is required"})
+		body.Mode = current.Mode
+	}
+	if body.LiveModels == nil {
+		body.LiveModels = current.LiveModels
+	}
+	if body.Objective == "" {
+		body.Objective = current.Objective.Effective()
+	}
+	if !body.Objective.Valid() {
+		writeJSON(w, 400, map[string]string{"error": "objective must be throughput or latency"})
 		return
 	}
-	if err := s.workloads.SetPlannerRuntime(r.Context(), body.Mode, body.LiveModels); err != nil {
+	if err := s.workloads.SetPlannerSettings(r.Context(), body.Mode, body.LiveModels, body.DiskMode, body.Objective); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}

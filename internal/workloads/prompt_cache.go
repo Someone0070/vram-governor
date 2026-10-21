@@ -245,6 +245,12 @@ func (m *Manager) prefixAffinity(req domain.WorkloadRequest, targets []Target, e
 		saved = time.Duration(float64(time.Second) * float64(s.tokens) * float64(n) / float64(total) / s.promptTPS)
 	}
 	var t Target
+	finish := func(e *targetEstimate) time.Time {
+		if e.end.IsZero() {
+			return e.start.Add(e.duration)
+		}
+		return e.end
+	}
 	var earliest time.Time
 	for _, candidate := range targets {
 		if !candidate.Enabled || candidate.Quarantined || candidate.Adapter != req.Adapter || (!containsString(candidate.Models, s.model) && !containsString(candidate.Models, "*")) || req.PinnedTargetID != "" && req.PinnedTargetID != candidate.ID {
@@ -254,16 +260,16 @@ func (m *Manager) prefixAffinity(req domain.WorkloadRequest, targets []Target, e
 		if e == nil {
 			continue
 		}
-		if earliest.IsZero() || e.start.Before(earliest) {
-			earliest = e.start
+		if earliest.IsZero() || finish(e).Before(earliest) {
+			earliest = finish(e)
 		}
 		if candidate.ID == s.target && prefixRuntime(candidate) == s.runtime {
 			t = candidate
 		}
 	}
 	e := estimates[t.ID]
-	selected := t.ID != "" && e != nil && e.start.Sub(earliest) <= saved && now.Sub(arrived) < saved
-	if t.ID != "" && e != nil && !e.start.After(earliest) {
+	selected := t.ID != "" && e != nil && finish(e).Sub(earliest) <= saved && now.Sub(arrived) < saved
+	if t.ID != "" && e != nil && !finish(e).After(earliest) {
 		selected = true
 	}
 	v := c.metricLocked(s.model, now)

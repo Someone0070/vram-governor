@@ -1,74 +1,64 @@
 package workloads
 
 import (
-	"time"
+	"math"
 	"vram-governor/internal/capability"
 	"vram-governor/internal/planner"
 )
 
 func (m *Manager) plannerEstimates(p planner.Placement, views []planner.CapabilityView, records []capability.Record, tier string) planner.Placement {
-	m.speeds.mu.Lock()
-	if e := m.speeds.byKey[learnedSpeedKey(p.ID, p.Model)]; e != nil && e.samples >= learnedSpeedMinSamples {
-		p.DecodeTPS, p.PromptTPS = e.decode, e.prompt
-		p.DecodeEvidence, p.PromptEvidence = 1, 1
-	}
-	m.speeds.mu.Unlock()
+	p = planner.ResolveEstimates(p, views, tier)
 	var speeds []capability.SpeedObservation
 	for _, r := range records {
 		if r.Speed != nil && r.Speed.Model == p.Model && r.Speed.TargetID == p.ID {
 			speeds = append(speeds, *r.Speed)
 		}
 	}
-	// Durable exact-target learned samples also apply before a pool is advertised.
-	var learned []capability.SpeedObservation
-	for _, s := range speeds {
-		if s.Learned && s.Concurrency == 1 {
-			learned = append(learned, s)
+	for _, point := range capability.SpeedCurve(speeds) {
+		if point.Concurrency == 1 {
+			if point.Decode.Count > 0 {
+				p.Decode, p.DecodeTPS, p.DecodeEvidence = point.Decode, point.Decode.Mean, 1
+			}
+			if point.Prompt.Count > 0 {
+				p.Prompt, p.PromptTPS, p.PromptEvidence = point.Prompt, point.Prompt.Mean, 1
+			}
 		}
 	}
-	if len(learned) >= learnedSpeedMinSamples && p.DecodeEvidence != 1 {
-		for _, s := range capability.SpeedCurve(learned) {
-			if s.DecodeTPS > 0 {
-				p.DecodeTPS, p.DecodeEvidence = s.DecodeTPS, 1
-			}
-			if s.PromptTPS > 0 {
-				p.PromptTPS, p.PromptEvidence = s.PromptTPS, 1
-			}
-		}
+	if p.Rates == nil {
+		p.Rates = map[int]planner.RateDistribution{}
 	}
 	curve := planner.CombinedCurve(speeds)
-	for _, s := range curve {
-		if s.Concurrency == 1 {
-			p.DecodeTPS, p.DecodeEvidence = s.DecodeTPS, 1
-		}
-	}
-	// The live curve point carries its model; target-only historical points
-	// cannot serve as evidence for a different model after a runtime switch.
+	// Live sufficient statistics are available before the durable record is read.
+	// Count and scatter replace the former trusted/stale sample gates.
 	m.parkWatch.mu.Lock()
-	for n, s := range m.parkWatch.curves[p.ID] {
-		if s.model == p.Model && s.trusted(time.Now()) {
-			curve = append(curve, capability.SpeedPoint{Concurrency: n, DecodeTPS: s.mean})
-			if n == 1 {
-				p.DecodeTPS, p.DecodeEvidence = s.mean, 1
-			}
+	for n, stat := range m.parkWatch.curves[p.ID] {
+		if stat != nil && stat.model == p.Model && stat.count > 0 {
+			d := capability.Distribution{Mean: stat.mean, Spread: math.Sqrt(stat.variance), Count: stat.count}
+			curve = append(curve, capability.SpeedPoint{Concurrency: n, DecodeTPS: stat.mean, Count: stat.count, Decode: d})
 		}
 	}
 	m.parkWatch.mu.Unlock()
-	p = planner.ResolveEstimates(p, views, tier)
-	if len(curve) > 0 {
+	for _, point := range curve {
 		p.CurveEvidence = 1
-	}
-	for _, s := range curve {
+		rate := p.Rates[point.Concurrency]
+		rate.Decode = point.Decode
+		p.Rates[point.Concurrency] = rate
+		if point.Concurrency == 1 {
+			p.Decode, p.DecodeTPS, p.DecodeEvidence = point.Decode, point.DecodeTPS, 1
+		}
 		found := false
 		for i := range p.Curve {
-			if p.Curve[i].Concurrency == s.Concurrency {
-				p.Curve[i].DecodeTPS = s.DecodeTPS
+			if p.Curve[i].Concurrency == point.Concurrency {
+				p.Curve[i].DecodeTPS = point.DecodeTPS
 				found = true
 			}
 		}
 		if !found {
-			p.Curve = append(p.Curve, planner.Speed{Concurrency: s.Concurrency, DecodeTPS: s.DecodeTPS})
+			p.Curve = append(p.Curve, planner.Speed{Concurrency: point.Concurrency, DecodeTPS: point.DecodeTPS})
 		}
+	}
+	if len(curve) > 0 {
+		p.Exploration = false
 	}
 	return p
 }

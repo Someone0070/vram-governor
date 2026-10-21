@@ -8,12 +8,14 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 )
 
 func (m *Manager) setPlannerRuntimeLocked(v store.PlannerRuntime) {
+	m.planner.objective = v.Objective.Effective()
 	m.planner.runtimes = v.Runtimes
 	m.planner.mode = v.Mode
 	m.planner.diskMode = v.DiskMode
@@ -33,7 +35,7 @@ func (m *Manager) applyPlannerRuntime(v store.PlannerRuntime) {
 func (m *Manager) PlannerRuntime() store.PlannerRuntime {
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
-	v := store.PlannerRuntime{DiskMode: m.planner.diskMode, Runtimes: map[string]runtimePlacementState{}, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), ShadowModels: map[string]string{}, Failures: map[string]int{}, Preferred: map[string]string{}}
+	v := store.PlannerRuntime{DiskMode: m.planner.diskMode, Objective: m.planner.objective.Effective(), Runtimes: map[string]runtimePlacementState{}, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), ShadowModels: map[string]string{}, Failures: map[string]int{}, Preferred: map[string]string{}}
 	if v.DiskMode == "" {
 		v.DiskMode = "shadow"
 	}
@@ -139,23 +141,28 @@ func (m *Manager) plannerEligibleSnapshot(s planner.Snapshot) planner.Snapshot {
 	return s
 }
 
-// PlannerPredictionError is a relative margin, measured on the most recent
-// fifty completed shadow decisions. Unscored and live decisions cannot train it.
+// PlannerPredictionError is common-bias-free median scatter over scored decisions.
+// Every observation contributes; there is no sample minimum or default margin.
 func (m *Manager) PlannerPredictionError(ctx context.Context) (float64, int, error) {
+	d, err := m.plannerPredictionScatter(ctx)
+	return d.Mean, d.Count, err
+}
+
+func (m *Manager) plannerPredictionScatter(ctx context.Context) (capability.Distribution, error) {
 	backing, ok := m.store.(store.PlannerStore)
 	if !ok {
-		return .2, 0, nil
+		return capability.Distribution{}, nil
 	}
-	rows, err := backing.ListPlannerDecisions(ctx, time.Time{}, 1000)
+	rows, err := backing.ListPlannerDecisions(ctx, time.Time{}, -1)
 	if scored, ok := m.store.(store.PlannerExecutorStore); ok {
 		rows, err = scored.ListScoredPlannerDecisions(ctx)
 	}
 	if err != nil {
-		return 0, 0, err
+		return capability.Distribution{}, err
 	}
 	values := []float64{}
 	for _, d := range rows {
-		if d.Mode == "live" || d.ActualSeconds == nil || *d.ActualSeconds <= 0 || d.FailedJobs != 0 {
+		if d.ActualSeconds == nil || *d.ActualSeconds <= 0 || d.FailedJobs != 0 {
 			continue
 		}
 		// A decision that predicted nothing (no work, or placements without
@@ -166,27 +173,23 @@ func (m *Manager) PlannerPredictionError(ctx context.Context) (float64, int, err
 			continue
 		}
 		values = append(values, *d.ActualSeconds/d.PredictedMakespan)
-		if len(values) == 50 {
-			break
-		}
 	}
 	n := len(values)
-	if n < 20 {
-		return .2, n, nil
-	}
 	// A plan is chosen by comparing two predictions from the same model, so a
 	// consistent bias (the planner ran 20% optimistic in production) cancels
 	// out. What decides whether a predicted gain is real is the scatter left
 	// after removing that bias: median |ratio/median ratio - 1| (17%).
 	bias := median(values)
 	if bias <= 0 {
-		return .2, n, nil
+		return capability.Distribution{Count: n}, nil
 	}
 	residuals := make([]float64, n)
 	for i, r := range values {
 		residuals[i] = math.Abs(r/bias - 1)
 	}
-	return median(residuals), n, nil
+	d := capability.Measure(residuals)
+	d.Mean = median(residuals)
+	return d, nil
 }
 
 func median(values []float64) float64 {
@@ -233,11 +236,25 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 	if m.PlannerMode() != "live" {
 		return nil
 	}
-	margin, _, err := m.PlannerPredictionError(ctx)
+	margin, samples, err := m.PlannerPredictionError(ctx)
 	if err != nil {
 		return err
 	}
-	if d.KeepMakespan <= 0 || (d.KeepMakespan-d.PredictedMakespan)/d.KeepMakespan <= margin {
+	before := planner.Keep(s)
+	after := d.Plan
+	// Old decision journals carry scalar predictions; reconstruct their objective.
+	if before.ExpectedCost == 0 {
+		before.ExpectedCost = d.KeepMakespan
+	}
+	if after.ExpectedCost == 0 {
+		after.ExpectedCost = d.PredictedMakespan
+	}
+	scatter := capability.Distribution{Mean: margin, Count: samples}
+	if s.PredictionScatter.Count == 0 {
+		before.CostSpread = math.Hypot(before.CostSpread, before.ExpectedCost*math.Sqrt(scatter.Mean*scatter.Mean+scatter.PredictiveVariance()))
+		after.CostSpread = math.Hypot(after.CostSpread, after.ExpectedCost*math.Sqrt(scatter.Mean*scatter.Mean+scatter.PredictiveVariance()))
+	}
+	if !planner.ShouldChange(before, after) {
 		return nil
 	}
 	preferred := map[string]string{}
@@ -251,7 +268,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 		m.planner.mu.Unlock()
 		return nil
 	}
-	runtime := store.PlannerRuntime{DiskMode: m.planner.diskMode, Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: m.planner.liveModels, Failures: m.planner.failures, ShadowModels: m.planner.shadowModels, Preferred: preferred}
+	runtime := store.PlannerRuntime{DiskMode: m.planner.diskMode, Objective: m.planner.objective.Effective(), Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: m.planner.liveModels, Failures: m.planner.failures, ShadowModels: m.planner.shadowModels, Preferred: preferred}
 	if journal, ok := m.store.(store.PlannerExecutorStore); ok {
 		if err := journal.SavePlannerRuntime(ctx, runtime); err != nil {
 			m.planner.mu.Unlock()
@@ -291,7 +308,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 		allowed := true
 		restarts := []store.PlannerStep{}
 		for _, old := range s.Placements {
-			if old.Model != p.Model && (old.NodeID != p.NodeID || !cardsOverlap(old.Cards, p.Cards)) {
+			if old.NodeID != p.NodeID || !cardsOverlap(old.Cards, p.Cards) {
 				continue
 			}
 			if !m.plannerPlacementLive(old) {
@@ -706,7 +723,7 @@ func (m *Manager) finishPlannerAction(ctx context.Context, a *store.PlannerActio
 	}
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
-	v := store.PlannerRuntime{DiskMode: m.planner.diskMode, Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), Failures: map[string]int{}, ShadowModels: map[string]string{}, Preferred: m.planner.preferred}
+	v := store.PlannerRuntime{DiskMode: m.planner.diskMode, Objective: m.planner.objective.Effective(), Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), Failures: map[string]int{}, ShadowModels: map[string]string{}, Preferred: m.planner.preferred}
 	for k, n := range m.planner.failures {
 		v.Failures[k] = n
 	}
@@ -722,9 +739,8 @@ func (m *Manager) finishPlannerAction(ctx context.Context, a *store.PlannerActio
 	} else if !a.Rollback {
 		v.Failures[a.Action.Model] = 0
 	}
-	if v.Failures[failureModel] >= 3 {
-		v.ShadowModels[failureModel] = "three consecutive planner action failures: " + a.Error
-	}
+	// Failed placements are excluded by their observed failure, rather than a
+	// model-wide failure-count policy that also disables healthy replicas.
 	if err := m.store.(store.PlannerExecutorStore).CompletePlannerAction(ctx, *a, v); err != nil {
 		return err
 	}

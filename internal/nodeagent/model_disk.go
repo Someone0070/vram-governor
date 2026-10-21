@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"vram-governor/internal/capability"
 	"vram-governor/internal/planner"
 	"vram-governor/internal/wsproto"
 )
@@ -23,31 +24,33 @@ import (
 // Only explicit model_directories are managed. Probe, checkpoint and scratch
 // directories are never inferred to be model storage.
 type modelDisk struct {
-	mu           sync.Mutex
-	controlError string
-	workMu       sync.Mutex
-	guard        *sync.Mutex
-	workerCtx    context.Context
-	sourceMu     sync.Mutex
-	latest       time.Time
-	cfg          *Config
-	copies       map[string]planner.DiskCopy
-	cancel       context.CancelFunc
-	lease        time.Time
-	throughput   float64
-	free         func(string) (int64, error)
-	elapsed      func(time.Time) time.Duration
-	loaded       func() map[string]bool
-	sources      map[string]string
-	lastUsed     map[string]time.Time
-	advertised   map[string]bool
-	policy       string
+	mu              sync.Mutex
+	controlError    string
+	workMu          sync.Mutex
+	guard           *sync.Mutex
+	workerCtx       context.Context
+	sourceMu        sync.Mutex
+	latest          time.Time
+	cfg             *Config
+	copies          map[string]planner.DiskCopy
+	cancel          context.CancelFunc
+	lease           time.Time
+	throughput      float64
+	throughputStats capability.Distribution
+	free            func(string) (int64, error)
+	elapsed         func(time.Time) time.Duration
+	loaded          func() map[string]bool
+	sources         map[string]string
+	lastUsed        map[string]time.Time
+	advertised      map[string]bool
+	policy          string
 }
 type diskLedger struct {
-	Latest     time.Time                   `json:"latest"`
-	LastUsed   map[string]time.Time        `json:"last_used"`
-	Copies     map[string]planner.DiskCopy `json:"copies"`
-	Throughput float64                     `json:"throughput"`
+	ThroughputStats capability.Distribution     `json:"throughput_stats"`
+	Latest          time.Time                   `json:"latest"`
+	LastUsed        map[string]time.Time        `json:"last_used"`
+	Copies          map[string]planner.DiskCopy `json:"copies"`
+	Throughput      float64                     `json:"throughput"`
 }
 
 func newModelDisk(cfg *Config) *modelDisk {
@@ -59,6 +62,10 @@ func newModelDisk(cfg *Config) *modelDisk {
 			if json.Unmarshal(b, &l) == nil {
 				d.copies = l.Copies
 				d.throughput = l.Throughput
+				d.throughputStats = l.ThroughputStats
+				if d.throughputStats.Count == 0 && l.Throughput > 0 {
+					d.throughputStats = capability.Distribution{Mean: l.Throughput, Spread: l.Throughput}
+				}
 				d.latest = l.Latest
 				if l.LastUsed != nil {
 					d.lastUsed = l.LastUsed
@@ -84,7 +91,7 @@ func (d *modelDisk) saveLocked() error {
 	if len(d.cfg.ModelDirectories) == 0 {
 		return nil
 	}
-	b, e := json.Marshal(diskLedger{Copies: d.copies, Throughput: d.throughput, Latest: d.latest, LastUsed: d.lastUsed})
+	b, e := json.Marshal(diskLedger{ThroughputStats: d.throughputStats, Copies: d.copies, Throughput: d.throughput, Latest: d.latest, LastUsed: d.lastUsed})
 	if e != nil {
 		return e
 	}
@@ -322,7 +329,7 @@ func (d *modelDisk) inventory(ctx context.Context) planner.DiskInventory {
 				if e == nil && n > 0 {
 					d.mu.Lock()
 					if elapsed := d.elapsed(start); elapsed > 0 {
-						d.throughput = float64(n) / elapsed.Seconds()
+						d.observeThroughputLocked(float64(n) / elapsed.Seconds())
 					}
 					_ = d.saveLocked()
 					d.mu.Unlock()
@@ -332,6 +339,7 @@ func (d *modelDisk) inventory(ctx context.Context) planner.DiskInventory {
 	}
 	d.mu.Lock()
 	out.BytesPerSecond = d.throughput
+	out.Throughput = d.throughputStats
 	out.ControlError = d.controlError
 	for _, c := range d.copies {
 		if c.State == "paused" || c.State == "pending" {
@@ -604,11 +612,7 @@ func (d *modelDisk) fetch(ctx context.Context, f planner.DiskFetch, desired wspr
 	d.mu.Lock()
 	if elapsed := d.elapsed(start); remaining > 0 && elapsed > 0 {
 		rate := float64(remaining) / elapsed.Seconds()
-		if d.throughput <= 0 {
-			d.throughput = rate
-		} else {
-			d.throughput = 0.5*d.throughput + 0.5*rate
-		}
+		d.observeThroughputLocked(rate)
 	}
 	e = d.saveLocked()
 	d.mu.Unlock()
@@ -633,4 +637,19 @@ func (d *modelDisk) evict(file planner.DiskFile, demand map[string]bool) error {
 	return fmt.Errorf("model is protected from eviction")
 }
 
-func sameDiskFetch(a, b planner.DiskFetch) bool { a.Seconds = 0; b.Seconds = 0; return a == b }
+func sameDiskFetch(a, b planner.DiskFetch) bool {
+	a.Seconds = 0
+	b.Seconds = 0
+	a.Duration = capability.Distribution{}
+	b.Duration = capability.Distribution{}
+	return a == b
+}
+
+// Each observed read/copy contributes its sample count and scatter.
+func (d *modelDisk) observeThroughputLocked(rate float64) {
+	if rate <= 0 {
+		return
+	}
+	d.throughputStats = capability.Pool(d.throughputStats, capability.Measure([]float64{rate}))
+	d.throughput = d.throughputStats.Mean
+}

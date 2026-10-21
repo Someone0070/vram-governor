@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 	"time"
@@ -66,10 +65,10 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 	}
 	m.planner.mu.Lock()
 	history := m.planner.runtimeHistory
-	stale := time.Since(m.planner.runtimeHistoryAt) > plannerFactsTTL
+	stale := true
 	m.planner.mu.Unlock()
 	if stale {
-		recent, err := m.store.ListRecentWorkloads(ctx, time.Now().Add(-7*24*time.Hour))
+		recent, err := m.store.ListRecentWorkloads(ctx, time.Time{})
 		if err != nil {
 			return err
 		}
@@ -102,9 +101,9 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 		}
 		seconds := medianRuntime(durations[runtimeHistoryKey(w)], -1)
 		if seconds > 0 && w.Status == domain.WorkloadRunning && w.Progress > 0 && w.Progress < 1 {
-			seconds = math.Max(1, seconds*(1-w.Progress))
+			seconds = seconds * (1 - w.Progress)
 		}
-		j := planner.Job{ID: w.Request.ID, Model: runtimeModel(class), ServiceSeconds: seconds, Running: w.Status == domain.WorkloadRunning, PlacementID: w.Decision.TargetID, TargetID: w.Request.PinnedTargetID, EligibleTargets: []string{}}
+		j := planner.Job{Service: capability.Measure(durations[runtimeHistoryKey(w)]), ID: w.Request.ID, Model: runtimeModel(class), ServiceSeconds: seconds, Running: w.Status == domain.WorkloadRunning, PlacementID: w.Decision.TargetID, TargetID: w.Request.PinnedTargetID, EligibleTargets: []string{}}
 		m.mu.RLock()
 		adapter := m.adapters[w.Request.Adapter]
 		m.mu.RUnlock()
@@ -150,7 +149,7 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 			continue
 		}
 		state := states[t.ID]
-		p := planner.Placement{ID: t.ID, NodeID: t.NodeID, Model: runtimeModel(class), RuntimeClass: class, Cards: targetAccelerators(t), Slots: max(1, t.Slots), Context: 1, LoadSeconds: state.StartSeconds, UnloadSeconds: state.StopSeconds, LoadEvidence: "unknown", VRAMMiB: map[string]float64{}, MemoryEvidence: "advertised"}
+		p := planner.Placement{ID: t.ID, NodeID: t.NodeID, Model: runtimeModel(class), RuntimeClass: class, Cards: targetAccelerators(t), Slots: t.Slots, Context: 1, LoadSeconds: state.StartSeconds, UnloadSeconds: state.StopSeconds, LoadEvidence: "unknown", VRAMMiB: map[string]float64{}, MemoryEvidence: "advertised"}
 		if p.NodeID == "" {
 			for _, n := range s.Nodes {
 				fits := true
@@ -200,6 +199,8 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 				}
 			}
 		}
+		p.Load = capability.Measure(loads)
+		p.Unload = capability.Measure(stops)
 		p.LoadSeconds = medianRuntime(loads, p.LoadSeconds)
 		p.UnloadSeconds = medianRuntime(stops, p.UnloadSeconds)
 		if p.LoadSeconds <= 0 {
@@ -208,7 +209,17 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 			p.LoadEvidence = "measured-runtime"
 		}
 		if p.UnloadSeconds <= 0 {
-			p.UnloadSeconds = 1
+			// A runtime without its own stop samples uses the measured process-load
+			// time scale as an uncertain prior, with zero stop observations.
+			var processTimes []float64
+			for _, record := range records {
+				if record.Load != nil && record.Load.Outcome == "loaded" && record.Load.WallSeconds > 0 {
+					processTimes = append(processTimes, record.Load.WallSeconds)
+				}
+			}
+			timing := capability.Measure(processTimes)
+			inferred := planner.SwitchCosts(planner.Placement{Load: timing, LoadSeconds: timing.Mean}, nil, nil)
+			p.Unload, p.UnloadSeconds = inferred.Unload, inferred.UnloadSeconds
 		}
 		for _, card := range p.Cards {
 			if p.VRAMMiB[card] <= 0 {
@@ -232,7 +243,7 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 		}
 		for i := 0; i < max(0, busy)+max(0, pending); i++ {
 			running := i < max(0, busy)
-			s.Jobs = append(s.Jobs, planner.Job{ID: fmt.Sprintf("runtime-queue:%s:%d", t.ID, i), Model: p.Model, PlacementID: t.ID, TargetID: t.ID, ServiceSeconds: medianRuntime(targetDurations[t.ID], -1), Running: running})
+			s.Jobs = append(s.Jobs, planner.Job{ID: fmt.Sprintf("runtime-queue:%s:%d", t.ID, i), Model: p.Model, PlacementID: t.ID, TargetID: t.ID, Service: capability.Measure(targetDurations[t.ID]), ServiceSeconds: medianRuntime(targetDurations[t.ID], -1), Running: running})
 		}
 		s.Candidates = append(s.Candidates, p)
 		if !state.Paused || t.QueueRunning > 0 || t.Active > 0 {

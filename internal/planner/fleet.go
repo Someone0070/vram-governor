@@ -2,24 +2,28 @@ package planner
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
+	"time"
 	"vram-governor/internal/capability"
 )
 
 // CapabilityView matches the content-free capability admin export. Fits only
 // extrapolate context and slots on measured card sets and runtime flags.
 type CapabilityView struct {
-	Nodes         []Node                  `json:"nodes,omitempty"`
-	Targets       []Placement             `json:"targets,omitempty"`
-	Model         string                  `json:"model"`
-	Identity      capability.Identity     `json:"identity"`
-	Cards         []string                `json:"cards"`
-	Config        capability.Config       `json:"config"`
-	Fit           capability.Model        `json:"fit"`
-	LoadTime      map[string]float64      `json:"load_time_by_tier"`
-	SpeedCurve    []capability.SpeedPoint `json:"speed_curve"`
-	CombinedCurve []capability.SpeedPoint `json:"combined_speed_curve,omitempty"`
+	Transferred   bool                         `json:"transferred,omitempty"`
+	Loads         []capability.LoadObservation `json:"load_samples,omitempty"`
+	Nodes         []Node                       `json:"nodes,omitempty"`
+	Targets       []Placement                  `json:"targets,omitempty"`
+	Model         string                       `json:"model"`
+	Identity      capability.Identity          `json:"identity"`
+	Cards         []string                     `json:"cards"`
+	Config        capability.Config            `json:"config"`
+	Fit           capability.Model             `json:"fit"`
+	LoadTime      map[string]float64           `json:"load_time_by_tier"`
+	SpeedCurve    []capability.SpeedPoint      `json:"speed_curve"`
+	CombinedCurve []capability.SpeedPoint      `json:"combined_speed_curve,omitempty"`
 }
 
 func Views(records []capability.Record) []CapabilityView {
@@ -54,7 +58,7 @@ func Views(records []capability.Record) []CapabilityView {
 				related = append(related, r)
 			}
 		}
-		out = append(out, CapabilityView{Model: o.Model, Identity: o.Identity, Cards: o.Cards, Config: o.Config, Fit: capability.Fit(rows, o.Identity, o.Cards, o.Config), LoadTime: capability.LoadTimes(rows), SpeedCurve: capability.SpeedCurve(related), CombinedCurve: CombinedCurve(related)})
+		out = append(out, CapabilityView{Model: o.Model, Identity: o.Identity, Cards: o.Cards, Config: o.Config, Loads: rows, Fit: capability.Fit(rows, o.Identity, o.Cards, o.Config), LoadTime: capability.LoadTimes(rows), SpeedCurve: capability.SpeedCurve(related), CombinedCurve: CombinedCurve(related)})
 	}
 	return out
 }
@@ -62,10 +66,18 @@ func Views(records []capability.Record) []CapabilityView {
 // Candidates generates relevant context/slot choices from measured memory fits
 // and advertised targets. Transferred single-card fits need measured bandwidth.
 func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[string]bool) []Placement {
+	return CandidatesUntil(nodes, views, jobs, warm, time.Time{})
+}
+
+// CandidatesUntil shares the measured queue-stability window with search.
+func CandidatesUntil(nodes []Node, views []CapabilityView, jobs []Job, warm map[string]bool, deadline time.Time) []Placement {
 	out := []Placement{}
 	originalViews := views
-	views = expandCardViews(nodes, views)
+	views = expandCardViewsUntil(nodes, views, deadline)
 	for vi, v := range views {
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			break
+		}
 		node := ""
 		free := map[string]float64{}
 		for _, n := range nodes {
@@ -88,10 +100,12 @@ func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[strin
 			continue
 		}
 		required, count := 1, 0
+		var requestContexts []int
 		for _, j := range jobs {
 			if j.Model == v.Model {
-				required = max(required, j.Context, int(j.PromptTokens+j.OutputTokens+0.999))
+				required = max(required, j.Context, int(math.Ceil(j.PromptTokens+j.OutputTokens)))
 				count++
+				requestContexts = append(requestContexts, max(j.Context, int(math.Ceil(j.PromptTokens+j.OutputTokens))))
 			}
 		}
 		if count == 0 {
@@ -99,7 +113,7 @@ func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[strin
 		}
 		decode, prompt := 0.0, 0.0
 		var curve []Speed
-		efficiency := 1.0
+		efficiency := 0.0
 		for _, sp := range v.SpeedCurve {
 			if sp.Concurrency == 1 {
 				decode, prompt = sp.DecodeTPS, sp.PromptTPS
@@ -129,8 +143,46 @@ func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[strin
 		if warm[node+"/"+v.Model] {
 			tier = "ram"
 		}
-		for slots := 1; slots <= count; slots++ {
-			contexts := []int{required * slots, v.Config.Context}
+		sort.Sort(sort.Reverse(sort.IntSlice(requestContexts)))
+		pools := make([]int, count+1)
+		for i, size := range requestContexts {
+			pools[i+1] = pools[i] + size
+		}
+		lo, hi := 0, count
+		for lo < hi {
+			mid := lo + (hi-lo+1)/2
+			c := v.Config
+			c.Slots = mid
+			c.Context = pools[mid]
+			if v.Fit.Fits(c, free, 0).Fits {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		slotSet := map[int]bool{1: true, lo: true}
+		for _, sp := range v.SpeedCurve {
+			if sp.Concurrency <= lo {
+				slotSet[sp.Concurrency] = true
+			}
+		}
+		for _, sp := range v.CombinedCurve {
+			if sp.Concurrency <= lo {
+				slotSet[sp.Concurrency] = true
+			}
+		}
+		slotChoices := []int{}
+		for n := range slotSet {
+			if n > 0 && n <= lo {
+				slotChoices = append(slotChoices, n)
+			}
+		}
+		sort.Ints(slotChoices)
+		for _, slots := range slotChoices {
+			if !deadline.IsZero() && time.Now().After(deadline) {
+				break
+			}
+			contexts := []int{pools[slots], v.Config.Context}
 			sort.Ints(contexts)
 			for ci, context := range contexts {
 				if context < required || (ci > 0 && context == contexts[ci-1]) {
@@ -138,10 +190,21 @@ func Candidates(nodes []Node, views []CapabilityView, jobs []Job, warm map[strin
 				}
 				c := v.Config
 				c.Slots, c.Context = slots, context
-				if !v.Fit.Fits(c, free, 0).Fits {
+				prediction := v.Fit.Fits(c, free, 0)
+				if !prediction.Fits {
 					continue
 				}
-				p := Placement{ID: fmt.Sprintf("%s-instance-%s-%d-%d-%d", node, v.Model, vi, slots, context), NodeID: node, Model: v.Model, Cards: append([]string(nil), v.Cards...), Slots: slots, Context: context, MaxContext: context, DecodeTPS: decode, PromptTPS: prompt, Efficiency: efficiency, Curve: curve, CurveEvidence: 2, DecodeEvidence: 2, PromptEvidence: 2}
+				memory := map[string]capability.Distribution{}
+				for id, device := range prediction.Devices {
+					memory[id] = device.Distribution
+				}
+				p := Placement{Memory: memory, ID: fmt.Sprintf("%s-instance-%s-%d-%d-%d", node, v.Model, vi, slots, context), NodeID: node, Model: v.Model, Cards: append([]string(nil), v.Cards...), Slots: slots, Context: context, MaxContext: required, Config: c, DecodeTPS: decode, PromptTPS: prompt, Efficiency: efficiency, Curve: curve, CurveEvidence: 2, DecodeEvidence: 2, PromptEvidence: 2}
+				if v.Transferred {
+					p.DecodeEvidence, p.PromptEvidence = 4, 4
+					p.Decode = speedDistribution(v, false)
+					p.Prompt = speedDistribution(v, true)
+					p.Exploration = true
+				}
 				p = ResolveEstimates(p, originalViews, tier)
 				if positive(p.DecodeTPS) && p.LoadSeconds > 0 {
 					out = append(out, p)
@@ -236,7 +299,14 @@ func CombinedCurve(rows []capability.SpeedObservation) []capability.SpeedPoint {
 	}
 	out := []capability.SpeedPoint{}
 	for _, v := range by {
-		if v.Count >= 5 {
+		if v.Count > 0 {
+			var values []float64
+			for _, r := range rows {
+				if r.Curve && r.Model == v.Model && r.TargetID == v.TargetID && r.Concurrency == v.Concurrency && r.DecodeTPS > 0 {
+					values = append(values, r.DecodeTPS)
+				}
+			}
+			v.Decode = capability.Measure(values)
 			v.DecodeTPS /= float64(v.Count)
 			out = append(out, v)
 		}

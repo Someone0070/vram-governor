@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/workflowtpl"
 )
 
@@ -58,9 +59,10 @@ type Config struct {
 	} `yaml:"comfy_ui"`
 	Workloads struct {
 		Planner struct {
-			DiskMode   string   `yaml:"disk_mode"`
-			Mode       string   `yaml:"mode"`
-			LiveModels []string `yaml:"live_models"`
+			DiskMode   string            `yaml:"disk_mode"`
+			Objective  planner.Objective `yaml:"objective"`
+			Mode       string            `yaml:"mode"`
+			LiveModels []string          `yaml:"live_models"`
 		} `yaml:"planner"`
 		ProbesEnabled                  bool                         `yaml:"probes_enabled"`
 		LeaseTTLSeconds                int                          `yaml:"lease_ttl_seconds"`
@@ -205,6 +207,12 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.Workloads.Planner.DiskMode != "off" && c.Workloads.Planner.DiskMode != "shadow" && c.Workloads.Planner.DiskMode != "live" {
 		return nil, fmt.Errorf("workloads.planner.disk_mode must be off, shadow or live")
+	}
+	if c.Workloads.Planner.Objective == "" {
+		c.Workloads.Planner.Objective = planner.Throughput
+	}
+	if !c.Workloads.Planner.Objective.Valid() {
+		return nil, fmt.Errorf("workloads.planner.objective must be throughput or latency")
 	}
 	if c.Workloads.Planner.Mode == "" {
 		c.Workloads.Planner.Mode = "shadow"

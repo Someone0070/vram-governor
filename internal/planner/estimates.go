@@ -40,6 +40,19 @@ func viewSpeed(v CapabilityView, prompt bool) float64 {
 			}
 		}
 	}
+	if len(values) == 0 {
+		for _, s := range v.CombinedCurve {
+			if s.Concurrency == 1 {
+				n := s.DecodeTPS
+				if prompt {
+					n = s.PromptTPS
+				}
+				if positive(n) {
+					values = append(values, n)
+				}
+			}
+		}
+	}
 	return median(values)
 }
 
@@ -142,8 +155,12 @@ func ResolveEstimates(p Placement, views []CapabilityView, tier string) Placemen
 			break
 		}
 	}
+	p = AttachDistributions(p, views, tier)
 	p.SpeedUnknown = !positive(p.DecodeTPS) || !positive(p.PromptTPS)
 	p.LoadSeconds, p.LoadEvidence = LoadEstimate(p.Model, p.Cards, views, tier)
+	if p.Load.Count > 0 {
+		p.LoadSeconds = p.Load.Mean
+	}
 	return p
 }
 
