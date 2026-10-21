@@ -4,6 +4,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/planner"
@@ -11,6 +12,15 @@ import (
 
 func (m *Manager) plannerEstimates(p planner.Placement, views []planner.CapabilityView, records []capability.Record, tier string) planner.Placement {
 	p = planner.ResolveEstimates(p, views, tier)
+	p = measuredPlacementMemory(p, records)
+	t := m.targetByID(p.ID)
+	if t.StandaloneVRAMVerified && len(p.Cards) > 0 && len(p.VRAMMiB) == 0 {
+		p.VRAMMiB = map[string]float64{}
+		for _, card := range p.Cards {
+			p.VRAMMiB[card] = float64(t.StandaloneVRAMMB) / float64(len(p.Cards))
+		}
+		p.MemoryEvidence = t.StandaloneVRAMSource
+	}
 	p = measuredPlannerLoad(p, records, m.planner.transitions)
 	var speeds []capability.SpeedObservation
 	for _, r := range records {
@@ -123,4 +133,33 @@ func plannerLoadViews(views []planner.CapabilityView, records []capability.Recor
 		}
 	}
 	return out
+}
+
+// Attribute exact successful loads to target placements as well as generated
+// instances. This permits telemetry to distinguish reclaimable model buffers
+// from idle processes sharing their cards.
+func measuredPlacementMemory(p planner.Placement, records []capability.Record) planner.Placement {
+	var newest time.Time
+	for _, r := range records {
+		o := r.Load
+		if o == nil || o.TargetID != p.ID || o.Model != p.Model || o.Outcome != "loaded" || o.MemoryIncomplete || !cardsEqual(o.Cards, p.Cards) || r.At.Before(newest) {
+			continue
+		}
+		memory := map[string]float64{}
+		for device, b := range o.Buffers {
+			id := device
+			if mapped := o.DeviceAccelerators[device]; mapped != "" {
+				id = mapped
+			}
+			if containsString(p.Cards, id) {
+				memory[id] += b.Total()
+			}
+		}
+		if len(memory) > 0 {
+			p.VRAMMiB = memory
+			p.MemoryEvidence = "measured-target-load"
+			newest = r.At
+		}
+	}
+	return p
 }

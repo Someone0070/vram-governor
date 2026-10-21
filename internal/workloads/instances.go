@@ -11,7 +11,6 @@ import (
 	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
-	"vram-governor/internal/trace"
 )
 
 type instanceControlState struct {
@@ -583,7 +582,7 @@ func (m *Manager) releaseOwnedInstanceLeases(ctx context.Context, spec domain.In
 // admission fence remains held from fresh demand through the durable drain CAS.
 // Card holds remain until the node confirms stop; running work is never evicted.
 func (m *Manager) releaseIdleContestedInstancesLocked(ctx context.Context, instances []*domain.ModelInstance) error {
-	work, err := m.store.ListControllerWorkloads(ctx)
+	work, facts, err := m.controllerFacts(ctx)
 	if err != nil {
 		return err
 	}
@@ -591,7 +590,7 @@ func (m *Manager) releaseIdleContestedInstancesLocked(ctx context.Context, insta
 	demand := map[string]bool{}
 	for _, w := range work {
 		if w.Status == domain.WorkloadQueued || w.Status == domain.WorkloadWaiting || w.Status == domain.WorkloadRunning {
-			demand[trace.FromRow(store.TraceRow{Workload: w}).Model] = true
+			demand[facts[w.Request.ID].Model] = true
 		}
 	}
 	backing, err := m.instanceStore()
@@ -610,7 +609,7 @@ func (m *Manager) releaseIdleContestedInstancesLocked(ctx context.Context, insta
 			if w.CancellationOwner != "" || (w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting) {
 				continue
 			}
-			r := trace.FromRow(store.TraceRow{Workload: w})
+			r := facts[w.Request.ID]
 			if r.Model == "" || r.Model == v.Spec.ModelID {
 				continue
 			}

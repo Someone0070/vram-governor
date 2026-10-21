@@ -24,7 +24,7 @@ func (m *Manager) plannerHealthLocked() map[string]any {
 	if !healthy && reason == "" {
 		reason = "pass exceeded measured expected duration"
 	}
-	return map[string]any{"healthy": healthy, "health_reason": reason, "pass_started_at": m.planner.passStarted, "last_completed_at": m.planner.passCompleted, "expected_pass_seconds": m.planner.passExpected.Seconds(), "budget_stop": m.planner.passStop, "evaluations": m.planner.passEvaluations, "floor_covered": m.planner.passFloorCovered, "floor_options": m.planner.passFloorOptions, "floor_complete": m.planner.passFloorComplete, "best_alternative_gain": m.planner.passBestAlternativeGain, "alternative_evaluated": m.planner.passAlternativeEvaluated}
+	return map[string]any{"healthy": healthy, "health_reason": reason, "pass_started_at": m.planner.passStarted, "last_completed_at": m.planner.passCompleted, "expected_pass_seconds": m.planner.passExpected.Seconds(), "budget_stop": m.planner.passStop, "evaluations": m.planner.passEvaluations, "candidates_total": m.planner.candidateStatus.Total, "candidates_eligible": m.planner.candidateStatus.Eligible, "removed": append([]removedPlannerCandidate{}, m.planner.candidateStatus.Removed...), "floor_covered": m.planner.passFloorCovered, "floor_options": m.planner.passFloorOptions, "floor_complete": m.planner.passFloorComplete, "best_alternative_gain": m.planner.passBestAlternativeGain, "alternative_evaluated": m.planner.passAlternativeEvaluated}
 }
 func (m *Manager) beginPlannerPass(ctx context.Context) (context.Context, func(error)) {
 	releaseMemory := planner.EnterPlanning()

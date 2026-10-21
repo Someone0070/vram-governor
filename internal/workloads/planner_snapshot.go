@@ -10,7 +10,6 @@ import (
 	"vram-governor/internal/domain"
 	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
-	"vram-governor/internal/trace"
 )
 
 // PlannerSnapshot reads facts only. It never resolves instances through node
@@ -21,7 +20,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	s := planner.Snapshot{Objective: m.PlannerRuntime().Objective.Effective(), ArrivalRates: map[string]capability.Distribution{}}
 	// Only open work matters, and this runs on every admission signal: never
 	// read the whole workloads table here.
-	rows, err := m.store.ListControllerWorkloads(ctx)
+	rows, facts, err := m.controllerFacts(ctx)
 	if err != nil {
 		return s, err
 	}
@@ -57,7 +56,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 	}
 	now := time.Now()
-	history, err := m.plannerHistory(ctx, len(rows))
+	history, err := m.plannerHistory(ctx, facts)
 	if err != nil {
 		return s, err
 	}
@@ -98,7 +97,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		if runtimeClass(w.Request.Adapter) != "" {
 			continue
 		}
-		r := trace.FromRow(store.TraceRow{Workload: w})
+		r := facts[w.Request.ID]
 		if r.Model == "" {
 			continue
 		}
@@ -235,22 +234,28 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	sort.Slice(residencies, func(i, j int) bool { return residencies[i].ID < residencies[j].ID })
 	sort.Slice(transitions, func(i, j int) bool { return transitions[i].ID < transitions[j].ID })
 	m.planner.mu.Lock()
+	revisions := make(map[string]uint64, len(rows))
+	for _, w := range rows {
+		revisions[w.Request.ID] = w.Revision
+	}
 	key := plannerFactDigest(struct {
-		Unavailable map[string]bool
-		Nodes       []planner.Node
-		Jobs        []planner.Job
-		Targets     []Target
-		Instances   []*domain.ModelInstance
-		Residencies []*domain.ModelResidency
-		Transitions []*domain.ResidencyTransition
-		Capability  int64
-		Disks       map[string]planner.DiskInventory
-		Invalid     map[string]bool
-		Runtimes    map[string]runtimePlacementState
-		Objective   planner.Objective
-		DiskMode    string
-		Scatter     capability.Distribution
-	}{diskUnavailable, s.Nodes, s.Jobs, targets, instances, residencies, transitions, m.planner.capAfter, m.planner.disks, m.planner.diskInvalid, m.planner.runtimes, s.Objective, m.planner.diskMode, scatter})
+		WorkloadRevisions map[string]uint64
+		Processes         map[string]map[string]float64
+		Unavailable       map[string]bool
+		Nodes             []planner.Node
+		Jobs              []planner.Job
+		Targets           []Target
+		Instances         []*domain.ModelInstance
+		Residencies       []*domain.ModelResidency
+		Transitions       []*domain.ResidencyTransition
+		Capability        int64
+		Disks             map[string]planner.DiskInventory
+		Invalid           map[string]bool
+		Runtimes          map[string]runtimePlacementState
+		Objective         planner.Objective
+		DiskMode          string
+		Scatter           capability.Distribution
+	}{revisions, m.plannerProcessMemory(), diskUnavailable, s.Nodes, s.Jobs, targets, instances, residencies, transitions, m.planner.capAfter, m.planner.disks, m.planner.diskInvalid, m.planner.runtimes, s.Objective, m.planner.diskMode, scatter})
 	cached := m.planner.snapshotCache
 	hit := key == m.planner.snapshotKey
 	for _, tr := range transitions {
@@ -364,6 +369,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	if err := m.addRuntimeSnapshot(ctx, &s, rows, records, transitions); err != nil {
 		return s, err
 	}
+	s = m.plannerBackgroundSnapshot(s)
 	for ni := range s.Nodes {
 		for ci := range s.Nodes[ni].Cards {
 			c := &s.Nodes[ni].Cards[ci]
@@ -514,6 +520,8 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 		if !staleDisk[p.NodeID] || resident || p.RuntimeClass != "" {
 			freshCandidates = append(freshCandidates, p)
+		} else {
+			s.Removed = append(s.Removed, planner.CandidateRemoval{ID: p.ID, Model: p.Model, Reason: "node disk inventory is stale"})
 		}
 	}
 	s.Candidates = freshCandidates
@@ -522,6 +530,8 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		for _, p := range s.Candidates {
 			if p.Fetch == nil {
 				filtered = append(filtered, p)
+			} else {
+				s.Removed = append(s.Removed, planner.CandidateRemoval{ID: p.ID, Model: p.Model, Reason: "disk fetch disabled"})
 			}
 		}
 		s.Candidates = filtered
@@ -530,6 +540,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	s.EvaluationCost = m.planner.evaluationSamples
 	digestSnapshot := s
 	digestSnapshot.EvaluationCost = capability.Distribution{}
+	digestSnapshot.QueueChange = capability.Distribution{}
 	digest := planner.Digest(digestSnapshot)
 	if digest != m.planner.observedDigest {
 		if !m.planner.queueChangedAt.IsZero() {
@@ -544,8 +555,10 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	m.planner.mu.Unlock()
 	s = planner.Canonical(s)
 	m.planner.mu.Lock()
-	m.planner.snapshotCache = s
-	m.planner.snapshotKey = key
+	if cachedOnly, _ := ctx.Value(plannerCachedHistoryKey{}).(bool); !cachedOnly {
+		m.planner.snapshotCache = s
+		m.planner.snapshotKey = key
+	}
 	m.planner.mu.Unlock()
 	return planner.Canonical(s), nil
 

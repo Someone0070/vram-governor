@@ -95,7 +95,7 @@ func candidatesWithin(nodes []Node, views []CapabilityView, jobs []Job, warm map
 			for _, id := range v.Cards {
 				c, exists := cards[id]
 				ok = ok && exists && !c.Blocked
-				free[id] = c.TotalMiB
+				free[id] = c.CapacityMiB()
 			}
 			if ok {
 				node = n.ID

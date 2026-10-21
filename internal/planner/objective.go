@@ -100,7 +100,7 @@ func finishObjective(s Snapshot, p Plan) Plan {
 				if node.ID == h.Placement.NodeID {
 					for _, card := range node.Cards {
 						if card.ID == id {
-							capacity = card.TotalMiB
+							capacity = card.CapacityMiB()
 						}
 					}
 				}

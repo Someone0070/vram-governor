@@ -53,3 +53,59 @@ func (m *Manager) bindPlannerSteps(ctx context.Context, a *store.PlannerAction) 
 	}
 	return nil
 }
+
+// Complete the disjoint replacement for a displaced LLM in the same journal
+// operation. Otherwise the intermediate OCR-only state can cause replanning
+// to abandon the two-card replacement that justified reclaiming the old copy.
+func (m *Manager) plannerDisplacedLoads(s planner.Snapshot, plan planner.Plan, steps []store.PlannerStep, p planner.Placement) []store.PlannerStep {
+	out := []store.PlannerStep{}
+	selected := []planner.Placement{p}
+	for _, step := range steps {
+		if step.Kind == "load" {
+			selected = append(selected, step.Placement)
+		}
+	}
+	for _, oldStep := range steps {
+		old := oldStep.Placement
+		if oldStep.Kind != "unload" || old.RuntimeClass != "" || old.Model == p.Model {
+			continue
+		}
+		demand := false
+		for _, j := range s.Jobs {
+			demand = demand || j.Model == old.Model
+		}
+		if !demand {
+			continue
+		}
+		for _, h := range plan.Holds {
+			q := h.Placement
+			if q.Model != old.Model || q.RuntimeClass != "" || !m.plannerPlacementLive(q) {
+				continue
+			}
+			ready := true
+			for _, chosen := range selected {
+				if chosen.NodeID == q.NodeID && cardsOverlap(chosen.Cards, q.Cards) {
+					ready = false
+				}
+			}
+			for _, resident := range s.Placements {
+				if resident.NodeID != q.NodeID || !cardsOverlap(resident.Cards, q.Cards) {
+					continue
+				}
+				released := false
+				for _, st := range steps {
+					released = released || st.Kind == "unload" && planner.Same(st.Placement, resident)
+				}
+				if !released {
+					ready = false
+				}
+			}
+			if !ready {
+				continue
+			}
+			out = append(out, store.PlannerStep{Kind: "load", Placement: q}, store.PlannerStep{Kind: "resume", Placement: q})
+			selected = append(selected, q)
+		}
+	}
+	return out
+}

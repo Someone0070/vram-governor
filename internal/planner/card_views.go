@@ -87,7 +87,7 @@ func expandCardViewsUntil(nodes []Node, views []CapabilityView, deadline time.Ti
 				capacity := 0.0
 				for _, c := range group {
 					ids = append(ids, c.ID)
-					capacity += capability.FreedCapacity(c.TotalMiB, c.FixedOverhead)
+					capacity += capability.FreedCapacity(c.CapacityMiB(), c.FixedOverhead)
 				}
 				key := v.Model + "/" + v.Config.FlagKey() + "/" + capability.CardKey(ids)
 				if seen[key] || capacity <= 0 {
@@ -104,7 +104,7 @@ func expandCardViewsUntil(nodes []Node, views []CapabilityView, deadline time.Ti
 				copy.Config.TensorSplit = ""
 				copy.Fit = capability.Model{Devices: map[string]capability.Coefficients{}}
 				for _, c := range group {
-					share := capability.FreedCapacity(c.TotalMiB, c.FixedOverhead) / capacity
+					share := capability.FreedCapacity(c.CapacityMiB(), c.FixedOverhead) / capacity
 					b := aggregate
 					b.Fixed = aggregate.Fixed*share + c.FixedOverhead.Mean
 					b.PerToken *= share

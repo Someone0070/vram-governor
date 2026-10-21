@@ -18,11 +18,13 @@ import (
 type runtimePlacementState = store.RuntimePlacementState
 
 type plannerControl struct {
-	statusRuntime  atomic.Pointer[store.PlannerRuntime]
-	diskMode       string
-	disks          map[string]planner.DiskInventory
-	diskInvalid    map[string]bool
-	observedDigest string
+	derived         workloadDerivedCache
+	candidateStatus plannerCandidateStatus
+	statusRuntime   atomic.Pointer[store.PlannerRuntime]
+	diskMode        string
+	disks           map[string]planner.DiskInventory
+	diskInvalid     map[string]bool
+	observedDigest  string
 
 	passStarted                                         time.Time
 	passCompleted                                       time.Time
@@ -45,6 +47,7 @@ type plannerControl struct {
 	capViews                                            []planner.CapabilityView
 	historyAfter                                        time.Time
 	historyRows                                         map[string]trace.Record
+	historyRevisions                                    map[string]uint64
 	runtimeFacts                                        map[string]runtimeSample
 	historyMu                                           sync.Mutex
 	objective                                           planner.Objective
@@ -214,7 +217,10 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	}
 	m.plannerProgress()
 	snapshot = m.plannerEligibleSnapshot(snapshot)
-	digest := planner.Digest(snapshot)
+	digestSnapshot := snapshot
+	digestSnapshot.EvaluationCost = capability.Distribution{}
+	digestSnapshot.QueueChange = capability.Distribution{}
+	digest := planner.Digest(digestSnapshot)
 	m.planner.mu.Lock()
 	same := m.planner.lastDigest == digest
 	m.planner.mu.Unlock()
@@ -266,11 +272,7 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	}
 	if !changed {
 		m.planner.mu.Lock()
-		if plan.BudgetStop == "" {
-			m.planner.lastDigest = digest
-		} else {
-			m.planner.lastDigest = ""
-		}
+		m.planner.lastDigest = digest
 		m.planner.mu.Unlock()
 		return nil
 	}
@@ -288,11 +290,7 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	}
 	m.rememberPlannerScore(decision)
 	m.planner.mu.Lock()
-	if plan.BudgetStop == "" {
-		m.planner.lastDigest = digest
-	} else {
-		m.planner.lastDigest = ""
-	}
+	m.planner.lastDigest = digest
 	m.planner.mu.Unlock()
 	m.plannerProgress()
 	if err := m.acceptPlannerDecision(ctx, backing, decision, snapshot); err != nil {
@@ -325,6 +323,17 @@ func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) 
 	}
 	ratioCapacity := m.plannerEvidenceCapacity()
 	completed := map[string]*domain.Workload{}
+	if len(decisions) > 0 {
+		if summaries, ok := m.store.(controllerSummaryStore); ok {
+			rows, err := summaries.ListLatestWorkloadSummaries(ctx, 0)
+			if err != nil {
+				return err
+			}
+			for _, w := range rows {
+				completed[w.Request.ID] = w
+			}
+		}
+	}
 	for _, d := range decisions {
 		complete := true
 		last := d.At

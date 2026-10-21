@@ -38,6 +38,8 @@ import (
 // documented-behavior findings, not verification of rig-specific patches.
 // Supplied aggregate percentages cannot identify which fallback fired. Count
 // actual cached tokens, never RAM occupancy or affinity decisions as hits.
+const prefixSampleMaxBytes = 64 << 10
+
 type promptCacheState struct {
 	mu          sync.Mutex
 	recent      []prefixSample
@@ -135,19 +137,7 @@ func sharedPrefix(parts []string, text string, s prefixSample) ([]string, string
 }
 func (c *promptCacheState) bestLocked(req domain.WorkloadRequest, now time.Time) (prefixSample, int, string, bool) {
 	model, scope, parts, text := cacheRequest(req)
-	candidates := map[string]prefixSample{}
-	size, key := 0, ""
-	for _, s := range c.recent {
-		if s.model != model || s.scope != scope || now.Sub(s.at) >= time.Hour {
-			continue
-		}
-		p, t, n := sharedPrefix(parts, text, s)
-		if n >= size && n > 0 {
-			size, key = n, prefixKey(model, scope, p, t)
-			candidates[key] = s
-		}
-	}
-	return candidates[key], size, key, size > 0
+	return c.bestPrefixLocked(prefixSample{model: model, scope: scope, parts: parts, text: text}, now)
 }
 func (c *promptCacheState) metricLocked(model string, at time.Time) *CacheMetrics {
 	if c.buckets == nil {
@@ -421,7 +411,7 @@ func (a *HTTPAdapter) preparePromptCache(req domain.WorkloadRequest, target Targ
 			for _, p := range parts {
 				size += len(p)
 			}
-			if size == 0 || size > 64<<10 {
+			if size == 0 || size > prefixSampleMaxBytes {
 				return
 			}
 			sample := prefixSample{duration: time.Since(started), model: model, scope: scope, target: target.ID, runtime: runtime, parts: parts, text: text, slot: slot, tokens: prompt, promptTPS: tps, at: time.Now()}

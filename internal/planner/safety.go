@@ -125,8 +125,10 @@ func modelFinish(s Snapshot, plan Plan, model string) float64 {
 	return finish
 }
 
-// safeMoves requires an actual, strictly lower full drain prediction, including
-// all release/load/park/resume costs already charged by evaluate.
+// safeMoves preserves known, finite service for every displaced model.
+// Throughput compares the combined drain in searchCore, allowing one model to
+// slow down when that lowers the whole queue makespan. Latency retains the
+// per-model improvement rule. All switch costs are charged by evaluate.
 func safeMoves(s Snapshot, plan Plan) bool {
 	for _, old := range s.Placements {
 		var jobs []Job
@@ -164,7 +166,7 @@ func safeMoves(s Snapshot, plan Plan) bool {
 			}
 		}
 		after := modelFinish(s, plan, old.Model)
-		if !known || !positive(after) || !(after < before) {
+		if !known || !positive(after) || (s.Objective.Effective() != Throughput && !(after < before)) {
 			return false
 		}
 	}

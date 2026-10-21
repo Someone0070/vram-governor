@@ -75,20 +75,33 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 	m.planner.mu.Unlock()
 	for _, w := range rows {
 		class := runtimeClass(w.Request.Adapter)
-		if class == "" || (w.Status != domain.WorkloadRunning && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadQueued) {
+		if w.CancellationOwner != "" || class == "" || (w.Status != domain.WorkloadRunning && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadQueued) {
 			continue
 		}
-		seconds := medianRuntime(durations[runtimeHistoryKey(w)], -1)
+		m.planner.derived.Lock()
+		fact, cached := m.planner.derived.rows[w.Request.ID]
+		m.planner.derived.Unlock()
+		key := fact.runtimeKey
+		if !cached {
+			key = runtimeHistoryKey(w)
+		}
+		seconds := medianRuntime(durations[key], -1)
 		if seconds > 0 && w.Status == domain.WorkloadRunning && w.Progress > 0 && w.Progress < 1 {
 			seconds = seconds * (1 - w.Progress)
 		}
-		j := planner.Job{Service: capability.Measure(durations[runtimeHistoryKey(w)]), ID: w.Request.ID, Model: runtimeModel(class), ServiceSeconds: seconds, Running: w.Status == domain.WorkloadRunning, PlacementID: w.Decision.TargetID, TargetID: w.Request.PinnedTargetID, EligibleTargets: []string{}}
+		j := planner.Job{Service: capability.Measure(durations[key]), ID: w.Request.ID, Model: runtimeModel(class), ServiceSeconds: seconds, Running: w.Status == domain.WorkloadRunning, PlacementID: w.Decision.TargetID, TargetID: w.Request.PinnedTargetID, EligibleTargets: nil}
 		m.mu.RLock()
 		adapter := m.adapters[w.Request.Adapter]
 		m.mu.RUnlock()
 		if adapter != nil {
-			req, e := adapter.Requirements(ctx, w.Request)
-			if e == nil {
+			req, known := fact.requirements, fact.requirementsKnown
+			if !cached {
+				var e error
+				req, e = adapter.Requirements(ctx, w.Request)
+				known = e == nil
+			}
+			if known {
+				j.EligibleTargets = []string{}
 				for _, t := range targets {
 					if t.Adapter != class || !t.Enabled || t.Quarantined || t.Cloud || (j.TargetID != "" && j.TargetID != t.ID) {
 						continue
@@ -232,7 +245,7 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 				break
 			}
 		}
-		if (!state.Paused && resident) || t.QueueRunning > 0 || t.Active > 0 {
+		if (!state.Paused && resident) || t.QueueRunning > 0 || t.QueuePending > 0 || t.Active > 0 || runtimeDemand(*s, p) {
 			s.Placements = append(s.Placements, p)
 		}
 	}
@@ -271,7 +284,7 @@ func (m *Manager) plannerRuntimeStep(ctx context.Context, a *store.PlannerAction
 	if m.instanceCardsBusy(domain.InstanceSpec{Cards: p.Cards}) {
 		return false, nil
 	}
-	rows, err := m.store.ListControllerWorkloads(ctx)
+	rows, err := m.controllerWorkloadSummaries(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -369,6 +382,15 @@ func (m *Manager) resumeIdleRuntimeDemand(ctx context.Context) (bool, error) {
 	active, err := journal.ListPlannerActions(ctx, true, 0)
 	if err != nil || len(active) > 0 {
 		return false, err
+	}
+	m.planner.mu.Lock()
+	hasPaused := false
+	for _, state := range m.planner.runtimes {
+		hasPaused = hasPaused || state.Paused
+	}
+	m.planner.mu.Unlock()
+	if !hasPaused {
+		return false, nil
 	}
 	rows, err := m.store.ListControllerWorkloads(ctx)
 	if err != nil {

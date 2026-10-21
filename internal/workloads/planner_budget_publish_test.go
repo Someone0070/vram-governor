@@ -47,7 +47,7 @@ func TestBudgetStoppedPassPublishesImprovedCurrentSnapshot(t *testing.T) {
 	if p.BudgetStop != "cancelled" || p.Evaluations != 1 || p.Makespan >= decisions[0].KeepMakespan || len(p.Unplaced) != 0 || len(p.Assignments) != 7 {
 		t.Fatalf("incomplete or stale publication: %+v", p)
 	}
-	if !m.planner.ramPlanAt.After(oldAt) || m.planner.ramPlan.BudgetStop != p.BudgetStop || m.planner.lastDigest != "" {
-		t.Fatal("budget stop retained stale plan or suppressed retry")
+	if !m.planner.ramPlanAt.After(oldAt) || m.planner.ramPlan.BudgetStop != p.BudgetStop || m.planner.lastDigest == "" {
+		t.Fatal("budget stop retained stale plan or lost the completed snapshot digest")
 	}
 }

@@ -249,6 +249,8 @@ func AttachDisk(s Snapshot) Snapshot {
 		if best != nil {
 			p.Fetch = best
 			out = append(out, p)
+		} else {
+			s.Removed = append(s.Removed, CandidateRemoval{ID: p.ID, Model: p.Model, Reason: "model absent from node disk inventory and no reachable measured fetch fits"})
 		}
 	}
 	s.Candidates = out

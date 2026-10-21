@@ -13,33 +13,37 @@ func (m *Manager) addPlannerCacheAffinity(s *planner.Snapshot, rows []*domain.Wo
 	m.promptCache.mu.Lock()
 	defer m.promptCache.mu.Unlock()
 	targets := m.Targets()
+	byID := make(map[string]*domain.Workload, len(rows))
+	for _, w := range rows {
+		byID[w.Request.ID] = w
+	}
 	for i := range s.Jobs {
 		j := &s.Jobs[i]
 		if j.Running {
 			continue
 		}
-		for _, w := range rows {
-			if w.Request.ID != j.ID {
-				continue
+		if w := byID[j.ID]; w != nil {
+			prefix, cached := m.plannerPrefix(j.ID)
+			if !cached {
+				prefix.model, prefix.scope, prefix.parts, prefix.text = cacheRequest(w.Request)
 			}
-			sample, shared, _, ok := m.promptCache.bestLocked(w.Request, now)
+			sample, shared, _, ok := m.promptCache.bestPrefixLocked(prefix, now)
 			if !ok {
-				break
+				continue
 			}
 			total := len(sample.text)
 			for _, part := range sample.parts {
 				total += len(part)
 			}
 			if total <= 0 {
-				break
+				continue
 			}
 			for _, t := range targets {
 				if t.ID == sample.target && prefixRuntime(t) == sample.runtime {
 					j.PromptByPlacement = map[string]float64{t.ID: math.Max(0, j.PromptTokens-float64(sample.tokens)*float64(shared)/float64(total))}
-					break
+					continue
 				}
 			}
-			break
 		}
 	}
 }

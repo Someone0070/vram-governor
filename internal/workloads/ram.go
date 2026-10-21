@@ -20,7 +20,7 @@ const ramHistoryWindow = 24 * time.Hour
 // RAMHints reads terminal history through the indexed finished_at/id range,
 // plus the separate active inventory. No ListWorkloads/full-history scan.
 func (m *Manager) RAMHints(ctx context.Context, now time.Time, sizes map[string]map[string]int64) (map[string]wsproto.WarmHintPayload, error) {
-	snapshot, err := m.PlannerSnapshot(ctx)
+	snapshot, err := m.PlannerSnapshot(context.WithValue(ctx, plannerCachedHistoryKey{}, true))
 	if err != nil {
 		return nil, err
 	}

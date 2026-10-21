@@ -71,7 +71,13 @@ func valid(s Snapshot, p Placement, jobs []Job) bool {
 	for _, n := range s.Nodes {
 		if n.ID == p.NodeID {
 			for _, c := range n.Cards {
-				cards[c.ID] = !c.Blocked && (p.RuntimeClass == "" || (p.VRAMMiB[c.ID] > 0 && p.VRAMMiB[c.ID] <= c.TotalMiB))
+				if need, ok := p.Memory[c.ID]; ok && need.Mean > c.CapacityMiB() {
+					continue
+				}
+				if p.VRAMMiB[c.ID] > c.CapacityMiB() {
+					continue
+				}
+				cards[c.ID] = !c.Blocked && (p.RuntimeClass == "" || (p.VRAMMiB[c.ID] > 0 && p.VRAMMiB[c.ID] <= c.CapacityMiB()))
 			}
 		}
 	}

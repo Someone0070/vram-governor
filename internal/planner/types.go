@@ -12,6 +12,7 @@ import (
 )
 
 type Card struct {
+	ReservedMiB    float64                 `json:"reserved_mib,omitempty"`
 	FixedOverhead  capability.Distribution `json:"fixed_overhead"`
 	ID             string                  `json:"id"`
 	TotalMiB       float64                 `json:"total_mib"`
@@ -20,6 +21,10 @@ type Card struct {
 	Blocked        bool                    `json:"blocked,omitempty"`
 	AvailableAfter float64                 `json:"available_after,omitempty"`
 }
+
+// CapacityMiB excludes measured allocations the executor cannot reclaim.
+func (c Card) CapacityMiB() float64 { return max(0, c.TotalMiB-c.ReservedMiB) }
+
 type Node struct {
 	ID    string `json:"id"`
 	Cards []Card `json:"cards"`
@@ -107,7 +112,14 @@ func (o Objective) Effective() Objective {
 	return Throughput
 }
 
+type CandidateRemoval struct {
+	ID     string `json:"id"`
+	Model  string `json:"model"`
+	Reason string `json:"reason"`
+}
+
 type Snapshot struct {
+	Removed           []CandidateRemoval `json:"removed,omitempty"`
 	replicaCosts      *replicaCostCache
 	incumbent         *Plan
 	budget            *PassBudget
@@ -242,6 +254,7 @@ func Same(a, b Placement) bool {
 // cloneSnapshot copies mutable storage directly. JSON round trips used to
 // allocate strings, maps and reflection state for every search evaluation.
 func cloneSnapshot(s Snapshot) Snapshot {
+	s.Removed = slices.Clone(s.Removed)
 	s.Nodes = slices.Clone(s.Nodes)
 	for i := range s.Nodes {
 		s.Nodes[i].Cards = slices.Clone(s.Nodes[i].Cards)

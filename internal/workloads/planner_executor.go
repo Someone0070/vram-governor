@@ -121,36 +121,7 @@ func (m *Manager) plannerEligibleSnapshot(s planner.Snapshot) planner.Snapshot {
 	if m.PlannerMode() != "live" {
 		return s
 	}
-	m.planner.mu.Lock()
-	defer m.planner.mu.Unlock()
-	candidates := []planner.Placement{}
-	for _, p := range s.Candidates {
-		protected := false
-		for _, old := range s.Placements {
-			if old.RuntimeClass != "" && !m.plannerPlacementLiveLocked(old) && old.NodeID == p.NodeID && cardsOverlap(old.Cards, p.Cards) && !planner.Same(old, p) {
-				protected = true
-			}
-		}
-		if protected {
-			continue
-		}
-		if m.planner.unusable[p.Model+"/"+p.ID] {
-			continue
-		}
-		if m.plannerPlacementLiveLocked(p) {
-			candidates = append(candidates, p)
-			continue
-		}
-		for _, old := range s.Placements {
-			if planner.Same(old, p) {
-				candidates = append(candidates, p)
-				break
-			}
-		}
-	}
-	s.Candidates = candidates
-	m.planner.unusable = nil
-	return s
+	return m.filterPlannerCandidates(s)
 }
 
 // PlannerPredictionError is common-bias-free median scatter over scored decisions.
@@ -388,6 +359,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 			continue
 		}
 		a.Steps = append(a.Steps, restarts...)
+		a.Steps = append(a.Steps, m.plannerDisplacedLoads(s, d.Plan, a.Steps, p)...)
 		a.Steps = append(a.Steps, store.PlannerStep{Kind: "load", Placement: p}, store.PlannerStep{Kind: "resume", Placement: p})
 		if err = m.bindPlannerSteps(ctx, &a); err != nil {
 			return err
@@ -490,7 +462,7 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 		return true, m.finishPlannerAction(ctx, &a)
 	}
 	step := a.Steps[a.Next]
-	if !a.Rollback && step.Placement.RuntimeClass != "" && !m.plannerPlacementLive(step.Placement) {
+	if !a.Rollback && (step.Placement.RuntimeClass != "" || step.Placement.Model != a.Action.Model) && !m.plannerPlacementLive(step.Placement) {
 		return true, m.rollbackPlannerAction(ctx, &a, "planner switched to shadow")
 	}
 	var done bool
@@ -550,7 +522,7 @@ func (m *Manager) plannerResident(ctx context.Context, p planner.Placement) bool
 	return containsString(m.targetByID(p.ID).ResidentModels, p.Model)
 }
 func (m *Manager) parkPlannerPlacement(ctx context.Context, a *store.PlannerAction, p planner.Placement) (bool, error) {
-	rows, err := m.store.ListControllerWorkloads(ctx)
+	rows, err := m.controllerWorkloadSummaries(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -596,6 +568,9 @@ func (m *Manager) plannerResumeStep(ctx context.Context, a store.PlannerAction, 
 		if err != nil {
 			return false, err
 		}
+		if workloadModel(w) != p.Model {
+			continue
+		}
 		switch w.Status {
 		case domain.WorkloadQueued, domain.WorkloadWaiting:
 			return false, nil
@@ -608,6 +583,12 @@ func (m *Manager) plannerResumeStep(ctx context.Context, a store.PlannerAction, 
 	return true, nil
 }
 func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerAction, p planner.Placement, hot bool) (bool, error) {
+	if hot && p.RuntimeClass == "" && !m.plannerResident(ctx, p) {
+		ready, err := m.plannerBackgroundLoadReady(ctx, p)
+		if err != nil || !ready {
+			return false, err
+		}
+	}
 	if p.RuntimeClass != "" {
 		return m.plannerRuntimeStep(ctx, a, p, hot)
 	}
@@ -666,7 +647,7 @@ func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerActi
 			if t.NodeID != p.NodeID || !cardsOverlap(p.Cards, targetAccelerators(t)) {
 				continue
 			}
-			if runtimeClass(t.Adapter) != "" && !m.plannerResident(ctx, planner.Placement{ID: t.ID, RuntimeClass: runtimeClass(t.Adapter)}) {
+			if runtimeClass(t.Adapter) != "" {
 				continue
 			}
 			for _, model := range t.ResidentModels {
