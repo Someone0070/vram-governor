@@ -154,7 +154,14 @@ func (m *Manager) PlannerPredictionError(ctx context.Context) (float64, int, err
 		if d.Mode == "live" || d.ActualSeconds == nil || *d.ActualSeconds <= 0 || d.FailedJobs != 0 {
 			continue
 		}
-		values = append(values, math.Abs(d.PredictedMakespan-*d.ActualSeconds) / *d.ActualSeconds)
+		// A decision that predicted nothing (no work, or placements without
+		// speed evidence read as 0 s) carries no information about accuracy;
+		// counting it as 100% wrong pinned the margin at 1 and the live
+		// planner never acted.
+		if d.PredictedMakespan <= 0 || d.KeepMakespan <= 0 {
+			continue
+		}
+		values = append(values, *d.ActualSeconds/d.PredictedMakespan)
 		if len(values) == 50 {
 			break
 		}
@@ -163,12 +170,32 @@ func (m *Manager) PlannerPredictionError(ctx context.Context) (float64, int, err
 	if n < 20 {
 		return .2, n, nil
 	}
-	sort.Float64s(values)
-	median := values[n/2]
-	if n%2 == 0 {
-		median = (values[n/2-1] + median) / 2
+	// A plan is chosen by comparing two predictions from the same model, so a
+	// consistent bias (the planner ran 20% optimistic in production) cancels
+	// out. What decides whether a predicted gain is real is the scatter left
+	// after removing that bias: median |ratio/median ratio - 1| (17%).
+	bias := median(values)
+	if bias <= 0 {
+		return .2, n, nil
 	}
-	return median, n, nil
+	residuals := make([]float64, n)
+	for i, r := range values {
+		residuals[i] = math.Abs(r/bias - 1)
+	}
+	return median(residuals), n, nil
+}
+
+func median(values []float64) float64 {
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	if n%2 == 0 {
+		return (sorted[n/2-1] + sorted[n/2]) / 2
+	}
+	return sorted[n/2]
 }
 func (m *Manager) restorePlannerActions(ctx context.Context) {
 	if backing, ok := m.store.(store.PlannerExecutorStore); ok {

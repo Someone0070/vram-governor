@@ -233,7 +233,13 @@ func TestPlannerLiveModelsAndMeasuredMargin(t *testing.T) {
 	}
 	for i := 0; i < 50; i++ {
 		actual := 100.0
-		d := store.PlannerDecision{ID: fmt.Sprint(i), At: time.Now().Add(time.Duration(i) * time.Second), PredictedMakespan: 90, ActualSeconds: &actual}
+		// Scatter around the bias, not the bias itself, is the margin: half the
+		// predictions 10% long and half 10% short of a common centre -> 10%.
+		predicted := 100 / 1.1
+		if i%2 == 1 {
+			predicted = 100 / 0.9
+		}
+		d := store.PlannerDecision{ID: fmt.Sprint(i), At: time.Now().Add(time.Duration(i) * time.Second), PredictedMakespan: predicted, KeepMakespan: predicted, ActualSeconds: &actual}
 		if err := b.SavePlannerDecision(ctx, d); err != nil {
 			t.Fatal(err)
 		}
