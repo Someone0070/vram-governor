@@ -323,7 +323,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodes, _ := s.nodes.ListNodes(r.Context())
-	workloads, _ := s.workloads.ListRecent(r.Context(), overviewRecentWorkloads)
+	workloads, _ := s.workloads.ListRecentSummaries(r.Context(), overviewRecentWorkloads)
 	events, _ := s.workloadStore.ListAuditEvents(r.Context(), "", 50)
 	residencies, _ := s.workloads.ListResidencies(r.Context())
 	transitions, _ := s.workloads.ListResidencyTransitions(r.Context(), 50)

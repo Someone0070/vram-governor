@@ -211,12 +211,14 @@ func (b *PassBudget) Check() bool {
 		b.nextMemory = time.Now().Add(time.Duration(math.Sqrt(float64(cost) * float64(remaining))))
 	}
 	processMemory.Lock()
-	soft, known := processMemory.envelope.SoftLimit, processMemory.known
+	soft, headroom, known := processMemory.envelope.SoftLimit, processMemory.envelope.Remainder, processMemory.known
 	processMemory.Unlock()
 	if known {
 		b.softLimit = soft
 	}
-	if stat.TotalAlloc-b.allocationStart >= b.allocationLimit || (known && (stat.Sys-stat.HeapReleased >= soft || b.maxUnitBytes >= subtract(soft, stat.Sys-stat.HeapReleased))) {
+	// No headroom above the measured controller peak means the rest of the
+	// cgroup has taken this pass's memory: stop.
+	if stat.TotalAlloc-b.allocationStart >= b.allocationLimit || (known && (headroom == 0 || stat.Sys-stat.HeapReleased >= soft || b.maxUnitBytes >= subtract(soft, stat.Sys-stat.HeapReleased))) {
 		b.reason = "memory budget"
 		b.stopped = true
 	}

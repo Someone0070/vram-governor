@@ -387,8 +387,18 @@ func (p *PostgresWorkloadStore) ListWorkloads(ctx context.Context) ([]*domain.Wo
 // ListLatestWorkloads returns every unfinished workload plus the newest
 // finished ones, so console views never decode the whole history.
 func (p *PostgresWorkloadStore) ListLatestWorkloads(ctx context.Context, finished int) ([]*domain.Workload, error) {
-	rows, err := p.db.QueryContext(ctx, `SELECT body FROM workloads WHERE status NOT IN ('succeeded','failed','cancelled','rejected')
-UNION ALL (SELECT body FROM workloads WHERE status IN ('succeeded','failed','cancelled','rejected') ORDER BY created_at DESC LIMIT $1)`, finished)
+	return p.listLatestWorkloads(ctx, "body", finished)
+}
+
+// ListLatestWorkloadSummaries is ListLatestWorkloads without prompts, outputs
+// and opaque runtime material, which the console never shows.
+func (p *PostgresWorkloadStore) ListLatestWorkloadSummaries(ctx context.Context, finished int) ([]*domain.Workload, error) {
+	return p.listLatestWorkloads(ctx, `body #- '{request,payload}' #- '{request,transformation_parameters}' #- '{inline_output}' #- '{plan,material}' #- '{execution,opaque}'`, finished)
+}
+
+func (p *PostgresWorkloadStore) listLatestWorkloads(ctx context.Context, column string, finished int) ([]*domain.Workload, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT `+column+` FROM workloads WHERE status NOT IN ('succeeded','failed','cancelled','rejected')
+UNION ALL (SELECT `+column+` FROM workloads WHERE status IN ('succeeded','failed','cancelled','rejected') ORDER BY created_at DESC LIMIT $1)`, finished)
 	if err != nil {
 		return nil, err
 	}

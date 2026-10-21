@@ -26,7 +26,7 @@ func TestMemoryEnvelopeCgroup(t *testing.T) {
 	}
 	outside, eval := uint64(128<<20), uint64(4<<20)
 	e, ok := DeriveMemoryEnvelope(read, outside, eval)
-	if !ok || e.Other != (1536-128)<<20 || e.SoftLimit != 2560<<20 || e.Remainder != (2560-128)<<20 {
+	if !ok || e.Other != (1536-128)<<20 || e.SoftLimit != 2688<<20 || e.Remainder != 2560<<20 {
 		t.Fatalf("%+v known=%v", e, ok)
 	}
 	if e.Allocation >= e.Remainder || e.Allocation+e.RSS > e.SoftLimit {
@@ -35,19 +35,19 @@ func TestMemoryEnvelopeCgroup(t *testing.T) {
 	files["/sys/fs/cgroup/controller/memory.max"] = "2147483648"
 	files["/sys/fs/cgroup/controller/memory.current"] = "1610612736"
 	e, _ = DeriveMemoryEnvelope(read, outside, eval)
-	if e.SoftLimit != 512<<20 {
+	if e.SoftLimit != 640<<20 || e.Remainder != 512<<20 {
 		t.Fatal("parent/leaf constraint lost", e)
 	}
 	files["/sys/fs/cgroup/controller/memory.current"] = "2147483648"
 	e, _ = DeriveMemoryEnvelope(read, outside, eval)
-	if e.SoftLimit != 0 || e.Allocation != 0 {
+	if e.Remainder != 0 || e.Allocation != 0 {
 		t.Fatal("exhausted limit widened", e)
 	}
 	delete(files, "/sys/fs/cgroup/controller/memory.max")
 	delete(files, "/sys/fs/cgroup/controller/memory.current")
 	files["/sys/fs/cgroup/memory.max"] = "max"
 	e, _ = DeriveMemoryEnvelope(read, outside, eval)
-	if e.Capacity != 8<<30 || e.SoftLimit != (8192-1536)<<20 {
+	if e.Capacity != 8<<30 || e.SoftLimit != (8192-1408)<<20 {
 		t.Fatal("unlimited did not use MemTotal", e)
 	}
 }
@@ -108,7 +108,7 @@ func TestMemoryRefreshExcludesPlanningAndStopsOnShrink(t *testing.T) {
 	files["/sys/fs/cgroup/memory.current"] = "4294967296"
 	files["/proc/self/status"] = "VmRSS: 131072 kB\n"
 	third, _ := refreshMemoryLimit(read, func(v int64) int64 { return v })
-	if third.SoftLimit != 0 || !b.Check() || b.Reason() != "memory budget" {
+	if third.Remainder != 0 || !b.Check() || b.Reason() != "memory budget" {
 		t.Fatal("active pass ignored tighter refresh", third, b.Reason())
 	}
 }

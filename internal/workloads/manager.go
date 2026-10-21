@@ -4537,6 +4537,17 @@ func (m *Manager) ListRecent(ctx context.Context, finished int) ([]*domain.Workl
 	return m.store.ListWorkloads(ctx)
 }
 
+// ListRecentSummaries is ListRecent without request payloads, outputs and plan
+// material when the store can strip them before decoding.
+func (m *Manager) ListRecentSummaries(ctx context.Context, finished int) ([]*domain.Workload, error) {
+	if recent, ok := m.store.(interface {
+		ListLatestWorkloadSummaries(context.Context, int) ([]*domain.Workload, error)
+	}); ok {
+		return recent.ListLatestWorkloadSummaries(ctx, finished)
+	}
+	return m.ListRecent(ctx, finished)
+}
+
 // mutateWorkloadCAS is the single controller-side workload mutation boundary.
 // Callers describe the statuses they are allowed to mutate and the durable
 // cancellation owner they expect. Every retry reloads the row, so a terminal

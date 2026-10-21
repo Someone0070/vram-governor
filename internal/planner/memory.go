@@ -96,9 +96,13 @@ func DeriveMemoryEnvelope(read func(string) ([]byte, error), outside, evaluation
 	}
 	e.OutsidePeak = outside
 	e.EvaluationPeak = evaluation
-	e.SoftLimit = subtract(subtract(e.Capacity, e.Other), outside)
-	// Reserve the current process footprint as well as the outside-planning peak.
-	e.Remainder = subtract(e.SoftLimit, e.RSS)
+	// Go's soft limit is this process's whole share of the cgroup. Setting it to
+	// the share minus the outside peak put it below the controller's normal
+	// footprint, so the GC ran continuously and the planner got nothing.
+	e.SoftLimit = subtract(e.Capacity, e.Other)
+	// The planner may use what is left above the larger of the measured
+	// outside-planning peak and the current footprint (counted once, not twice).
+	e.Remainder = subtract(e.SoftLimit, max(outside, e.RSS))
 	// The fraction is the available share of measured demand. Leave room for
 	// both the next worst observed evaluation and the controller's baseline.
 	denominator := float64(e.Remainder) + float64(outside) + float64(evaluation)
