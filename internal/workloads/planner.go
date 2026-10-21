@@ -16,6 +16,8 @@ import (
 type runtimePlacementState = store.RuntimePlacementState
 
 type plannerControl struct {
+	diskMode         string
+	disks            map[string]planner.DiskInventory
 	runtimeHistory   []*domain.Workload
 	runtimeHistoryAt time.Time
 	runtimes         map[string]runtimePlacementState
@@ -76,6 +78,7 @@ func (m *Manager) SetPlannerRuntime(ctx context.Context, mode string, models []s
 	}
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
+	v.DiskMode = m.planner.diskMode
 	v.Runtimes = m.planner.runtimes
 	if err := backing.SavePlannerRuntime(ctx, v); err != nil {
 		return err

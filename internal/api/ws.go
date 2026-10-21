@@ -607,6 +607,14 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			}) {
 				return
 			}
+		case wsproto.MsgDiskInventory:
+			var payload wsproto.DiskInventoryPayload
+			if json.Unmarshal(env.Payload, &payload) != nil || payload.NodeID != reg.NodeID {
+				continue
+			}
+			if !s.withCurrentNodeSession(reg.NodeID, connection, func() { s.observeDisk(payload) }) {
+				return
+			}
 		case wsproto.MsgTelemetry:
 			var tel wsproto.TelemetryPayload
 			if err := json.Unmarshal(env.Payload, &tel); err != nil {
@@ -679,7 +687,9 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
-				s.handleNodeCommandResult(ctx, result)
+				if !strings.HasPrefix(result.ID, "disk-sync:") {
+					s.handleNodeCommandResult(ctx, result)
+				}
 			}) {
 				return
 			}

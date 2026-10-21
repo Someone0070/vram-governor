@@ -58,6 +58,7 @@ type Config struct {
 	} `yaml:"comfy_ui"`
 	Workloads struct {
 		Planner struct {
+			DiskMode   string   `yaml:"disk_mode"`
 			Mode       string   `yaml:"mode"`
 			LiveModels []string `yaml:"live_models"`
 		} `yaml:"planner"`
@@ -198,6 +199,12 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.Jobs.DefaultMaxAttempts == 0 {
 		c.Jobs.DefaultMaxAttempts = 8
+	}
+	if c.Workloads.Planner.DiskMode == "" {
+		c.Workloads.Planner.DiskMode = "shadow"
+	}
+	if c.Workloads.Planner.DiskMode != "off" && c.Workloads.Planner.DiskMode != "shadow" && c.Workloads.Planner.DiskMode != "live" {
+		return nil, fmt.Errorf("workloads.planner.disk_mode must be off, shadow or live")
 	}
 	if c.Workloads.Planner.Mode == "" {
 		c.Workloads.Planner.Mode = "shadow"

@@ -239,6 +239,8 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 	commandResultsCh := make(chan wsproto.CommandResultPayload, 8)
 	acknowledgedResults := make(chan string, 8)
 	telemetryCh := make(chan wsproto.TelemetryPayload, 1)
+	diskCh := make(chan wsproto.DiskInventoryPayload, 1)
+	go modelDiskLoop(sessionCtx, commands.modelDisk(), diskCh)
 	go capabilityDiscoveryLoop(sessionCtx, cfg, log, capabilitiesCh, commands)
 	go commands.reconciliationLoop(sessionCtx, commandResultsCh, acknowledgedResults)
 	go telemetrySamplingLoop(sessionCtx, cfg, log, sampler, logs, QueryGPUTelemetry, telemetryCh)
@@ -347,6 +349,11 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 					return
 				}
 				observer.sent()
+			case disk := <-diskCh:
+				if err := sendEnvelope(sessionCtx, conn, wsproto.MsgDiskInventory, disk); err != nil {
+					errCh <- err
+					return
+				}
 			case telemetry := <-telemetryCh:
 				observer.mu.Lock()
 				observer.telemetry = append([]wsproto.AcceleratorTelemetry(nil), telemetry.Accelerators...)

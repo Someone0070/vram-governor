@@ -23,6 +23,7 @@ import (
 	"vram-governor/internal/artifacts"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/jobs"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/safefile"
 	"vram-governor/internal/store"
 	"vram-governor/internal/workloads"
@@ -94,6 +95,9 @@ type Server struct {
 	telemetryHistory      map[string][]telemetrySnapshot
 	ramReports            map[string]json.RawMessage
 	ramHints              map[string]wsproto.WarmHintPayload
+	diskReports           map[string]wsproto.DiskInventoryPayload
+	diskPlan              planner.Plan
+	diskOnce              sync.Once
 	mux                   *http.ServeMux
 
 	modelReconnectDeadlines map[string]time.Time
@@ -688,6 +692,10 @@ func (s *Server) SetWorkloadManager(manager *workloads.Manager, backing ...store
 		if err := manager.ConfigurePlanner(s.cfg.Workloads.Planner.Mode, s.cfg.Workloads.Planner.LiveModels...); err != nil {
 			s.log.Error("configure planner", "error", err)
 		}
+		if err := manager.ConfigureDisk(s.recoveryCtx, s.cfg.Workloads.Planner.DiskMode); err != nil {
+			s.log.Error("configure disk planner", "error", err)
+		}
+		s.diskOnce.Do(func() { go s.diskLoop() })
 	}
 }
 func (s *Server) SetArtifactStore(store artifacts.Store) { s.artifacts = store }

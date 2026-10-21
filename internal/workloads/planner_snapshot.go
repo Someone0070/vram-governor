@@ -321,5 +321,45 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			}
 		}
 	}
+	staleDisk := map[string]bool{}
+	m.planner.mu.Lock()
+	for _, inv := range m.planner.disks {
+		if time.Since(inv.At) < 30*time.Second {
+			s.Disks = append(s.Disks, inv)
+		} else {
+			staleDisk[inv.NodeID] = true
+		}
+	}
+	diskMode := m.planner.diskMode
+	m.planner.mu.Unlock()
+	for i := range s.Candidates {
+		p := &s.Candidates[i]
+		for _, inv := range s.Disks {
+			if inv.NodeID == p.NodeID && !inv.InstanceGateway && m.targetByID(p.ID).ID == "" {
+				p.ControlUnavailable = "node cannot start instances: no instance gateway configured"
+			}
+		}
+	}
+	s = planner.AttachDisk(s)
+	freshCandidates := s.Candidates[:0]
+	for _, p := range s.Candidates {
+		resident := false
+		for _, old := range s.Placements {
+			resident = resident || planner.Same(old, p)
+		}
+		if !staleDisk[p.NodeID] || resident || p.RuntimeClass != "" {
+			freshCandidates = append(freshCandidates, p)
+		}
+	}
+	s.Candidates = freshCandidates
+	if diskMode == "off" {
+		filtered := s.Candidates[:0]
+		for _, p := range s.Candidates {
+			if p.Fetch == nil {
+				filtered = append(filtered, p)
+			}
+		}
+		s.Candidates = filtered
+	}
 	return planner.Canonical(s), nil
 }

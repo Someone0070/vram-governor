@@ -441,6 +441,9 @@ func (m *instanceManager) resolve(ctx context.Context, s domain.InstanceSpec) (d
 			}
 		}
 	}
+	if local := configuredDiskModelPath(m.cfg, s.ModelID); local != "" {
+		path = local
+	}
 	if path == "" {
 		return out, fmt.Errorf("model is not available in configured router model directories")
 	}

@@ -15,17 +15,22 @@ import (
 
 // Config is the node agent's configuration file shape (configs/node-agent.yaml).
 type Config struct {
-	InstanceStatePath             string `yaml:"instance_state_path"`
-	InstanceLibraryPath           string `yaml:"instance_library_path"`
-	InstanceGatewayListen         string `yaml:"instance_gateway_listen"`
-	InstanceGatewayPublicEndpoint string `yaml:"instance_gateway_public_endpoint"`
-	ControllerURL                 string `yaml:"controller_url"`     // ws:// or wss:// URL of /ws/node
-	ControllerCAFile              string `yaml:"controller_ca_file"` // Optional private CA for a self-signed controller.
-	Token                         string `yaml:"token"`
-	TokenEnv                      string `yaml:"token_env"`
-	NodeID                        string `yaml:"node_id"`
-	NodeName                      string `yaml:"node_name"`
-	LogLevel                      string `yaml:"log_level"`
+	ModelDirectories              []string          `yaml:"model_directories"`
+	ModelSources                  []ModelSource     `yaml:"model_sources"`
+	ModelFiles                    map[string]string `yaml:"model_files"`
+	DiskPinnedModels              []string          `yaml:"disk_pinned_models"`
+	DiskReserveBytes              int64             `yaml:"disk_reserve_bytes"`
+	InstanceStatePath             string            `yaml:"instance_state_path"`
+	InstanceLibraryPath           string            `yaml:"instance_library_path"`
+	InstanceGatewayListen         string            `yaml:"instance_gateway_listen"`
+	InstanceGatewayPublicEndpoint string            `yaml:"instance_gateway_public_endpoint"`
+	ControllerURL                 string            `yaml:"controller_url"`     // ws:// or wss:// URL of /ws/node
+	ControllerCAFile              string            `yaml:"controller_ca_file"` // Optional private CA for a self-signed controller.
+	Token                         string            `yaml:"token"`
+	TokenEnv                      string            `yaml:"token_env"`
+	NodeID                        string            `yaml:"node_id"`
+	NodeName                      string            `yaml:"node_name"`
+	LogLevel                      string            `yaml:"log_level"`
 
 	// LocationClass / PowerControlMode are capability flags (§45 #33/#34),
 	// not a hard local/remote architectural split.
@@ -315,6 +320,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if err := c.Capacity.Validate(); err != nil {
 		return nil, fmt.Errorf("capacity: %w", err)
+	}
+	if err := c.validateDisk(); err != nil {
+		return nil, err
 	}
 	if err := c.WarmRAM.Validate(); err != nil {
 		return nil, fmt.Errorf("warm_ram: %w", err)

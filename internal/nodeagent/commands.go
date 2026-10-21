@@ -35,6 +35,8 @@ import (
 )
 
 type commandProcessor struct {
+	diskOnce       sync.Once
+	disk           *modelDisk
 	instancesOnce  sync.Once
 	instances      *instanceManager
 	capability     *capabilityObserver
@@ -896,6 +898,9 @@ func (p *commandProcessor) restoreWarmManifests() {
 func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPayload) wsproto.CommandResultPayload {
 	if err := p.authenticateCommand(command); err != nil {
 		return wsproto.CommandResultPayload{ID: command.ID, NodeID: p.cfg.NodeID, Error: err.Error(), CompletedAt: time.Now().UTC()}
+	}
+	if command.Command == "disk_sync" {
+		return p.handleDiskSync(ctx, command)
 	}
 	var ownedStopEnvelope []byte
 	var ownedStopDigest, ownedStopEpoch string

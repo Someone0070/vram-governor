@@ -244,7 +244,7 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 
 func (m *Manager) plannerPlacementLiveLocked(p planner.Placement) bool {
 	if p.RuntimeClass == "" {
-		return m.plannerLiveLocked(p.Model)
+		return p.ControlUnavailable == "" && m.plannerLiveLocked(p.Model)
 	}
 	return p.ControlUnavailable == "" && m.planner.mode == "live" && m.planner.shadowModels[p.Model] == "" && m.planner.shadowModels[p.ID] == "" && (containsString(m.planner.liveModels, p.Model) || containsString(m.planner.liveModels, p.ID) || containsString(m.planner.liveModels, p.RuntimeClass+":"+p.ID))
 }
@@ -337,7 +337,7 @@ func (m *Manager) plannerRuntimeStep(ctx context.Context, a *store.PlannerAction
 		state.StopSeconds = time.Since(started).Seconds()
 	}
 	m.planner.runtimes[p.ID] = state
-	v := store.PlannerRuntime{Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: m.planner.liveModels, ShadowModels: m.planner.shadowModels, Failures: m.planner.failures, Preferred: m.planner.preferred}
+	v := store.PlannerRuntime{DiskMode: m.planner.diskMode, Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: m.planner.liveModels, ShadowModels: m.planner.shadowModels, Failures: m.planner.failures, Preferred: m.planner.preferred}
 	if err = m.store.(store.PlannerExecutorStore).SavePlannerRuntime(ctx, v); err != nil {
 		if existed {
 			m.planner.runtimes[p.ID] = previous

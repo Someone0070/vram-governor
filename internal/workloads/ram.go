@@ -55,6 +55,13 @@ func (m *Manager) RAMHints(ctx context.Context, now time.Time, sizes map[string]
 			}
 		}
 	}
+	// Include cold local copies so the measured demand horizon covers files
+	// that currently have neither queued work nor an advertised route.
+	for _, inv := range snapshot.Disks {
+		for _, f := range inv.Files {
+			snapshot.Candidates = append(snapshot.Candidates, planner.Placement{ID: "disk:" + f.Path, NodeID: inv.NodeID, Model: f.Model})
+		}
+	}
 	m.planner.mu.Lock()
 	records := append([]capability.Record(nil), m.planner.capRecords...)
 	plan := m.planner.ramPlan

@@ -16,6 +16,7 @@ import (
 func (m *Manager) setPlannerRuntimeLocked(v store.PlannerRuntime) {
 	m.planner.runtimes = v.Runtimes
 	m.planner.mode = v.Mode
+	m.planner.diskMode = v.DiskMode
 	m.planner.liveModels = append([]string{}, v.LiveModels...)
 	m.planner.shadowModels = v.ShadowModels
 	m.planner.failures = v.Failures
@@ -32,7 +33,10 @@ func (m *Manager) applyPlannerRuntime(v store.PlannerRuntime) {
 func (m *Manager) PlannerRuntime() store.PlannerRuntime {
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
-	v := store.PlannerRuntime{Runtimes: map[string]runtimePlacementState{}, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), ShadowModels: map[string]string{}, Failures: map[string]int{}, Preferred: map[string]string{}}
+	v := store.PlannerRuntime{DiskMode: m.planner.diskMode, Runtimes: map[string]runtimePlacementState{}, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), ShadowModels: map[string]string{}, Failures: map[string]int{}, Preferred: map[string]string{}}
+	if v.DiskMode == "" {
+		v.DiskMode = "shadow"
+	}
 	if v.Mode == "" {
 		v.Mode = "shadow"
 	}
@@ -210,6 +214,13 @@ func (m *Manager) restorePlannerActions(ctx context.Context) {
 	}
 }
 func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.PlannerStore, d store.PlannerDecision, s planner.Snapshot) error {
+	// Background disk reconciliation owns fetching. Do not displace serving
+	// instances until telemetry confirms the verified copy actually exists.
+	for _, h := range d.Plan.Holds {
+		if h.Placement.Fetch != nil {
+			return nil
+		}
+	}
 	if journal, ok := m.store.(store.PlannerExecutorStore); ok {
 		rows, err := journal.ListPlannerActions(ctx, true, 0)
 		if err != nil {
@@ -240,7 +251,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 		m.planner.mu.Unlock()
 		return nil
 	}
-	runtime := store.PlannerRuntime{Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: m.planner.liveModels, Failures: m.planner.failures, ShadowModels: m.planner.shadowModels, Preferred: preferred}
+	runtime := store.PlannerRuntime{DiskMode: m.planner.diskMode, Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: m.planner.liveModels, Failures: m.planner.failures, ShadowModels: m.planner.shadowModels, Preferred: preferred}
 	if journal, ok := m.store.(store.PlannerExecutorStore); ok {
 		if err := journal.SavePlannerRuntime(ctx, runtime); err != nil {
 			m.planner.mu.Unlock()
@@ -695,7 +706,7 @@ func (m *Manager) finishPlannerAction(ctx context.Context, a *store.PlannerActio
 	}
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
-	v := store.PlannerRuntime{Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), Failures: map[string]int{}, ShadowModels: map[string]string{}, Preferred: m.planner.preferred}
+	v := store.PlannerRuntime{DiskMode: m.planner.diskMode, Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), Failures: map[string]int{}, ShadowModels: map[string]string{}, Preferred: m.planner.preferred}
 	for k, n := range m.planner.failures {
 		v.Failures[k] = n
 	}

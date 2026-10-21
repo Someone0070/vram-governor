@@ -154,6 +154,14 @@ func selectedCurrent(s Snapshot, p Placement) bool {
 // loading, parking and unloading, so moves cannot borrow busy cards for free.
 func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 	out := Plan{Holds: []Hold{}, Assignments: []Assignment{}, Actions: []Action{}, Unplaced: []string{}}
+	diskReady, diskActions, diskOK := scheduleDisk(s, chosen)
+	if !diskOK {
+		for _, j := range s.Jobs {
+			out.Unplaced = append(out.Unplaced, j.ID)
+		}
+		return out
+	}
+	out.Actions = append(out.Actions, diskActions...)
 	releases := make([]float64, len(s.Placements))
 	kept := make([]bool, len(s.Placements))
 	for i, old := range s.Placements {
@@ -186,7 +194,13 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 		if running {
 			park = old.ParkSeconds
 		}
-		releases[i] = old.LoadingSeconds + park + old.UnloadSeconds
+		releaseStart := old.LoadingSeconds
+		for _, p := range chosen {
+			if p.Fetch != nil && (p.Model == old.Model || overlap(old, p)) {
+				releaseStart = math.Max(releaseStart, diskReady[p.NodeID+"/"+p.Model])
+			}
+		}
+		releases[i] = releaseStart + park + old.UnloadSeconds
 		kind := "unload"
 		if old.RuntimeClass != "" {
 			kind = "runtime-stop"
@@ -194,7 +208,7 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 		if running {
 			kind = "park-and-move"
 		}
-		out.Actions = append(out.Actions, Action{Kind: kind, Model: old.Model, From: old.ID, Start: old.LoadingSeconds, Finish: releases[i]})
+		out.Actions = append(out.Actions, Action{Kind: kind, Model: old.Model, From: old.ID, Start: releaseStart, Finish: releases[i]})
 	}
 	available := map[string]float64{}
 	for _, n := range s.Nodes {
@@ -218,7 +232,7 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 			}
 			continue
 		}
-		start := 0.0
+		start := diskReady[p.NodeID+"/"+p.Model]
 		keep := selectedCurrent(s, p)
 		for _, card := range p.Cards {
 			start = math.Max(start, available[p.NodeID+"/"+card])
@@ -462,6 +476,10 @@ func Search(s Snapshot) Plan { return SearchWithBudget(s, 0) }
 // SearchWithBudget additionally caps candidate evaluations for event replay.
 // A non-positive limit uses the normal adaptive work allowance.
 func SearchWithBudget(s Snapshot, maxEvaluations int) Plan {
+	return searchDisk(s, maxEvaluations)
+}
+
+func searchCore(s Snapshot, maxEvaluations int) Plan {
 	if p, ok := unknownResidentPlan(s); ok {
 		return p
 	}

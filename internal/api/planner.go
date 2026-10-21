@@ -77,6 +77,7 @@ func (s *Server) handlePlannerUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
+		DiskMode   *string  `json:"disk_mode"`
 		Mode       string   `json:"mode"`
 		LiveModels []string `json:"live_models"`
 	}
@@ -89,6 +90,16 @@ func (s *Server) handlePlannerUpdate(w http.ResponseWriter, r *http.Request) {
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		writeJSON(w, 400, map[string]string{"error": "expected one JSON object"})
 		return
+	}
+	if body.DiskMode != nil {
+		if err := s.workloads.SetDiskMode(r.Context(), *body.DiskMode); err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		if body.Mode == "" {
+			s.handlePlanner(w, r)
+			return
+		}
 	}
 	if body.Mode == "" {
 		writeJSON(w, 400, map[string]string{"error": "mode is required"})

@@ -40,6 +40,7 @@ type Speed struct {
 	PromptTPS   float64 `json:"prompt_tps"`
 }
 type Placement struct {
+	Fetch              *DiskFetch         `json:"fetch,omitempty"`
 	ControlUnavailable string             `json:"control_unavailable,omitempty"`
 	RuntimeClass       string             `json:"runtime_class,omitempty"`
 	VRAMMiB            map[string]float64 `json:"vram_mib,omitempty"`
@@ -67,10 +68,11 @@ type Placement struct {
 	LoadingSeconds     float64            `json:"loading_seconds"`
 }
 type Snapshot struct {
-	Nodes      []Node      `json:"nodes"`
-	Placements []Placement `json:"placements"`
-	Candidates []Placement `json:"candidates"`
-	Jobs       []Job       `json:"jobs"`
+	Disks      []DiskInventory `json:"disks,omitempty"`
+	Nodes      []Node          `json:"nodes"`
+	Placements []Placement     `json:"placements"`
+	Candidates []Placement     `json:"candidates"`
+	Jobs       []Job           `json:"jobs"`
 }
 type Assignment struct {
 	JobID       string  `json:"job_id"`
@@ -79,18 +81,21 @@ type Assignment struct {
 	Finish      float64 `json:"finish"`
 }
 type Action struct {
-	CurveEvidence     int     `json:"curve_evidence,omitempty"`
-	DecodeEvidence    int     `json:"decode_evidence"`
-	PromptEvidence    int     `json:"prompt_evidence"`
-	LoadEvidence      string  `json:"load_evidence"`
-	PredictionUnknown bool    `json:"prediction_unknown,omitempty"`
-	Kind              string  `json:"kind"`
-	Model             string  `json:"model"`
-	From              string  `json:"from,omitempty"`
-	To                string  `json:"to,omitempty"`
-	Start             float64 `json:"start"`
-	Finish            float64 `json:"finish"`
-	Reason            string  `json:"reason"`
+	NodeID            string     `json:"node_id,omitempty"`
+	Path              string     `json:"path,omitempty"`
+	Fetch             *DiskFetch `json:"fetch,omitempty"`
+	CurveEvidence     int        `json:"curve_evidence,omitempty"`
+	DecodeEvidence    int        `json:"decode_evidence"`
+	PromptEvidence    int        `json:"prompt_evidence"`
+	LoadEvidence      string     `json:"load_evidence"`
+	PredictionUnknown bool       `json:"prediction_unknown,omitempty"`
+	Kind              string     `json:"kind"`
+	Model             string     `json:"model"`
+	From              string     `json:"from,omitempty"`
+	To                string     `json:"to,omitempty"`
+	Start             float64    `json:"start"`
+	Finish            float64    `json:"finish"`
+	Reason            string     `json:"reason"`
 }
 type Hold struct {
 	Placement Placement `json:"placement"`
@@ -113,6 +118,21 @@ func Canonical(s Snapshot) Snapshot {
 	b, _ := json.Marshal(s)
 	var out Snapshot
 	_ = json.Unmarshal(b, &out)
+	sort.Slice(out.Disks, func(i, j int) bool { return out.Disks[i].NodeID < out.Disks[j].NodeID })
+	for i := range out.Disks {
+		d := &out.Disks[i]
+		sort.Slice(d.Copies, func(i, j int) bool {
+			a, b := d.Copies[i].Fetch, d.Copies[j].Fetch
+			return a.Directory+"/"+a.Name < b.Directory+"/"+b.Name
+		})
+		sort.Slice(d.Files, func(i, j int) bool { return d.Files[i].Path < d.Files[j].Path })
+		sort.Slice(d.Directories, func(i, j int) bool { return d.Directories[i].Path < d.Directories[j].Path })
+		sort.Slice(d.Sources, func(i, j int) bool { return d.Sources[i].ID < d.Sources[j].ID })
+		for k := range d.Sources {
+			f := d.Sources[k].Files
+			sort.Slice(f, func(i, j int) bool { return f[i].Path < f[j].Path })
+		}
+	}
 	for i := range out.Nodes {
 		sort.Slice(out.Nodes[i].Cards, func(a, b int) bool { return out.Nodes[i].Cards[a].ID < out.Nodes[i].Cards[b].ID })
 	}
