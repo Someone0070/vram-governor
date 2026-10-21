@@ -125,6 +125,20 @@ func TestOpenAIUnservedModelIsModelNotFound(t *testing.T) {
 	}
 }
 
+// A model that only an OCR/speech server lists is not a chat model: the chat
+// request must fail fast instead of waiting forever on the llama routes.
+func TestOpenAIChatForSpeechOnlyModelIsModelNotFound(t *testing.T) {
+	credential := CredentialConfig{ID: "client", Token: "client-token", OwnerID: "owner", Plane: "api", Scopes: []string{"inference:submit"}, Adapters: []string{"llamacpp", "speech"}, MaxPriority: 10, EgressPolicy: "local_only"}
+	manager, gateway := newOpenAIBlockerGateway(t, credential, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("backend must not be called for a model no chat route serves")
+	}))
+	manager.RegisterTarget(workloads.Target{ID: "ocr", Adapter: "speech", Endpoint: "http://127.0.0.1:1", Slots: 1, Enabled: true, Models: []string{"pp-ocrv5"}})
+	status, body := postOpenAIChat(t, gateway, `{"model":"pp-ocrv5","messages":[{"role":"user","content":"x"}],"governor":{"context_tokens":256}}`)
+	if status != http.StatusNotFound || body.Error.Code != "model_not_found" {
+		t.Fatalf("status=%d body=%+v", status, body)
+	}
+}
+
 func TestOpenAIWaitTimeoutReportsLatestDecision(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)

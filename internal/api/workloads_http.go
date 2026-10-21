@@ -625,7 +625,7 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 		writeOpenAIErrorCode(w, http.StatusBadRequest, "you must provide a model parameter", "invalid_request_error", "missing_model")
 		return
 	}
-	if row == nil && !s.openAIModelReconnectPending(r.Context(), p, envelope.Model) && !s.openAIModelExists(p, envelope.Model) {
+	if row == nil && !s.openAIModelReconnectPending(r.Context(), p, envelope.Model) && !s.openAIModelServedBy(p, envelope.Model, adapter) {
 		writeOpenAIErrorCode(w, http.StatusNotFound, fmt.Sprintf("the model %q does not exist; GET /v1/models lists the available models", envelope.Model), "invalid_request_error", "model_not_found")
 		return
 	}
@@ -666,7 +666,7 @@ func (s *Server) serveOpenAIInference(w http.ResponseWriter, r *http.Request, wo
 			flusher.Flush()
 		}
 	}
-	if row == nil && queuePolicy == domain.QueueWait && !s.openAIModelExists(p, envelope.Model) {
+	if row == nil && queuePolicy == domain.QueueWait && !s.openAIModelServedBy(p, envelope.Model, adapter) {
 		started := time.Now()
 		err := s.waitForOpenAIModel(r.Context(), p, envelope.Model, maxWait, keepalive)
 		if err != nil {
@@ -1083,8 +1083,15 @@ func workflowEndpoint(operation string) string {
 // model, so a typo gets OpenAI's 404 model_not_found instead of a scheduler
 // admission blocker.
 func (s *Server) openAIModelExists(p Principal, model string) bool {
+	return s.openAIModelServedBy(p, model, "")
+}
+
+// openAIModelServedBy is openAIModelExists limited to routes of one adapter
+// ("" = any): a chat request for a model only an OCR/speech server lists
+// would otherwise wait forever on the chat routes.
+func (s *Server) openAIModelServedBy(p Principal, model, adapter string) bool {
 	for _, target := range s.workloads.Targets() {
-		if !target.Enabled || target.Quarantined || !allowsAdapter(p, target.Adapter) {
+		if !target.Enabled || target.Quarantined || !allowsAdapter(p, target.Adapter) || adapter != "" && !strings.EqualFold(target.Adapter, adapter) {
 			continue
 		}
 		for _, served := range target.Models {
