@@ -34,6 +34,7 @@ func main() {
 		return
 	}
 	log := logging.New("controller", cfg.LogLevel)
+	startProfiler()
 
 	if cfg.Auth.SharedToken == "" && len(cfg.Auth.Credentials) == 0 {
 		log.Warn("no credentials configured — authenticated API and node channels will reject all callers")
