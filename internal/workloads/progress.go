@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -138,6 +139,11 @@ func (m *Manager) progressBound(ctx context.Context, model string, targets []Tar
 	return max(runtimeFailureProbeCadence, load+first+runtimeFailureProbeCadence)
 }
 func (m *Manager) progressLoop(ctx context.Context) {
+	// Operator kill switch: VG_PROGRESS_WATCHDOG=off disables escalation.
+	if strings.EqualFold(os.Getenv("VG_PROGRESS_WATCHDOG"), "off") {
+		m.log.Warn("progress watchdog disabled by VG_PROGRESS_WATCHDOG=off")
+		return
+	}
 	ticker := time.NewTicker(runtimeFailureProbeCadence) // admission loop's cadence
 	defer ticker.Stop()
 	for {

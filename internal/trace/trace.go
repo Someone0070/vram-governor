@@ -2,6 +2,7 @@
 package trace
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -179,25 +180,38 @@ func FromRow(row store.TraceRow) Record {
 	r.AcceleratorIDs = ids
 	return r
 }
+
+// contentBytes dispatches on the JSON kind so a large part (an OCR image's
+// base64) is scanned once; trying string, array and object decodes in turn
+// re-scanned every byte three times on every planner and instance pass.
 func contentBytes(raw json.RawMessage) int {
-	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		return len(text)
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return 0
 	}
-	var parts []json.RawMessage
-	if json.Unmarshal(raw, &parts) == nil {
-		n := 0
-		for _, part := range parts {
-			n += contentBytes(part)
+	switch raw[0] {
+	case '"':
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			return len(text)
 		}
-		return n
-	}
-	var object struct {
-		Text    json.RawMessage `json:"text"`
-		Content json.RawMessage `json:"content"`
-	}
-	if json.Unmarshal(raw, &object) == nil {
-		return contentBytes(object.Text) + contentBytes(object.Content)
+	case '[':
+		var parts []json.RawMessage
+		if json.Unmarshal(raw, &parts) == nil {
+			n := 0
+			for _, part := range parts {
+				n += contentBytes(part)
+			}
+			return n
+		}
+	case '{':
+		var object struct {
+			Text    json.RawMessage `json:"text"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(raw, &object) == nil {
+			return contentBytes(object.Text) + contentBytes(object.Content)
+		}
 	}
 	return 0
 }
