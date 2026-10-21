@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -381,6 +382,34 @@ func (p *PostgresWorkloadStore) ListWorkloads(ctx context.Context) ([]*domain.Wo
 		out = append(out, &w)
 	}
 	return out, rows.Err()
+}
+
+// ListLatestWorkloads returns every unfinished workload plus the newest
+// finished ones, so console views never decode the whole history.
+func (p *PostgresWorkloadStore) ListLatestWorkloads(ctx context.Context, finished int) ([]*domain.Workload, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT body FROM workloads WHERE status NOT IN ('succeeded','failed','cancelled','rejected')
+UNION ALL (SELECT body FROM workloads WHERE status IN ('succeeded','failed','cancelled','rejected') ORDER BY created_at DESC LIMIT $1)`, finished)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*domain.Workload
+	for rows.Next() {
+		var body []byte
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		var w domain.Workload
+		if err := json.Unmarshal(body, &w); err != nil {
+			return nil, err
+		}
+		out = append(out, &w)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
 }
 
 func (p *PostgresWorkloadStore) UpsertRuntimeProfile(ctx context.Context, profile *domain.RuntimeProfile) (*domain.RuntimeProfile, bool, error) {

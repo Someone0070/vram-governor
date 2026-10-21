@@ -23,6 +23,12 @@ func (m *Manager) checkLoadCards(ctx context.Context, target Target, model strin
 		if t.ID != target.ID && !targetsShareAccelerator(t, target) {
 			continue
 		}
+		// Other runtimes (speech, ComfyUI) advertise models they may hold only
+		// on CPU or lazily, and demand reclaim cannot evict them; their real
+		// VRAM use is covered by measured free memory, as before this guard.
+		if t.Adapter != target.Adapter {
+			continue
+		}
 		models := append([]string(nil), t.ResidentModels...)
 		for _, row := range rows {
 			if row.TargetID == t.ID && row.ObservedTier == domain.ResidencyHotVRAM && !hasExact(models, row.Model) {

@@ -196,6 +196,10 @@ func (s *Server) handlePreviewWorkload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, preview)
 }
 
+// listWorkloadsFinished bounds finished rows in GET /api/v1/workloads
+// (override with ?limit=N); unfinished work is always listed.
+const listWorkloadsFinished = 500
+
 func (s *Server) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
 	if s.workloadsUnavailable(w) {
 		return
@@ -204,7 +208,11 @@ func (s *Server) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := s.workloads.List(r.Context())
+	finished := listWorkloadsFinished
+	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 {
+		finished = v
+	}
+	rows, err := s.workloads.ListRecent(r.Context(), finished)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return

@@ -4486,6 +4486,17 @@ func (m *Manager) List(ctx context.Context) ([]*domain.Workload, error) {
 	return m.store.ListWorkloads(ctx)
 }
 
+// ListRecent is List bounded to unfinished work plus the newest finished rows
+// when the store can filter; the full history can exceed the controller's memory.
+func (m *Manager) ListRecent(ctx context.Context, finished int) ([]*domain.Workload, error) {
+	if recent, ok := m.store.(interface {
+		ListLatestWorkloads(context.Context, int) ([]*domain.Workload, error)
+	}); ok {
+		return recent.ListLatestWorkloads(ctx, finished)
+	}
+	return m.store.ListWorkloads(ctx)
+}
+
 // mutateWorkloadCAS is the single controller-side workload mutation boundary.
 // Callers describe the statuses they are allowed to mutate and the durable
 // cancellation owner they expect. Every retry reloads the row, so a terminal
