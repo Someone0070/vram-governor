@@ -9,7 +9,7 @@ import (
 // ImprovementCurve is a scalar summary, never a retained plan or snapshot.
 // Recent is the last completed pass; it is replaced rather than accumulated.
 // Gain is objective seconds saved. Work is measured in evaluations, wall
-// seconds and allocated bytes, including the pass's snapshot/scoring overhead.
+// seconds and live heap growth, including snapshot/scoring overhead.
 type ImprovementCurve struct {
 	Evaluations, SinceGain uint64
 	Gain, Seconds          float64
@@ -37,7 +37,7 @@ func (c ImprovementCurve) worthwhile(recent ImprovementCurve, nextSeconds float6
 		// One recent-pass observation, with the same evidence weight as its gain.
 		cost = math.Max(cost, (c.Seconds+recent.Seconds/float64(recent.Evaluations))/evidence)
 	}
-	// Allocated work consumes the observed seconds per byte as well as evaluation
+	// Live memory consumes the observed seconds per byte as well as evaluation
 	// time. Taking the larger cost avoids counting the same work twice.
 	if c.Bytes > 0 {
 		cost = math.Max(cost, float64(nextBytes)*c.Seconds/float64(c.Bytes))
@@ -57,7 +57,7 @@ func (b *PassBudget) ObserveImprovement(gain float64) {
 	}
 	b.curve.Seconds = timeSinceSeconds(b)
 	b.curve.Bytes = b.allocated()
-	if !b.curve.worthwhile(b.recent, b.maxUnitTime.Seconds(), b.maxUnitBytes) {
+	if !b.stopped && !b.curve.worthwhile(b.recent, b.maxUnitTime.Seconds(), b.maxUnitBytes) {
 		b.reason = "marginal value"
 		b.stopped = true
 	}
@@ -81,5 +81,5 @@ func timeSinceSeconds(b *PassBudget) float64 { return time.Since(b.started).Seco
 func (b *PassBudget) allocated() uint64 {
 	var s runtime.MemStats
 	runtime.ReadMemStats(&s)
-	return s.TotalAlloc - b.allocationStart
+	return subtract(s.HeapAlloc, b.allocationStart)
 }

@@ -88,7 +88,8 @@ func (m *MemoryStore) ListInferenceRetention(ctx context.Context) ([]*domain.Wor
 	var out []*domain.Workload
 	for _, w := range m.workloads {
 		if w.HeldUntil != nil || w.Request.EdgeRequestID != "" && (w.Status == domain.WorkloadQueued || w.Status == domain.WorkloadWaiting || w.Status == domain.WorkloadRunning) {
-			out = append(out, cloneWorkload(w))
+			// The sweep only reads identity, status, creation and retention metadata.
+			out = append(out, inferenceRetentionSummary(w))
 		}
 	}
 	return out, nil
@@ -105,7 +106,7 @@ func (m *MemoryStore) CountHeldInference(ctx context.Context, now time.Time) (in
 	return count, nil
 }
 func (p *PostgresWorkloadStore) ListInferenceRetention(ctx context.Context) ([]*domain.Workload, error) {
-	rows, err := p.db.QueryContext(ctx, `SELECT body FROM workloads WHERE body->>'held_until' IS NOT NULL OR (status IN ('queued','waiting','running') AND body->'request'->>'edge_request_id' IS NOT NULL)`)
+	rows, err := p.db.QueryContext(ctx, `SELECT jsonb_build_object('request', jsonb_build_object('id', id, 'edge_request_id', body->'request'->>'edge_request_id'), 'status', status, 'created_at', created_at, 'held_until', body->'held_until', 'held_consumed', body->'held_consumed') FROM workloads WHERE body->>'held_until' IS NOT NULL OR (status IN ('queued','waiting','running') AND COALESCE(body->'request'->>'edge_request_id','') <> '')`)
 	if err != nil {
 		return nil, err
 	}
@@ -128,4 +129,15 @@ func (p *PostgresWorkloadStore) CountHeldInference(ctx context.Context, now time
 	var count int
 	err := p.db.QueryRowContext(ctx, `SELECT count(*) FROM workloads WHERE body->>'held_until' IS NOT NULL AND (body->>'held_until')::timestamptz > $1 AND COALESCE((body->>'held_consumed')::boolean,false)=false`, now).Scan(&count)
 	return count, err
+}
+
+// Keep outputs, prompts and replay events out of the retention inventory. A
+// mutation fetches the authoritative full row only when a retention change is due.
+func inferenceRetentionSummary(w *domain.Workload) *domain.Workload {
+	out := &domain.Workload{Request: domain.WorkloadRequest{ID: w.Request.ID, EdgeRequestID: w.Request.EdgeRequestID}, Status: w.Status, CreatedAt: w.CreatedAt, HeldConsumed: w.HeldConsumed}
+	if w.HeldUntil != nil {
+		until := *w.HeldUntil
+		out.HeldUntil = &until
+	}
+	return out
 }

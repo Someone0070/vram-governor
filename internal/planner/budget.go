@@ -136,6 +136,8 @@ type PassBudget struct {
 	nextMemory                       time.Time
 	unitStarted                      time.Time
 	unitAlloc                        uint64
+	unitPeak                         uint64
+	unitInterrupted                  bool
 	maxUnitBytes                     uint64
 	maxUnitTime                      time.Duration
 	deadline                         time.Time
@@ -156,7 +158,7 @@ func BeginMeasuredPass(ctx context.Context, resources Resources) *PassBudget {
 	var stat runtime.MemStats
 	runtime.ReadMemStats(&stat)
 	limit, soft, peak := measuredPassMemory(resources, stat)
-	b := &PassBudget{ctx: ctx, started: time.Now(), allocationStart: stat.TotalAlloc, allocationLimit: limit, softLimit: soft, maxUnitBytes: peak}
+	b := &PassBudget{ctx: ctx, started: time.Now(), allocationStart: stat.HeapAlloc, allocationLimit: limit, softLimit: soft, maxUnitBytes: peak}
 	// Charge worst-case parallel CPU time against the observed CPU entitlement.
 	share := math.Min(1, resources.CPUShare/float64(max(1, runtime.GOMAXPROCS(0))))
 	b.cpuFraction = share
@@ -187,10 +189,13 @@ func (b *PassBudget) Stop() bool {
 		b.reason = "wall/CPU budget"
 	}
 	b.stopped = b.reason != ""
+	if b.stopped && !b.unitStarted.IsZero() {
+		b.unitInterrupted = true
+	}
 	return b.stopped
 }
 
-// Check samples allocation at simulation boundaries; event loops only read the clock.
+// Check samples live memory at simulation boundaries; event loops read the clock.
 func (b *PassBudget) Check() bool {
 	if b == nil {
 		return false
@@ -205,6 +210,9 @@ func (b *PassBudget) Check() bool {
 	var stat runtime.MemStats
 	runtime.ReadMemStats(&stat)
 	b.peakHeap = max(b.peakHeap, stat.HeapAlloc)
+	if !b.unitStarted.IsZero() {
+		b.unitPeak = max(b.unitPeak, stat.HeapAlloc)
+	}
 	cost := max(time.Since(now), ClockResolution())
 	remaining := time.Until(b.deadline)
 	if remaining > 0 {
@@ -218,18 +226,22 @@ func (b *PassBudget) Check() bool {
 	}
 	// No headroom above the measured controller peak means the rest of the
 	// cgroup has taken this pass's memory: stop.
-	if stat.TotalAlloc-b.allocationStart >= b.allocationLimit || (known && (headroom == 0 || stat.Sys-stat.HeapReleased >= soft || b.maxUnitBytes >= subtract(soft, stat.Sys-stat.HeapReleased))) {
+	if subtract(stat.HeapAlloc, b.allocationStart) >= b.allocationLimit || (known && (b.maxUnitBytes >= headroom || b.maxUnitBytes >= subtract(soft, subtract(stat.Sys, stat.HeapReleased)))) {
 		b.reason = "memory budget"
 		b.stopped = true
+		b.unitInterrupted = !b.unitStarted.IsZero()
 	}
 	if !b.stopped && b.curve.Evaluations > 0 {
 		curve := b.curve
 		curve.Seconds = time.Since(b.started).Seconds()
-		curve.Bytes = stat.TotalAlloc - b.allocationStart
+		curve.Bytes = subtract(stat.HeapAlloc, b.allocationStart)
 		if !curve.worthwhile(b.recent, b.maxUnitTime.Seconds(), b.maxUnitBytes) {
 			b.reason = "marginal value"
 			b.stopped = true
 		}
+	}
+	if b.stopped && !b.unitStarted.IsZero() {
+		b.unitInterrupted = true
 	}
 	return b.stopped
 }
@@ -399,8 +411,7 @@ func (b *PassBudget) StartUnit() bool {
 	}
 	var stat runtime.MemStats
 	runtime.ReadMemStats(&stat)
-	spent := stat.TotalAlloc - b.allocationStart
-	if b.maxUnitBytes > b.allocationLimit-spent {
+	if b.maxUnitBytes > b.MemoryRemaining() {
 		b.stopped = true
 		b.reason = "memory budget"
 		return false
@@ -411,7 +422,8 @@ func (b *PassBudget) StartUnit() bool {
 		return false
 	}
 	b.unitStarted = time.Now()
-	b.unitAlloc = stat.TotalAlloc
+	b.unitAlloc, b.unitPeak = stat.HeapAlloc, stat.HeapAlloc
+	b.unitInterrupted = false
 	return true
 }
 func (b *PassBudget) FinishUnit() {
@@ -421,11 +433,12 @@ func (b *PassBudget) FinishUnit() {
 	var stat runtime.MemStats
 	runtime.ReadMemStats(&stat)
 	b.peakHeap = max(b.peakHeap, stat.HeapAlloc)
-	b.maxUnitBytes = max(b.maxUnitBytes, stat.TotalAlloc-b.unitAlloc)
+	b.maxUnitBytes = max(b.maxUnitBytes, subtract(max(b.unitPeak, stat.HeapAlloc), b.unitAlloc))
 	processMemory.Lock()
 	processMemory.evaluation = max(processMemory.evaluation, b.maxUnitBytes)
 	processMemory.Unlock()
 	b.maxUnitTime = max(b.maxUnitTime, time.Since(b.unitStarted))
+	b.unitStarted = time.Time{}
 	b.nextMemory = time.Time{}
 	b.Check()
 }
@@ -436,14 +449,17 @@ func (b *PassBudget) MemoryRemaining() uint64 {
 	}
 	var stat runtime.MemStats
 	runtime.ReadMemStats(&stat)
-	spent := stat.TotalAlloc - b.allocationStart
-	if spent >= b.allocationLimit {
-		return 0
+	remaining := subtract(b.allocationLimit, subtract(stat.HeapAlloc, b.allocationStart))
+	processMemory.Lock()
+	defer processMemory.Unlock()
+	if processMemory.known {
+		e := processMemory.envelope
+		remaining = min(remaining, e.Remainder, subtract(e.SoftLimit, subtract(stat.Sys, stat.HeapReleased)))
 	}
-	return b.allocationLimit - spent
+	return remaining
 }
 
-// AllocationCeiling exposes the derived cap for diagnostics and replay assertions.
+// AllocationCeiling exposes the live heap growth cap, not cumulative allocation.
 func (b *PassBudget) AllocationCeiling() uint64 { return b.allocationLimit }
 
 func (b *PassBudget) PeakEvaluationBytes() uint64 { return b.maxUnitBytes }

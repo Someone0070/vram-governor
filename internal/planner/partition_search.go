@@ -217,7 +217,9 @@ func searchCore(s Snapshot, budget int) Plan {
 		trial := assignReplicas(s, ps)
 		evaluations++
 		s.budget.FinishUnit()
-		if s.budget.Stop() {
+		// FinishUnit may stop the pass after a complete evaluation. Preserve that
+		// result; only an evaluation interrupted inside its event loop is invalid.
+		if (s.budget != nil && s.budget.unitInterrupted) || !safeMoves(s, trial) {
 			return false
 		}
 		trial.ExplorationValue = explorationValue(s, baseline, trial)

@@ -3115,7 +3115,7 @@ func (m *Manager) Start(ctx context.Context) {
 	// reached a backend can be re-admitted immediately. A persisted external
 	// execution is reconciled against its original backend after that target is
 	// registered; only a confirmed completion or stop can leave this state.
-	if rows, err := m.store.ListWorkloads(recoveryCtx); err == nil {
+	if rows, err := m.startupWorkloads(recoveryCtx); err == nil {
 		cleanupFenced := make(map[string]struct{})
 		if operations, operationsOK := m.store.(store.LLMCheckpointOperationStore); operationsOK {
 			if cleanupRows, listErr := operations.ListLLMCheckpointOperations(recoveryCtx, ""); listErr == nil {

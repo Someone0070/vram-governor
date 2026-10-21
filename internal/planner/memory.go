@@ -103,12 +103,9 @@ func DeriveMemoryEnvelope(read func(string) ([]byte, error), outside, evaluation
 	// The planner may use what is left above the larger of the measured
 	// outside-planning peak and the current footprint (counted once, not twice).
 	e.Remainder = subtract(e.SoftLimit, max(outside, e.RSS))
-	// The fraction is the available share of measured demand. Leave room for
-	// both the next worst observed evaluation and the controller's baseline.
-	denominator := float64(e.Remainder) + float64(outside) + float64(evaluation)
-	if denominator > 0 {
-		e.Allocation = uint64(float64(e.Remainder) * (float64(e.Remainder) / denominator))
-	}
+	// Allocation reports usable live headroom after reserving the next largest
+	// observed evaluation. It is not a quota on cumulative allocation churn.
+	e.Allocation = subtract(e.Remainder, evaluation)
 	return e, true
 }
 
@@ -119,15 +116,23 @@ var processMemory struct {
 	envelope            MemoryEnvelope
 	known               bool
 	log                 *slog.Logger
+	cadence             time.Duration
+	outsideWindow       outsideMemoryWindow
+	logged              MemoryEnvelope
+	loggedAt            time.Time
 }
 
 // RefreshMemoryLimit is also called at every pass boundary. Samples taken while
-// planning never inflate the outside-planning peak. Only scalar peaks survive.
+// planning never inflate the outside-planning peak. Only recent scalar samples survive.
 func RefreshMemoryLimit() (MemoryEnvelope, bool) {
 	return refreshMemoryLimit(os.ReadFile, debug.SetMemoryLimit)
 }
 
 func refreshMemoryLimit(read func(string) ([]byte, error), set func(int64) int64) (MemoryEnvelope, bool) {
+	return refreshMemoryLimitAt(read, set, time.Now())
+}
+
+func refreshMemoryLimitAt(read func(string) ([]byte, error), set func(int64) int64, now time.Time) (MemoryEnvelope, bool) {
 	processMemory.Lock()
 	defer processMemory.Unlock()
 	probe, known := DeriveMemoryEnvelope(read, processMemory.outside, processMemory.evaluation)
@@ -135,15 +140,17 @@ func refreshMemoryLimit(read func(string) ([]byte, error), set func(int64) int64
 		return probe, false
 	}
 	if processMemory.active == 0 {
-		processMemory.outside = max(processMemory.outside, probe.RSS)
+		processMemory.outside = processMemory.outsideWindow.observe(now, max(processMemory.cadence, ClockResolution()), probe.RSS, processMemory.evaluation)
 	}
 	e, _ := DeriveMemoryEnvelope(read, processMemory.outside, processMemory.evaluation)
-	if !processMemory.known || e != processMemory.envelope {
+	if !processMemory.known || e.SoftLimit != processMemory.envelope.SoftLimit {
 		// A zero reserve is still a ceiling: it must never become Go's unlimited sentinel.
 		set(int64(min(uint64(math.MaxInt64), e.SoftLimit)))
-		if processMemory.log != nil {
-			processMemory.log.Info("controller memory envelope", "capacity_bytes", e.Capacity, "other_bytes", e.Other, "rss_bytes", e.RSS, "outside_peak_bytes", e.OutsidePeak, "soft_limit_bytes", e.SoftLimit, "planner_remainder_bytes", e.Remainder, "evaluation_peak_bytes", e.EvaluationPeak, "planner_allocation_bytes", e.Allocation)
-		}
+	}
+	// Compare to the last logged envelope, so sub-evaluation changes accumulate.
+	if processMemory.log != nil && (processMemory.loggedAt.IsZero() || now.Sub(processMemory.loggedAt) >= max(processMemory.cadence, ClockResolution()) || envelopeChanged(processMemory.logged, e)) {
+		processMemory.log.Info("controller memory envelope", "capacity_bytes", e.Capacity, "other_bytes", e.Other, "rss_bytes", e.RSS, "outside_peak_bytes", e.OutsidePeak, "soft_limit_bytes", e.SoftLimit, "planner_remainder_bytes", e.Remainder, "evaluation_peak_bytes", e.EvaluationPeak, "planner_allocation_bytes", e.Allocation)
+		processMemory.logged, processMemory.loggedAt = e, now
 	}
 	processMemory.envelope = e
 	processMemory.known = true
@@ -155,6 +162,7 @@ func refreshMemoryLimit(read func(string) ([]byte, error), set func(int64) int64
 func MonitorMemory(ctx context.Context, cadence time.Duration, log *slog.Logger) {
 	processMemory.Lock()
 	processMemory.log = log
+	processMemory.cadence = max(cadence, ClockResolution())
 	processMemory.Unlock()
 	RefreshMemoryLimit()
 	go func() {
@@ -188,6 +196,6 @@ func measuredPassMemory(resources Resources, stat runtime.MemStats) (uint64, uin
 	}
 	e := processMemory.envelope
 	managed := subtract(stat.Sys, stat.HeapReleased)
-	remainder := min(e.Allocation, subtract(e.SoftLimit, managed))
+	remainder := min(e.Remainder, subtract(e.SoftLimit, managed))
 	return min(resources.MemoryBytes, remainder), e.SoftLimit, processMemory.evaluation
 }

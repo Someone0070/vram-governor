@@ -516,10 +516,7 @@ func keepColdQueue(s Snapshot) (Plan, bool) {
 			continue
 		}
 		trial := evaluate(s, []group{{model: model, jobs: s.Jobs}}, []Placement{p})
-		if s.budget.Stop() {
-			break
-		}
-		if better(trial, best) {
+		if better(trial, best) && safeMoves(s, trial) {
 			best = trial
 		}
 	}
