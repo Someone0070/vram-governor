@@ -1504,7 +1504,7 @@ func (s *Server) handleTelemetry(ctx context.Context, nodeID string, tel wsproto
 	}
 	if s.workloads != nil {
 		for _, accelerator := range accels {
-			s.workloads.UpdateAcceleratorCapacity(accelerator.ID, accelerator.VRAMTotalMB)
+			s.workloads.UpdateAcceleratorCapacityAsync(accelerator.ID, accelerator.VRAMTotalMB)
 		}
 		s.workloads.ReconcileGPUIdleAfterTelemetry(nodeID)
 	}

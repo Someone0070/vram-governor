@@ -155,6 +155,10 @@ type Manager struct {
 	traceLog        traceWriter
 	capabilityLog   capabilityWriter
 	acceleratorVRAM map[string]int64 // last telemetry VRAM per GPU (guarded by mu)
+	// Telemetry capacity updates waiting for the background worker.
+	capacityMu      sync.Mutex
+	capacityPending map[string]int64
+	capacityWorker  bool
 }
 
 // pendingResidencyObservation is versioned by target registration. A slower
@@ -2097,6 +2101,40 @@ func (m *Manager) targetVRAMLocked(target Target, acceleratorID string, vramTota
 		total += vram
 	}
 	return total
+}
+
+// UpdateAcceleratorCapacityAsync applies the latest reported capacity per
+// accelerator on a background worker. The node socket reader must never wait
+// for residencyAdmissionMu: a residency command holds it while waiting for its
+// node result, which arrives through that same reader.
+func (m *Manager) UpdateAcceleratorCapacityAsync(acceleratorID string, vramTotalMB int64) {
+	m.capacityMu.Lock()
+	if m.capacityPending == nil {
+		m.capacityPending = make(map[string]int64)
+	}
+	m.capacityPending[acceleratorID] = vramTotalMB
+	if m.capacityWorker {
+		m.capacityMu.Unlock()
+		return
+	}
+	m.capacityWorker = true
+	m.capacityMu.Unlock()
+	go func() {
+		for {
+			m.capacityMu.Lock()
+			if len(m.capacityPending) == 0 {
+				m.capacityWorker = false
+				m.capacityMu.Unlock()
+				return
+			}
+			pending := m.capacityPending
+			m.capacityPending = nil
+			m.capacityMu.Unlock()
+			for id, vram := range pending {
+				m.UpdateAcceleratorCapacity(id, vram)
+			}
+		}
+	}()
 }
 
 func (m *Manager) UpdateAcceleratorCapacity(acceleratorID string, vramTotalMB int64) {
