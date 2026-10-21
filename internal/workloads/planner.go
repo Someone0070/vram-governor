@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"vram-governor/internal/capability"
@@ -12,20 +13,25 @@ import (
 	"vram-governor/internal/store"
 )
 
+type runtimePlacementState = store.RuntimePlacementState
+
 type plannerControl struct {
-	ramPlan      planner.Plan
-	ramPlanAt    time.Time
-	mu           sync.Mutex
-	mode         string
-	liveModels   []string
-	shadowModels map[string]string
-	failures     map[string]int
-	preferred    map[string]string
-	active       []store.PlannerAction
-	unusable     map[string]bool
-	passMu       sync.Mutex
-	kick         chan struct{}
-	lastDigest   string
+	runtimeHistory   []*domain.Workload
+	runtimeHistoryAt time.Time
+	runtimes         map[string]runtimePlacementState
+	ramPlan          planner.Plan
+	ramPlanAt        time.Time
+	mu               sync.Mutex
+	mode             string
+	liveModels       []string
+	shadowModels     map[string]string
+	failures         map[string]int
+	preferred        map[string]string
+	active           []store.PlannerAction
+	unusable         map[string]bool
+	passMu           sync.Mutex
+	kick             chan struct{}
+	lastDigest       string
 	// Capability rows are append-only: keep them and read only new ones.
 	capRecords []capability.Record
 	capAfter   int64
@@ -70,6 +76,7 @@ func (m *Manager) SetPlannerRuntime(ctx context.Context, mode string, models []s
 	}
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
+	v.Runtimes = m.planner.runtimes
 	if err := backing.SavePlannerRuntime(ctx, v); err != nil {
 		return err
 	}
@@ -109,6 +116,9 @@ func (m *Manager) plannerPass(ctx context.Context) error {
 	}
 	if m.PlannerMode() == "off" {
 		return nil
+	}
+	if started, err := m.resumeIdleRuntimeDemand(ctx); started || err != nil {
+		return err
 	}
 	backing, ok := m.store.(store.PlannerStore)
 	if !ok {
@@ -189,6 +199,10 @@ func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) 
 		last := d.At
 		failed := 0
 		for _, id := range d.JobIDs {
+			if strings.HasPrefix(id, "runtime-queue:") {
+				complete = false
+				break
+			}
 			w, err := m.store.GetWorkload(ctx, id)
 			if err != nil {
 				return err

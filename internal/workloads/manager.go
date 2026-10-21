@@ -5352,7 +5352,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	for _, target := range targets {
 		speedViews[target.ID] = m.withLearnedSpeeds(target, req.Model)
 	}
-	plannedTarget := m.plannerPreferred(req.Model)
+	plannedModel := req.Model
+	if class := runtimeClass(w.Request.Adapter); class != "" {
+		plannedModel = runtimeModel(class)
+	}
+	plannedTarget := m.plannerPreferred(plannedModel)
 	occupied := m.gpuOccupiedByOthers(targets)
 	sort.SliceStable(targets, func(i, j int) bool {
 		if boundTarget != "" && (targets[i].ID == boundTarget) != (targets[j].ID == boundTarget) {

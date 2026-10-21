@@ -44,6 +44,9 @@ type work struct {
 // Drain models continuous batching, separate prompt/decode phases, and the
 // shared context pool. Its event boundaries are phase changes and completions.
 func Drain(p Placement, jobs []Job, start float64, limit int) ([]Assignment, float64) {
+	if p.RuntimeClass != "" {
+		return drainRuntime(p, jobs, start, limit)
+	}
 	pending := append([]Job(nil), jobs...)
 	active := []work{}
 	out := []Assignment{}
@@ -119,6 +122,9 @@ func bestDrain(p Placement, jobs []Job, start float64) ([]Assignment, float64) {
 			return a.Running
 		}
 		cost := func(j Job) float64 {
+			if p.RuntimeClass != "" {
+				return j.ServiceSeconds
+			}
 			v := j.OutputTokens / p.DecodeTPS
 			if j.PromptTokens > 0 {
 				v += j.PromptTokens / p.PromptTPS

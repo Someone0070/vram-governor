@@ -21,14 +21,18 @@ type Node struct {
 	Cards []Card `json:"cards"`
 }
 type Job struct {
-	ID           string  `json:"id"`
-	Model        string  `json:"model"`
-	PromptTokens float64 `json:"prompt_tokens"`
-	OutputTokens float64 `json:"output_tokens"`
-	Context      int     `json:"context"`
-	Priority     int     `json:"priority"`
-	Running      bool    `json:"running"`
-	PlacementID  string  `json:"placement_id,omitempty"`
+	// Runtime jobs use wall time from finished work, rather than token rates.
+	EligibleTargets []string `json:"eligible_targets,omitempty"`
+	ServiceSeconds  float64  `json:"service_seconds,omitempty"`
+	TargetID        string   `json:"target_id,omitempty"`
+	ID              string   `json:"id"`
+	Model           string   `json:"model"`
+	PromptTokens    float64  `json:"prompt_tokens"`
+	OutputTokens    float64  `json:"output_tokens"`
+	Context         int      `json:"context"`
+	Priority        int      `json:"priority"`
+	Running         bool     `json:"running"`
+	PlacementID     string   `json:"placement_id,omitempty"`
 }
 type Speed struct {
 	Concurrency int     `json:"concurrency"`
@@ -36,27 +40,31 @@ type Speed struct {
 	PromptTPS   float64 `json:"prompt_tps"`
 }
 type Placement struct {
-	CurveEvidence  int      `json:"curve_evidence,omitempty"`
-	DecodeEvidence int      `json:"decode_evidence"`
-	PromptEvidence int      `json:"prompt_evidence"`
-	SpeedUnknown   bool     `json:"speed_unknown,omitempty"`
-	LoadEvidence   string   `json:"load_evidence"`
-	ID             string   `json:"id"`
-	NodeID         string   `json:"node_id"`
-	Model          string   `json:"model"`
-	Cards          []string `json:"cards"`
-	Slots          int      `json:"slots"`
-	Context        int      `json:"context"`
-	MaxContext     int      `json:"max_context"`
-	DecodeTPS      float64  `json:"decode_tps"`
-	PromptTPS      float64  `json:"prompt_tps"`
-	Efficiency     float64  `json:"efficiency"`
-	Curve          []Speed  `json:"curve,omitempty"`
-	LoadSeconds    float64  `json:"load_seconds"`
-	UnloadSeconds  float64  `json:"unload_seconds"`
-	ParkSeconds    float64  `json:"park_seconds"`
-	ResumeSeconds  float64  `json:"resume_seconds"`
-	LoadingSeconds float64  `json:"loading_seconds"`
+	ControlUnavailable string             `json:"control_unavailable,omitempty"`
+	RuntimeClass       string             `json:"runtime_class,omitempty"`
+	VRAMMiB            map[string]float64 `json:"vram_mib,omitempty"`
+	MemoryEvidence     string             `json:"memory_evidence,omitempty"`
+	CurveEvidence      int                `json:"curve_evidence,omitempty"`
+	DecodeEvidence     int                `json:"decode_evidence"`
+	PromptEvidence     int                `json:"prompt_evidence"`
+	SpeedUnknown       bool               `json:"speed_unknown,omitempty"`
+	LoadEvidence       string             `json:"load_evidence"`
+	ID                 string             `json:"id"`
+	NodeID             string             `json:"node_id"`
+	Model              string             `json:"model"`
+	Cards              []string           `json:"cards"`
+	Slots              int                `json:"slots"`
+	Context            int                `json:"context"`
+	MaxContext         int                `json:"max_context"`
+	DecodeTPS          float64            `json:"decode_tps"`
+	PromptTPS          float64            `json:"prompt_tps"`
+	Efficiency         float64            `json:"efficiency"`
+	Curve              []Speed            `json:"curve,omitempty"`
+	LoadSeconds        float64            `json:"load_seconds"`
+	UnloadSeconds      float64            `json:"unload_seconds"`
+	ParkSeconds        float64            `json:"park_seconds"`
+	ResumeSeconds      float64            `json:"resume_seconds"`
+	LoadingSeconds     float64            `json:"loading_seconds"`
 }
 type Snapshot struct {
 	Nodes      []Node      `json:"nodes"`

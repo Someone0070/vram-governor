@@ -6,6 +6,14 @@ import (
 )
 
 func speedKnown(p Placement, jobs []Job) bool {
+	if p.RuntimeClass != "" {
+		for _, j := range jobs {
+			if !positive(j.ServiceSeconds) {
+				return false
+			}
+		}
+		return true
+	}
 	for _, j := range jobs {
 		if j.OutputTokens > 0 && !positive(Rate(p, 1, false)) {
 			return false
@@ -83,6 +91,9 @@ func annotateEvidence(s Snapshot, plan Plan) Plan {
 		if a.PromptEvidence == 0 && positive(p.PromptTPS) {
 			a.PromptEvidence = 1
 		}
+		if p.ControlUnavailable != "" {
+			a.Reason += "; live control unavailable: " + p.ControlUnavailable
+		}
 		a.Reason += fmt.Sprintf("; speed evidence decode=%d prompt=%d curve=%d; load evidence=%s", a.DecodeEvidence, a.PromptEvidence, a.CurveEvidence, a.LoadEvidence)
 	}
 	return plan
@@ -129,6 +140,12 @@ func safeMoves(s Snapshot, plan Plan) bool {
 			}
 		}
 		if kept {
+			continue
+		}
+		if old.RuntimeClass != "" {
+			if runtimeRunning(s, old) || math.IsInf(modelFinish(s, plan, old.Model), 1) {
+				return false
+			}
 			continue
 		}
 		if !speedKnown(old, jobs) {

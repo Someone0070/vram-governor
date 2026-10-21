@@ -42,6 +42,10 @@ func (m *Manager) bindPlannerSteps(ctx context.Context, a *store.PlannerAction) 
 		if step.Mechanism != "" {
 			continue
 		}
+		if step.Placement.RuntimeClass != "" {
+			step.Mechanism = "runtime"
+			continue
+		}
 		step.Mechanism = "residency"
 		if instances[step.Placement.ID] || m.targetByID(step.Placement.ID).ID == "" {
 			step.Mechanism = "instance"

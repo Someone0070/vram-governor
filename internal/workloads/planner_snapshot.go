@@ -60,6 +60,9 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		if w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadRunning {
 			continue
 		}
+		if runtimeClass(w.Request.Adapter) != "" {
+			continue
+		}
 		r := trace.FromRow(store.TraceRow{Workload: w})
 		if r.Model == "" {
 			continue
@@ -166,6 +169,9 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		if !t.Enabled || t.Cloud || t.Quarantined || len(targetAccelerators(t)) == 0 {
 			continue
 		}
+		if runtimeClass(t.Adapter) != "" {
+			continue
+		}
 		models := append([]string(nil), t.Models...)
 		for model := range t.ModelPools {
 			if !containsString(models, model) {
@@ -221,6 +227,9 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 				s.Placements = append(s.Placements, p)
 			}
 		}
+	}
+	if err := m.addRuntimeSnapshot(ctx, &s, rows, records, transitions); err != nil {
+		return s, err
 	}
 	for ni := range s.Nodes {
 		for ci := range s.Nodes[ni].Cards {

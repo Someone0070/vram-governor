@@ -444,6 +444,9 @@ func (m *Manager) unloadInstanceCards(ctx context.Context, v *domain.ModelInstan
 		if t.NodeID != v.NodeID || !cardsOverlap(v.Spec.Cards, targetAccelerators(t)) || t.ID == v.TargetID {
 			continue
 		}
+		if runtimeClass(t.Adapter) != "" && m.runtimePaused(t.ID) {
+			continue
+		}
 		if len(t.ResidentModels) == 0 {
 			continue
 		}

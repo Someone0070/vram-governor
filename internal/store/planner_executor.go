@@ -9,12 +9,19 @@ import (
 	"vram-governor/internal/planner"
 )
 
+type RuntimePlacementState struct {
+	Paused       bool    `json:"paused"`
+	StartSeconds float64 `json:"start_seconds"`
+	StopSeconds  float64 `json:"stop_seconds"`
+}
+
 type PlannerRuntime struct {
-	Preferred    map[string]string `json:"preferred,omitempty"`
-	Mode         string            `json:"mode"`
-	LiveModels   []string          `json:"live_models"`
-	ShadowModels map[string]string `json:"shadow_models"`
-	Failures     map[string]int    `json:"failures"`
+	Runtimes     map[string]RuntimePlacementState `json:"runtimes,omitempty"`
+	Preferred    map[string]string                `json:"preferred,omitempty"`
+	Mode         string                           `json:"mode"`
+	LiveModels   []string                         `json:"live_models"`
+	ShadowModels map[string]string                `json:"shadow_models"`
+	Failures     map[string]int                   `json:"failures"`
 }
 type PlannerStep struct {
 	Mechanism string            `json:"mechanism,omitempty"`

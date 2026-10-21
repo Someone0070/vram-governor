@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/planner"
@@ -13,6 +14,7 @@ import (
 )
 
 func (m *Manager) setPlannerRuntimeLocked(v store.PlannerRuntime) {
+	m.planner.runtimes = v.Runtimes
 	m.planner.mode = v.Mode
 	m.planner.liveModels = append([]string{}, v.LiveModels...)
 	m.planner.shadowModels = v.ShadowModels
@@ -30,9 +32,12 @@ func (m *Manager) applyPlannerRuntime(v store.PlannerRuntime) {
 func (m *Manager) PlannerRuntime() store.PlannerRuntime {
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
-	v := store.PlannerRuntime{Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), ShadowModels: map[string]string{}, Failures: map[string]int{}, Preferred: map[string]string{}}
+	v := store.PlannerRuntime{Runtimes: map[string]runtimePlacementState{}, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), ShadowModels: map[string]string{}, Failures: map[string]int{}, Preferred: map[string]string{}}
 	if v.Mode == "" {
 		v.Mode = "shadow"
+	}
+	for k, state := range m.planner.runtimes {
+		v.Runtimes[k] = state
 	}
 	for k, target := range m.planner.preferred {
 		v.Preferred[k] = target
@@ -46,7 +51,13 @@ func (m *Manager) PlannerRuntime() store.PlannerRuntime {
 	return v
 }
 func (m *Manager) plannerLiveLocked(model string) bool {
-	return m.planner.mode == "live" && m.planner.shadowModels[model] == "" && (len(m.planner.liveModels) == 0 || containsString(m.planner.liveModels, model))
+	if m.planner.mode != "live" || m.planner.shadowModels[model] != "" {
+		return false
+	}
+	if runtimeModelClass(model) != "" {
+		return containsString(m.planner.liveModels, model)
+	}
+	return len(m.planner.liveModels) == 0 || containsString(m.planner.liveModels, model)
 }
 func (m *Manager) plannerLive(model string) bool {
 	m.planner.mu.Lock()
@@ -56,7 +67,7 @@ func (m *Manager) plannerLive(model string) bool {
 func (m *Manager) plannerPreferred(model string) string {
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
-	if !m.plannerLiveLocked(model) {
+	if !m.plannerLiveLocked(model) && !(runtimeModelClass(model) != "" && m.plannerPlacementLiveLocked(planner.Placement{ID: m.planner.preferred[model], Model: model, RuntimeClass: runtimeModelClass(model)})) {
 		return ""
 	}
 	return m.planner.preferred[model]
@@ -65,10 +76,16 @@ func (m *Manager) plannerPreferred(model string) string {
 // plannerAdmissionBlocked fences only a draining placement. The mode check
 // makes shadow an immediate admission kill switch, including during node I/O.
 func (m *Manager) plannerAdmissionBlocked(t Target, model string) bool {
+	if class := runtimeClass(t.Adapter); class != "" {
+		model = runtimeModel(class)
+	}
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
-	if !m.plannerLiveLocked(model) {
+	if !m.plannerPlacementLiveLocked(planner.Placement{ID: t.ID, Model: model, RuntimeClass: runtimeClass(t.Adapter)}) {
 		return false
+	}
+	if m.planner.runtimes[t.ID].Paused {
+		return true
 	}
 	for _, a := range m.planner.active {
 		if a.FinishedAt != nil {
@@ -90,10 +107,19 @@ func (m *Manager) plannerEligibleSnapshot(s planner.Snapshot) planner.Snapshot {
 	defer m.planner.mu.Unlock()
 	candidates := []planner.Placement{}
 	for _, p := range s.Candidates {
+		protected := false
+		for _, old := range s.Placements {
+			if old.RuntimeClass != "" && !m.plannerPlacementLiveLocked(old) && old.NodeID == p.NodeID && cardsOverlap(old.Cards, p.Cards) && !planner.Same(old, p) {
+				protected = true
+			}
+		}
+		if protected {
+			continue
+		}
 		if m.planner.unusable[p.Model+"/"+p.ID] {
 			continue
 		}
-		if m.plannerLiveLocked(p.Model) {
+		if m.plannerPlacementLiveLocked(p) {
 			candidates = append(candidates, p)
 			continue
 		}
@@ -178,7 +204,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 	}
 	preferred := map[string]string{}
 	for _, h := range d.Plan.Holds {
-		if m.plannerLive(h.Placement.Model) {
+		if m.plannerPlacementLive(h.Placement) {
 			preferred[h.Placement.Model] = h.Placement.ID
 		}
 	}
@@ -187,7 +213,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 		m.planner.mu.Unlock()
 		return nil
 	}
-	runtime := store.PlannerRuntime{Mode: m.planner.mode, LiveModels: m.planner.liveModels, Failures: m.planner.failures, ShadowModels: m.planner.shadowModels, Preferred: preferred}
+	runtime := store.PlannerRuntime{Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: m.planner.liveModels, Failures: m.planner.failures, ShadowModels: m.planner.shadowModels, Preferred: preferred}
 	if journal, ok := m.store.(store.PlannerExecutorStore); ok {
 		if err := journal.SavePlannerRuntime(ctx, runtime); err != nil {
 			m.planner.mu.Unlock()
@@ -204,7 +230,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 	// serializes all cards, including overlaps between different router routes.
 	for _, h := range d.Plan.Holds {
 		p := h.Placement
-		if !m.plannerLive(p.Model) {
+		if !m.plannerPlacementLive(p) {
 			continue
 		}
 		resident := false
@@ -217,12 +243,20 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 			continue
 		}
 		a := store.PlannerAction{ID: d.ID + ":" + p.Model, PlanID: d.ID, Action: planner.Action{Kind: "load", Model: p.Model, To: p.ID}, State: "running", StartedAt: time.Now().UTC(), Parked: []string{}}
+		reasons := []string{}
+		for _, reason := range d.Plan.Actions {
+			if reason.To == p.ID || reason.From != "" {
+				reasons = append(reasons, reason.Reason)
+			}
+		}
+		a.Action.Reason = strings.Join(reasons, "; ")
 		allowed := true
+		restarts := []store.PlannerStep{}
 		for _, old := range s.Placements {
 			if old.Model != p.Model && (old.NodeID != p.NodeID || !cardsOverlap(old.Cards, p.Cards)) {
 				continue
 			}
-			if !m.plannerLive(old.Model) {
+			if !m.plannerPlacementLive(old) {
 				allowed = false
 				break
 			}
@@ -232,9 +266,34 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 					park = true
 				}
 			}
+			if park && old.RuntimeClass != "" {
+				allowed = false
+				break
+			}
 			if park {
 				a.Steps = append(a.Steps, store.PlannerStep{Kind: "park", Placement: old})
 				a.Action.Kind = "park-and-move"
+			}
+			if old.RuntimeClass != "" {
+				queued := false
+				for _, j := range s.Jobs {
+					queued = queued || j.Model == old.Model
+				}
+				if queued {
+					found := false
+					for _, h := range d.Plan.Holds {
+						q := h.Placement
+						if q.Model == old.Model && q.ID != old.ID && (q.NodeID != p.NodeID || !cardsOverlap(q.Cards, p.Cards)) && m.plannerPlacementLive(q) {
+							restarts = append(restarts, store.PlannerStep{Kind: "load", Placement: q})
+							found = true
+							break
+						}
+					}
+					if !found {
+						allowed = false
+						break
+					}
+				}
 			}
 			a.Steps = append(a.Steps, store.PlannerStep{Kind: "unload", Placement: old})
 			a.Action.From = old.ID
@@ -242,6 +301,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 		if !allowed {
 			continue
 		}
+		a.Steps = append(a.Steps, restarts...)
 		a.Steps = append(a.Steps, store.PlannerStep{Kind: "load", Placement: p}, store.PlannerStep{Kind: "resume", Placement: p})
 		if err = m.bindPlannerSteps(ctx, &a); err != nil {
 			return err
@@ -257,7 +317,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 	}
 	// A plan can shed a redundant resident without loading a new copy.
 	for _, action := range d.Plan.Actions {
-		if action.From == "" || !m.plannerLive(action.Model) {
+		if action.From == "" || (runtimeModelClass(action.Model) == "" && !m.plannerLive(action.Model)) {
 			continue
 		}
 		var p planner.Placement
@@ -267,7 +327,16 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 				break
 			}
 		}
-		if p.ID == "" {
+		if p.RuntimeClass != "" {
+			busy := false
+			for _, j := range s.Jobs {
+				busy = busy || j.Model == p.Model
+			}
+			if busy {
+				continue
+			}
+		}
+		if p.ID == "" || !m.plannerPlacementLive(p) {
 			continue
 		}
 		a := store.PlannerAction{ID: d.ID + ":" + p.ID + ":" + p.Model, PlanID: d.ID, Action: action, State: "running", StartedAt: time.Now().UTC()}
@@ -313,7 +382,7 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	a := rows[len(rows)-1]
-	if !a.Rollback && !m.plannerLive(a.Action.Model) {
+	if !a.Rollback && !m.plannerActionLive(a) {
 		// Completed node commands are observed below; undo a move whose new copy
 		// has not loaded yet. Parked jobs remain queued with their resume state.
 		loaded := false
@@ -330,6 +399,9 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 		return true, m.finishPlannerAction(ctx, &a)
 	}
 	step := a.Steps[a.Next]
+	if !a.Rollback && step.Placement.RuntimeClass != "" && !m.plannerPlacementLive(step.Placement) {
+		return true, m.rollbackPlannerAction(ctx, &a, "planner switched to shadow")
+	}
 	var done bool
 	switch step.Kind {
 	case "park":
@@ -364,6 +436,11 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 	return true, nil
 }
 func (m *Manager) plannerResident(ctx context.Context, p planner.Placement) bool {
+	if p.RuntimeClass != "" {
+		m.planner.mu.Lock()
+		defer m.planner.mu.Unlock()
+		return !m.planner.runtimes[p.ID].Paused
+	}
 	if backing, ok := m.store.(store.InstanceStore); ok {
 		rows, err := backing.ListInstances(ctx)
 		if err == nil {
@@ -432,7 +509,7 @@ func (m *Manager) plannerResumeStep(ctx context.Context, a store.PlannerAction, 
 		case domain.WorkloadQueued, domain.WorkloadWaiting:
 			return false, nil
 		case domain.WorkloadRunning:
-			if w.Decision.TargetID != p.ID && m.plannerLive(a.Action.Model) {
+			if w.Decision.TargetID != p.ID && m.plannerActionLive(a) {
 				return false, nil
 			}
 		}
@@ -440,6 +517,9 @@ func (m *Manager) plannerResumeStep(ctx context.Context, a store.PlannerAction, 
 	return true, nil
 }
 func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerAction, p planner.Placement, hot bool) (bool, error) {
+	if p.RuntimeClass != "" {
+		return m.plannerRuntimeStep(ctx, a, p, hot)
+	}
 	mechanism := ""
 	if a.Next < len(a.Steps) {
 		mechanism = a.Steps[a.Next].Mechanism
@@ -493,6 +573,9 @@ func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerActi
 	if hot {
 		for _, t := range m.Targets() {
 			if t.NodeID != p.NodeID || !cardsOverlap(p.Cards, targetAccelerators(t)) {
+				continue
+			}
+			if runtimeClass(t.Adapter) != "" && !m.plannerResident(ctx, planner.Placement{ID: t.ID, RuntimeClass: runtimeClass(t.Adapter)}) {
 				continue
 			}
 			for _, model := range t.ResidentModels {
@@ -585,7 +668,7 @@ func (m *Manager) finishPlannerAction(ctx context.Context, a *store.PlannerActio
 	}
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
-	v := store.PlannerRuntime{Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), Failures: map[string]int{}, ShadowModels: map[string]string{}, Preferred: m.planner.preferred}
+	v := store.PlannerRuntime{Runtimes: m.planner.runtimes, Mode: m.planner.mode, LiveModels: append([]string{}, m.planner.liveModels...), Failures: map[string]int{}, ShadowModels: map[string]string{}, Preferred: m.planner.preferred}
 	for k, n := range m.planner.failures {
 		v.Failures[k] = n
 	}

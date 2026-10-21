@@ -69,14 +69,19 @@ func groups(s Snapshot) []group {
 	return out
 }
 func valid(s Snapshot, p Placement, jobs []Job) bool {
-	if p.Slots < 1 || p.Context < 1 || !speedKnown(p, jobs) || len(p.Cards) == 0 || (!selectedCurrent(s, p) && !positive(p.LoadSeconds)) {
+	for _, old := range s.Placements {
+		if runtimeRunning(s, old) && overlap(old, p) && !Same(old, p) {
+			return false
+		}
+	}
+	if p.Slots < 1 || (p.RuntimeClass == "" && p.Context < 1) || !speedKnown(p, jobs) || len(p.Cards) == 0 || (!selectedCurrent(s, p) && !positive(p.LoadSeconds)) {
 		return false
 	}
 	cards := map[string]bool{}
 	for _, n := range s.Nodes {
 		if n.ID == p.NodeID {
 			for _, c := range n.Cards {
-				cards[c.ID] = !c.Blocked
+				cards[c.ID] = !c.Blocked && (p.RuntimeClass == "" || (p.VRAMMiB[c.ID] > 0 && p.VRAMMiB[c.ID] <= c.TotalMiB))
 			}
 		}
 	}
@@ -88,6 +93,24 @@ func valid(s Snapshot, p Placement, jobs []Job) bool {
 		seen[c] = true
 	}
 	for _, j := range jobs {
+		if p.RuntimeClass != "" {
+			if j.Running && j.PlacementID != p.ID {
+				return false
+			}
+			if j.TargetID != "" && j.TargetID != p.ID {
+				return false
+			}
+			if j.EligibleTargets != nil {
+				found := false
+				for _, id := range j.EligibleTargets {
+					found = found || id == p.ID
+				}
+				if !found {
+					return false
+				}
+			}
+			continue
+		}
 		need := max(j.Context, int(math.Ceil(j.PromptTokens+j.OutputTokens)))
 		if need > p.Context || (p.MaxContext > 0 && need > p.MaxContext) || (j.PromptTokens > 0 && p.PromptTPS <= 0) {
 			return false
@@ -139,6 +162,17 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 				kept[i] = true
 			}
 		}
+		if old.RuntimeClass != "" {
+			conflict := false
+			for _, p := range chosen {
+				if p.ID != "" && overlap(old, p) && !Same(old, p) {
+					conflict = true
+				}
+			}
+			if !conflict || runtimeRunning(s, old) {
+				kept[i] = true
+			}
+		}
 		if kept[i] {
 			continue
 		}
@@ -154,6 +188,9 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 		}
 		releases[i] = old.LoadingSeconds + park + old.UnloadSeconds
 		kind := "unload"
+		if old.RuntimeClass != "" {
+			kind = "runtime-stop"
+		}
 		if running {
 			kind = "park-and-move"
 		}
@@ -207,6 +244,9 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 		}
 		setup := p.LoadSeconds
 		kind := "load"
+		if p.RuntimeClass != "" {
+			kind = "runtime-start"
+		}
 		if keep {
 			setup = p.LoadingSeconds
 			kind = "keep"
@@ -237,7 +277,7 @@ func evaluate(s Snapshot, gs []group, chosen []Placement) Plan {
 					}
 				}
 				if !exists {
-					out.Actions = append(out.Actions, Action{Kind: "unload", Model: prior.Placement.Model, From: prior.Placement.ID, Start: prior.Finish, Finish: prior.Finish + prior.Placement.UnloadSeconds})
+					out.Actions = append(out.Actions, Action{Kind: stopKind(prior.Placement), Model: prior.Placement.Model, From: prior.Placement.ID, Start: prior.Finish, Finish: prior.Finish + prior.Placement.UnloadSeconds})
 				}
 			}
 		}
@@ -564,6 +604,7 @@ func SearchWithBudget(s Snapshot, maxEvaluations int) Plan {
 		}
 		a.Reason = fmt.Sprintf("%s %s on %s: drains %d jobs in %.1f s vs %.1f s keeping placement; switch costs %.1f s", a.Kind, a.Model, destination, count, finishFor(best), finishFor(baseline), a.Finish-a.Start)
 	}
+	explainRuntimeActions(s, baseline, &best)
 	best.Evaluations = evaluations
 	return annotateEvidence(s, best)
 }
