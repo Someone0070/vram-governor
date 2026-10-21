@@ -406,6 +406,8 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	if window > 0 {
 		deadline = time.Now().Add(time.Duration(window * float64(time.Second)))
 	}
+	// Make transition timing available before generation filters unknown loads.
+	views = plannerLoadViews(views, records, transitions, s.Jobs)
 	var generated []planner.Placement
 	if budget := planner.BudgetFromContext(ctx); budget != nil {
 		generated = planner.CandidatesWithin(s.Nodes, views, s.Jobs, warm, budget)

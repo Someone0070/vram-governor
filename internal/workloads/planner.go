@@ -24,34 +24,39 @@ type plannerControl struct {
 	diskInvalid    map[string]bool
 	observedDigest string
 
-	passStarted       time.Time
-	passCompleted     time.Time
-	passExpected      time.Duration
-	passCost          capability.Distribution
-	passError         string
-	passStop          string
-	decisionReadMu    sync.Mutex
-	decisionReadBytes uint64
-	decisionReadTime  time.Duration
-	scoresLoaded      bool
-	pendingScores     map[string]store.PlannerDecision
-	scatterAfter      time.Time
-	scatterIDs        map[string]bool
-	scatterRatios     []float64
-	scatterEvidence   map[string]plannerRatio
-	scatterMu         sync.Mutex
-	snapshotKey       string
-	snapshotCache     planner.Snapshot
-	capViews          []planner.CapabilityView
-	historyAfter      time.Time
-	historyRows       map[string]trace.Record
-	runtimeFacts      map[string]runtimeSample
-	historyMu         sync.Mutex
-	objective         planner.Objective
-	improvementCurve  planner.ImprovementCurve
-	evaluationSamples capability.Distribution
-	queueIntervals    capability.Distribution
-	queueChangedAt    time.Time
+	passStarted                                         time.Time
+	passCompleted                                       time.Time
+	passExpected                                        time.Duration
+	passCost                                            capability.Distribution
+	passError                                           string
+	passStop                                            string
+	decisionReadMu                                      sync.Mutex
+	decisionReadBytes                                   uint64
+	decisionReadTime                                    time.Duration
+	scoresLoaded                                        bool
+	pendingScores                                       map[string]store.PlannerDecision
+	scatterAfter                                        time.Time
+	scatterIDs                                          map[string]bool
+	scatterRatios                                       []float64
+	scatterEvidence                                     map[string]plannerRatio
+	scatterMu                                           sync.Mutex
+	snapshotKey                                         string
+	snapshotCache                                       planner.Snapshot
+	capViews                                            []planner.CapabilityView
+	historyAfter                                        time.Time
+	historyRows                                         map[string]trace.Record
+	runtimeFacts                                        map[string]runtimeSample
+	historyMu                                           sync.Mutex
+	objective                                           planner.Objective
+	improvementCurve                                    planner.ImprovementCurve
+	exploration                                         planner.ExplorationState
+	passEvaluations, passFloorCovered, passFloorOptions int
+	passBestAlternativeGain                             float64
+	passFloorComplete                                   bool
+	passAlternativeEvaluated                            bool
+	evaluationSamples                                   capability.Distribution
+	queueIntervals                                      capability.Distribution
+	queueChangedAt                                      time.Time
 
 	runtimes     map[string]runtimePlacementState
 	ramPlan      planner.Plan
@@ -230,6 +235,10 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	plan := planner.SearchWithin(snapshot, budget, keep)
 	m.planner.mu.Lock()
 	m.planner.passStop = budget.Reason()
+	m.planner.passEvaluations = plan.Evaluations
+	m.planner.passFloorCovered, m.planner.passFloorOptions = plan.FloorCovered, plan.FloorOptions
+	m.planner.passFloorComplete = plan.FloorComplete
+	m.planner.passBestAlternativeGain, m.planner.passAlternativeEvaluated = plan.BestAlternativeGain, plan.AlternativeEvaluated
 	m.planner.mu.Unlock()
 	if plan.Evaluations > 0 {
 		m.planner.mu.Lock()

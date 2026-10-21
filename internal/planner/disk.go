@@ -271,6 +271,25 @@ func withoutFetch(s Snapshot) Snapshot {
 // itself by appearing in its own baseline. No separate fixed work allowance.
 func searchDisk(s Snapshot, budget int) Plan {
 	s = Canonical(s)
+	// A production pass has one floor over the whole snapshot. Searching the
+	// no-fetch neighborhood first could spend the entire budget before any
+	// fetch option is considered. Keep remains the no-fetch counterfactual.
+	if s.budget != nil {
+		base := Keep(withoutFetch(s))
+		if s.incumbent != nil {
+			base = *s.incumbent
+		}
+		s.incumbent = &base
+		best := searchCore(s, budget)
+		for _, a := range best.Actions {
+			if a.Kind == "fetch" && !(modelFinish(s, best, a.Model) < modelFinish(s, base, a.Model)) {
+				base.Evaluations, base.FloorCovered, base.FloorOptions = best.Evaluations, best.FloorCovered, best.FloorOptions
+				base.FloorComplete, base.AlternativeEvaluated, base.BestAlternativeGain = best.FloorComplete, best.AlternativeEvaluated, best.BestAlternativeGain
+				return base
+			}
+		}
+		return best
+	}
 	baseline := searchCore(withoutFetch(s), budget)
 	if baseline.PredictionUnknown {
 		return baseline

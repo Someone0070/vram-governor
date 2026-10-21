@@ -152,17 +152,22 @@ type Hold struct {
 	Finish    float64   `json:"finish"`
 }
 type Plan struct {
-	BudgetStop       string             `json:"budget_stop,omitempty"`
-	Objective        Objective          `json:"objective"`
-	ExpectedCost     float64            `json:"expected_cost"`
-	CostSpread       float64            `json:"cost_spread"`
-	ExpectedGain     float64            `json:"expected_gain"`
-	ExpectedLoss     float64            `json:"expected_loss"`
-	ExplorationValue float64            `json:"exploration_value"`
-	MeanFirstToken   float64            `json:"mean_first_token"`
-	P90FirstToken    float64            `json:"p90_first_token"`
-	P90Completion    float64            `json:"p90_completion"`
-	FirstTokens      map[string]float64 `json:"first_tokens,omitempty"`
+	FloorComplete        bool               `json:"floor_complete"`
+	FloorCovered         int                `json:"floor_covered"`
+	FloorOptions         int                `json:"floor_options"`
+	BestAlternativeGain  float64            `json:"best_alternative_gain"`
+	AlternativeEvaluated bool               `json:"alternative_evaluated"`
+	BudgetStop           string             `json:"budget_stop,omitempty"`
+	Objective            Objective          `json:"objective"`
+	ExpectedCost         float64            `json:"expected_cost"`
+	CostSpread           float64            `json:"cost_spread"`
+	ExpectedGain         float64            `json:"expected_gain"`
+	ExpectedLoss         float64            `json:"expected_loss"`
+	ExplorationValue     float64            `json:"exploration_value"`
+	MeanFirstToken       float64            `json:"mean_first_token"`
+	P90FirstToken        float64            `json:"p90_first_token"`
+	P90Completion        float64            `json:"p90_completion"`
+	FirstTokens          map[string]float64 `json:"first_tokens,omitempty"`
 
 	PredictionUnknown bool         `json:"prediction_unknown,omitempty"`
 	Holds             []Hold       `json:"holds"`

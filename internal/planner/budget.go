@@ -145,6 +145,8 @@ type PassBudget struct {
 	softLimit                        uint64
 	peakHeap                         uint64
 	curve, recent                    ImprovementCurve
+	floorPending                     bool
+	exploration                      *ExplorationState
 	stopped                          bool
 	reason                           string
 }
@@ -231,7 +233,7 @@ func (b *PassBudget) Check() bool {
 		b.stopped = true
 		b.unitInterrupted = !b.unitStarted.IsZero()
 	}
-	if !b.stopped && b.curve.Evaluations > 0 {
+	if !b.stopped && !b.floorPending && b.unitStarted.IsZero() && b.curve.Evaluations > 0 {
 		curve := b.curve
 		curve.Seconds = time.Since(b.started).Seconds()
 		curve.Bytes = subtract(stat.HeapAlloc, b.allocationStart)
@@ -252,6 +254,9 @@ func (b *PassBudget) Reason() string {
 	return b.reason
 }
 func SearchWithin(s Snapshot, b *PassBudget, baseline ...Plan) Plan {
+	if b != nil {
+		b.floorPending = true
+	}
 	if len(baseline) > 0 {
 		s.incumbent = &baseline[0]
 	}

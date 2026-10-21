@@ -25,7 +25,16 @@ func groups(s Snapshot) []group {
 				break
 			}
 			key := placementKey(p)
-			if p.Model == model && !seen[key] && valid(s, p, jobs) {
+			feasible := false
+			if p.Model == model && !seen[key] {
+				for _, j := range jobs {
+					if valid(s, p, []Job{j}) {
+						feasible = true
+						break
+					}
+				}
+			}
+			if feasible {
 				g.candidates = append(g.candidates, p)
 				seen[key] = true
 			}

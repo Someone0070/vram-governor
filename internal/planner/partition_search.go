@@ -209,8 +209,13 @@ func searchCore(s Snapshot, budget int) Plan {
 		return placementKey(candidates[i]) < placementKey(candidates[j])
 	})
 	evaluations := 0
+	floorCovered, floorTotal := 0, 0
+	bestAlternativeGain := math.Inf(-1)
+	alternativeEvaluated := false
+	completed := false
 	allowed := func() bool { return !s.budget.Check() && (budget <= 0 || evaluations < budget) }
 	compare := func(ps []Placement) bool {
+		completed = false
 		if !allowed() || !s.budget.StartUnit() {
 			return false
 		}
@@ -219,27 +224,70 @@ func searchCore(s Snapshot, budget int) Plan {
 		s.budget.FinishUnit()
 		// FinishUnit may stop the pass after a complete evaluation. Preserve that
 		// result; only an evaluation interrupted inside its event loop is invalid.
-		if (s.budget != nil && s.budget.unitInterrupted) || !safeMoves(s, trial) {
+		if s.budget != nil && s.budget.unitInterrupted {
+			return false
+		}
+		completed = true
+		s.budget.ObserveObjective(trial.ExpectedCost)
+		if !samePartition(ps, planPlacements(baseline)) && len(trial.Unplaced) == len(baseline.Unplaced) {
+			bestAlternativeGain = math.Max(bestAlternativeGain, baseline.ExpectedCost-trial.ExpectedCost)
+			alternativeEvaluated = true
+		}
+		if !safeMoves(s, trial) {
+			s.budget.ObserveImprovement(0)
 			return false
 		}
 		trial.ExplorationValue = explorationValue(s, baseline, trial)
+
 		if len(trial.Unplaced) < len(best.Unplaced) || len(trial.Unplaced) == len(best.Unplaced) && (trial.ExpectedCost-trial.ExplorationValue < best.ExpectedCost-best.ExplorationValue || trial.ExpectedCost-trial.ExplorationValue == best.ExpectedCost-best.ExplorationValue && trial.MeanCompletion < best.MeanCompletion) {
 			comparable := len(trial.Unplaced) == len(best.Unplaced)
 			gain := best.ExpectedCost - best.ExplorationValue - (trial.ExpectedCost - trial.ExplorationValue)
 			best, selected = trial, ps
-			if comparable {
-				s.budget.ObserveImprovement(gain)
+			if !comparable {
+				gain = 0
 			}
+			s.budget.ObserveImprovement(gain)
 			return true
 		}
 		s.budget.ObserveImprovement(0)
 		return false
 	}
-	// Measure the most promising ranked change before exact enumeration starts
-	// with the empty partition. Otherwise an invalid empty trial supplies a
-	// misleading flat curve before any useful alternative has been attempted.
-	if s.budget != nil && len(candidates) > 0 {
-		compare(insertPartition(selected, candidates[0]))
+	state := &ExplorationState{}
+	if s.budget != nil {
+		s.budget.floorPending = true
+		if s.budget.exploration == nil {
+			s.budget.exploration = state
+		}
+		state = s.budget.exploration
+	}
+	s.incumbent = &baseline
+	walker := newFloorWalker(s, candidates, state)
+	for allowed() {
+		option, ok := walker.nextFloor(state)
+		floorTotal = state.total
+		if !ok {
+			break
+		}
+		compare(floorPlacements(planPlacements(baseline), walker.candidates, option))
+		if !completed {
+			break
+		}
+		floorCovered++
+		state.cursor, state.haveCursor = option, true
+		state.evaluated++
+		if state.evaluated >= state.total {
+			state.evaluated = 0
+			state.refresh = true
+		}
+		if floorCovered == floorTotal {
+			break
+		}
+	}
+	if s.budget != nil {
+		s.budget.floorPending = floorCovered < floorTotal || state.scanning
+		if budget > 0 && evaluations >= budget && s.budget.floorPending && !s.budget.stopped {
+			s.budget.reason, s.budget.stopped = "evaluation budget", true
+		}
 	}
 	// The exponent is the actual number of placement alternatives, not cards.
 	exact := math.Exp2(float64(len(candidates)))
@@ -342,5 +390,11 @@ func searchCore(s Snapshot, budget int) Plan {
 	explainActions(s, baseline, &best)
 	explainRuntimeActions(s, baseline, &best)
 	best.Evaluations = evaluations
+	best.FloorCovered, best.FloorOptions = floorCovered, floorTotal
+	best.FloorComplete = !state.scanning && floorCovered == floorTotal
+	best.AlternativeEvaluated = alternativeEvaluated
+	if alternativeEvaluated {
+		best.BestAlternativeGain = bestAlternativeGain
+	}
 	return annotateEvidence(s, best)
 }

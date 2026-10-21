@@ -24,7 +24,7 @@ func (m *Manager) plannerHealthLocked() map[string]any {
 	if !healthy && reason == "" {
 		reason = "pass exceeded measured expected duration"
 	}
-	return map[string]any{"healthy": healthy, "health_reason": reason, "pass_started_at": m.planner.passStarted, "last_completed_at": m.planner.passCompleted, "expected_pass_seconds": m.planner.passExpected.Seconds(), "budget_stop": m.planner.passStop}
+	return map[string]any{"healthy": healthy, "health_reason": reason, "pass_started_at": m.planner.passStarted, "last_completed_at": m.planner.passCompleted, "expected_pass_seconds": m.planner.passExpected.Seconds(), "budget_stop": m.planner.passStop, "evaluations": m.planner.passEvaluations, "floor_covered": m.planner.passFloorCovered, "floor_options": m.planner.passFloorOptions, "floor_complete": m.planner.passFloorComplete, "best_alternative_gain": m.planner.passBestAlternativeGain, "alternative_evaluated": m.planner.passAlternativeEvaluated}
 }
 func (m *Manager) beginPlannerPass(ctx context.Context) (context.Context, func(error)) {
 	releaseMemory := planner.EnterPlanning()
@@ -41,6 +41,10 @@ func (m *Manager) beginPlannerPass(ctx context.Context) (context.Context, func(e
 		}
 	}
 	m.planner.passStarted = now
+	m.planner.passStop = ""
+	m.planner.passFloorComplete = false
+	m.planner.passEvaluations, m.planner.passFloorCovered, m.planner.passFloorOptions = 0, 0, 0
+	m.planner.passBestAlternativeGain, m.planner.passAlternativeEvaluated = 0, false
 	m.planner.passExpected = time.Duration(expected * float64(time.Second))
 	window := m.planner.queueIntervals.Mean
 	m.planner.mu.Unlock()
@@ -50,6 +54,7 @@ func (m *Manager) beginPlannerPass(ctx context.Context) (context.Context, func(e
 	}
 	m.planner.mu.Lock()
 	budget.UseRecentCurve(m.planner.improvementCurve)
+	budget.UseExplorationState(&m.planner.exploration)
 	m.planner.mu.Unlock()
 	if window > 0 {
 		budget.LimitWindow(time.Duration(window * float64(time.Second)))

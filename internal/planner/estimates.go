@@ -158,6 +158,24 @@ func ResolveEstimates(p Placement, views []CapabilityView, tier string) Placemen
 	p = AttachDistributions(p, views, tier)
 	p.SpeedUnknown = !positive(p.DecodeTPS) || !positive(p.PromptTPS)
 	p.LoadSeconds, p.LoadEvidence = LoadEstimate(p.Model, p.Cards, views, tier)
+	if p.LoadEvidence == "same-model-measured-load" {
+		var samples []float64
+		for _, v := range views {
+			if v.Model != p.Model {
+				continue
+			}
+			for _, o := range v.Loads {
+				if o.Outcome == "loaded" && positive(o.WallSeconds) {
+					samples = append(samples, o.WallSeconds)
+				}
+			}
+		}
+		p.Load = capability.Measure(samples)
+		// Use the measured median for transferred tiers, retaining scatter and
+		// sample count rather than an unrelated model's donor distribution.
+		p.Load.Spread = math.Hypot(p.Load.Spread, p.Load.Mean-p.LoadSeconds)
+		p.Load.Mean = p.LoadSeconds
+	}
 	if p.Load.Count > 0 {
 		p.LoadSeconds = p.Load.Mean
 	}
@@ -165,7 +183,7 @@ func ResolveEstimates(p Placement, views []CapabilityView, tier string) Placemen
 }
 
 func LoadEstimate(model string, cards []string, views []CapabilityView, tier string) (float64, string) {
-	var exact, same, all []float64
+	var exact, same, all, modelLoads []float64
 	bytes := 0.0
 	for _, v := range views {
 		if v.Model == model && weightBytes(v) > 0 {
@@ -178,7 +196,30 @@ func LoadEstimate(model string, cards []string, views []CapabilityView, tier str
 		}
 	}
 	for _, v := range views {
+		if v.Model == model {
+			for _, o := range v.Loads {
+				if o.Outcome == "loaded" && positive(o.WallSeconds) {
+					modelLoads = append(modelLoads, o.WallSeconds)
+				}
+			}
+			if len(v.Loads) == 0 {
+				for _, seconds := range v.LoadTime {
+					if positive(seconds) {
+						modelLoads = append(modelLoads, seconds)
+					}
+				}
+			}
+		}
 		seconds := v.LoadTime[tier]
+		var samples []float64
+		for _, o := range v.Loads {
+			if o.Outcome == "loaded" && o.Tier == tier && positive(o.WallSeconds) {
+				samples = append(samples, o.WallSeconds)
+			}
+		}
+		if len(samples) > 0 {
+			seconds = median(samples)
+		}
 		if !positive(seconds) {
 			continue
 		}
@@ -209,6 +250,9 @@ func LoadEstimate(model string, cards []string, views []CapabilityView, tier str
 	}
 	if n := median(all); positive(n) {
 		return n, "tier-median-per-GB:" + tier
+	}
+	if n := median(modelLoads); positive(n) {
+		return n, "same-model-measured-load"
 	}
 	return -1, "unknown:" + tier
 }

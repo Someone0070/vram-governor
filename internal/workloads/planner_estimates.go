@@ -2,12 +2,16 @@ package workloads
 
 import (
 	"math"
+	"sort"
+	"strings"
 	"vram-governor/internal/capability"
+	"vram-governor/internal/domain"
 	"vram-governor/internal/planner"
 )
 
 func (m *Manager) plannerEstimates(p planner.Placement, views []planner.CapabilityView, records []capability.Record, tier string) planner.Placement {
 	p = planner.ResolveEstimates(p, views, tier)
+	p = measuredPlannerLoad(p, records, m.planner.transitions)
 	var speeds []capability.SpeedObservation
 	for _, r := range records {
 		if r.Speed != nil && r.Speed.Model == p.Model && r.Speed.TargetID == p.ID {
@@ -61,4 +65,62 @@ func (m *Manager) plannerEstimates(p planner.Placement, views []planner.Capabili
 		p.Exploration = false
 	}
 	return p
+}
+
+// Target/card/tier mismatches do not erase actual node-measured load times.
+// Transitions provide a median fallback only when the model has no capability
+// load measurement on any target. Unknown still stays unknown without evidence.
+func measuredPlannerLoad(p planner.Placement, records []capability.Record, transitions []*domain.ResidencyTransition) planner.Placement {
+	if p.LoadSeconds > 0 && !strings.HasPrefix(p.LoadEvidence, "unknown") {
+		return p
+	}
+	var samples []float64
+	for _, r := range records {
+		if o := r.Load; o != nil && o.Model == p.Model && o.Outcome == "loaded" && o.WallSeconds > 0 {
+			samples = append(samples, o.WallSeconds)
+		}
+	}
+	evidence := "same-model-measured-load"
+	if len(samples) == 0 {
+		evidence = "residency-transition-median"
+		for _, tr := range transitions {
+			if tr.Model == p.Model && tr.Status == domain.ResidencyTransitionSucceeded && tr.ToTier == domain.ResidencyHotVRAM && tr.FromTier != domain.ResidencyHotVRAM && tr.StartedAt != nil && tr.FinishedAt != nil {
+				if seconds := tr.FinishedAt.Sub(*tr.StartedAt).Seconds(); seconds > 0 {
+					samples = append(samples, seconds)
+				}
+			}
+		}
+	}
+	if len(samples) == 0 {
+		return p
+	}
+	sort.Float64s(samples)
+	n := len(samples)
+	seconds := samples[n/2]
+	if n%2 == 0 {
+		seconds = (samples[n/2-1] + seconds) / 2
+	}
+	d := capability.Measure(samples)
+	d.Spread = math.Sqrt(d.PredictiveVariance() + math.Pow(d.Mean-seconds, 2))
+	d.Mean = seconds
+	p.Load, p.LoadSeconds, p.LoadEvidence = d, seconds, evidence
+	return p
+}
+
+// Add timing-only donor views for models without capability load evidence.
+// These carry no speed/memory fit and cannot invent placement candidates.
+func plannerLoadViews(views []planner.CapabilityView, records []capability.Record, transitions []*domain.ResidencyTransition, jobs []planner.Job) []planner.CapabilityView {
+	out := append([]planner.CapabilityView(nil), views...)
+	seen := map[string]bool{}
+	for _, j := range jobs {
+		if seen[j.Model] {
+			continue
+		}
+		seen[j.Model] = true
+		p := measuredPlannerLoad(planner.Placement{Model: j.Model, LoadSeconds: -1, LoadEvidence: "unknown"}, records, transitions)
+		if p.LoadSeconds > 0 {
+			out = append(out, planner.CapabilityView{Model: j.Model, LoadTime: map[string]float64{"disk": p.LoadSeconds, "ram": p.LoadSeconds}})
+		}
+	}
+	return out
 }
