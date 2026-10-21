@@ -338,7 +338,7 @@ func (a *ControllerResidencyAdapter) transitionWithFrom(ctx context.Context, tar
 	if callErr != nil {
 		unresolved := strings.Contains(strings.ToLower(callErr.Error()), "unresolved")
 		keepPending := unresolved || errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) || runCtx.Err() != nil
-		if keepPending && strings.Contains(strings.ToLower(callErr.Error()), "unresolved") {
+		if keepPending && strings.Contains(strings.ToLower(callErr.Error()), "unresolved") && !strings.Contains(callErr.Error(), "is still running") {
 			// A signed command may have crossed the controller wait deadline
 			// after mutating the node. Reconcile through a fresh, read-only signed
 			// query before retaining the transition or issuing any inverse.

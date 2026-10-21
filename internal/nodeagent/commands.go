@@ -48,6 +48,7 @@ type commandProcessor struct {
 	// checkpoint driver can synchronously re-enter Handle for the signed
 	// command that implements one phase of a refresh; the context marker below
 	// makes that deliberate same-owner re-entry safe while other callers wait.
+	activeCommands         sync.Map // command ID -> idempotency key; excludes read-only ledger lookups
 	handleMu               sync.Mutex
 	mu                     sync.Mutex
 	results                map[string]wsproto.CommandResultPayload
@@ -899,6 +900,9 @@ func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPa
 	if err := p.authenticateCommand(command); err != nil {
 		return wsproto.CommandResultPayload{ID: command.ID, NodeID: p.cfg.NodeID, Error: err.Error(), CompletedAt: time.Now().UTC()}
 	}
+	if command.Command == wsproto.CommandStatus {
+		return p.commandStatus(ctx, command)
+	}
 	if command.Command == "disk_sync" {
 		return p.handleDiskSync(ctx, command)
 	}
@@ -969,6 +973,8 @@ func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPa
 		p.handleMu.Lock()
 		defer p.handleMu.Unlock()
 	}
+	p.activeCommands.Store(command.ID, command.IdempotencyKey)
+	defer p.activeCommands.Delete(command.ID)
 	p.mu.Lock()
 	stateLocked := true
 	defer func() {

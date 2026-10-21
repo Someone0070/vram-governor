@@ -63,8 +63,8 @@ func (m *Manager) markRuntimeFailed(target Target) {
 	m.signal()
 }
 
-func (m *Manager) runtimeUnavailable(target Target) bool {
-	if m.commandUnavailable(target) {
+func (m *Manager) runtimeUnavailable(target Target, model ...string) bool {
+	if m.commandUnavailable(target) && !(len(model) > 0 && m.residentUnderResidencyFence(context.Background(), target, model[0])) {
 		return true
 	}
 	if _, failed := m.runtimeFailures.Load(target.ID); failed {

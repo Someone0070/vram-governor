@@ -20,7 +20,7 @@ func (m *Manager) residencyRecoveryBusyLocked(target Target) bool {
 	return false
 }
 
-func (m *Manager) beginTargetResidencyRecovery(target Target) (func(), bool) {
+func (m *Manager) beginTargetResidencyRecovery(target Target, readOnly ...bool) (func(), bool) {
 	m.mu.RLock()
 	targets := make(map[string]Target, len(m.targets)+len(m.retiredTargets))
 	for id, active := range m.retiredTargets {
@@ -36,6 +36,9 @@ func (m *Manager) beginTargetResidencyRecovery(target Target) (func(), bool) {
 		return nil, false
 	}
 	for _, placement := range m.activePlacements {
+		if len(readOnly) > 0 && readOnly[0] {
+			continue
+		}
 		active := targets[placement.targetID]
 		if placement.targetID == target.ID || hasExact(targetAccelerators(target), placement.acceleratorID) || targetsShareAccelerator(active, target) {
 			return nil, false
@@ -55,7 +58,7 @@ func (m *Manager) beginTargetResidencyRecovery(target Target) (func(), bool) {
 
 // unresolvedResidencyBlocker keeps an uncertain mutation fenced between query
 // attempts. A failed load is terminal and cannot fence another target or model.
-func (m *Manager) unresolvedResidencyBlocker(ctx context.Context, target Target) string {
+func (m *Manager) unresolvedResidencyBlocker(ctx context.Context, target Target, servingModel ...string) string {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.recoveryTransitions))
 	for id := range m.recoveryTransitions {
@@ -76,6 +79,13 @@ func (m *Manager) unresolvedResidencyBlocker(ctx context.Context, target Target)
 		affected := m.targetByID(row.TargetID)
 		if affected.ID == "" {
 			affected = Target{ID: row.TargetID, AcceleratorID: row.AcceleratorID}
+		}
+		if len(servingModel) > 0 && residentServing(target, servingModel[0]) {
+			// A pending load for another model is not evidence that this resident
+			// disappeared. Only an actual transition unloading this model fences it.
+			if row.Model != servingModel[0] || row.ToTier == domain.ResidencyHotVRAM {
+				continue
+			}
 		}
 		if affected.ID == target.ID || targetsShareAccelerator(affected, target) {
 			return fmt.Sprintf("accelerator residency transition %s awaits authoritative recovery", id)

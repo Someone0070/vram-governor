@@ -108,6 +108,15 @@ func TestFailedLoadBackoffDoesNotDelayOtherTarget(t *testing.T) {
 	m, backing, target := eventTestManager(t)
 	target.Models, target.ResidentModels = []string{"broken"}, nil
 	m.RegisterTarget(target)
+	// This fixture starts empty on both the advertisement and durable projection.
+	old, err := backing.GetModelResidency(context.Background(), target.ID, "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.ObservedTier, old.DesiredTier = domain.ResidencyColdDisk, domain.ResidencyColdDisk
+	if _, err := backing.UpsertModelResidency(context.Background(), old); err != nil {
+		t.Fatal(err)
+	}
 	other := target
 	other.ID, other.Models = "node-other", []string{"next"}
 	m.RegisterTarget(other)

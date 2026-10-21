@@ -1,0 +1,142 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"vram-governor/internal/domain"
+	"vram-governor/internal/store"
+	"vram-governor/internal/wsproto"
+)
+
+func residencyMutation(command string) bool {
+	switch command {
+	case "load_model", "unload_model", "warm_model", "offload_model", "demote_model", "protect_warm_model", "cleanup_warm_model", "reverify_warm_model":
+		return true
+	}
+	return false
+}
+
+// Use successful, completed commands of this type on this node. The longest
+// measured duration permits known slow commands without inventing a grace time.
+// With no samples, retain the configured signed command window.
+func (s *Server) measuredNodeCommandDuration(ctx context.Context, command *domain.NodeCommand) time.Duration {
+	rows, err := s.workloadStore.ListNodeCommandRecovery(ctx, command.NodeID, "")
+	if err != nil {
+		return 0
+	}
+	var duration time.Duration
+	for _, row := range rows {
+		if row.Command == command.Command && row.Status == domain.NodeCommandSucceeded && !row.Uncertain && row.SentAt != nil && row.CompletedAt != nil {
+			duration = max(duration, row.CompletedAt.Sub(*row.SentAt))
+		}
+	}
+	return duration
+}
+
+func (s *Server) promoteResidencyCommand(ctx context.Context, command *domain.NodeCommand) (*domain.NodeCommand, error) {
+	promoted, err := s.workloadStore.PromoteNodeCommandUncertain(ctx, command.ID, command.NodeID, nil, "unresolved: command result missing; querying node ledger")
+	if err == nil && promoted != nil && promoted.Uncertain {
+		s.scheduleNodeRecovery(promoted.ID)
+	}
+	return promoted, err
+}
+
+// Each lookup has a fresh signed read-only window. Expiry of the mutation
+// prevents replay, not inspection of its durable result after a restart.
+func (s *Server) recoverCommandLedger(ctx context.Context, original *domain.NodeCommand) (map[string]any, bool, error) {
+	originalBody, _ := json.Marshal(nodeCommandPayload(original))
+	var originalWire map[string]any
+	_ = json.Unmarshal(originalBody, &originalWire)
+	args := map[string]any{"original_command_id": original.ID, "original_idempotency_key": original.IdempotencyKey, "original_command": originalWire}
+	result, err := s.executeNodeCommand(ctx, original.NodeID, wsproto.CommandStatus, args, "command-status:"+original.ID+":"+newCommandID())
+	if err != nil {
+		return nil, false, err
+	}
+	body, _ := json.Marshal(result)
+	var status wsproto.CommandStatusResult
+	if json.Unmarshal(body, &status) != nil || status.CommandID != original.ID || status.IdempotencyKey != original.IdempotencyKey {
+		return nil, false, fmt.Errorf("unresolved: node ledger identity mismatch")
+	}
+	switch status.Status {
+	case "running":
+		return nil, false, fmt.Errorf("unresolved: node command %s is still running", original.ID)
+	case "unknown":
+		if status.Observation != nil {
+			status.Result = status.Observation
+			status.Status = "failed"
+			if status.Result.OK {
+				status.Status = "succeeded"
+			}
+			return s.settleCommandLedger(ctx, original, status)
+		}
+		if status.Result != nil && status.Result.Error != "" {
+			if promoted, err := s.workloadStore.PromoteNodeCommandUncertain(ctx, original.ID, original.NodeID, nil, status.Result.Error); err == nil && promoted != nil {
+				*original = *promoted
+			}
+		}
+		// A pending intent surviving an agent restart is not a running process.
+		// Ask the runtime for actual state through the normal correlated query.
+		return nil, false, nil
+	case "succeeded", "failed":
+		return s.settleCommandLedger(ctx, original, status)
+	default:
+		return nil, false, fmt.Errorf("unresolved: invalid node command status %q", status.Status)
+	}
+}
+
+func (s *Server) settleCommandLedger(ctx context.Context, original *domain.NodeCommand, status wsproto.CommandStatusResult) (map[string]any, bool, error) {
+	result := status.Result
+	if result == nil || result.ID != original.ID || result.NodeID != original.NodeID || result.Uncertain || result.OK != (status.Status == "succeeded") {
+		return nil, false, fmt.Errorf("unresolved: invalid ledger result")
+	}
+	if result.OK {
+		fingerprint := wsproto.ResidencyCommandFingerprint(original.NodeID, original.Command, original.IdempotencyKey, original.Args)
+		if result.Result["command_fingerprint"] != fingerprint || result.Result["command_id"] != original.ID || result.Result["idempotency_key"] != original.IdempotencyKey {
+			return nil, false, fmt.Errorf("unresolved: ledger result binding mismatch")
+		}
+	}
+	for {
+		current, err := s.workloadStore.GetNodeCommand(ctx, original.ID)
+		if err != nil {
+			return nil, false, err
+		}
+		if current.Status == domain.NodeCommandSucceeded || current.Status == domain.NodeCommandFailed {
+			var observed map[string]any
+			_ = json.Unmarshal(current.Result, &observed)
+			if current.Status == domain.NodeCommandFailed {
+				return observed, true, nodeCommandFailure{message: current.Error}
+			}
+			return observed, true, nil
+		}
+		original = current
+		revision, uncertain := original.Revision, original.Uncertain
+		original.Result, _ = json.Marshal(result.Result)
+		original.Uncertain = false
+		original.EvidenceKind = "node_command_ledger"
+		original.Error = result.Error
+		original.CompletedAt = &result.CompletedAt
+		original.UpdatedAt = time.Now().UTC()
+		original.Status = domain.NodeCommandFailed
+		if result.OK {
+			original.Status = domain.NodeCommandSucceeded
+		}
+		_, err = s.workloadStore.CompareAndSwapNodeCommandRevision(ctx, original, revision, original.Attempts, uncertain, domain.NodeCommandQueued, domain.NodeCommandSent, domain.NodeCommandExpired)
+		if errors.Is(err, store.ErrNodeCommandConflict) && ctx.Err() == nil {
+			continue
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if s.workloads != nil {
+			s.workloads.NotifyResidencyRecovery()
+		}
+		if !result.OK {
+			return result.Result, true, nodeCommandFailure{message: result.Error}
+		}
+		return result.Result, true, nil
+	}
+}

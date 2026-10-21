@@ -190,6 +190,14 @@ func (s *Server) handleListNodeCommands(w http.ResponseWriter, r *http.Request) 
 
 func validateNodeCommand(command string, args map[string]any) error {
 	switch command {
+	case wsproto.CommandStatus:
+		if id, _ := args["original_command_id"].(string); id == "" {
+			return fmt.Errorf("original_command_id is required")
+		}
+		if key, _ := args["original_idempotency_key"].(string); key == "" {
+			return fmt.Errorf("original_idempotency_key is required")
+		}
+		return nil
 	case "resolve_instance", "start_instance", "stop_instance", "query_instances":
 		return wsproto.ValidateInstanceCommand(command, args)
 	case "checkpoint_slot_query", "checkpoint_slot_assign", "checkpoint_start", "checkpoint_pause", "checkpoint_save", "checkpoint_stop_confirm", "checkpoint_release", "checkpoint_reload", "checkpoint_restore", "checkpoint_reuse_verify", "checkpoint_resume", "checkpoint_rollback_resume", "checkpoint_cancel", "checkpoint_continue", "checkpoint_state_query":
@@ -346,11 +354,29 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 }
 
 func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeCommand) (map[string]any, error) {
+	if residencyMutation(stored.Command) && stored.Status == domain.NodeCommandSent && !stored.Uncertain {
+		promoted, err := s.promoteResidencyCommand(ctx, stored)
+		if err != nil {
+			return nil, err
+		}
+		stored = promoted
+	}
 	if stored.Uncertain {
 		// Durable uncertainty is query-first even for a fresh controller
 		// waiter/recovery pass. Never send the original mutation again after
 		// restart or reconnect.
 		return s.reconcileUncertainNodeCommand(ctx, stored)
+	}
+	if stored.Status == domain.NodeCommandSucceeded || stored.Status == domain.NodeCommandFailed {
+		var result map[string]any
+		_ = json.Unmarshal(stored.Result, &result)
+		if stored.Status == domain.NodeCommandFailed {
+			return result, nodeCommandFailure{message: stored.Error}
+		}
+		if err := s.projectRuntimeProfileResult(stored, result); err != nil {
+			return nil, err
+		}
+		return result, nil
 	}
 	// Delivery is bounded by the command expiry, not by the caller's shorter
 	// observation deadline. The wait below remains cancellable independently.
@@ -358,7 +384,15 @@ func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeComm
 		// The durable row remains queued/sent and the caller receives the
 		// delivery error; reconnect recovery owns the eventual retry.
 		s.log.Warn("node command delivery failed", "command_id", stored.ID, "node_id", stored.NodeID, "command", stored.Command, "err", err)
+		if residencyMutation(stored.Command) {
+			_, _ = s.promoteResidencyCommand(context.WithoutCancel(ctx), stored)
+			return nil, fmt.Errorf("unresolved: node command delivery failed: %w", err)
+		}
 		return nil, err
+	}
+	var recoveryAfter time.Duration
+	if residencyMutation(stored.Command) {
+		recoveryAfter = s.measuredNodeCommandDuration(ctx, stored)
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -386,6 +420,12 @@ func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeComm
 			}
 			return nil, fmt.Errorf("node command %s: %s", current.Status, current.Error)
 		}
+		if !current.Uncertain && current.SentAt != nil && recoveryAfter > 0 && time.Since(*current.SentAt) >= recoveryAfter && residencyMutation(current.Command) {
+			current, getErr = s.promoteResidencyCommand(ctx, current)
+			if getErr != nil {
+				return nil, getErr
+			}
+		}
 		if current.Uncertain {
 			return s.reconcileUncertainNodeCommand(ctx, current)
 		}
@@ -407,6 +447,12 @@ func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeComm
 		}
 		select {
 		case <-ctx.Done():
+			if residencyMutation(current.Command) {
+				recoveryCtx := context.WithoutCancel(ctx)
+				if promoted, err := s.promoteResidencyCommand(recoveryCtx, current); err == nil && promoted.Uncertain {
+					s.scheduleNodeRecovery(promoted.ID)
+				}
+			}
 			return nil, fmt.Errorf("node command did not complete: %w", ctx.Err())
 		case <-ticker.C:
 		}
@@ -513,7 +559,15 @@ func (s *Server) reconcileUncertainNodeCommand(ctx context.Context, original *do
 	if original == nil {
 		return nil, fmt.Errorf("uncertain node command is missing")
 	}
-	if !original.ExpiresAt.IsZero() && !time.Now().UTC().Before(original.ExpiresAt) {
+	if residencyMutation(original.Command) {
+		result, settled, statusErr := s.recoverCommandLedger(ctx, original)
+		if settled {
+			return result, statusErr
+		}
+		if statusErr != nil {
+			return nil, fmt.Errorf("unresolved: node command status query: %w", statusErr)
+		}
+	} else if !original.ExpiresAt.IsZero() && !time.Now().UTC().Before(original.ExpiresAt) {
 		s.scheduleNodeRecovery(original.ID)
 		return nil, fmt.Errorf("uncertain node command %s is outside its signed window; recovery is pending", original.ID)
 	}
@@ -538,7 +592,7 @@ func (s *Server) reconcileUncertainNodeCommand(ctx context.Context, original *do
 		if getErr != nil {
 			return nil, getErr
 		}
-		if !original.ExpiresAt.IsZero() && !time.Now().UTC().Before(original.ExpiresAt) {
+		if !residencyMutation(original.Command) && !original.ExpiresAt.IsZero() && !time.Now().UTC().Before(original.ExpiresAt) {
 			s.scheduleNodeRecovery(original.ID)
 			return nil, fmt.Errorf("authoritative query exceeded command expiry; recovery is pending for %s", original.ID)
 		}
@@ -1340,7 +1394,7 @@ func (s *Server) issueAuthoritativeQuery(ctx context.Context, original *domain.N
 	}
 	now := time.Now().UTC()
 	queryExpires := now.Add(10 * time.Minute)
-	if !original.ExpiresAt.IsZero() && original.ExpiresAt.Before(queryExpires) {
+	if !residencyMutation(original.Command) && !original.ExpiresAt.IsZero() && original.ExpiresAt.Before(queryExpires) {
 		// The read-only recovery query cannot extend the signed mutation's
 		// reconciliation window. Otherwise a connected silent node could keep
 		// this loop alive for a fresh ten-minute query after the original command
@@ -1453,7 +1507,7 @@ func (s *Server) settleUncertainOriginal(ctx context.Context, originalID string,
 		original.Error = ""
 	} else {
 		original.Status = domain.NodeCommandFailed
-		original.Error = fmt.Sprintf("authoritative query observed tier=%s runtime_identity=%v observed_fence=%v; expected tier=%s", observedTier, observed["runtime_identity"], observed["observed_after_fence"], expectedTier)
+		original.Error = fmt.Sprintf("%s; authoritative query observed tier=%s runtime_identity=%v observed_fence=%v; expected tier=%s", original.Error, observedTier, observed["runtime_identity"], observed["observed_after_fence"], expectedTier)
 	}
 	now := time.Now().UTC()
 	original.CompletedAt = &now
@@ -1518,6 +1572,12 @@ func (s *Server) dispatchNodeCommands(ctx context.Context, nodeID string) {
 		if command.Status != domain.NodeCommandQueued && command.Status != domain.NodeCommandSent {
 			continue
 		}
+		if residencyMutation(command.Command) && (command.Uncertain || command.Status == domain.NodeCommandSent || time.Now().UTC().After(command.ExpiresAt)) {
+			if promoted, err := s.promoteResidencyCommand(ctx, command); err == nil && promoted != nil {
+				s.scheduleNodeRecovery(promoted.ID)
+			}
+			continue
+		}
 		if command.Uncertain {
 			// An uncertain mutation crossed an external side-effect boundary.
 			// Reconnect recovery is query-first and must never redispatch it.
@@ -1543,6 +1603,13 @@ func (s *Server) dispatchNodeCommands(ctx context.Context, nodeID string) {
 }
 
 func (s *Server) sendNodeCommand(ctx context.Context, command *domain.NodeCommand) error {
+	if command.Command == "load_model" && s.workloads != nil {
+		targetID, _ := command.Args["target_id"].(string)
+		model, _ := command.Args["model"].(string)
+		if err := s.workloads.ValidateModelLoadCards(ctx, targetID, model); err != nil {
+			return err
+		}
+	}
 	if command.Status != domain.NodeCommandQueued && command.Status != domain.NodeCommandSent {
 		return fmt.Errorf("node command is not dispatchable: %s", command.Status)
 	}

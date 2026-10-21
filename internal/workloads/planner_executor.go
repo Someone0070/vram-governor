@@ -628,7 +628,7 @@ func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerActi
 	if target.ID == "" {
 		return m.plannerInstanceStep(ctx, a, p, hot)
 	}
-	desired := domain.ResidencyColdDisk
+	desired := reclaimResidencyTier(target)
 	if hot {
 		desired = domain.ResidencyHotVRAM
 	}

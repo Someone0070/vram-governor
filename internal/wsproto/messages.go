@@ -1346,3 +1346,14 @@ type ModelPool struct {
 	DecodeTPS        float64 `json:"decode_tps,omitempty"`
 	PromptTPS        float64 `json:"prompt_tps,omitempty"`
 }
+
+// CommandStatus is a read-only ledger lookup carried by a signed command.
+const CommandStatus = "command_status"
+
+type CommandStatusResult struct {
+	CommandID      string                `json:"command_id"`
+	IdempotencyKey string                `json:"idempotency_key"`
+	Status         string                `json:"status"`
+	Result         *CommandResultPayload `json:"result,omitempty"`
+	Observation    *CommandResultPayload `json:"observation,omitempty"`
+}

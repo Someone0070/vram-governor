@@ -237,6 +237,22 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 	errCh := make(chan error, 2)
 	capabilitiesCh := make(chan []wsproto.AdapterAdvertisement, 1)
 	commandResultsCh := make(chan wsproto.CommandResultPayload, 8)
+	commandQueue := make(chan wsproto.CommandPayload, cap(commandResultsCh))
+	go func() {
+		for {
+			select {
+			case <-sessionCtx.Done():
+				return
+			case command := <-commandQueue:
+				result := commands.Handle(sessionCtx, command)
+				select {
+				case commandResultsCh <- result:
+				case <-sessionCtx.Done():
+					return
+				}
+			}
+		}
+	}()
 	acknowledgedResults := make(chan string, 8)
 	telemetryCh := make(chan wsproto.TelemetryPayload, 1)
 	diskCh := make(chan wsproto.DiskInventoryPayload, 1)
@@ -289,9 +305,18 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 					}(command)
 					continue
 				}
-				result := commands.Handle(sessionCtx, command)
+				if command.Command == wsproto.CommandStatus {
+					go func(c wsproto.CommandPayload) {
+						result := commands.Handle(sessionCtx, c)
+						select {
+						case commandResultsCh <- result:
+						case <-sessionCtx.Done():
+						}
+					}(command)
+					continue
+				}
 				select {
-				case commandResultsCh <- result:
+				case commandQueue <- command:
 				case <-sessionCtx.Done():
 					return
 				}

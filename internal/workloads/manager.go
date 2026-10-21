@@ -5422,7 +5422,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		eligible := make([]Target, 0, len(targets))
 		for _, target := range targets {
 			_, circuitOpen := m.providerCircuitOpen(target.ID)
-			if target.Adapter != w.Request.Adapter || target.Cloud && w.Request.Egress == domain.EgressLocalOnly || m.runtimeUnavailable(target) || circuitOpen || m.targetRetryCoolingDown(w, target) || m.plannerAdmissionBlocked(target, req.Model) {
+			if target.Adapter != w.Request.Adapter || target.Cloud && w.Request.Egress == domain.EgressLocalOnly || m.runtimeUnavailable(target, req.Model) || circuitOpen || m.targetRetryCoolingDown(w, target) || m.plannerAdmissionBlocked(target, req.Model) {
 				continue
 			}
 			if req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
@@ -5616,7 +5616,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			blockers = append(blockers, target.ID+": planner is draining placement")
 			continue
 		}
-		if m.runtimeUnavailable(target) {
+		if m.runtimeUnavailable(target, req.Model) {
 			unlockAdmission()
 			blockers = append(blockers, coded(domain.BlockerNodeOffline, target.ID+": runtime unavailable or under calibration"))
 			continue
@@ -6374,7 +6374,7 @@ func (m *Manager) fastestPooledRoute(sorted []Target, w *domain.Workload, req Re
 	}
 	for i := range sorted {
 		candidate := sorted[i]
-		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.runtimeUnavailable(candidate) {
+		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.runtimeUnavailable(candidate, req.Model) {
 			continue
 		}
 		pool, pooled := modelPool(candidate, req.Model)
@@ -7145,7 +7145,7 @@ const (
 )
 
 func (m *Manager) inventoryBlocker(ctx context.Context, target Target, requirements Requirements) string {
-	if m.runtimeUnavailable(target) {
+	if m.runtimeUnavailable(target, requirements.Model) {
 		return "runtime unavailable or under calibration"
 	}
 	if m.nodes == nil || target.Cloud || target.AcceleratorID == "" {
@@ -7963,7 +7963,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 	}
 	finishCompanionClaim := m.beginCompanionClaim(ctx, target.ID)
 	defer finishCompanionClaim()
-	if reason := m.unresolvedResidencyBlocker(ctx, target); reason != "" {
+	if reason := m.unresolvedResidencyBlocker(ctx, target, requirements.Model); reason != "" {
 		return nil, false, reason, nil
 	}
 	m.mu.RLock()
@@ -8102,7 +8102,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			m.residencyAdmissionMu.Unlock()
 			return nil, false, "planner residency command requires free cards", nil
 		}
-		if m.residencyRecoveryBusyLocked(target) {
+		if m.residencyRecoveryBusyLocked(target) && !residentServing(target, requirements.Model) {
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
 			m.residencyAdmissionMu.Unlock()
@@ -8235,7 +8235,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		if m.plannerReservationConflictLocked(target, workloadID) {
 			poolReason = "planner residency command requires free cards"
 		}
-		if m.residencyRecoveryBusyLocked(target) {
+		if m.residencyRecoveryBusyLocked(target) && !residentServing(target, requirements.Model) {
 			poolReason = "accelerator residency recovery in progress"
 		}
 		if pooled && poolReason == "" {
@@ -9563,7 +9563,7 @@ func (m *Manager) targetFenceMatches(expected Target, generation uint64) bool {
 // node command; the generation checks fence the snapshot after those reads.
 func (m *Manager) validateExecutionFacts(ctx context.Context, expected Target, expectedGeneration uint64, req Requirements, workloadID string) (Target, error) {
 	current := m.targetByID(expected.ID)
-	if m.runtimeUnavailable(current) {
+	if m.runtimeUnavailable(current, req.Model) {
 		return Target{}, fmt.Errorf("runtime unavailable before execution")
 	}
 	if !targetIdentityMatches(expected, current) {
