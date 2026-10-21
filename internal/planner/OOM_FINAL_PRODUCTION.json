@@ -1,5 +1,0 @@
-{
-  "code": 0,
-  "stdout": "=== RUN   TestPlannerProductionPeak\n    planner_production_test.go:135: envelope={Capacity:4294967296 Current:1610612736 RSS:159550464 Other:1451062272 OutsidePeak:159549688 SoftLimit:2684355336 Remainder:2524804872 EvaluationPeak:0 Allocation:2374738321} unplaced=0\n    planner_production_test.go:137: peak_heap=115694504 start_heap=98724104 allocated=16970400 evaluations=1 stop=marginal value candidates=302 placements=3\n--- PASS: TestPlannerProductionPeak (0.45s)\n=== RUN   TestPlannerProduction1000Passes\n    planner_production_test.go:210: 1000 full passes first_alloc=6353512 last_alloc=6869800 max_alloc=7428968 retained_start=4666496 retained_end=4234936 warm_allowance=12370584\n--- PASS: TestPlannerProduction1000Passes (5.83s)\nPASS\nok  \tvram-governor/internal/workloads\t6.344s\n",
-  "stderr": ""
-}
