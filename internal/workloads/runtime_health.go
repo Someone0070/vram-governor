@@ -14,8 +14,20 @@ import (
 	"syscall"
 	"time"
 
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
+	"vram-governor/internal/store"
 )
+
+// Router startup responses mean its child cannot serve yet. Clear stale
+// residency as well as gating admission so the normal lifecycle can load it.
+func backendModelUnavailable(target Target, failure error) bool {
+	if target.Cloud || target.Adapter != "llamacpp" {
+		return false
+	}
+	var backend *BackendError
+	return errors.As(failure, &backend) && (backend.Status == http.StatusServiceUnavailable || backend.Status == http.StatusBadRequest && (backendModelNotLoaded(failure) || strings.Contains(strings.ToLower(backend.Message), "loading model")))
+}
 
 // Runtime failures with a safe delivered prefix belong to admission, not to the
 // client. A cancelled client is handled by the caller before reaching here.
@@ -24,7 +36,7 @@ func localRuntimeFailure(target Target, failure error) bool {
 		return false
 	}
 	var backend *BackendError
-	if errors.As(failure, &backend) && (backend.Status == 502 || backend.Status == 503 || backend.Status == 504) {
+	if errors.As(failure, &backend) && (backend.Status == 502 || backend.Status == 503 || backend.Status == 504 || backend.Status == 400 && (backendModelNotLoaded(failure) || strings.Contains(strings.ToLower(backend.Message), "loading model"))) {
 		return true
 	}
 	// A timeout is not a dead runtime: a long job that hit a client deadline
@@ -41,11 +53,13 @@ func localRuntimeFailure(target Target, failure error) bool {
 
 type runtimeFailure struct {
 	target  Target
+	since   time.Time
+	probed  atomic.Bool
 	probing atomic.Bool
 }
 
 func (m *Manager) markRuntimeFailed(target Target) {
-	m.runtimeFailures.Store(target.ID, &runtimeFailure{target: target})
+	m.runtimeFailures.LoadOrStore(target.ID, &runtimeFailure{target: target, since: time.Now().UTC()})
 	m.signal()
 }
 
@@ -61,7 +75,7 @@ func (m *Manager) runtimeUnavailable(target Target) bool {
 }
 
 // Reconciliation supplies the cadence; no request sleeps or backend retry loop
-// holds a reservation while a runtime is down. Discovery also clears the fault.
+// holds a reservation while a runtime is down. A successful probe clears the fault.
 func (m *Manager) probeFailedRuntimes(ctx context.Context) {
 	m.runtimeFailures.Range(func(key, value any) bool {
 		fault := value.(*runtimeFailure)
@@ -75,8 +89,23 @@ func (m *Manager) probeFailedRuntimes(ctx context.Context) {
 		go func() {
 			defer m.untrackAsync()
 			defer fault.probing.Store(false)
-			if probeRuntimeHealth(ctx, fault.target) && m.runtimeFailures.CompareAndDelete(key, fault) {
-				m.signal()
+			target := m.targetByID(fault.target.ID)
+			if target.ID == "" {
+				target = fault.target
+			}
+			healthy := probeRuntimeHealth(ctx, target)
+			fault.probed.Store(true)
+			if healthy {
+				now := time.Now().UTC()
+				duration := now.Sub(fault.since)
+				if previous, ok, err := m.runtimeRecoveryHistory(ctx, fault.target.ID); err == nil && ok {
+					duration = max(duration, previous.duration)
+				}
+				m.runtimeRecoveries.Store(key, runtimeRecovery{at: now, duration: duration})
+				m.audit(ctx, "", "", "runtime.recovered", "info", map[string]any{"target": fault.target.ID, "at": now, "duration": duration})
+				if m.runtimeFailures.CompareAndDelete(key, fault) {
+					m.signal()
+				}
 			}
 		}()
 		return true
@@ -238,8 +267,8 @@ func (m *Manager) commandUnavailable(target Target) bool {
 	return false
 }
 
-// A full reconciliation cadence plus a health request gives a failed placement
-// one opportunity to clear. Keep the retry evidence window tied to that probe.
+// Probe scheduling and request timeouts are independent of the measured
+// recovery window used to settle attached streams.
 const runtimeFailureProbeTimeout = time.Second
 const runtimeFailureProbeCadence = time.Second
 
@@ -250,6 +279,7 @@ type streamRuntimeAttempt struct {
 	Target  string    `json:"target"`
 	At      time.Time `json:"at"`
 	Error   string    `json:"error"`
+	Pending bool      `json:"pending,omitempty"`
 }
 
 // Ignore transient admission fences when counting candidates: the very runtime
@@ -277,9 +307,148 @@ func (m *Manager) streamRuntimeCandidates(w *domain.Workload) map[string]bool {
 	return candidates
 }
 
+type runtimeRecovery struct {
+	at       time.Time
+	duration time.Duration
+}
+
+func (m *Manager) runtimeRecoveryHistory(ctx context.Context, targetID string) (runtimeRecovery, bool, error) {
+	if value, ok := m.runtimeRecoveries.Load(targetID); ok {
+		return value.(runtimeRecovery), true, nil
+	}
+	events, err := m.store.ListAuditEvents(ctx, "", 1000)
+	if err != nil {
+		return runtimeRecovery{}, false, err
+	}
+	for _, event := range events {
+		if event.Type != "runtime.recovered" {
+			continue
+		}
+		var sample struct {
+			Target   string
+			At       time.Time
+			Duration time.Duration
+		}
+		if err := json.Unmarshal(event.Payload, &sample); err != nil {
+			return runtimeRecovery{}, false, err
+		}
+		if sample.Target == targetID && sample.Duration > 0 {
+			recovery := runtimeRecovery{at: sample.At, duration: sample.Duration}
+			value, _ := m.runtimeRecoveries.LoadOrStore(targetID, recovery)
+			return value.(runtimeRecovery), true, nil
+		}
+	}
+	return runtimeRecovery{}, false, nil
+}
+
+// Use the longest observed recovery, so a known slow restart gets its full
+// measured opportunity. With no recovery history, use successful model loads.
+// Unknown timing leaves the stream queued rather than inventing a deadline.
+func (m *Manager) runtimeRecoveryWindow(ctx context.Context, targetID, model string) (time.Duration, error) {
+	if recovery, ok, err := m.runtimeRecoveryHistory(ctx, targetID); err != nil {
+		return 0, err
+	} else if ok {
+		return recovery.duration, nil
+	}
+	var window time.Duration
+	if backing, ok := m.store.(store.CapabilityStore); ok {
+		err := store.WalkCapability(ctx, backing, store.CapabilityQuery{Kind: "load"}, func(r capability.Record) {
+			if r.Load != nil && r.Load.TargetID == targetID && r.Load.Model == model && r.Load.Outcome == "loaded" {
+				window = max(window, time.Duration(r.Load.WallSeconds*float64(time.Second)))
+			}
+		})
+		if err != nil {
+			return 0, err
+		}
+	}
+	transitions, err := m.store.ListTargetResidencyTransitions(ctx, targetID, model)
+	if err != nil {
+		return 0, err
+	}
+	for _, tr := range transitions {
+		if tr.TargetID == targetID && tr.Model == model && tr.ToTier == domain.ResidencyHotVRAM && tr.Status == domain.ResidencyTransitionSucceeded && tr.StartedAt != nil && tr.FinishedAt != nil {
+			window = max(window, tr.FinishedAt.Sub(*tr.StartedAt))
+		}
+	}
+	return window, nil
+}
+
+func streamRuntimeExhaustion(n int, attempts []streamRuntimeAttempt) error {
+	details := make([]string, 0, len(attempts))
+	for _, attempt := range attempts {
+		details = append(details, fmt.Sprintf("attempt %d on %s at %s: %s", attempt.Attempt, attempt.Target, attempt.At.Format(time.RFC3339Nano), attempt.Error))
+	}
+	return fmt.Errorf("stream recovery exhausted all %d candidate placements within measured runtime recovery window: %s", n, strings.Join(details, "; "))
+}
+
+// Reconciliation checks queued continuations too: no new execution attempt is
+// necessary for a runtime that never comes back to exhaust its measured window.
+func (m *Manager) streamRuntimeWaitExhausted(ctx context.Context, w *domain.Workload) (error, error) {
+	candidates := m.streamRuntimeCandidates(w)
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	faults := make(map[string]*runtimeFailure, len(candidates))
+	for id := range candidates {
+		value, failed := m.runtimeFailures.Load(id)
+		if !failed {
+			return nil, nil
+		}
+		faults[id] = value.(*runtimeFailure)
+	}
+	events, err := m.store.ListAuditEvents(ctx, w.Request.OwnerID, 1000)
+	if err != nil {
+		return nil, err
+	}
+	var attempts []streamRuntimeAttempt
+	for _, event := range events {
+		if event.WorkloadID == w.Request.ID && event.Type == "workload.stream_runtime_failed" {
+			if err := json.Unmarshal(event.Payload, &attempts); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
+	if len(attempts) == 0 {
+		return nil, nil
+	}
+	now := time.Now()
+	for id, fault := range faults {
+		window, err := m.runtimeRecoveryWindow(ctx, id, workloadModel(w))
+		if err != nil {
+			return nil, err
+		}
+		if window <= 0 {
+			return nil, nil
+		}
+		// A placement that recovered and immediately failed again has already
+		// had its opportunity. Combine that evidence with expired outages on
+		// other candidates, rather than retrying the recovered one forever.
+		repeated := false
+		for i := len(attempts) - 1; i >= 0; i-- {
+			attempt := attempts[i]
+			if attempt.Target != id {
+				continue
+			}
+			repeated = !attempt.Pending && !attempt.At.Before(fault.since) && now.Sub(attempt.At) <= window
+			break
+		}
+		if !repeated && (!fault.probed.Load() || fault.probing.Load() || now.Sub(fault.since) < window) {
+			return nil, nil
+		}
+	}
+	// A successful probe may have cleared a fault while history was read.
+	for id, fault := range faults {
+		if current, ok := m.runtimeFailures.Load(id); !ok || current != fault {
+			return nil, nil
+		}
+	}
+	return streamRuntimeExhaustion(len(candidates), attempts), nil
+}
+
 // Each audit entry carries the bounded suffix, so an edge attaching to a new
 // controller can recover the evidence without changing the workload schema.
-func (m *Manager) streamRuntimeExhausted(ctx context.Context, w *domain.Workload, target Target, s *streamSession, failure error) (error, error) {
+func (m *Manager) streamRuntimeExhausted(ctx context.Context, w *domain.Workload, target Target, s *streamSession, failure error, wasFailed bool) (error, error) {
 	candidates := m.streamRuntimeCandidates(w)
 	candidates[target.ID] = true
 	n := len(candidates)
@@ -298,29 +467,51 @@ func (m *Manager) streamRuntimeExhausted(ctx context.Context, w *domain.Workload
 		}
 	}
 	now := time.Now().UTC()
-	s.runtimeAttempts = append(s.runtimeAttempts, streamRuntimeAttempt{Attempt: w.ExecutionAttempts, Target: target.ID, At: now, Error: failure.Error()})
-	if len(s.runtimeAttempts) > n {
-		s.runtimeAttempts = s.runtimeAttempts[len(s.runtimeAttempts)-n:]
+	pending := true
+	recovered, ok, historyErr := m.runtimeRecoveryHistory(ctx, target.ID)
+	if historyErr != nil {
+		return nil, historyErr
+	}
+	if ok && !wasFailed {
+		for _, previous := range s.runtimeAttempts {
+			if previous.Target == target.ID && recovered.at.After(previous.At) {
+				pending = false
+			}
+		}
+	}
+	s.runtimeAttempts = append(s.runtimeAttempts, streamRuntimeAttempt{Attempt: w.ExecutionAttempts, Target: target.ID, At: now, Error: failure.Error(), Pending: pending})
+	if len(s.runtimeAttempts) > n+n {
+		s.runtimeAttempts = s.runtimeAttempts[len(s.runtimeAttempts)-n-n:]
 	}
 	payload, _ := json.Marshal(s.runtimeAttempts)
 	if err := m.store.AppendAuditEvent(ctx, &domain.AuditEvent{ID: newID("evt"), Timestamp: now, OwnerID: w.Request.OwnerID, WorkloadID: w.Request.ID, Type: "workload.stream_runtime_failed", Severity: "warn", Payload: payload}); err != nil {
 		return nil, fmt.Errorf("persist stream recovery attempts: %w", err)
 	}
+	if exhausted, err := m.streamRuntimeWaitExhausted(ctx, w); exhausted != nil || err != nil {
+		return exhausted, err
+	}
 	if len(s.runtimeAttempts) < n {
 		return nil, nil
 	}
+	var window time.Duration
+	for id := range candidates {
+		measured, err := m.runtimeRecoveryWindow(ctx, id, workloadModel(w))
+		if err != nil {
+			return nil, err
+		}
+		if measured <= 0 {
+			return nil, nil
+		}
+		window = max(window, measured)
+	}
 	seen := make(map[string]bool)
-	for i, attempt := range s.runtimeAttempts {
-		if !candidates[attempt.Target] || seen[attempt.Target] || now.Sub(attempt.At) > runtimeFailureProbeCadence+runtimeFailureProbeTimeout || attempt.Attempt != w.ExecutionAttempts-n+1+i {
+	for i, attempt := range s.runtimeAttempts[len(s.runtimeAttempts)-n:] {
+		if attempt.Pending || !candidates[attempt.Target] || seen[attempt.Target] || now.Sub(attempt.At) > window || attempt.Attempt != w.ExecutionAttempts-n+1+i {
 			return nil, nil
 		}
 		seen[attempt.Target] = true
 	}
-	details := make([]string, 0, n)
-	for _, attempt := range s.runtimeAttempts {
-		details = append(details, fmt.Sprintf("attempt %d on %s at %s: %s", attempt.Attempt, attempt.Target, attempt.At.Format(time.RFC3339Nano), attempt.Error))
-	}
-	return fmt.Errorf("stream recovery exhausted all %d candidate placements within runtime probe window: %s", n, strings.Join(details, "; ")), nil
+	return streamRuntimeExhaustion(n, s.runtimeAttempts), nil
 }
 
 func (s *streamSession) resumeSafe(req domain.WorkloadRequest) bool {

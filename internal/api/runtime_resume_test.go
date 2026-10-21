@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/edge"
 	"vram-governor/internal/store"
@@ -64,6 +65,10 @@ func testRuntimeDropContinuation(t *testing.T, kind, mode string) {
 	defer a.Close()
 	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
+			if mode == "exhausted" && bCalls.Load() > 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			io.WriteString(w, "{}")
 			return
 		}
@@ -127,6 +132,15 @@ func testRuntimeDropContinuation(t *testing.T, kind, mode string) {
 		socket = filepath.Join(dir, "core.sock")
 	}
 	core := startPhaseCore(t, backing, a.URL, socket, configure(false))
+	if mode == "exhausted" {
+		// Both routers remain unavailable after their first interruption. Seed
+		// measured load evidence so the attached stream has a recovery deadline.
+		for _, target := range core.manager.Targets() {
+			if err := backing.AppendCapability(context.Background(), capability.Record{ID: "load-" + target.ID, At: time.Now(), Kind: "load", Load: &capability.LoadObservation{TargetID: target.ID, Model: "m0", Cards: []string{target.AcceleratorID}, Outcome: "loaded", WallSeconds: 1}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	defer func() { core.stop() }()
 	publicURL := core.http.URL
 	client := core.http.Client()

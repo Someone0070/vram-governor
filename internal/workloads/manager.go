@@ -24,27 +24,28 @@ import (
 )
 
 type Manager struct {
-	promptCache      promptCacheState
-	planner          plannerControl
-	instances        instanceControlState
-	probes           probeControlState
-	inference        inferenceState
-	draining         atomic.Bool
-	drainMu          sync.RWMutex // serializes drain with terminal and retention writes
-	liveProgress     liveProgressTable
-	slowWatch        slowWatchdog
-	asyncRuns        sync.Map // workload id -> asyncRunRef of its backend run
-	commandBlocks    sync.Map // node id -> immutable command availability
-	runtimeFailures  sync.Map // target id -> *runtimeFailure; cleared by discovery or a probe
-	calibrationHolds sync.Map // node id -> calibration token
-	streamClients    sync.Map // workload id -> *streamClient waiting for attachment
-	parkWatch        parkWatch
-	parkHolds        map[string]parkHold // target id -> last pause; guarded by placementMu
-	log              *slog.Logger
-	store            store.WorkloadStore
-	nodes            store.NodeStore
-	leaseTTL         time.Duration
-	startedAt        time.Time
+	promptCache       promptCacheState
+	planner           plannerControl
+	instances         instanceControlState
+	probes            probeControlState
+	inference         inferenceState
+	draining          atomic.Bool
+	drainMu           sync.RWMutex // serializes drain with terminal and retention writes
+	liveProgress      liveProgressTable
+	slowWatch         slowWatchdog
+	asyncRuns         sync.Map // workload id -> asyncRunRef of its backend run
+	commandBlocks     sync.Map // node id -> immutable command availability
+	runtimeRecoveries sync.Map // target id -> runtimeRecovery; measured successful probe history
+	runtimeFailures   sync.Map // target id -> *runtimeFailure; cleared by a successful probe
+	calibrationHolds  sync.Map // node id -> calibration token
+	streamClients     sync.Map // workload id -> *streamClient waiting for attachment
+	parkWatch         parkWatch
+	parkHolds         map[string]parkHold // target id -> last pause; guarded by placementMu
+	log               *slog.Logger
+	store             store.WorkloadStore
+	nodes             store.NodeStore
+	leaseTTL          time.Duration
+	startedAt         time.Time
 
 	mu       sync.RWMutex
 	adapters map[string]Adapter
@@ -1561,7 +1562,7 @@ func (m *Manager) RegisterTarget(target Target) {
 	if proofAdapter, ok := m.adapters[target.Adapter].(*HTTPAdapter); ok {
 		proofAdapter.SetTargetCheckpointProof(target.ID, target.CheckpointProof)
 	}
-	m.runtimeFailures.Delete(target.ID)
+	// Discovery does not prove that a failed runtime can serve again; its probe owns the gate.
 	m.pendingObservationGeneration++
 	observationGeneration := m.pendingObservationGeneration
 	m.mu.Unlock()
@@ -4746,7 +4747,8 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 	if m.draining.Load() {
 		return false
 	}
-	m.probeFailedRuntimes(ctx)
+	// Evaluate completed probe evidence before starting the next round.
+	defer m.probeFailedRuntimes(ctx)
 	releases := m.capacityReleases.Load()
 	m.passWaitersMu.Lock()
 	m.passWaiters = make(map[string]int)
@@ -4795,6 +4797,17 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		}
 		if m.edgeAwaitingAttachment(w) {
 			continue
+		}
+		if w.Request.InteractiveStream {
+			exhausted, checkErr := m.streamRuntimeWaitExhausted(ctx, w)
+			if checkErr != nil {
+				m.log.Error("check stream runtime recovery", "workload_id", w.Request.ID, "err", checkErr)
+				continue
+			}
+			if exhausted != nil {
+				m.fail(ctx, w, exhausted.Error())
+				continue
+			}
 		}
 		m.tryAdmit(ctx, w)
 		evaluated = true
@@ -7554,7 +7567,7 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 // model that is not loaded (its router answers 400 before running anything).
 func backendModelNotLoaded(failure error) bool {
 	var backend *BackendError
-	return errors.As(failure, &backend) && backend.Status == 400 && strings.Contains(backend.Message, "model is not loaded")
+	return errors.As(failure, &backend) && backend.Status == 400 && strings.Contains(strings.ToLower(backend.Message), "model is not loaded")
 }
 
 // backendContextExceeded reports llama.cpp's refusal when a shared context
@@ -7593,6 +7606,9 @@ func (m *Manager) markModelNotResident(ctx context.Context, target Target, model
 		residency.TargetGeneration = m.targetGeneration(target.ID)
 		residency.ExecutionFingerprint = targetExecutionFingerprint(m.targetByID(target.ID))
 		if _, casErr := m.store.CompareAndSwapModelResidency(ctx, residency, expected); casErr == nil {
+			if err := m.setTargetResident(target.ID, model, false, residency.TargetGeneration); err != nil {
+				m.log.Warn("publish absent runtime model", "target", target.ID, "model", model, "err", err)
+			}
 			m.log.Info("model was not loaded on its runtime; marked cold", "target", target.ID, "model", model)
 			return
 		}
@@ -9713,6 +9729,13 @@ func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) er
 		for {
 			select {
 			case <-keepalive.C:
+				if current, getErr := m.store.GetWorkload(ctx, id); getErr == nil && isTerminalWorkloadStatus(current.Status) {
+					keepalive.Stop()
+					if current.Status == domain.WorkloadSucceeded {
+						return current, nil
+					}
+					return current, errors.New(current.Error)
+				}
 				if err := session.emit([]byte(": waiting for context\n\n")); err != nil {
 					keepalive.Stop()
 					session.disconnect()
@@ -10260,6 +10283,9 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 	runtimeFailed := !target.Cloud && (markedFailed || localRuntimeFailure(target, failure) || errors.Is(failure, errLocalStreamFailed))
 	if !clientGone && leaseErr == nil && runtimeFailed {
 		m.markRuntimeFailed(target)
+		if backendModelUnavailable(target, failure) {
+			m.markModelNotResident(ctx, target, workloadModel(current))
+		}
 	}
 	if !clientGone && leaseErr == nil {
 		m.recordProviderFailure(target, failure)
@@ -10315,8 +10341,8 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 			return latest, errStreamRetry
 		}
 	}
-	if (runtimeReplay || nodeReplay) && delivered {
-		if exhausted, err := m.streamRuntimeExhausted(ctx, current, target, session, failure); err != nil {
+	if runtimeReplay || nodeReplay {
+		if exhausted, err := m.streamRuntimeExhausted(ctx, current, target, session, failure, markedFailed); err != nil {
 			nodeReplay = false
 			runtimeReplay = false
 			failure = err
@@ -11294,6 +11320,9 @@ func (m *Manager) requeueAfterReleasedAttempt(ctx context.Context, w *domain.Wor
 func (m *Manager) retryProviderFailureAfterReservation(ctx context.Context, w *domain.Workload, target Target, reservation *targetReservation, failure error) bool {
 	if ctx.Err() == nil && !w.Request.InteractiveStream && localRuntimeFailure(target, failure) {
 		m.markRuntimeFailed(target)
+		if backendModelUnavailable(target, failure) {
+			m.markModelNotResident(ctx, target, workloadModel(w))
+		}
 		m.requeueAfterPreDispatchDrift(context.WithoutCancel(ctx), w, reservation, failure.Error())
 		return true
 	}
