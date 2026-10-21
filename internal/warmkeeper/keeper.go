@@ -55,17 +55,19 @@ type RouterModel struct {
 }
 
 type Config struct {
-	RouterURL     string
-	BudgetBytes   int64 // deprecated: accepted and ignored
-	FloorBytes    int64 // release pins while MemAvailable is below this
-	HeadroomBytes int64 // a new pin must leave MemAvailable >= floor + headroom
-	Always        []string
-	StatePath     string
-	StatusPath    string
-	HintPath      string // ranked RAM demand and parked KV (written by the node agent)
-	PollEvery     time.Duration
-	TickEvery     time.Duration
-	Cooldown      time.Duration
+	HostMeminfoPath  string // host exporter JSON, defaults to /run/host-meminfo/meminfo.json
+	HostReserveBytes int64  // fallback reserve when host telemetry is unavailable (default 32 GiB)
+	RouterURL        string
+	BudgetBytes      int64 // deprecated: accepted and ignored
+	FloorBytes       int64 // release pins while MemAvailable is below this
+	HeadroomBytes    int64 // a new pin must leave MemAvailable >= floor + headroom
+	Always           []string
+	StatePath        string
+	StatusPath       string
+	HintPath         string // ranked RAM demand and parked KV (written by the node agent)
+	PollEvery        time.Duration
+	TickEvery        time.Duration
+	Cooldown         time.Duration
 }
 
 type model struct {
@@ -102,19 +104,21 @@ type pressureBackoff struct {
 }
 
 type Keeper struct {
-	cfg      Config
-	log      *slog.Logger
-	pin      Pinner
-	memAvail func() (int64, error)
-	memTotal func() (int64, error)
-	budget   int64
-	parts    BudgetParts
-	hint     wsproto.WarmHintPayload
-	shared   map[fileKey]*sharedPin
-	events   []string
-	router   func(context.Context) ([]RouterModel, error)
-	stat     func(string) (FileID, error)
-	now      func() time.Time
+	cfg                Config
+	log                *slog.Logger
+	pin                Pinner
+	memAvail           func() (int64, error)
+	memTotal           func() (int64, error)
+	hostMem            func() (HostMemory, error)
+	hostFallbackLogged bool
+	budget             int64
+	parts              BudgetParts
+	hint               wsproto.WarmHintPayload
+	shared             map[fileKey]*sharedPin
+	events             []string
+	router             func(context.Context) ([]RouterModel, error)
+	stat               func(string) (FileID, error)
+	now                func() time.Time
 
 	models    map[string]*model
 	pins      map[string]*pinned
@@ -140,8 +144,15 @@ func New(cfg Config, log *slog.Logger, pin Pinner) *Keeper {
 	if cfg.Cooldown <= 0 {
 		cfg.Cooldown = 2 * time.Minute
 	}
+	if cfg.HostMeminfoPath == "" {
+		cfg.HostMeminfoPath = DefaultHostMeminfoPath
+	}
+	if cfg.HostReserveBytes <= 0 {
+		cfg.HostReserveBytes = 32 << 30
+	}
 	k := &Keeper{cfg: cfg, log: log, pin: pin, memAvail: MemAvailable, memTotal: MemTotal, shared: map[fileKey]*sharedPin{}, stat: statFile, now: time.Now,
 		models: map[string]*model{}, pins: map[string]*pinned{}, pressure: map[string]pressureBackoff{}}
+	k.hostMem = func() (HostMemory, error) { return readHostMemory(cfg.HostMeminfoPath, k.now()) }
 	client := &http.Client{Timeout: 3 * time.Second}
 	k.router = func(ctx context.Context) ([]RouterModel, error) {
 		return fetchAllRouterModels(ctx, client, cfg.RouterURL)
@@ -181,6 +192,28 @@ func (k *Keeper) Tick(ctx context.Context) {
 	}
 	if err := k.measure(avail); err != nil {
 		k.log.Warn("read MemTotal failed", "err", err)
+		return
+	}
+	// Host contraction is reconciled fully this tick, before container pressure
+	// handling or admission. Snapshot target includes the pins in the sample.
+	target := k.parts.Host.Budget
+	hostEmergency := k.parts.Host.Fresh && k.parts.Host.MemAvailable < k.parts.Host.SafetyFloor
+	if hostEmergency {
+		target = min(target, max(0, k.pinnedBytes()-(k.parts.Host.SafetyFloor-k.parts.Host.MemAvailable)))
+	}
+	released := false
+	for _, id := range k.releaseOrder() {
+		if k.pinnedBytes() <= target {
+			break
+		}
+		if k.always(id) && !hostEmergency {
+			continue
+		}
+		k.release(id, "host memory budget or safety floor")
+		k.recordPressure(id, now)
+		released = true
+	}
+	if released || hostEmergency {
 		return
 	}
 	if avail < k.parts.SafetyFloor {
@@ -223,7 +256,7 @@ func (k *Keeper) Tick(ctx context.Context) {
 		if avail-extra < k.parts.SafetyFloor+k.cfg.HeadroomBytes {
 			return
 		}
-		if !k.always(id) && k.pinnedBytes()+extra > k.budget {
+		if k.pinnedBytes()+extra > k.parts.Host.Budget || (!k.always(id) && k.pinnedBytes()+extra > k.budget) {
 			return
 		}
 		k.pinModel(m, now)
@@ -313,8 +346,18 @@ func (k *Keeper) pinModel(m *model, now time.Time) {
 	if err != nil || avail-k.extraBytes(m) < k.parts.SafetyFloor+k.cfg.HeadroomBytes {
 		return
 	}
+	if !k.hostAdmission(k.extraBytes(m)) {
+		return
+	}
 	start := k.now()
-	abort := func() bool { a, e := k.memAvail(); return e != nil || a < k.parts.SafetyFloor }
+	abort := func() bool {
+		a, e := k.memAvail()
+		// Pages already locked by this in-flight file are reflected in
+		// availability, but are not published in shared until Pin returns.
+		// Requiring the whole file again would count those pages twice.
+		room, safe := k.hostRoom()
+		return e != nil || a < k.parts.SafetyFloor || !safe || room <= 0
+	}
 	p := &pinned{files: append([]FileID(nil), m.files...), bytes: m.bytes, since: now}
 	acquired := []fileKey{}
 	rollback := func() {

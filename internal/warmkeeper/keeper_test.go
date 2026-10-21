@@ -72,6 +72,10 @@ func (n *fakeNode) keeper(cfg Config) *Keeper {
 		n.locked[path] = n.sizes[filepath.Base(path)]
 		return &fakePin{n: n, path: path}, nil
 	})
+	// Existing tests isolate container accounting; host-specific tests override this.
+	k.hostMem = func() (HostMemory, error) {
+		return HostMemory{Updated: n.now, MemTotal: 125 * gib, MemAvailable: 125*gib - k.pinnedBytes()}, nil
+	}
 	k.now = func() time.Time { return n.now }
 	k.memTotal = func() (int64, error) { return 125 * gib, nil }
 	k.memAvail = func() (int64, error) { return n.avail(), nil }

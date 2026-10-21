@@ -62,13 +62,13 @@ func TestWarmHintAtomicRankedRoundTrip(t *testing.T) {
 
 func TestReadWarmStatus(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "status.json")
-	want := warmkeeper.Status{BudgetBytes: 50 << 30, PinnedBytes: 20 << 30, Events: []string{"pinned: demand"}}
+	want := warmkeeper.Status{BudgetBytes: 50 << 30, PinnedBytes: 20 << 30, Events: []string{"pinned: demand"}, BudgetParts: warmkeeper.BudgetParts{ContainerBudget: 80 << 30, Host: warmkeeper.HostBudgetParts{Fresh: true, MemTotal: 125 << 30, MemAvailable: 38 << 30, SafetyFloor: 8 << 30, Budget: 50 << 30}}}
 	data, _ := json.Marshal(want)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var got warmkeeper.Status
-	if json.Unmarshal(readWarmStatus(path), &got) != nil || got.BudgetBytes != want.BudgetBytes || got.PinnedBytes != want.PinnedBytes {
+	if json.Unmarshal(readWarmStatus(path), &got) != nil || got.BudgetBytes != want.BudgetBytes || got.PinnedBytes != want.PinnedBytes || got.BudgetParts != want.BudgetParts {
 		t.Fatalf("lost keeper measurements: %+v", got)
 	}
 	_ = os.WriteFile(path, []byte("{"), 0o600)

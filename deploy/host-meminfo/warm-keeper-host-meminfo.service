@@ -1,0 +1,29 @@
+[Unit]
+Description=Host memory telemetry for container warm-RAM keepers
+After=local-fs.target
+Before=pve-guests.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/libexec/warm-keeper-host-meminfo.py
+Restart=always
+RestartSec=2
+RuntimeDirectory=host-meminfo
+RuntimeDirectoryMode=0755
+# Keep the bind-mounted directory inode stable across service restarts.
+RuntimeDirectoryPreserve=yes
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/run/host-meminfo
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

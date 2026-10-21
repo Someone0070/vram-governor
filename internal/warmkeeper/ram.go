@@ -11,12 +11,14 @@ import (
 
 // BudgetParts exposes each measured term of the per-tick RAM budget.
 type BudgetParts struct {
-	MemTotal           int64 `json:"mem_total_bytes"`
-	NonCacheWorkingSet int64 `json:"non_cache_working_set_bytes"`
-	CurrentPinned      int64 `json:"current_pinned_bytes"`
-	ParkedKV           int64 `json:"parked_kv_bytes"`
-	SafetyFloor        int64 `json:"safety_floor_bytes"`
-	ParkedKVUnknown    bool  `json:"parked_kv_unknown"`
+	ContainerBudget    int64           `json:"container_budget_bytes"`
+	Host               HostBudgetParts `json:"host"`
+	MemTotal           int64           `json:"mem_total_bytes"`
+	NonCacheWorkingSet int64           `json:"non_cache_working_set_bytes"`
+	CurrentPinned      int64           `json:"current_pinned_bytes"`
+	ParkedKV           int64           `json:"parked_kv_bytes"`
+	SafetyFloor        int64           `json:"safety_floor_bytes"`
+	ParkedKVUnknown    bool            `json:"parked_kv_unknown"`
 }
 
 // MeasuredBudget saturates at zero; no configured pin limit is involved.
@@ -212,6 +214,9 @@ func (k *Keeper) measure(avail int64) error {
 	}
 	k.readHint()
 	k.budget, k.parts = MeasuredBudget(total, avail, k.pinnedBytes(), k.hint.ParkedKVBytes, k.cfg.FloorBytes)
+	k.parts.ContainerBudget = k.budget
+	k.parts.Host = k.hostBudget(k.budget, k.pinnedBytes(), k.parts.ParkedKV)
+	k.budget = min(k.budget, k.parts.Host.Budget)
 	k.parts.ParkedKVUnknown = k.hint.ParkedKVUnknown
 	return nil
 }
