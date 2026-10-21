@@ -16,6 +16,8 @@ import (
 // PlannerSnapshot reads facts only. It never resolves instances through node
 // commands, acquires a lease, or calls admission/lifecycle adapters.
 func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error) {
+	releaseMemory := planner.EnterPlanning()
+	defer releaseMemory()
 	s := planner.Snapshot{Objective: m.PlannerRuntime().Objective.Effective(), ArrivalRates: map[string]capability.Distribution{}}
 	// Only open work matters, and this runs on every admission signal: never
 	// read the whole workloads table here.
@@ -150,8 +152,8 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	m.planner.mu.Lock()
 	after := m.planner.capAfter
 	m.planner.mu.Unlock()
-	targetCount := len(m.Targets())
-	capacity := max(1, (len(rows)+targetCount)*max(1, targetCount))
+
+	capacity := m.plannerEvidenceCapacity()
 	var fresh []capability.Record
 	next := 0
 	if backing, ok := m.store.(store.CapabilityStore); ok {
@@ -176,6 +178,13 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	}
 	if len(m.planner.capRecords) > capacity {
 		m.planner.capViews = nil
+		sort.Slice(m.planner.capRecords, func(i, j int) bool {
+			a, b := m.planner.capRecords[i], m.planner.capRecords[j]
+			if a.At.Equal(b.At) {
+				return a.Sequence < b.Sequence
+			}
+			return a.At.Before(b.At)
+		})
 		m.planner.capRecords = append([]capability.Record(nil), m.planner.capRecords[len(m.planner.capRecords)-capacity:]...)
 	}
 	records := append([]capability.Record(nil), m.planner.capRecords...)

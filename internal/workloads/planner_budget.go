@@ -45,7 +45,7 @@ func (m *Manager) plannerDecisionBatch(ctx context.Context, backing store.Planne
 	if memory == 0 {
 		return nil, nil
 	}
-	allowance := memory / max(1, m.planner.decisionReadBytes)
+	allowance := min(memory/max(1, m.planner.decisionReadBytes), uint64(m.plannerEvidenceCapacity()))
 	maxInt := uint64(^uint(0) >> 1)
 	allowance = min(allowance, maxInt)
 	if b != nil && !b.Deadline().IsZero() && m.planner.decisionReadTime > 0 {
@@ -59,4 +59,24 @@ func (m *Manager) plannerDecisionBatch(ctx context.Context, backing store.Planne
 		return nil, nil
 	}
 	return read(int(allowance))
+}
+
+// One evidence entry per currently advertised target/model pair. Old facts are
+// evicted by observation age; queue length and journal size cannot grow caches.
+func (m *Manager) plannerEvidenceCapacity() int {
+	targets := m.Targets()
+	models := map[string]bool{}
+	for _, t := range targets {
+		for _, model := range t.Models {
+			models[model] = true
+		}
+		for model := range t.ModelPools {
+			models[model] = true
+		}
+	}
+	pairs := max(1, len(targets)) * max(1, len(models))
+	// A change/dispersion estimate needs previous and current observations.
+	// These are the two endpoints of each measured evidence pair, not a tuned
+	// history depth.
+	return pairs + pairs
 }

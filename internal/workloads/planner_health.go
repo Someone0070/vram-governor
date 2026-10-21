@@ -27,6 +27,7 @@ func (m *Manager) plannerHealthLocked() map[string]any {
 	return map[string]any{"healthy": healthy, "health_reason": reason, "pass_started_at": m.planner.passStarted, "last_completed_at": m.planner.passCompleted, "expected_pass_seconds": m.planner.passExpected.Seconds(), "budget_stop": m.planner.passStop}
 }
 func (m *Manager) beginPlannerPass(ctx context.Context) (context.Context, func(error)) {
+	releaseMemory := planner.EnterPlanning()
 	now := time.Now()
 	resources := planner.HostResources()
 	resourceTime := max(time.Since(now), planner.ClockResolution())
@@ -43,17 +44,27 @@ func (m *Manager) beginPlannerPass(ctx context.Context) (context.Context, func(e
 	m.planner.passExpected = time.Duration(expected * float64(time.Second))
 	window := m.planner.queueIntervals.Mean
 	m.planner.mu.Unlock()
-	budget := planner.BeginMeasuredPass(ctx, resources)
+	budget := planner.BudgetFromContext(ctx)
+	if budget == nil {
+		budget = planner.BeginMeasuredPass(ctx, resources)
+	}
+	m.planner.mu.Lock()
+	budget.UseRecentCurve(m.planner.improvementCurve)
+	m.planner.mu.Unlock()
 	if window > 0 {
 		budget.LimitWindow(time.Duration(window * float64(time.Second)))
 	}
 	ctx = planner.WithPassBudget(ctx, budget)
 	return ctx, func(err error) {
+		defer releaseMemory()
 		elapsed := max(time.Since(now), planner.ClockResolution()).Seconds()
 		m.planner.mu.Lock()
 		defer m.planner.mu.Unlock()
 		m.planner.passStarted = time.Time{}
 		m.planner.passCompleted = time.Now()
+		if budget.Curve().Evaluations > 0 {
+			m.planner.improvementCurve = budget.Curve()
+		}
 		m.planner.passCost = capability.Pool(m.planner.passCost, capability.Distribution{Mean: elapsed, Count: 1})
 		m.planner.passExpected = time.Duration(m.planner.passCost.Mean * float64(time.Second))
 		if budget.Reason() != "" {

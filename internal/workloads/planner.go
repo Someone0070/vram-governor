@@ -38,6 +38,7 @@ type plannerControl struct {
 	scatterAfter      time.Time
 	scatterIDs        map[string]bool
 	scatterRatios     []float64
+	scatterEvidence   map[string]plannerRatio
 	scatterMu         sync.Mutex
 	snapshotKey       string
 	snapshotCache     planner.Snapshot
@@ -47,6 +48,7 @@ type plannerControl struct {
 	runtimeFacts      map[string]runtimeSample
 	historyMu         sync.Mutex
 	objective         planner.Objective
+	improvementCurve  planner.ImprovementCurve
 	evaluationSamples capability.Distribution
 	queueIntervals    capability.Distribution
 	queueChangedAt    time.Time
@@ -307,10 +309,12 @@ func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) 
 		}
 		m.planner.scoresLoaded = true
 	}
+	m.prunePlannerScores(m.plannerEvidenceCapacity())
 	decisions := make([]store.PlannerDecision, 0, len(m.planner.pendingScores))
 	for _, d := range m.planner.pendingScores {
 		decisions = append(decisions, d)
 	}
+	ratioCapacity := m.plannerEvidenceCapacity()
 	completed := map[string]*domain.Workload{}
 	for _, d := range decisions {
 		complete := true
@@ -352,7 +356,7 @@ func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) 
 			delete(m.planner.pendingScores, d.ID)
 			m.planner.mu.Lock()
 			if d.At.Before(m.planner.scatterAfter) && failed == 0 && actual > 0 && d.PredictedMakespan > 0 && d.KeepMakespan > 0 {
-				m.planner.scatterRatios = append(m.planner.scatterRatios, actual/d.PredictedMakespan)
+				m.rememberPlannerRatioLocked(d.ID, d.At, actual/d.PredictedMakespan, ratioCapacity)
 			}
 			m.planner.mu.Unlock()
 		}
@@ -373,7 +377,10 @@ func (m *Manager) rememberPlannerScore(d store.PlannerDecision) {
 		m.planner.pendingScores = map[string]store.PlannerDecision{}
 	}
 	m.planner.pendingScores[d.ID] = store.PlannerDecision{ID: d.ID, At: d.At, JobIDs: append([]string(nil), d.JobIDs...), KeepMakespan: d.KeepMakespan, PredictedMakespan: d.PredictedMakespan}
-	capacity := max(1, len(d.JobIDs)+len(m.Targets()))
+	m.prunePlannerScores(m.plannerEvidenceCapacity())
+}
+
+func (m *Manager) prunePlannerScores(capacity int) {
 	for len(m.planner.pendingScores) > capacity {
 		oldest := ""
 		var at time.Time

@@ -222,10 +222,22 @@ func searchCore(s Snapshot, budget int) Plan {
 		}
 		trial.ExplorationValue = explorationValue(s, baseline, trial)
 		if len(trial.Unplaced) < len(best.Unplaced) || len(trial.Unplaced) == len(best.Unplaced) && (trial.ExpectedCost-trial.ExplorationValue < best.ExpectedCost-best.ExplorationValue || trial.ExpectedCost-trial.ExplorationValue == best.ExpectedCost-best.ExplorationValue && trial.MeanCompletion < best.MeanCompletion) {
+			comparable := len(trial.Unplaced) == len(best.Unplaced)
+			gain := best.ExpectedCost - best.ExplorationValue - (trial.ExpectedCost - trial.ExplorationValue)
 			best, selected = trial, ps
+			if comparable {
+				s.budget.ObserveImprovement(gain)
+			}
 			return true
 		}
+		s.budget.ObserveImprovement(0)
 		return false
+	}
+	// Measure the most promising ranked change before exact enumeration starts
+	// with the empty partition. Otherwise an invalid empty trial supplies a
+	// misleading flat curve before any useful alternative has been attempted.
+	if s.budget != nil && len(candidates) > 0 {
+		compare(insertPartition(selected, candidates[0]))
 	}
 	// The exponent is the actual number of placement alternatives, not cards.
 	exact := math.Exp2(float64(len(candidates)))
@@ -262,14 +274,30 @@ func searchCore(s Snapshot, budget int) Plan {
 		}
 		visit(0, nil)
 	} else {
-		if !allowed() {
-			return baseline
+
+		var proposals []partitionProposal
+		if s.budget == nil {
+			proposals = proposalOrder(s, candidates, baseline.Makespan)
 		}
-		proposals := proposalOrder(s, candidates, baseline.Makespan)
 		for allowed() {
 			improved := false
-			for _, proposal := range proposals {
-				if !allowed() {
+			index := 0
+			var next func() (partitionProposal, bool)
+			if s.budget != nil {
+				next = proposalIterator(s, candidates, baseline.Makespan)
+			} else {
+				next = func() (partitionProposal, bool) {
+					if index >= len(proposals) {
+						return partitionProposal{}, false
+					}
+					p := proposals[index]
+					index++
+					return p, true
+				}
+			}
+			for allowed() {
+				proposal, ok := next()
+				if !ok {
 					break
 				}
 				if compare(propose(selected, candidates, proposal)) {

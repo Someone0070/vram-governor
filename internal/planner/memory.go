@@ -1,0 +1,189 @@
+package planner
+
+import (
+	"context"
+	"log/slog"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// MemoryEnvelope reserves the measured outside-planning RSS peak for the rest
+// of the controller, independently of other processes in the same cgroup.
+type MemoryEnvelope struct {
+	Capacity, Current, RSS, Other, OutsidePeak, SoftLimit, Remainder, EvaluationPeak, Allocation uint64
+}
+
+func subtract(a, b uint64) uint64 {
+	if b >= a {
+		return 0
+	}
+	return a - b
+}
+
+// DeriveMemoryEnvelope reads injectable proc/cgroup observations for replay.
+func DeriveMemoryEnvelope(read func(string) ([]byte, error), outside, evaluation uint64) (MemoryEnvelope, bool) {
+	var e MemoryEnvelope
+	number := func(path string) (uint64, bool) {
+		b, err := read(path)
+		if err != nil {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+		return v, err == nil
+	}
+	if b, err := read("/proc/self/status"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) > 1 && f[0] == "VmRSS:" {
+				e.RSS, _ = strconv.ParseUint(f[1], 10, 64)
+				e.RSS *= 1024
+			}
+		}
+	}
+	var total uint64
+	if b, err := read("/proc/meminfo"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) > 1 && f[0] == "MemTotal:" {
+				total, _ = strconv.ParseUint(f[1], 10, 64)
+				total *= 1024
+			}
+		}
+	}
+	roots := []string{"/sys/fs/cgroup"}
+	if b, err := read("/proc/self/cgroup"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.SplitN(line, ":", 3)
+			if len(f) == 3 && f[1] == "" {
+				roots = append(roots, filepath.Join("/sys/fs/cgroup", f[2]))
+			}
+		}
+	}
+	known := false
+	for _, root := range roots {
+		for dir := root; strings.HasPrefix(filepath.ToSlash(dir), "/sys/fs/cgroup"); dir = filepath.Dir(dir) {
+			current, ok := number(filepath.Join(dir, "memory.current"))
+			limit, limited := number(filepath.Join(dir, "memory.max"))
+			if !limited {
+				raw, err := read(filepath.Join(dir, "memory.max"))
+				if err == nil && strings.TrimSpace(string(raw)) == "max" {
+					limit = total
+					limited = total > 0
+				}
+			}
+			if ok && limited {
+				other := subtract(current, e.RSS)
+				available := subtract(limit, other)
+				if !known || available < subtract(e.Capacity, e.Other) {
+					e.Capacity, e.Current, e.Other = limit, current, other
+				}
+				known = true
+			}
+			if filepath.ToSlash(dir) == "/sys/fs/cgroup" {
+				break
+			}
+		}
+	}
+	if !known {
+		return e, false
+	}
+	e.OutsidePeak = outside
+	e.EvaluationPeak = evaluation
+	e.SoftLimit = subtract(subtract(e.Capacity, e.Other), outside)
+	// Reserve the current process footprint as well as the outside-planning peak.
+	e.Remainder = subtract(e.SoftLimit, e.RSS)
+	// The fraction is the available share of measured demand. Leave room for
+	// both the next worst observed evaluation and the controller's baseline.
+	denominator := float64(e.Remainder) + float64(outside) + float64(evaluation)
+	if denominator > 0 {
+		e.Allocation = uint64(float64(e.Remainder) * (float64(e.Remainder) / denominator))
+	}
+	return e, true
+}
+
+var processMemory struct {
+	sync.Mutex
+	active              int
+	outside, evaluation uint64
+	envelope            MemoryEnvelope
+	known               bool
+	log                 *slog.Logger
+}
+
+// RefreshMemoryLimit is also called at every pass boundary. Samples taken while
+// planning never inflate the outside-planning peak. Only scalar peaks survive.
+func RefreshMemoryLimit() (MemoryEnvelope, bool) {
+	return refreshMemoryLimit(os.ReadFile, debug.SetMemoryLimit)
+}
+
+func refreshMemoryLimit(read func(string) ([]byte, error), set func(int64) int64) (MemoryEnvelope, bool) {
+	processMemory.Lock()
+	defer processMemory.Unlock()
+	probe, known := DeriveMemoryEnvelope(read, processMemory.outside, processMemory.evaluation)
+	if !known {
+		return probe, false
+	}
+	if processMemory.active == 0 {
+		processMemory.outside = max(processMemory.outside, probe.RSS)
+	}
+	e, _ := DeriveMemoryEnvelope(read, processMemory.outside, processMemory.evaluation)
+	if !processMemory.known || e != processMemory.envelope {
+		// A zero reserve is still a ceiling: it must never become Go's unlimited sentinel.
+		set(int64(min(uint64(math.MaxInt64), e.SoftLimit)))
+		if processMemory.log != nil {
+			processMemory.log.Info("controller memory envelope", "capacity_bytes", e.Capacity, "other_bytes", e.Other, "rss_bytes", e.RSS, "outside_peak_bytes", e.OutsidePeak, "soft_limit_bytes", e.SoftLimit, "planner_remainder_bytes", e.Remainder, "evaluation_peak_bytes", e.EvaluationPeak, "planner_allocation_bytes", e.Allocation)
+		}
+	}
+	processMemory.envelope = e
+	processMemory.known = true
+	return e, true
+}
+
+// MonitorMemory sets the limit synchronously at startup. Its refresh period is
+// the controller's existing observation cadence, supplied by the caller.
+func MonitorMemory(ctx context.Context, cadence time.Duration, log *slog.Logger) {
+	processMemory.Lock()
+	processMemory.log = log
+	processMemory.Unlock()
+	RefreshMemoryLimit()
+	go func() {
+		timer := time.NewTicker(max(cadence, ClockResolution()))
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				RefreshMemoryLimit()
+			}
+		}
+	}()
+}
+
+// EnterPlanning excludes search RSS from baseline measurements. The caller must
+// defer the returned release across snapshot construction and journal scoring.
+func EnterPlanning() func() {
+	RefreshMemoryLimit()
+	processMemory.Lock()
+	processMemory.active++
+	processMemory.Unlock()
+	return func() { processMemory.Lock(); processMemory.active--; processMemory.Unlock() }
+}
+func measuredPassMemory(resources Resources, stat runtime.MemStats) (uint64, uint64, uint64) {
+	processMemory.Lock()
+	defer processMemory.Unlock()
+	if !processMemory.known {
+		return resources.MemoryBytes, 0, processMemory.evaluation
+	}
+	e := processMemory.envelope
+	managed := subtract(stat.Sys, stat.HeapReleased)
+	remainder := min(e.Allocation, subtract(e.SoftLimit, managed))
+	return min(resources.MemoryBytes, remainder), e.SoftLimit, processMemory.evaluation
+}

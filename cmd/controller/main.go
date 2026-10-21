@@ -19,6 +19,7 @@ import (
 	"vram-governor/internal/domain"
 	"vram-governor/internal/jobs"
 	"vram-governor/internal/logging"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 	"vram-governor/internal/workloads"
 	"vram-governor/web/dashboard"
@@ -34,6 +35,9 @@ func main() {
 		return
 	}
 	log := logging.New("controller", cfg.LogLevel)
+	memoryCtx, stopMemory := context.WithCancel(context.Background())
+	defer stopMemory()
+	planner.MonitorMemory(memoryCtx, time.Duration(cfg.Jobs.ReaperIntervalMillis)*time.Millisecond, log)
 	startProfiler()
 
 	if cfg.Auth.SharedToken == "" && len(cfg.Auth.Credentials) == 0 {

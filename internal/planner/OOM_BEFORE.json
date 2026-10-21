@@ -1,0 +1,5 @@
+{
+  "code": 0,
+  "stdout": "=== RUN   TestPlannerProductionPeak\n    planner_production_test.go:135: envelope={Capacity:4294967296 Current:1610612736 RSS:159378432 Other:1451234304 OutsidePeak:159377656 SoftLimit:2684355336 Remainder:2524976904 EvaluationPeak:0 Allocation:2375061946} unplaced=0\n    planner_production_test.go:137: peak_heap=169943520 start_heap=98699776 allocated=162564904 evaluations=127 stop= candidates=302 placements=3\n--- PASS: TestPlannerProductionPeak (1.97s)\nPASS\nok  \tvram-governor/internal/workloads\t2.098s\n",
+  "stderr": ""
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"time"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
 	"vram-governor/internal/trace"
@@ -28,7 +29,7 @@ func (m *Manager) plannerHistory(ctx context.Context, open int) ([]trace.Record,
 	if err != nil {
 		return nil, err
 	}
-	targets := len(m.Targets())
+	capacity := m.plannerEvidenceCapacity()
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
 	if m.planner.historyRows == nil {
@@ -49,7 +50,7 @@ func (m *Manager) plannerHistory(ctx context.Context, open int) ([]trace.Record,
 	for _, r := range m.planner.historyRows {
 		out = append(out, r)
 	}
-	capacity := max(1, targets+open+len(m.planner.capRecords))
+
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Arrival.Equal(out[j].Arrival) {
 			return out[i].ID < out[j].ID
@@ -69,4 +70,41 @@ func (m *Manager) plannerHistory(ctx context.Context, open int) ([]trace.Record,
 func plannerFactDigest(v any) string {
 	b, _ := json.Marshal(v)
 	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+type plannerRatio struct {
+	at    time.Time
+	ratio float64
+}
+
+// Decision age, rather than completion/arrival order, controls eviction. Late
+// scores cannot pin old evidence forever. Caller holds planner.mu.
+func (m *Manager) rememberPlannerRatioLocked(id string, at time.Time, ratio float64, capacity int) {
+	if m.planner.scatterEvidence == nil {
+		m.planner.scatterEvidence = map[string]plannerRatio{}
+	}
+	if id != "" {
+		m.planner.scatterEvidence[id] = plannerRatio{at, ratio}
+	}
+	ids := make([]string, 0, len(m.planner.scatterEvidence))
+	for id := range m.planner.scatterEvidence {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := m.planner.scatterEvidence[ids[i]], m.planner.scatterEvidence[ids[j]]
+		if a.at.Equal(b.at) {
+			return ids[i] < ids[j]
+		}
+		return a.at.Before(b.at)
+	})
+	if len(ids) > capacity {
+		for _, id := range ids[:len(ids)-capacity] {
+			delete(m.planner.scatterEvidence, id)
+		}
+		ids = ids[len(ids)-capacity:]
+	}
+	m.planner.scatterRatios = make([]float64, 0, len(ids))
+	for _, id := range ids {
+		m.planner.scatterRatios = append(m.planner.scatterRatios, m.planner.scatterEvidence[id].ratio)
+	}
 }

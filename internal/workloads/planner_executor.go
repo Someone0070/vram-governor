@@ -158,11 +158,13 @@ func (m *Manager) PlannerPredictionError(ctx context.Context) (float64, int, err
 }
 
 func (m *Manager) plannerPredictionScatter(ctx context.Context) (capability.Distribution, error) {
+	releaseMemory := planner.EnterPlanning()
+	defer releaseMemory()
 	backing, ok := m.store.(store.PlannerStore)
 	if !ok {
 		return capability.Distribution{}, nil
 	}
-	targetCount := len(m.Targets())
+	capacity := m.plannerEvidenceCapacity()
 	m.planner.scatterMu.Lock()
 	defer m.planner.scatterMu.Unlock()
 	m.planner.mu.Lock()
@@ -184,15 +186,10 @@ func (m *Manager) plannerPredictionScatter(ctx context.Context) (capability.Dist
 		if d.ActualSeconds == nil || *d.ActualSeconds <= 0 || d.FailedJobs != 0 || d.PredictedMakespan <= 0 || d.KeepMakespan <= 0 || m.planner.scatterIDs[d.ID] {
 			continue
 		}
-		m.planner.scatterRatios = append(m.planner.scatterRatios, *d.ActualSeconds/d.PredictedMakespan)
+		m.rememberPlannerRatioLocked(d.ID, d.At, *d.ActualSeconds/d.PredictedMakespan, capacity)
 		m.planner.scatterIDs[d.ID] = true
 	}
-	// Ratios are small summaries, never retained plans. The rolling sample has
-	// one slot per current measured capability/target and admitted job.
-	capacity := max(1, len(m.planner.capRecords)+targetCount+len(m.planner.ramPlan.Assignments))
-	if len(m.planner.scatterRatios) > capacity && !since.IsZero() {
-		m.planner.scatterRatios = append([]float64(nil), m.planner.scatterRatios[len(m.planner.scatterRatios)-capacity:]...)
-	}
+	m.rememberPlannerRatioLocked("", time.Time{}, 0, capacity)
 	// Only records at the cursor need deduplication. Older late scores enter via
 	// scorePlanner; their full historical plans are never fetched again.
 	ids := map[string]bool{}

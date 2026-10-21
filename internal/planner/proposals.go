@@ -14,7 +14,7 @@ type partitionProposal struct {
 // Untried placements use a Gaussian maximum-over-remaining-work UCB. Its
 // confidence radius sqrt(2 log(1+requests)) derives from measured work, not a
 // tuning parameter. Only the full distribution objective can accept a plan.
-func proposalOrder(s Snapshot, candidates []Placement, horizon float64) []partitionProposal {
+func proposalRanker(s Snapshot, candidates []Placement, horizon float64) func(int, int) (partitionProposal, bool) {
 	counts := map[string]int{}
 	output, prompt, service := map[string]float64{}, map[string]float64{}, map[string]float64{}
 	for _, j := range s.Jobs {
@@ -53,47 +53,104 @@ func proposalOrder(s Snapshot, candidates []Placement, horizon float64) []partit
 		}
 		values[i] = r
 	}
+
+	return func(i, j int) (partitionProposal, bool) {
+		if j < 0 {
+			return partitionProposal{i, j, values[i].rank}, true
+		}
+		p, q := candidates[i], candidates[j]
+		if overlap(p, q) {
+			return partitionProposal{}, false
+		}
+		rank := math.Max(values[i].rank, values[j].rank)
+		if p.Model == q.Model {
+			if counts[p.Model] < 2 {
+				return partitionProposal{}, false
+			}
+			rank = math.Max(values[i].setup, values[j].setup)
+			if p.RuntimeClass != "" {
+				rank += service[p.Model] / float64(p.Slots+q.Slots)
+			} else {
+				if output[p.Model] > 0 {
+					rank += output[p.Model] / (values[i].decode + values[j].decode)
+				}
+				if prompt[p.Model] > 0 {
+					rank += prompt[p.Model] / (values[i].prompt + values[j].prompt)
+				}
+			}
+		}
+		return partitionProposal{i, j, rank}, true
+	}
+}
+
+func proposalLess(a, b partitionProposal) bool {
+	if a.rank != b.rank {
+		return a.rank < b.rank
+	}
+	if a.left != b.left {
+		return a.left < b.left
+	}
+	return a.right < b.right
+}
+
+// Explicit-budget deterministic replays retain the original sorted order.
+func proposalOrder(s Snapshot, candidates []Placement, horizon float64) []partitionProposal {
+	rank := proposalRanker(s, candidates, horizon)
 	var out []partitionProposal
-	for i, p := range candidates {
-		out = append(out, partitionProposal{i, -1, values[i].rank})
+	for i := range candidates {
+		p, _ := rank(i, -1)
+		out = append(out, p)
 		for j := i + 1; j < len(candidates); j++ {
-			if s.budget.Stop() {
-				break
+			if s.budget.Check() {
+				return out
 			}
-			q := candidates[j]
-			if overlap(p, q) {
-				continue
+			if p, ok := rank(i, j); ok {
+				out = append(out, p)
 			}
-			rank := math.Max(values[i].rank, values[j].rank)
-			if p.Model == q.Model {
-				if counts[p.Model] < 2 {
-					continue
-				}
-				rank = math.Max(values[i].setup, values[j].setup)
-				if p.RuntimeClass != "" {
-					rank += service[p.Model] / float64(p.Slots+q.Slots)
-				} else {
-					if output[p.Model] > 0 {
-						rank += output[p.Model] / (values[i].decode + values[j].decode)
-					}
-					if prompt[p.Model] > 0 {
-						rank += prompt[p.Model] / (values[i].prompt + values[j].prompt)
-					}
-				}
-			}
-			out = append(out, partitionProposal{i, j, rank})
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].rank != out[j].rank {
-			return out[i].rank < out[j].rank
-		}
-		if out[i].left != out[j].left {
-			return out[i].left < out[j].left
-		}
-		return out[i].right < out[j].right
-	})
+	sort.SliceStable(out, func(i, j int) bool { return proposalLess(out[i], out[j]) })
 	return out
+}
+
+// Production traverses exactly that order without retaining the O(N^2) pair
+// graph. Ranking scans use O(N) measured input storage; each returned proposal
+// is consumed before another is requested. CPU/time and allocation checks apply
+// during scans, so an unfinished scan simply preserves the completed incumbent.
+func proposalIterator(s Snapshot, candidates []Placement, horizon float64) func() (partitionProposal, bool) {
+	rank := proposalRanker(s, candidates, horizon)
+	var last partitionProposal
+	haveLast := false
+	return func() (partitionProposal, bool) {
+		var best partitionProposal
+		found := false
+		consider := func(p partitionProposal) {
+			if (!haveLast || proposalLess(last, p)) && (!found || proposalLess(p, best)) {
+				best = p
+				found = true
+			}
+		}
+		for i := range candidates {
+			if s.budget.Check() {
+				return partitionProposal{}, false
+			}
+			p, _ := rank(i, -1)
+			consider(p)
+			for j := i + 1; j < len(candidates); j++ {
+				if s.budget.Check() {
+					return partitionProposal{}, false
+				}
+				if p, ok := rank(i, j); ok {
+					consider(p)
+				}
+			}
+		}
+		if found {
+			last = best
+			haveLast = true
+		}
+		return best, found
+	}
 }
 
 func propose(current []Placement, candidates []Placement, proposal partitionProposal) []Placement {

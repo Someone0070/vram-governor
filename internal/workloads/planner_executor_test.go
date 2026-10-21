@@ -248,7 +248,7 @@ func TestPlannerLiveModelsAndMeasuredMargin(t *testing.T) {
 		}
 	}
 	margin, n, err := m.PlannerPredictionError(ctx)
-	if err != nil || n != 50 || margin < .099 || margin > .101 {
+	if err != nil || n != min(50, m.plannerEvidenceCapacity()) || margin < .099 || margin > .101 {
 		t.Fatalf("%g %d %v", margin, n, err)
 	}
 	if err := m.SetPlannerRuntime(ctx, "live", nil); err != nil {
@@ -304,12 +304,21 @@ func TestPlannerResidencyReservationExcludesEveryCard(t *testing.T) {
 		}
 	}
 }
+
+// Keep the first job running while testing admission fallback. MockAdapter's
+// immediate success otherwise races the second admission under suite load.
+type plannerSteeringAdapter struct{ *plannerTestAdapter }
+
+func (*plannerSteeringAdapter) Observe(context.Context, domain.WorkloadRequest, *domain.ExecutionPlan, *domain.ExecutionHandle, Target) (Observation, error) {
+	return Observation{Status: domain.WorkloadRunning}, nil
+}
+
 func TestPlannerSteersFirstAndFallsBackWhenFull(t *testing.T) {
 	ctx := context.Background()
 	b := store.NewMemoryStore()
 	m := NewManager(quietLogger(), b, time.Minute)
 	defer m.Close()
-	a := newPlannerAdapter()
+	a := &plannerSteeringAdapter{newPlannerAdapter()}
 	m.RegisterAdapter(a)
 	m.SetModelCapacityPolicies(2, nil)
 	for _, id := range []string{"fast", "planned"} {
