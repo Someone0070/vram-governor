@@ -1180,21 +1180,30 @@ func (s *Server) recoveryReadFailure(commandID string, reset bool) int {
 // callback may only remove the timer it installed, so a replacement cannot be
 // accidentally deleted by a late callback.
 func (s *Server) scheduleNodeRecovery(commandID string) {
-	s.scheduleNodeRecoveryWithDelay(commandID, 25*time.Millisecond)
+	s.scheduleNodeRecoveryWithDelay(commandID, 0)
 }
 
 func (s *Server) scheduleNodeRecoveryWithDelay(commandID string, fallback time.Duration) {
 	if commandID == "" || s.recoveryCtx == nil || s.recoveryCtx.Err() != nil {
 		return
 	}
+	// Coalesce repeated recovery notifications before touching the store.
+	s.nodeRecoveryMu.Lock()
+	_, scheduled := s.nodeRecoveryTimers[commandID]
+	s.nodeRecoveryMu.Unlock()
+	if scheduled {
+		return
+	}
 	delay := fallback
 	if row, err := s.workloadStore.GetNodeCommand(s.recoveryCtx, commandID); err == nil {
 		s.recoveryReadFailure(commandID, true)
-		if row != nil && row.RecoveryNextAt != nil {
-			delay = time.Until(*row.RecoveryNextAt)
-			if delay < 0 {
-				delay = 0
-			}
+		if row == nil || !row.Uncertain {
+			return
+		}
+		// An overdue durable timestamp must not erase a caller's backoff.
+		delay = max(delay, s.nodeRecoveryDelay(s.recoveryCtx, row))
+		if row.RecoveryNextAt != nil {
+			delay = max(delay, time.Until(*row.RecoveryNextAt))
 		}
 	} else {
 		delay = recoveryBackoff(s.recoveryReadFailure(commandID, false))
@@ -1217,14 +1226,19 @@ func (s *Server) scheduleNodeRecoveryWithDelay(commandID string, fallback time.D
 	s.recoveryWG.Add(1)
 	entry.timer = time.AfterFunc(delay, func() {
 		defer s.recoveryWG.Done()
-		// Only this exact callback may release its slot. A replacement timer
-		// installed by another path remains owned by that path.
-		if !s.releaseNodeRecoveryTimer(commandID, entry) {
-			return
-		}
+		// Keep the slot while reconciling. Nested expiry/error paths cannot
+		// create a second timer while this attempt still owns recovery.
+		var retry time.Duration
+		reschedule := func(_ string, delay time.Duration) { retry = max(retry, delay) }
+		defer func() {
+			if s.releaseNodeRecoveryTimer(commandID, entry) && retry > 0 {
+				s.scheduleNodeRecoveryWithDelay(commandID, retry)
+			}
+		}()
+
 		row, err := s.workloadStore.GetNodeCommand(s.recoveryCtx, commandID)
 		if err != nil {
-			s.scheduleNodeRecoveryWithDelay(commandID, recoveryBackoff(s.recoveryReadFailure(commandID, false)))
+			reschedule(commandID, recoveryBackoff(s.recoveryReadFailure(commandID, false)))
 			return
 		}
 		s.recoveryReadFailure(commandID, true)
@@ -1232,12 +1246,12 @@ func (s *Server) scheduleNodeRecoveryWithDelay(commandID string, fallback time.D
 			return
 		}
 		if row.RecoveryNextAt != nil && row.RecoveryNextAt.After(time.Now().UTC()) {
-			s.scheduleNodeRecoveryWithDelay(row.ID, time.Until(*row.RecoveryNextAt))
+			reschedule(row.ID, time.Until(*row.RecoveryNextAt))
 			return
 		}
 		updated, casErr := s.advanceNodeRecovery(s.recoveryCtx, row.ID)
 		if casErr != nil {
-			s.scheduleNodeRecoveryWithDelay(commandID, recoveryBackoff(row.RecoveryAttempts+1))
+			reschedule(commandID, recoveryBackoff(row.RecoveryAttempts+1))
 			return
 		}
 		// A concurrent authoritative result may have settled the row while the
@@ -1256,23 +1270,40 @@ func (s *Server) scheduleNodeRecoveryWithDelay(commandID string, fallback time.D
 		}
 		latest, latestErr := s.workloadStore.GetNodeCommand(s.recoveryCtx, commandID)
 		if latestErr != nil {
-			s.scheduleNodeRecoveryWithDelay(commandID, recoveryBackoff(row.RecoveryAttempts))
+			reschedule(commandID, recoveryBackoff(row.RecoveryAttempts))
 			return
 		}
 		if latest == nil || !latest.Uncertain {
 			return
 		}
-		next := time.Now().UTC().Add(recoveryBackoff(latest.RecoveryAttempts))
+		next := time.Now().UTC().Add(s.nodeRecoveryDelay(s.recoveryCtx, latest))
 		latest.RecoveryNextAt = &next
 		if _, retryErr := s.workloadStore.CompareAndSwapNodeCommandRevision(s.recoveryCtx, latest, latest.Revision, latest.Attempts, true, domain.NodeCommandSent); retryErr != nil {
-			s.scheduleNodeRecoveryWithDelay(commandID, recoveryBackoff(latest.RecoveryAttempts))
+			reschedule(commandID, recoveryBackoff(latest.RecoveryAttempts))
 			return
 		}
-		s.scheduleNodeRecoveryWithDelay(commandID, time.Until(next))
+		reschedule(commandID, time.Until(next))
 	})
 	s.nodeRecoveryTimers[commandID] = entry
 	s.nodeRecoveryMu.Unlock()
 	s.recoveryLifecycleMu.Unlock()
+}
+
+// Successful read-only command round trips measure how quickly this node can
+// answer recovery. Repeated unchanged observations space retries by that RTT;
+// the existing durable retry backoff remains the floor when samples are absent.
+func (s *Server) nodeRecoveryDelay(ctx context.Context, row *domain.NodeCommand) time.Duration {
+	probe := *row
+	probe.Command = wsproto.CommandStatus
+	rtt := s.measuredNodeCommandDuration(ctx, &probe)
+	if rtt <= 0 {
+		probe.Command = "query_model_state"
+		if strings.HasPrefix(row.Command, "checkpoint_") {
+			probe.Command = "checkpoint_state_query"
+		}
+		rtt = s.measuredNodeCommandDuration(ctx, &probe)
+	}
+	return max(recoveryBackoff(row.RecoveryAttempts), rtt*time.Duration(max(1, row.RecoveryAttempts)))
 }
 
 // advanceNodeRecovery records retry progression before scheduling another

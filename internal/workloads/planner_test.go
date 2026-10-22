@@ -111,6 +111,8 @@ func TestPlannerShadowStoresScoresWithoutAdmissionMutation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	m.planner.scoresAt = time.Time{} // Next admission cadence observes completed outcomes.
+	m.planner.derived.at = time.Time{}
 	if err := m.plannerPass(ctx); err != nil {
 		t.Fatal(err)
 	}

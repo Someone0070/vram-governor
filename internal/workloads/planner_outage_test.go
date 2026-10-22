@@ -268,6 +268,7 @@ func TestPlannerOutageCacheIdentity(t *testing.T) {
 	if _, err := b.UpdateWorkload(context.Background(), w); err != nil {
 		t.Fatal(err)
 	}
+	m.planner.derived.at = time.Time{} // Advance to the next admission cadence.
 	if _, err := m.PlannerSnapshot(context.Background()); err != nil {
 		t.Fatal(err)
 	}

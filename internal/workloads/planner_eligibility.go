@@ -154,7 +154,17 @@ func (m *Manager) recordCandidateStatusLocked(status plannerCandidateStatus) {
 		}
 		return a.Reason < b.Reason
 	})
-	if plannerFactDigest(status) != plannerFactDigest(m.planner.candidateStatus) {
+	// Counts and numeric explanations can change while the removed set is
+	// identical. Log only a change in removed model/placement identities.
+	removedKey := func(rows []removedPlannerCandidate) string {
+		ids := make([]string, 0, len(rows))
+		for _, r := range rows {
+			ids = append(ids, r.Model+"/"+r.ID)
+		}
+		sort.Strings(ids)
+		return plannerFactDigest(ids)
+	}
+	if removedKey(status.Removed) != removedKey(m.planner.candidateStatus.Removed) {
 		m.log.Warn("planner candidates filtered", "candidates_total", status.Total, "candidates_eligible", status.Eligible, "removed", status.Removed)
 	}
 	m.planner.candidateStatus = status

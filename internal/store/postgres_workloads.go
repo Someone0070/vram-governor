@@ -1913,7 +1913,11 @@ func (p *PostgresWorkloadStore) ListNodeCommandRecovery(ctx context.Context, nod
 		args = append(args, reconcilesCommandID)
 		query += fmt.Sprintf("body->>'reconciles_command_id'=$%d", len(args))
 	} else {
-		query += `(` + unsettledCommandSQL + ` OR body->>'reconciles_command_id' IN (SELECT id FROM node_commands WHERE ` + unsettledCommandSQL + `))`
+		parentNode := ""
+		if nodeID != "" {
+			parentNode = "node_id=$1 AND "
+		}
+		query += `(` + unsettledCommandSQL + ` OR body->>'reconciles_command_id' IN (SELECT id FROM node_commands WHERE ` + parentNode + unsettledCommandSQL + `))`
 	}
 	return p.listFilteredCommands(ctx, query+` ORDER BY created_at ASC, id ASC`, args...)
 }

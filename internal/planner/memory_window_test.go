@@ -83,7 +83,31 @@ func TestEnvelopeLoggingBoundedByEvaluationOrCadence(t *testing.T) {
 	}
 	rss += 2 << 20
 	refreshMemoryLimitAt(read, set, now.Add(time.Second+time.Millisecond))
+	if n := strings.Count(output.String(), "controller memory envelope"); n != 2 {
+		t.Fatalf("RSS change bypassed refresh cadence: %d", n)
+	}
+	// An exhausted planner changes availability immediately, even inside a tick.
+	rss = 8 << 30
+	refreshMemoryLimitAt(read, set, now.Add(time.Second+2*time.Millisecond))
 	if n := strings.Count(output.String(), "controller memory envelope"); n != 3 {
-		t.Fatalf("significant change did not log: %d", n)
+		t.Fatalf("exhaustion did not log: %d", n)
+	}
+}
+
+func TestEnvelopeJitterWithNoOrSmallEvaluationIsNotMaterial(t *testing.T) {
+	for _, evaluation := range []uint64{0, 1, 1024} {
+		before := MemoryEnvelope{Capacity: 4 << 30, SoftLimit: 3 << 30, RSS: 128 << 20, Remainder: 2 << 30, Allocation: 2 << 30, EvaluationPeak: evaluation}
+		after := before
+		after.RSS += 64 << 10
+		after.SoftLimit -= 64 << 10
+		after.Remainder -= 128 << 10
+		after.Allocation -= 128 << 10
+		if envelopeChanged(before, after) {
+			t.Fatalf("evaluation=%d classified RSS jitter as material", evaluation)
+		}
+		after.Capacity /= 2
+		if !envelopeChanged(before, after) {
+			t.Fatal("capacity change missed")
+		}
 	}
 }

@@ -2,6 +2,8 @@ package workloads
 
 import (
 	"context"
+	"encoding/json"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +28,8 @@ func (m *Manager) controllerWorkloadSummaries(ctx context.Context) ([]*domain.Wo
 }
 
 type workloadDerived struct {
+	models            []string
+	summary           *domain.Workload
 	revision          uint64
 	record            trace.Record
 	prefix            prefixSample
@@ -35,49 +39,80 @@ type workloadDerived struct {
 }
 type workloadDerivedCache struct {
 	sync.Mutex
-	rows map[string]workloadDerived
+	rows     map[string]workloadDerived
+	snapshot *controllerWorkloadSnapshot
+	at       time.Time
 }
 
-// controllerFacts caches only derived data, never payloads. A revision is read
-// with its body on a miss, so a concurrent update cannot poison another revision.
-// The returned records are read-only and belong to this scan.
+// Snapshots are immutable and shared by planner, instance reconciliation and
+// watchdog for the existing admission cadence. Only changed revisions hydrate.
+type controllerWorkloadSnapshot struct {
+	rows    []*domain.Workload
+	records map[string]trace.Record
+}
+
 func (m *Manager) controllerFacts(ctx context.Context) ([]*domain.Workload, map[string]trace.Record, error) {
-	var rows []*domain.Workload
-	var err error
-	summaries, projected := m.store.(controllerSummaryStore)
-	if projected {
-		rows, err = summaries.ListLatestWorkloadSummaries(ctx, 0)
-	} else {
-		rows, err = m.store.ListControllerWorkloads(ctx)
-	}
+	s, err := m.controllerSnapshot(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
+	return s.rows, s.records, nil
+}
+
+func (m *Manager) controllerSnapshot(ctx context.Context) (*controllerWorkloadSnapshot, error) {
+	return m.controllerSnapshotAt(ctx, time.Now())
+}
+
+func (m *Manager) controllerSnapshotAt(ctx context.Context, now time.Time) (*controllerWorkloadSnapshot, error) {
 	c := &m.planner.derived
 	c.Lock()
 	defer c.Unlock()
+	if c.snapshot != nil && !now.Before(c.at) && now.Sub(c.at) < runtimeFailureProbeCadence {
+		return c.snapshot, nil
+	}
+	var revisions []store.WorkloadRevision
+	var summaries map[string]*domain.Workload
+	projection, projected := m.store.(store.ControllerProjectionStore)
+	if projected {
+		var err error
+		revisions, err = projection.ListWorkloadRevisions(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		rows, err := m.controllerWorkloadSummaries(ctx)
+		if err != nil {
+			return nil, err
+		}
+		summaries = map[string]*domain.Workload{}
+		for _, w := range rows {
+			id := w.Request.ID
+			revisions = append(revisions, store.WorkloadRevision{ID: id, Revision: w.Revision})
+			summaries[id] = w
+		}
+	}
 	if c.rows == nil {
 		c.rows = map[string]workloadDerived{}
 	}
-	active := make(map[string]bool, len(rows))
-	records := make(map[string]trace.Record, len(rows))
-	out := make([]*domain.Workload, 0, len(rows))
-	for _, summary := range rows {
-		if summary.Status != domain.WorkloadQueued && summary.Status != domain.WorkloadWaiting && summary.Status != domain.WorkloadRunning {
-			continue
-		}
-		id := summary.Request.ID
-		w := summary
+	active := map[string]bool{}
+	s := &controllerWorkloadSnapshot{records: map[string]trace.Record{}}
+	sort.Slice(revisions, func(i, j int) bool { return revisions[i].ID < revisions[j].ID })
+	for _, revision := range revisions {
+		id := revision.ID
 		cached, hit := c.rows[id]
-		if !hit || cached.revision != w.Revision {
-			if projected {
+		if !hit || cached.revision != revision.Revision {
+			w := summaries[id]
+			var err error
+			// Full material is used only to derive bounded request facts on a miss.
+			// Its own revision fences the result if a write races invalidation.
+			if projected || w == nil || w.Request.Payload == nil {
 				w, err = m.store.GetWorkload(ctx, id)
-				if err == store.ErrNotFound {
-					continue
-				}
-				if err != nil {
-					return nil, nil, err
-				}
+			}
+			if err == store.ErrNotFound {
+				continue
+			}
+			if err != nil {
+				return nil, err
 			}
 			if w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadRunning {
 				continue
@@ -109,18 +144,45 @@ func (m *Manager) controllerFacts(ctx context.Context) ([]*domain.Workload, map[
 					cached.requirementsKnown = requirementErr == nil
 				}
 			}
+			cached.models = progressModels(w)
+			cached.summary = controllerCompactWorkload(w, workloadModel(w))
 			c.rows[id] = cached
 		}
+		if cached.summary == nil {
+			continue
+		}
 		active[id] = true
-		records[id] = cached.record
-		out = append(out, w)
+		s.rows = append(s.rows, cached.summary)
+		s.records[id] = cached.record
 	}
 	for id := range c.rows {
 		if !active[id] {
 			delete(c.rows, id)
 		}
 	}
-	return out, records, nil
+	c.snapshot, c.at = s, now
+	return s, nil
+}
+
+// Compact metadata survives; request bodies, inline output and opaque adapter
+// state do not. Model names remain available to the watchdog on a warm pass.
+func controllerCompactWorkload(w *domain.Workload, model string) *domain.Workload {
+	row := *w
+	row.Request = w.Request
+	row.Request.Payload, _ = json.Marshal(map[string]string{"model": model})
+	row.Request.TransformationParameters = nil
+	row.InlineOutput = nil
+	if w.Plan != nil {
+		p := *w.Plan
+		p.Material = nil
+		row.Plan = &p
+	}
+	if w.Execution != nil {
+		e := *w.Execution
+		e.Opaque = nil
+		row.Execution = &e
+	}
+	return &row
 }
 
 func (m *Manager) plannerPrefix(id string) (prefixSample, bool) {
@@ -145,4 +207,15 @@ func (c *promptCacheState) bestPrefixLocked(p prefixSample, now time.Time) (pref
 		}
 	}
 	return candidates[key], size, key, size > 0
+}
+
+func (m *Manager) controllerProgressModels(w *domain.Workload) []string {
+	c := &m.planner.derived
+	c.Lock()
+	v, ok := c.rows[w.Request.ID]
+	c.Unlock()
+	if ok && v.revision == w.Revision {
+		return v.models
+	}
+	return progressModels(w)
 }

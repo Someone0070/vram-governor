@@ -31,6 +31,12 @@ func (m *Manager) plannerHistory(ctx context.Context, active map[string]trace.Re
 	var recent []*domain.Workload
 	if cachedOnly, _ := ctx.Value(plannerCachedHistoryKey{}).(bool); cachedOnly {
 		// RAMHints owns a separate bounded history walk for this operation.
+	} else if projected, ok := m.store.(store.ControllerProjectionStore); ok {
+		var err error
+		recent, err = projected.ListPlannerWorkloadSamples(ctx, since, capacity)
+		if err != nil {
+			return nil, err
+		}
 	} else if backing, ok := m.store.(store.TraceStore); ok {
 		err := trace.Walk(ctx, backing, since, time.Now(), func(row store.TraceRow) error {
 			recent = append(recent, row.Workload)

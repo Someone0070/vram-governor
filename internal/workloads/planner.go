@@ -36,7 +36,11 @@ type plannerControl struct {
 	decisionReadBytes                                   uint64
 	decisionReadTime                                    time.Duration
 	scoresLoaded                                        bool
+	scoreCursorAt                                       time.Time
+	scoreCursorID                                       string
 	pendingScores                                       map[string]store.PlannerDecision
+	scoreOutcomes                                       map[string]store.WorkloadOutcome
+	scoresAt                                            time.Time
 	scatterAfter                                        time.Time
 	scatterIDs                                          map[string]bool
 	scatterRatios                                       []float64
@@ -220,7 +224,7 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	digestSnapshot := snapshot
 	digestSnapshot.EvaluationCost = capability.Distribution{}
 	digestSnapshot.QueueChange = capability.Distribution{}
-	digest := planner.Digest(digestSnapshot)
+	digest := plannerAdmissionDigest(digestSnapshot)
 	m.planner.mu.Lock()
 	same := m.planner.lastDigest == digest
 	m.planner.mu.Unlock()
@@ -300,40 +304,111 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	return nil
 }
 func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) error {
-	if !m.planner.scoresLoaded {
+	now := time.Now()
+	if !m.planner.scoresAt.IsZero() && now.Sub(m.planner.scoresAt) < runtimeFailureProbeCadence {
+		return nil
+	}
+	var scorePage []store.PlannerDecision
+	if projected, ok := backing.(store.PlannerScoreStore); ok {
+		rows, err := projected.ListPlannerScorePage(ctx, m.planner.scoreCursorAt, m.planner.scoreCursorID, m.plannerEvidenceCapacity())
+		if err != nil {
+			return err
+		}
+		scorePage = rows
+		for _, d := range rows {
+			m.planner.scoreCursorAt, m.planner.scoreCursorID = d.At, d.ID
+		}
+		if len(rows) == 0 {
+			m.planner.scoreCursorAt = time.Time{}
+			m.planner.scoreCursorID = ""
+		}
+		m.planner.scoresLoaded = true
+	} else if !m.planner.scoresLoaded {
 		decisions, err := m.plannerDecisionBatch(ctx, backing, time.Time{})
 		if err != nil {
 			return err
 		}
 		for _, d := range decisions {
-			if d.ActualSeconds != nil || d.ActualFinishedAt != nil {
-				continue
+			if d.ActualSeconds == nil && d.ActualFinishedAt == nil {
+				m.rememberPlannerScore(d)
 			}
-			m.rememberPlannerScore(d)
 		}
 		if planner.BudgetFromContext(ctx).Stop() {
 			return nil
 		}
 		m.planner.scoresLoaded = true
 	}
-	m.prunePlannerScores(m.plannerEvidenceCapacity())
-	decisions := make([]store.PlannerDecision, 0, len(m.planner.pendingScores))
+
+	decisions := make([]store.PlannerDecision, 0, len(m.planner.pendingScores)+len(scorePage))
+	seen := map[string]bool{}
 	for _, d := range m.planner.pendingScores {
 		decisions = append(decisions, d)
+		seen[d.ID] = true
 	}
-	ratioCapacity := m.plannerEvidenceCapacity()
-	completed := map[string]*domain.Workload{}
-	if len(decisions) > 0 {
-		if summaries, ok := m.store.(controllerSummaryStore); ok {
-			rows, err := summaries.ListLatestWorkloadSummaries(ctx, 0)
-			if err != nil {
-				return err
-			}
-			for _, w := range rows {
-				completed[w.Request.ID] = w
-			}
+	// Evaluate the recovered page even if its decisions predate the retained
+	// working set. Pruning cannot make an old pending score unreachable.
+	for _, d := range scorePage {
+		if seen[d.ID] {
+			continue
+		}
+		synthetic := false
+		for _, id := range d.JobIDs {
+			synthetic = synthetic || strings.HasPrefix(id, "runtime-queue:")
+		}
+		if !synthetic {
+			decisions = append(decisions, d)
+			seen[d.ID] = true
 		}
 	}
+	ratioCapacity := m.plannerEvidenceCapacity()
+	if len(decisions) == 0 {
+		m.planner.scoreOutcomes = nil
+		m.planner.scoresAt = now
+		return nil
+	}
+	projection, ok := m.store.(store.ControllerProjectionStore)
+	if !ok {
+		return fmt.Errorf("planner scoring requires workload outcome projection")
+	}
+	if m.planner.scoreOutcomes == nil {
+		m.planner.scoreOutcomes = map[string]store.WorkloadOutcome{}
+	}
+	needed := map[string]bool{}
+	for _, d := range decisions {
+		for _, id := range d.JobIDs {
+			needed[id] = true
+		}
+	}
+	ids := make([]string, 0, len(needed))
+	for id := range needed {
+		ids = append(ids, id)
+	}
+	revisions, err := projection.ListWorkloadRevisions(ctx, ids)
+	if err != nil {
+		return err
+	}
+	changed := []string{}
+	for _, r := range revisions {
+		if cached, ok := m.planner.scoreOutcomes[r.ID]; !ok || cached.Revision != r.Revision {
+			changed = append(changed, r.ID)
+		}
+	}
+	if len(changed) > 0 {
+		outcomes, err := projection.ListWorkloadOutcomes(ctx, changed)
+		if err != nil {
+			return err
+		}
+		for _, outcome := range outcomes {
+			m.planner.scoreOutcomes[outcome.ID] = outcome
+		}
+	}
+	for id := range m.planner.scoreOutcomes {
+		if !needed[id] {
+			delete(m.planner.scoreOutcomes, id)
+		}
+	}
+	m.planner.scoresAt = now
+
 	for _, d := range decisions {
 		complete := true
 		last := d.At
@@ -343,14 +418,10 @@ func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) 
 				complete = false
 				break
 			}
-			w := completed[id]
-			if w == nil {
-				var err error
-				w, err = m.store.GetWorkload(ctx, id)
-				if err != nil {
-					return err
-				}
-				completed[id] = w
+			w, known := m.planner.scoreOutcomes[id]
+			if !known {
+				complete = false
+				continue
 			}
 			switch w.Status {
 			case domain.WorkloadSucceeded, domain.WorkloadFailed, domain.WorkloadCancelled, domain.WorkloadRejected:
@@ -379,6 +450,7 @@ func (m *Manager) scorePlanner(ctx context.Context, backing store.PlannerStore) 
 			m.planner.mu.Unlock()
 		}
 	}
+	m.prunePlannerScores(m.plannerEvidenceCapacity())
 	return nil
 }
 

@@ -54,6 +54,7 @@ func (w *outsideMemoryWindow) observe(now time.Time, cadence time.Duration, rss,
 }
 
 func envelopeChanged(before, after MemoryEnvelope) bool {
-	difference := func(a, b uint64) uint64 { return max(a, b) - min(a, b) }
-	return difference(before.SoftLimit, after.SoftLimit) > after.EvaluationPeak || difference(before.Remainder, after.Remainder) > after.EvaluationPeak
+	// Evaluation allocations can be zero or smaller than ordinary RSS/GC
+	// jitter. Usage follows refresh cadence; capacity and exhaustion log at once.
+	return before.Capacity != after.Capacity || (before.Allocation == 0) != (after.Allocation == 0)
 }

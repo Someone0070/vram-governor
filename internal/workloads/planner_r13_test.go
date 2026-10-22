@@ -249,6 +249,17 @@ type r13SummaryStore struct {
 	reads     int
 }
 
+func (s *r13SummaryStore) ListWorkloadRevisions(ctx context.Context, ids []string) ([]store.WorkloadRevision, error) {
+	if ids != nil {
+		return s.MemoryStore.ListWorkloadRevisions(ctx, ids)
+	}
+	var out []store.WorkloadRevision
+	for _, w := range s.summaries {
+		out = append(out, store.WorkloadRevision{ID: w.Request.ID, Revision: w.Revision})
+	}
+	return out, nil
+}
+
 func (s *r13SummaryStore) ListLatestWorkloadSummaries(context.Context, int) ([]*domain.Workload, error) {
 	out := make([]*domain.Workload, 0, len(s.summaries))
 	for _, row := range s.summaries {
@@ -308,11 +319,13 @@ func TestPlannerR13DerivedRecordsBoundedAndIdentical(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.summaries[0] = updated
+	m.planner.derived.at = time.Time{} // Next admission cadence.
 	_, facts, err = m.controllerFacts(ctx)
 	if err != nil || b.reads != reads+1 || facts[w.Request.ID].Status != domain.WorkloadRunning {
 		t.Fatal("revision did not invalidate", err, b.reads, facts)
 	}
 	b.summaries = b.summaries[1:]
+	m.planner.derived.at = time.Time{}
 	if _, _, err = m.controllerFacts(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -320,6 +333,7 @@ func TestPlannerR13DerivedRecordsBoundedAndIdentical(t *testing.T) {
 		t.Fatal("cache exceeds active set")
 	}
 	b.summaries = nil
+	m.planner.derived.at = time.Time{}
 	if _, _, err = m.controllerFacts(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -49,6 +49,8 @@ type progressWatch struct {
 	mu                sync.Mutex
 	scanMu            sync.Mutex
 	historySince      time.Time
+	snapshot          *controllerWorkloadSnapshot
+	snapshotRows      []*domain.Workload
 	measurements      map[string]progressMeasurement
 	entries           map[string]*progressEntry
 	safe              sync.Map
@@ -429,7 +431,7 @@ func (m *Manager) progressCardsIdle(ctx context.Context, target Target, targets 
 
 func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
 	// Retain short executions between samples and measured first-token history.
-	rows, err := m.progressRows(ctx)
+	rows, err := m.progressRowsAt(ctx, now)
 	if err != nil {
 		return
 	}
@@ -439,7 +441,7 @@ func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
 	starts := map[string]time.Time{}
 	tokens := map[string]int64{}
 	for _, w := range rows {
-		for _, model := range progressModels(w) {
+		for _, model := range m.controllerProgressModels(w) {
 			key := progressKey(w.Request.Adapter, model)
 			if w.StartedAt != nil && w.StartedAt.After(starts[key]) {
 				starts[key] = *w.StartedAt
@@ -1097,14 +1099,30 @@ type progressMeasurement struct {
 }
 
 func (m *Manager) progressRows(ctx context.Context) ([]*domain.Workload, error) {
+	return m.progressRowsAt(ctx, time.Now().UTC())
+}
+
+func (m *Manager) progressRowsAt(ctx context.Context, at time.Time) ([]*domain.Workload, error) {
 	m.progress.scanMu.Lock()
 	defer m.progress.scanMu.Unlock()
-	at := time.Now().UTC()
-	current, err := m.store.ListControllerWorkloads(ctx)
+	snapshot, err := m.controllerSnapshotAt(ctx, at)
 	if err != nil {
 		return nil, err
 	}
-	recent, err := m.store.ListRecentWorkloads(ctx, m.progress.historySince)
+	if m.progress.snapshot == snapshot {
+		return m.progress.snapshotRows, nil
+	}
+	current := snapshot.rows
+	since := m.progress.historySince
+	if since.IsZero() {
+		since = at.Add(-max(m.leaseTTL, m.residency.TransitionTimeout))
+	}
+	var recent []*domain.Workload
+	if projected, ok := m.store.(store.ControllerProjectionStore); ok {
+		recent, err = projected.ListProgressWorkloadSamples(ctx, since, store.DurationEvidenceSamples*m.plannerEvidenceCapacity())
+	} else {
+		recent, err = m.store.ListRecentWorkloads(ctx, since)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1113,7 +1131,7 @@ func (m *Manager) progressRows(ctx context.Context) ([]*domain.Workload, error) 
 	}
 	for _, rows := range [][]*domain.Workload{recent, current} {
 		for _, w := range rows {
-			for _, model := range progressModels(w) {
+			for _, model := range m.controllerProgressModels(w) {
 				key := progressKey(w.Request.Adapter, model) + "\x00" + w.Request.ID
 				v := m.progress.measurements[key]
 				v.adapter, v.model = w.Request.Adapter, model
@@ -1152,6 +1170,7 @@ func (m *Manager) progressRows(ctx context.Context) ([]*domain.Workload, error) 
 		start := v.startedAt
 		rows = append(rows, &domain.Workload{Request: domain.WorkloadRequest{Adapter: v.adapter, Payload: payload}, Status: domain.WorkloadSucceeded, StartedAt: &start, Execution: &domain.ExecutionHandle{Performance: &domain.ExecutionPerformance{TTFTMS: float64(v.admissionFirst) / float64(time.Millisecond)}}})
 	}
+	m.progress.snapshot, m.progress.snapshotRows = snapshot, rows
 	return rows, nil
 }
 

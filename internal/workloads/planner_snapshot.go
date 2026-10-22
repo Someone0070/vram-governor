@@ -249,7 +249,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		Objective         planner.Objective
 		DiskMode          string
 		Scatter           capability.Distribution
-	}{revisions, m.plannerProcessMemory(), diskUnavailable, s.Nodes, s.Jobs, targets, instances, residencies, transitions, m.planner.capAfter, m.planner.disks, m.planner.diskInvalid, m.planner.runtimes, s.Objective, m.planner.diskMode, scatter})
+	}{revisions, m.plannerProcessMemory(), diskUnavailable, s.Nodes, plannerAdmissionJobs(s.Jobs), targets, instances, residencies, transitions, m.planner.capAfter, m.planner.disks, m.planner.diskInvalid, m.planner.runtimes, s.Objective, m.planner.diskMode, scatter})
 	cached := m.planner.snapshotCache
 	hit := key == m.planner.snapshotKey
 	for _, tr := range transitions {
@@ -268,6 +268,21 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	}
 	m.planner.mu.Unlock()
 	if hit {
+		// Candidate generation is independent of streaming counters. Return fresh
+		// remaining token work while reusing the placement/capability snapshot.
+		jobs := make(map[string]planner.Job, len(s.Jobs))
+		for _, j := range s.Jobs {
+			jobs[j.ID] = j
+		}
+		cached.Jobs = append([]planner.Job(nil), cached.Jobs...)
+		for i, j := range cached.Jobs {
+			if live, ok := jobs[j.ID]; ok && j.Running {
+				cached.Jobs[i].PromptTokens = live.PromptTokens
+				cached.Jobs[i].OutputTokens = live.OutputTokens
+				cached.Jobs[i].Context = live.Context
+				cached.Jobs[i].WorkUnknown = live.WorkUnknown
+			}
+		}
 		return planner.Canonical(cached), nil
 	}
 	byTarget := map[string]Target{}
@@ -535,7 +550,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	digestSnapshot := s
 	digestSnapshot.EvaluationCost = capability.Distribution{}
 	digestSnapshot.QueueChange = capability.Distribution{}
-	digest := planner.Digest(digestSnapshot)
+	digest := plannerAdmissionDigest(digestSnapshot)
 	if digest != m.planner.observedDigest {
 		if !m.planner.queueChangedAt.IsZero() {
 			m.planner.queueIntervals = capability.Pool(m.planner.queueIntervals, capability.Distribution{Mean: now.Sub(m.planner.queueChangedAt).Seconds(), Count: 1})
