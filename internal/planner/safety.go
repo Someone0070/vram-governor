@@ -35,6 +35,7 @@ func speedKnown(p Placement, jobs []Job) bool {
 // No destination can be proven strictly faster than an unknown baseline.
 func unknownResidentPlan(s Snapshot) (Plan, bool) {
 	unknown := false
+	unknownReason := ""
 	for _, p := range s.Placements {
 		var jobs []Job
 		for _, j := range s.Jobs {
@@ -44,12 +45,13 @@ func unknownResidentPlan(s Snapshot) (Plan, bool) {
 		}
 		if len(jobs) > 0 && (!speedKnown(p, jobs) || p.LoadingSeconds < 0) {
 			unknown = true
+			unknownReason += fmt.Sprintf(" %s on %s;", p.Model, p.ID)
 		}
 	}
 	if !unknown {
 		return Plan{}, false
 	}
-	out := Plan{PredictionUnknown: true, Makespan: -1, MeanCompletion: -1}
+	out := Plan{PredictionUnknown: true, Makespan: -1, MeanCompletion: -1, NoSearchReason: "resident drain unknown: work, speed or remaining load evidence unavailable for" + unknownReason}
 	for _, p := range s.Placements {
 		out.Holds = append(out.Holds, Hold{Placement: p, Finish: -1})
 		out.Actions = append(out.Actions, Action{Kind: "keep", Model: p.Model, To: p.ID, PredictionUnknown: true, Reason: "keep resident placement: drain time unknown; speed or load evidence unavailable"})

@@ -119,6 +119,10 @@ func (m *Manager) plannerAdmissionBlocked(t Target, model string) bool {
 }
 func (m *Manager) plannerEligibleSnapshot(s planner.Snapshot) planner.Snapshot {
 	if m.PlannerMode() != "live" {
+		status := plannerSnapshotStatus(s, plannerCandidateStatus{Total: len(s.Candidates) + len(s.Removed), Eligible: len(s.Candidates), Removed: append([]removedPlannerCandidate{}, s.Removed...)})
+		m.planner.mu.Lock()
+		m.recordCandidateStatusLocked(status)
+		m.planner.mu.Unlock()
 		return s
 	}
 	return m.filterPlannerCandidates(s)

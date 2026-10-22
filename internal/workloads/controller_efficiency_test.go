@@ -311,8 +311,9 @@ func TestPlannerLiveTokenProgressDoesNotRunSearchAgain(t *testing.T) {
 	if _, err := m.PlannerSnapshot(ctx); err != nil {
 		t.Fatal(err)
 	}
-	budget := planner.BeginMeasuredPass(ctx, planner.Resources{MemoryBytes: 1, CPUShare: 1})
-	if err := m.plannerPass(planner.WithPassBudget(ctx, budget)); err != nil {
+	// A completed search records the digest guard; an unfinished (budget-
+	// exhausted) one must not, so give this pass enough budget to finish.
+	if err := m.plannerPass(ctx); err != nil {
 		t.Fatal(err)
 	}
 	at, digest := m.planner.ramPlanAt, m.planner.lastDigest

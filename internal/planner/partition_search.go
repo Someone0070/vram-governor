@@ -146,7 +146,21 @@ func Search(s Snapshot) Plan { return SearchWithBudget(s, EvaluationBudget(s)) }
 // it completes a finite improvement neighborhood; production supplies the
 // measured evaluation allowance. Exact enumeration runs whenever its entire
 // state space fits that allowance, independently of card count.
-func SearchWithBudget(s Snapshot, budget int) Plan { return searchDisk(s, budget) }
+func SearchWithBudget(s Snapshot, budget int) (p Plan) {
+	defer func() {
+		if p.Evaluations == 0 && p.NoSearchReason == "" {
+			switch {
+			case s.budget.Reason() != "":
+				p.NoSearchReason = s.budget.Reason()
+			case len(s.Jobs) == 0:
+				p.NoSearchReason = "snapshot has no jobs"
+			default:
+				p.NoSearchReason = "no feasible candidate for snapshot jobs (check work, speed, load, context, memory and card control evidence)"
+			}
+		}
+	}()
+	return searchDisk(s, budget)
+}
 
 func searchCore(s Snapshot, budget int) Plan {
 	if p, ok := unknownResidentPlan(s); ok {

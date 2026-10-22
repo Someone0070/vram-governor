@@ -272,6 +272,7 @@ func SearchWithin(s Snapshot, b *PassBudget, baseline ...Plan) Plan {
 			p = *s.incumbent
 		}
 		p.BudgetStop = b.Reason()
+		p.NoSearchReason = b.Reason()
 		return p
 	}
 	s.Placements = append([]Placement(nil), s.Placements...)

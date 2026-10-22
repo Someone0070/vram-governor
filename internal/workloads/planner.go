@@ -61,6 +61,7 @@ type plannerControl struct {
 	passBestAlternativeGain                             float64
 	passFloorComplete                                   bool
 	passAlternativeEvaluated                            bool
+	passNoSearchReason                                  string
 	evaluationSamples                                   capability.Distribution
 	queueIntervals                                      capability.Distribution
 	queueChangedAt                                      time.Time
@@ -200,13 +201,16 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 		return err
 	}
 	if m.PlannerMode() == "off" {
+		m.plannerNoSearch("planner mode off")
 		return nil
 	}
 	if started, err := m.resumeIdleRuntimeDemand(ctx); started || err != nil {
+		m.plannerNoSearch("idle runtime demand resumed before search")
 		return err
 	}
 	backing, ok := m.store.(store.PlannerStore)
 	if !ok {
+		m.plannerNoSearch("planner store unavailable")
 		return nil
 	}
 	if err := m.scorePlanner(ctx, backing); err != nil {
@@ -216,11 +220,12 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	if err != nil {
 		return err
 	}
+	snapshot = m.plannerEligibleSnapshot(snapshot)
 	if len(snapshot.Jobs) == 0 {
+		m.plannerNoSearch("snapshot has no jobs")
 		return nil
 	}
 	m.plannerProgress()
-	snapshot = m.plannerEligibleSnapshot(snapshot)
 	digestSnapshot := snapshot
 	digestSnapshot.EvaluationCost = capability.Distribution{}
 	digestSnapshot.QueueChange = capability.Distribution{}
@@ -229,6 +234,9 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	same := m.planner.lastDigest == digest
 	m.planner.mu.Unlock()
 	if same {
+		m.planner.mu.Lock()
+		m.planner.passNoSearchReason = "snapshot unchanged after completed search"
+		m.planner.mu.Unlock()
 		return nil
 	}
 	budget := planner.BudgetFromContext(ctx)
@@ -245,6 +253,7 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	plan := planner.SearchWithin(snapshot, budget, keep)
 	m.planner.mu.Lock()
 	m.planner.passStop = budget.Reason()
+	m.planner.passNoSearchReason = plan.NoSearchReason
 	m.planner.passEvaluations = plan.Evaluations
 	m.planner.passFloorCovered, m.planner.passFloorOptions = plan.FloorCovered, plan.FloorOptions
 	m.planner.passFloorComplete = plan.FloorComplete
@@ -276,7 +285,11 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	}
 	if !changed {
 		m.planner.mu.Lock()
-		m.planner.lastDigest = digest
+		// An interrupted floor is unfinished work, even when its incumbent wins.
+		// Do not turn a transient budget stop into a permanent digest skip.
+		if plannerSearchComplete(plan) {
+			m.planner.lastDigest = digest
+		}
 		m.planner.mu.Unlock()
 		return nil
 	}
@@ -294,7 +307,9 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	}
 	m.rememberPlannerScore(decision)
 	m.planner.mu.Lock()
-	m.planner.lastDigest = digest
+	if plannerSearchComplete(plan) {
+		m.planner.lastDigest = digest
+	}
 	m.planner.mu.Unlock()
 	m.plannerProgress()
 	if err := m.acceptPlannerDecision(ctx, backing, decision, snapshot); err != nil {

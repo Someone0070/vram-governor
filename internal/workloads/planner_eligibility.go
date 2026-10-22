@@ -12,10 +12,22 @@ import (
 
 type removedPlannerCandidate = planner.CandidateRemoval
 
+type plannerEligibleCandidate struct {
+	ID    string `json:"id"`
+	Model string `json:"model"`
+}
+type plannerQueuedModel struct {
+	Model   string `json:"model"`
+	Jobs    int    `json:"jobs"`
+	Running int    `json:"running"`
+}
+
 type plannerCandidateStatus struct {
-	Total    int                       `json:"candidates_total"`
-	Eligible int                       `json:"candidates_eligible"`
-	Removed  []removedPlannerCandidate `json:"removed"`
+	Candidates   []plannerEligibleCandidate `json:"eligible_candidates"`
+	QueuedModels []plannerQueuedModel       `json:"queued_models"`
+	Total        int                        `json:"candidates_total"`
+	Eligible     int                        `json:"candidates_eligible"`
+	Removed      []removedPlannerCandidate  `json:"removed"`
 }
 
 // Demand is target-specific where placement/eligibility is known. Unassigned
@@ -209,6 +221,7 @@ func (m *Manager) filterPlannerCandidates(s planner.Snapshot) planner.Snapshot {
 	}
 	s.Candidates = candidates
 	status.Eligible = len(candidates)
+	status = plannerSnapshotStatus(s, status)
 	m.recordCandidateStatusLocked(status)
 	m.planner.unusable = nil
 	return s
@@ -330,4 +343,36 @@ func (m *Manager) plannerBackgroundLoadReady(ctx context.Context, p planner.Plac
 		}
 	}
 	return true, nil
+}
+
+// These diagnostics describe the exact admitted snapshot, including shadow passes.
+func plannerSnapshotStatus(s planner.Snapshot, status plannerCandidateStatus) plannerCandidateStatus {
+	status.Candidates = []plannerEligibleCandidate{}
+	for _, p := range s.Candidates {
+		status.Candidates = append(status.Candidates, plannerEligibleCandidate{p.ID, p.Model})
+	}
+	sort.Slice(status.Candidates, func(i, j int) bool {
+		a, b := status.Candidates[i], status.Candidates[j]
+		if a.Model != b.Model {
+			return a.Model < b.Model
+		}
+		return a.ID < b.ID
+	})
+	counts := map[string]plannerQueuedModel{}
+	for _, j := range s.Jobs {
+		v := counts[j.Model]
+		v.Model = j.Model
+		if j.Running {
+			v.Running++
+		} else {
+			v.Jobs++
+		}
+		counts[j.Model] = v
+	}
+	status.QueuedModels = []plannerQueuedModel{}
+	for _, v := range counts {
+		status.QueuedModels = append(status.QueuedModels, v)
+	}
+	sort.Slice(status.QueuedModels, func(i, j int) bool { return status.QueuedModels[i].Model < status.QueuedModels[j].Model })
+	return status
 }

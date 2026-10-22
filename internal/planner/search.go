@@ -385,6 +385,14 @@ func Keep(s Snapshot) Plan {
 	}
 	sort.Strings(models)
 	for _, model := range models {
+		// A cold queue with one feasible route has no per-request placement choice.
+		// Batch it once; evaluating every growing prefix can consume a mixed pass
+		// before the exploration floor gets its first evaluation.
+		if p, ok := singleColdRoute(s, model, pending[model]); ok {
+			chosen = append(chosen, p)
+			gs = append(gs, group{model: model, jobs: pending[model]})
+			continue
+		}
 		for _, j := range pending[model] {
 			if s.budget.Stop() {
 				gs = append(gs, group{model: model, jobs: []Job{j}})
@@ -536,4 +544,40 @@ func keepColdQueue(s Snapshot) (Plan, bool) {
 		}
 	}
 	return annotateEvidence(s, best), true
+}
+
+func singleColdRoute(s Snapshot, model string, jobs []Job) (Placement, bool) {
+	for _, p := range s.Placements {
+		if p.Model == model {
+			return Placement{}, false
+		}
+	}
+	var route Placement
+	for _, p := range s.Candidates {
+		if s.budget.Stop() {
+			return Placement{}, false
+		}
+		if p.Model != model {
+			continue
+		}
+		// A partially feasible route can still affect the original per-job choice.
+		any := false
+		for _, j := range jobs {
+			if valid(s, p, []Job{j}) {
+				any = true
+				break
+			}
+		}
+		if !any {
+			continue
+		}
+		if route.ID != "" && !Same(route, p) {
+			return Placement{}, false
+		}
+		if !valid(s, p, jobs) {
+			return Placement{}, false
+		}
+		route = p
+	}
+	return route, route.ID != ""
 }

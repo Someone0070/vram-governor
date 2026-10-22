@@ -164,6 +164,7 @@ type Hold struct {
 	Finish    float64   `json:"finish"`
 }
 type Plan struct {
+	NoSearchReason       string             `json:"no_search_reason,omitempty"`
 	FloorComplete        bool               `json:"floor_complete"`
 	FloorCovered         int                `json:"floor_covered"`
 	FloorOptions         int                `json:"floor_options"`

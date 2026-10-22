@@ -417,29 +417,27 @@ func TestPlannerR13IdleRuntimeMeasuredMemoryOnly(t *testing.T) {
 	}
 }
 
-func TestPlannerR13UnchangedBudgetStopDoesNotSearchAgain(t *testing.T) {
+func TestPlannerR13UnchangedBudgetStopRetriesSearch(t *testing.T) {
 	m, _ := plannerFixture(t)
 	defer m.Close()
 	ctx := context.Background()
 	if _, err := m.PlannerSnapshot(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Warm snapshot construction, then exhaust only search's memory allowance.
 	budget := planner.BeginMeasuredPass(ctx, planner.Resources{MemoryBytes: 1, CPUShare: 1})
 	if err := m.plannerPass(planner.WithPassBudget(ctx, budget)); err != nil {
 		t.Fatal(err)
 	}
-	if m.planner.ramPlan.BudgetStop == "" || m.planner.lastDigest == "" {
-		t.Fatal("budget stop did not retain digest", m.planner.ramPlan, m.planner.lastDigest)
+	if m.planner.ramPlan.BudgetStop == "" || m.planner.lastDigest != "" || m.planner.passNoSearchReason == "" {
+		t.Fatal("unfinished search lost stop evidence or suppressed retry", m.planner.ramPlan, m.planner.lastDigest)
 	}
 	at := m.planner.ramPlanAt
-	m.planner.evaluationSamples = capability.Measure([]float64{2})
-	m.planner.queueIntervals = capability.Measure([]float64{3})
-	if err := m.plannerPass(ctx); err != nil {
+	budget = planner.BeginMeasuredPass(ctx, planner.HostResources())
+	if err := m.plannerPass(planner.WithPassBudget(ctx, budget)); err != nil {
 		t.Fatal(err)
 	}
-	if !at.Equal(m.planner.ramPlanAt) {
-		t.Fatal("unchanged snapshot ran another search")
+	if !m.planner.ramPlanAt.After(at) || m.planner.passEvaluations == 0 {
+		t.Fatalf("unchanged snapshot did not resume search: %+v", m.PlannerHealth())
 	}
 }
 
