@@ -281,6 +281,7 @@ func (m *Manager) instancePass(ctx context.Context) {
 			opCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
 			if err := m.advanceInstance(opCtx, id); err != nil && ctx.Err() == nil {
+				_ = m.updateInstance(context.WithoutCancel(opCtx), id, func(v *domain.ModelInstance) { v.LastError = err.Error() })
 				m.log.Warn("instance transition pending", "instance", id, "error", err)
 			}
 		}()
@@ -373,6 +374,13 @@ func (m *Manager) advanceInstance(ctx context.Context, id string) error {
 		if err = instanceDecode(result, &payload); err != nil {
 			return err
 		}
+		found := false
+		for _, report := range payload.Instances {
+			found = found || report.ID == v.ID
+		}
+		if !found {
+			return fmt.Errorf("query_instances: node %s has no instance %s after start_instance; gateway route is unregistered", v.NodeID, v.ID)
+		}
 		return m.ObserveInstances(ctx, v.NodeID, payload.Instances)
 	}
 	if m.instanceCardsBusy(v.Spec) {
@@ -391,7 +399,15 @@ func (m *Manager) advanceInstance(ctx context.Context, id string) error {
 			return err
 		}
 		if !ok {
-			return nil
+			holder, e := m.store.GetAcceleratorLease(ctx, card)
+			if e != nil {
+				return e
+			}
+			reason := fmt.Sprintf("start_instance not issued: card %s lease is held", card)
+			if holder != nil {
+				reason += fmt.Sprintf(" by %s until %s", holder.WorkloadID, holder.ExpiresAt)
+			}
+			return m.updateInstance(ctx, id, func(v *domain.ModelInstance) { v.LastError = reason })
 		}
 		leases = append(leases, l)
 	}

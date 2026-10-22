@@ -198,8 +198,13 @@ func (m *Manager) filterPlannerCandidates(s planner.Snapshot) planner.Snapshot {
 		if reason := candidateMemoryReason(s, p); reason != "" {
 			reasons = append(reasons, reason)
 		}
-		if m.planner.unusable[p.Model+"/"+p.ID] {
-			reasons = append(reasons, "placement previously failed and is unusable")
+		key := plannerOptionKey(p)
+		reason := m.planner.unusable[key+"/"+plannerOptionState(s, p)]
+		if reason == "" {
+			reason = m.planner.unusable[key+"/"]
+		}
+		if reason != "" {
+			reasons = append(reasons, "option unusable until physical node state changes: "+reason)
 		}
 		resident := false
 		for _, old := range s.Placements {
@@ -223,7 +228,6 @@ func (m *Manager) filterPlannerCandidates(s planner.Snapshot) planner.Snapshot {
 	status.Eligible = len(candidates)
 	status = plannerSnapshotStatus(s, status)
 	m.recordCandidateStatusLocked(status)
-	m.planner.unusable = nil
 	return s
 }
 

@@ -72,12 +72,13 @@ func (m *Manager) plannerExecutorDeadline(ctx context.Context, a store.PlannerAc
 			w.bound += m.leaseTTL
 		}
 	}
+	instanceStart := a.Next < len(a.Steps) && a.Steps[a.Next].Kind == "load" && a.Steps[a.Next].Mechanism == "instance"
 	for _, job := range rows {
 		relevant := workloadModel(job) == a.Action.Model
 		for _, s := range a.Steps {
 			relevant = relevant || workloadModel(job) == s.Placement.Model
 		}
-		if a.Next < len(a.Steps) && a.Steps[a.Next].Kind != "unload" && relevant && job.StartedAt != nil && job.StartedAt.After(w.since) && !job.StartedAt.After(now) {
+		if !instanceStart && a.Next < len(a.Steps) && a.Steps[a.Next].Kind != "unload" && relevant && job.StartedAt != nil && job.StartedAt.After(w.since) && !job.StartedAt.After(now) {
 			w.since = *job.StartedAt
 		}
 	}
@@ -99,9 +100,36 @@ func (m *Manager) abandonPlannerAction(ctx context.Context, a *store.PlannerActi
 	now := time.Now().UTC()
 	a.FinishedAt, a.State = &now, "abandoned"
 	step := a.Steps[a.Next]
+	a.FailureModel, a.FailedPlacement = step.Placement.Model, step.Placement.ID
+	p := step.Placement
+	for _, load := range a.Steps {
+		if load.Kind == "load" && load.Placement.ID == a.Action.To {
+			p = load.Placement
+			break
+		}
+	}
+	a.FailureModel, a.FailedPlacement = p.Model, p.ID
+	a.Action.FailedOption = &p
+	pendingError := a.Error
 	a.Error = fmt.Sprintf("executor made no progress within measured bound at step %d (%s %s on %s)", a.Next, step.Kind, step.Placement.Model, step.Placement.ID)
+	if pendingError != "" {
+		a.Error += "; " + pendingError
+	}
+	if backing, ok := m.store.(store.InstanceStore); ok {
+		if rows, err := backing.ListInstances(ctx); err == nil {
+			for _, v := range rows {
+				if v.ID == a.Instances[p.ID] {
+					a.Error += fmt.Sprintf("; instance %s state=%s: %s", v.ID, v.State, v.LastError)
+					if v.State != "ready" && v.State != "failed" && v.State != "stopped" {
+						_, _ = m.StopInstance(ctx, v.ID)
+					}
+				}
+			}
+		}
+	}
 	m.planner.mu.Lock()
 	defer m.planner.mu.Unlock()
+	m.rememberPlannerFailureLocked(*a)
 	runtime := m.plannerRuntimeLocked()
 	runtime.Preferred = nil
 	if err := m.store.(store.PlannerExecutorStore).CompletePlannerAction(ctx, *a, runtime); err != nil {

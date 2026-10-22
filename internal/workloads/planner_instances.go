@@ -38,6 +38,27 @@ func (m *Manager) plannerInstanceStep(ctx context.Context, a *store.PlannerActio
 			return false, err
 		}
 		if hot {
+			if v.State != "ready" && v.State != "failed" && v.State != "stopped" {
+				// Drive the command here as well as in the background reconciler;
+				// a concrete preflight/agent failure belongs to this action.
+				if v.State != "starting" {
+					if err := m.plannerInstanceStartReady(v.Spec); err != nil {
+						return false, err
+					}
+				}
+				if _, busy := m.instances.workers.LoadOrStore(v.ID, true); !busy {
+					err := m.advanceInstance(ctx, v.ID)
+					m.instances.workers.Delete(v.ID)
+					if err != nil {
+						return false, fmt.Errorf("start_instance %s: %w", v.ID, err)
+					}
+				}
+				var err error
+				v, err = backing.GetInstance(ctx, v.ID)
+				if err != nil {
+					return false, err
+				}
+			}
 			if v.State == "failed" {
 				return false, fmt.Errorf("instance %s: %s", v.ID, v.LastError)
 			}
@@ -85,6 +106,15 @@ func (m *Manager) plannerInstanceStep(ctx context.Context, a *store.PlannerActio
 	}
 	resolved, err := m.ResolveInstance(ctx, spec, a.ID+":resolve")
 	if err != nil {
+		return false, err
+	}
+	for _, step := range a.Steps {
+		old := step.Placement
+		if step.Kind == "unload" && old.NodeID == p.NodeID && cardsOverlap(old.Cards, p.Cards) && m.plannerResident(ctx, old) {
+			return false, fmt.Errorf("start_instance not issued: target %s still holds destination cards %v; cannot start before draining source", old.ID, p.Cards)
+		}
+	}
+	if err := m.plannerInstanceStartReady(resolved.Spec); err != nil {
 		return false, err
 	}
 	v, err := m.CreateInstance(ctx, resolved, false)

@@ -53,6 +53,30 @@ func viewSpeed(v CapabilityView, prompt bool) float64 {
 			}
 		}
 	}
+	if len(values) == 0 {
+		// Batch-only measurements still provide per-request service rates.
+		// Preserve the measured aggregate separately in Rates.
+		for _, sp := range v.SpeedCurve {
+			n := sp.DecodeTPS
+			if prompt {
+				n = sp.PromptTPS
+			}
+			if positive(n) {
+				values = append(values, n)
+			}
+		}
+		if len(values) == 0 {
+			for _, sp := range v.CombinedCurve {
+				n := sp.DecodeTPS
+				if prompt {
+					n = sp.PromptTPS
+				}
+				if positive(n) && sp.Concurrency > 0 {
+					values = append(values, n/float64(sp.Concurrency))
+				}
+			}
+		}
+	}
 	return median(values)
 }
 

@@ -159,6 +159,11 @@ func ChangeValue(before, after Plan) (gain, loss float64) {
 	return
 }
 func ShouldChange(before, after Plan) bool {
+	for _, action := range after.Actions {
+		if action.Kind == "park-and-move" && (after.PredictionUnknown || before.Makespan-after.Makespan <= math.Hypot(before.CostSpread, after.CostSpread)) {
+			return false
+		}
+	}
 	if len(after.Unplaced) != len(before.Unplaced) {
 		return len(after.Unplaced) < len(before.Unplaced)
 	}

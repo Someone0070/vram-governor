@@ -166,20 +166,27 @@ func candidatesWithin(nodes []Node, views []CapabilityView, jobs []Job, warm map
 				hi = mid - 1
 			}
 		}
-		slotSet := map[int]bool{1: true, lo: true}
+		// Keep observed shapes independently of the largest queue-sized pool.
+		// A failed extrapolated pool is not evidence against a measured shape.
+		slotSet := map[int]bool{1: true, lo: true, v.Config.Slots: true}
+		for _, o := range v.Loads {
+			if o.Outcome == "loaded" {
+				slotSet[o.Config.Slots] = true
+			}
+		}
 		for _, sp := range v.SpeedCurve {
-			if sp.Concurrency <= lo {
+			if sp.Concurrency > 0 {
 				slotSet[sp.Concurrency] = true
 			}
 		}
 		for _, sp := range v.CombinedCurve {
-			if sp.Concurrency <= lo {
+			if sp.Concurrency > 0 {
 				slotSet[sp.Concurrency] = true
 			}
 		}
 		slotChoices := []int{}
 		for n := range slotSet {
-			if n > 0 && n <= lo {
+			if n > 0 {
 				slotChoices = append(slotChoices, n)
 			}
 		}
@@ -188,7 +195,12 @@ func candidatesWithin(nodes []Node, views []CapabilityView, jobs []Job, warm map
 			if !deadline.IsZero() && time.Now().After(deadline) {
 				break
 			}
-			contexts := []int{pools[slots], v.Config.Context}
+			contexts := []int{pools[min(slots, count)], v.Config.Context}
+			for _, o := range v.Loads {
+				if o.Outcome == "loaded" && o.Config.Slots == slots {
+					contexts = append(contexts, o.Config.Context)
+				}
+			}
 			sort.Ints(contexts)
 			for ci, context := range contexts {
 				if context < required || (ci > 0 && context == contexts[ci-1]) {

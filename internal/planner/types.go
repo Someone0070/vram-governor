@@ -54,6 +54,8 @@ type Speed struct {
 	PromptTPS   float64 `json:"prompt_tps"`
 }
 type Placement struct {
+	// StartState journals the physical state used by failed-option backoff.
+	StartState  string `json:"start_state,omitempty"`
 	budget      *PassBudget
 	Fetch       *DiskFetch                         `json:"fetch,omitempty"`
 	Memory      map[string]capability.Distribution `json:"memory_distributions,omitempty"`
@@ -142,6 +144,7 @@ type Assignment struct {
 	Finish      float64 `json:"finish"`
 }
 type Action struct {
+	FailedOption      *Placement `json:"failed_option,omitempty"`
 	NodeID            string     `json:"node_id,omitempty"`
 	Path              string     `json:"path,omitempty"`
 	Fetch             *DiskFetch `json:"fetch,omitempty"`

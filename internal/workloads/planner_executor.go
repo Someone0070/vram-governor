@@ -22,6 +22,7 @@ func (m *Manager) setPlannerRuntimeLocked(v store.PlannerRuntime) {
 	m.planner.liveModels = append([]string{}, v.LiveModels...)
 	m.planner.shadowModels = v.ShadowModels
 	m.planner.failures = v.Failures
+	m.restorePlannerFailureMarkersLocked()
 	m.planner.preferred = v.Preferred
 	m.planner.factsAt = time.Time{}
 	m.planner.lastDigest = ""
@@ -113,6 +114,15 @@ func (m *Manager) plannerAdmissionBlocked(t Target, model string) bool {
 			continue
 		}
 		if a.FinishedAt != nil {
+			continue
+		}
+		// A future unload is not a drain instruction until an instance load
+		// has completed. The cursor advances only after agent readiness.
+		starting := false
+		for i, step := range a.Steps {
+			starting = starting || step.Kind == "load" && step.Mechanism == "instance" && i >= a.Next && !a.Rollback
+		}
+		if starting {
 			continue
 		}
 		for i, step := range a.Steps {
@@ -225,9 +235,33 @@ func (m *Manager) restorePlannerActions(ctx context.Context) {
 		m.planner.mu.Lock()
 		m.planner.active = rows
 		m.planner.mu.Unlock()
+		history, err := backing.ListPlannerActions(ctx, false, 0)
+		if err != nil {
+			m.log.Warn("restore planner option failures", "error", err)
+			return
+		}
+		m.planner.mu.Lock()
+		for _, a := range history {
+			if a.State == "abandoned" || a.Rollback {
+				m.rememberPlannerFailureLocked(a)
+			}
+		}
+		m.planner.mu.Unlock()
 	}
 }
 func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.PlannerStore, d store.PlannerDecision, s planner.Snapshot) error {
+	// A stale decision cannot bypass failed-option exclusion.
+	m.planner.mu.Lock()
+	blocked := false
+	for _, h := range d.Plan.Holds {
+		p := h.Placement
+		key := plannerOptionKey(p)
+		blocked = blocked || m.planner.unusable[key+"/"+plannerOptionState(s, p)] != "" || m.planner.unusable[key+"/"] != ""
+	}
+	m.planner.mu.Unlock()
+	if blocked {
+		return nil
+	}
 	// Background disk reconciliation owns fetching. Do not displace serving
 	// instances until telemetry confirms the verified copy actually exists.
 	for _, h := range d.Plan.Holds {
@@ -297,6 +331,7 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 	// serializes all cards, including overlaps between different router routes.
 	for _, h := range d.Plan.Holds {
 		p := h.Placement
+		p.StartState = plannerOptionState(s, p)
 		if !m.plannerPlacementLive(p) {
 			continue
 		}
@@ -320,7 +355,16 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 		allowed := true
 		restarts := []store.PlannerStep{}
 		for _, old := range s.Placements {
-			if old.NodeID != p.NodeID || !cardsOverlap(old.Cards, p.Cards) {
+			moveSource := false
+			if m.targetByID(p.ID).ID == "" && p.RuntimeClass == "" && old.Model == p.Model {
+				moveSource = true
+				for _, keep := range d.Plan.Holds {
+					if planner.Same(keep.Placement, old) {
+						moveSource = false
+					}
+				}
+			}
+			if !moveSource && (old.NodeID != p.NodeID || !cardsOverlap(old.Cards, p.Cards)) {
 				continue
 			}
 			if !m.plannerPlacementLive(old) {
@@ -370,7 +414,15 @@ func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.Plann
 		}
 		a.Steps = append(a.Steps, restarts...)
 		a.Steps = append(a.Steps, m.plannerDisplacedLoads(s, d.Plan, a.Steps, p)...)
-		a.Steps = append(a.Steps, store.PlannerStep{Kind: "load", Placement: p}, store.PlannerStep{Kind: "resume", Placement: p})
+		if m.targetByID(p.ID).ID == "" && p.RuntimeClass == "" {
+			// Instance starts are transactional with respect to serving work:
+			// preflight/start/ready precedes every park or unload. Shared-card
+			// conflicts fail explicitly rather than waiting on our own drain.
+			a.Steps = append([]store.PlannerStep{{Kind: "load", Placement: p}}, a.Steps...)
+			a.Steps = append(a.Steps, store.PlannerStep{Kind: "resume", Placement: p})
+		} else {
+			a.Steps = append(a.Steps, store.PlannerStep{Kind: "load", Placement: p}, store.PlannerStep{Kind: "resume", Placement: p})
+		}
 		if err = m.bindPlannerSteps(ctx, &a); err != nil {
 			return err
 		}
@@ -454,6 +506,23 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 	}
 	parentCtx := ctx
 	a := rows[len(rows)-1]
+	// Journals accepted by an older controller may still have drain-first
+	// ordering. Upgrade untouched actions before executing any source step.
+	if !a.Rollback {
+		for i, step := range a.Steps {
+			if step.Kind != "load" || step.Mechanism != "instance" || step.Placement.ID != a.Action.To || i == 0 {
+				continue
+			}
+			if a.Next != 0 {
+				return true, m.rollbackPlannerAction(ctx, &a, "legacy instance move reached source before destination start")
+			}
+			a.Steps = append([]store.PlannerStep{step}, append(a.Steps[:i:i], a.Steps[i+1:]...)...)
+			if err := m.savePlannerAction(ctx, a); err != nil {
+				return true, err
+			}
+			break
+		}
+	}
 	if a.Next < len(a.Steps) {
 		deadline, e := m.plannerExecutorDeadline(ctx, a, time.Now().UTC())
 		if e != nil {
@@ -507,6 +576,7 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 	if err != nil {
 		if ctx.Err() != nil {
 			if parentCtx.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				a.Error = err.Error()
 				return true, m.abandonPlannerAction(context.WithoutCancel(ctx), &a)
 			}
 			return true, err
@@ -612,7 +682,7 @@ func (m *Manager) plannerResumeStep(ctx context.Context, a store.PlannerAction, 
 	return true, nil
 }
 func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerAction, p planner.Placement, hot bool) (bool, error) {
-	if hot && p.RuntimeClass == "" && !m.plannerResident(ctx, p) {
+	if hot && p.RuntimeClass == "" && m.targetByID(p.ID).ID != "" && !m.plannerResident(ctx, p) {
 		ready, err := m.plannerBackgroundLoadReady(ctx, p)
 		if err != nil || !ready {
 			return false, err
@@ -721,6 +791,19 @@ func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerActi
 	return err == nil, err
 }
 func (m *Manager) rollbackPlannerAction(ctx context.Context, a *store.PlannerAction, reason string) error {
+	if a.Action.FailedOption == nil {
+		for _, step := range a.Steps {
+			id := a.FailedPlacement
+			if id == "" {
+				id = a.Action.To
+			}
+			if step.Placement.ID == id {
+				p := step.Placement
+				a.Action.FailedOption = &p
+				break
+			}
+		}
+	}
 	steps := []store.PlannerStep{}
 	// Unload the new copy before restoring old card sets. These steps use the
 	// same lifecycle path and are themselves journaled and restartable.
@@ -744,15 +827,7 @@ func (m *Manager) rollbackPlannerAction(ctx context.Context, a *store.PlannerAct
 	m.planner.mu.Lock()
 	m.planner.preferred = nil
 	m.planner.lastDigest = ""
-	if m.planner.unusable == nil {
-		m.planner.unusable = map[string]bool{}
-	}
-	failureModel, failedPlacement := a.FailureModel, a.FailedPlacement
-	if failureModel == "" {
-		failureModel = a.Action.Model
-		failedPlacement = a.Action.To
-	}
-	m.planner.unusable[failureModel+"/"+failedPlacement] = true
+	m.rememberPlannerFailureLocked(*a)
 	m.planner.mu.Unlock()
 	if err := m.savePlannerAction(ctx, *a); err != nil {
 		return err

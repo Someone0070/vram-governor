@@ -92,19 +92,16 @@ func TestPlannerActualLoadFailuresPreserveWorkingReplicas(t *testing.T) {
 	m, b, a := plannerExecutorFixture(t)
 	a.failTarget = "n-route3"
 	ctx := context.Background()
+	if err := m.plannerPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	result := advancePlannerTest(t, m, b)
+	if !result.Rollback {
+		t.Fatalf("%+v", result)
+	}
 	for i := 0; i < 3; i++ {
-		for n := 0; n < 2; n++ {
-			if err := m.plannerPass(ctx); err != nil {
-				t.Fatal(err)
-			}
-			pending, _ := b.ListPlannerActions(ctx, true, 0)
-			if len(pending) > 0 {
-				break
-			}
-		}
-		result := advancePlannerTest(t, m, b)
-		if !result.Rollback {
-			t.Fatalf("%+v", result)
+		if err := m.plannerPass(ctx); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if !m.plannerLive("27B") {
@@ -114,7 +111,7 @@ func TestPlannerActualLoadFailuresPreserveWorkingReplicas(t *testing.T) {
 		t.Fatal("lost working placement")
 	}
 	rows, _ := b.ListPlannerActions(ctx, false, 20)
-	if len(rows) != 3 {
+	if len(rows) != 1 {
 		t.Fatalf("actions %+v", rows)
 	}
 }

@@ -77,7 +77,7 @@ type plannerControl struct {
 	preferred     map[string]string
 	executorWatch plannerExecutorWatch
 	active        []store.PlannerAction
-	unusable      map[string]bool
+	unusable      map[string]string
 	passMu        sync.Mutex
 	kick          chan struct{}
 	lastDigest    string

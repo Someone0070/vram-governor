@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 )
 
@@ -96,6 +97,16 @@ func TestPlanner27BParkMoveResumesAttachedStream(t *testing.T) {
 	defer m.Close()
 	adapter := NewHTTPAdapter("llamacpp", "llama", server.Client())
 	m.RegisterAdapter(adapter)
+	// A disruptive move now requires measured uncertainty below its gain.
+	// Supply repeated prompt observations rather than an advertised-only prior.
+	for _, target := range m.Targets() {
+		for i := 0; i < 2; i++ {
+			speed := capability.SpeedObservation{Model: "27B", TargetID: target.ID, Concurrency: 1, DecodeTPS: target.ModelPools["27B"].DecodeTPS, PromptTPS: 1000}
+			if err := b.AppendCapability(ctx, capability.Record{ID: fmt.Sprintf("prompt-%s-%d", target.ID, i), At: time.Now(), Kind: "speed", Speed: &speed}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	var third Target
 	for _, target := range m.Targets() {
 		target.Endpoint = server.URL + "/two"

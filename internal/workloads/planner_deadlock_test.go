@@ -50,10 +50,10 @@ func TestPlannerMixedQueueDrainDeadlockReplay(t *testing.T) {
 	m.planner.active = []store.PlannerAction{a}
 	// A pending reservation prevents the first command from starting.
 	m.activePlacements["pending"] = activePlacement{workloadID: "pending", targetID: split.ID, acceleratorID: split.AcceleratorID}
-	if !m.plannerAdmissionBlocked(split, p.Model) {
-		t.Fatal("fixture did not drain")
+	if m.plannerAdmissionBlocked(split, p.Model) {
+		t.Fatal("legacy instance intent drained source before start")
 	}
-	if _, err := m.advancePlannerActions(ctx); err != nil {
+	if _, err := m.plannerExecutorDeadline(ctx, a, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	watch := m.planner.executorWatch

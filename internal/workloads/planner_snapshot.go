@@ -441,8 +441,12 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		covered := false
 		for _, t := range targets {
 			if t.NodeID == p.NodeID && cardsEqual(targetAccelerators(t), p.Cards) && (containsString(t.Models, p.Model) || t.ModelPools[p.Model].PoolTokens > 0) {
-				covered = true
-				break
+				pool, ok := modelPool(t, p.Model)
+				// An advertised router does not cover a different measured shape.
+				if ok && pool.Slots == p.Slots && pool.PoolTokens == p.Context {
+					covered = true
+					break
+				}
 			}
 		}
 		if !covered {
