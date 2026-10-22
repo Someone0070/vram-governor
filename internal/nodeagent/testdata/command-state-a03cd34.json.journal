@@ -1,0 +1,2 @@
+{"sequence":1,"state_hash":"42c4148b71374884200cf4157c8dd3dd7822aa5a2a4172c8e5eb6e84bccc8668","phase":"prepared","hmac":"1f2feb0378f93f75b656357e94132a0965dc76447b709509aa8184401c6d0e6a"}
+{"sequence":1,"state_hash":"42c4148b71374884200cf4157c8dd3dd7822aa5a2a4172c8e5eb6e84bccc8668","phase":"committed","hmac":"a69b68130149f451a9da9e15384a010cb1d521b8277ddabf20a3ecb5db854783"}

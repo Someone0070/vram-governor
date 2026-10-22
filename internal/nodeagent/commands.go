@@ -61,6 +61,7 @@ type commandProcessor struct {
 	checkpointPhases       map[string]checkpointPhaseState
 	ownedStopOperations    map[string]ownedStopOperationState
 	planRelaunchOperations map[string]checkpointPlanRelaunchOperation
+	stateNeedsMigration    bool
 	stateBlocked           bool
 	stateBlockReason       string
 	recoveryEpoch          string
@@ -203,7 +204,8 @@ type pendingOperationManifest struct {
 
 const pendingManifestVersion = 1
 
-const commandStateVersion = 1
+// Version 2 verifies the compact on-disk payload, before decoding interface values.
+const commandStateVersion = 2
 
 type commandStatePayload struct {
 	Results                map[string]wsproto.CommandResultPayload    `json:"results"`
@@ -419,7 +421,7 @@ func (p *commandProcessor) stateFileChecksum() string {
 		return ""
 	}
 	var envelope commandStateEnvelope
-	if json.Unmarshal(body, &envelope) != nil || envelope.Version != commandStateVersion {
+	if json.Unmarshal(body, &envelope) != nil || !supportedCommandStateVersion(envelope.Version) {
 		return ""
 	}
 	return envelope.Checksum
@@ -556,16 +558,11 @@ func (p *commandProcessor) committedRecoveryStateValid(marker recoveryMarkerStat
 	if err != nil {
 		return false
 	}
-	var envelope commandStateEnvelope
-	if json.Unmarshal(body, &envelope) != nil || envelope.Version != commandStateVersion || envelope.Checksum == "" {
-		return false
-	}
-	encoded, err := json.Marshal(envelope.State)
+	envelope, err := decodeCommandState(body)
 	if err != nil {
 		return false
 	}
-	sum := sha256.Sum256(encoded)
-	if !strings.EqualFold(envelope.Checksum, hex.EncodeToString(sum[:])) || envelope.State.RecoveryGeneration < marker.RecoveryGeneration || envelope.State.RecoveryAnchorHash != marker.RecoveryAnchorHash {
+	if envelope.State.RecoveryGeneration < marker.RecoveryGeneration || envelope.State.RecoveryAnchorHash != marker.RecoveryAnchorHash {
 		return false
 	}
 	if marker.RecoveryEpochHash != "" {
@@ -709,6 +706,11 @@ func newCommandProcessor(cfg *Config, log *slog.Logger, strict ...bool) *command
 		processor.initError = errors.New("startup recovery state is invalid")
 	}
 	processor.restoreWarmManifests()
+	if processor.stateNeedsMigration && !processor.stateBlocked && processor.initError == nil {
+		if err := processor.save(); err != nil {
+			processor.block(blockReasonDurability)
+		}
+	}
 	processor.refreshReady()
 	return processor
 }
@@ -5204,18 +5206,8 @@ func (p *commandProcessor) load() {
 		p.block(blockReasonRead)
 		return
 	}
-	var envelope commandStateEnvelope
-	if json.Unmarshal(body, &envelope) != nil || envelope.Version != commandStateVersion || envelope.Checksum == "" || envelope.State.Results == nil {
-		p.quarantineState()
-		return
-	}
-	encoded, err := json.Marshal(envelope.State)
+	envelope, err := decodeCommandState(body)
 	if err != nil {
-		p.block(blockReasonCorrupt)
-		return
-	}
-	sum := sha256.Sum256(encoded)
-	if !strings.EqualFold(envelope.Checksum, hex.EncodeToString(sum[:])) {
 		p.quarantineState()
 		return
 	}
@@ -5331,6 +5323,7 @@ func (p *commandProcessor) load() {
 		p.pending = envelope.State.Pending
 		p.block(blockReasonWarmTransient)
 	}
+	p.stateNeedsMigration = envelope.Version < commandStateVersion
 }
 
 func (p *commandProcessor) blockIfDurableStateEvidence() {

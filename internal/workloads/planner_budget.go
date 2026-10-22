@@ -61,8 +61,8 @@ func (m *Manager) plannerDecisionBatch(ctx context.Context, backing store.Planne
 	return read(int(allowance))
 }
 
-// One evidence entry per currently advertised target/model pair. Old facts are
-// evicted by observation age; queue length and journal size cannot grow caches.
+// Evidence is bounded by advertised target/model pairs and concurrency classes.
+// Queue length and journal size cannot grow caches.
 func (m *Manager) plannerEvidenceCapacity() int {
 	targets := m.Targets()
 	models := map[string]bool{}
@@ -75,6 +75,13 @@ func (m *Manager) plannerEvidenceCapacity() int {
 		}
 	}
 	pairs := max(1, len(targets)) * max(1, len(models))
+	// Every advertised concurrency is a distinct measured throughput class.
+	// Reserve its endpoints as well as the target/model phase observations.
+	for _, target := range targets {
+		for _, pool := range target.ModelPools {
+			pairs += max(0, pool.Slots)
+		}
+	}
 	// A change/dispersion estimate needs previous and current observations.
 	// These are the two endpoints of each measured evidence pair, not a tuned
 	// history depth.

@@ -154,15 +154,9 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 
 	capacity := m.plannerEvidenceCapacity()
 	var fresh []capability.Record
-	next := 0
 	if backing, ok := m.store.(store.CapabilityStore); ok {
 		if err := store.WalkCapability(ctx, backing, store.CapabilityQuery{After: after}, func(r capability.Record) {
-			if len(fresh) < capacity {
-				fresh = append(fresh, r)
-			} else {
-				fresh[next] = r
-				next = (next + 1) % capacity
-			}
+			fresh = retainPlannerEvidence(append(fresh, r), capacity)
 		}); err != nil {
 			return s, err
 		}
@@ -184,7 +178,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			}
 			return a.At.Before(b.At)
 		})
-		m.planner.capRecords = append([]capability.Record(nil), m.planner.capRecords[len(m.planner.capRecords)-capacity:]...)
+		m.planner.capRecords = retainPlannerEvidence(m.planner.capRecords, capacity)
 	}
 	records := append([]capability.Record(nil), m.planner.capRecords...)
 	views := m.planner.capViews

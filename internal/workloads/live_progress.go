@@ -2,10 +2,13 @@ package workloads
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
+
+	"vram-governor/internal/domain"
 )
 
 // Live progress of streaming requests: tokens forwarded to the client so far,
@@ -71,9 +74,17 @@ func requestOutputLimit(payload json.RawMessage) int64 {
 	return requestMaxTokens(body)
 }
 
-func (m *Manager) trackLiveProgress(id string, payload json.RawMessage, emit func([]byte) error) (func([]byte) error, func()) {
+func (m *Manager) trackLiveProgress(id string, payload json.RawMessage, emit func([]byte) error, adapters ...string) (func([]byte) error, func()) {
 	progress := &liveProgress{maxTokens: requestOutputLimit(payload)}
 	m.liveProgress.byID.Store(id, progress)
+	var watched *domain.Workload
+	var keys []string
+	if len(adapters) > 0 {
+		watched = &domain.Workload{Request: domain.WorkloadRequest{Adapter: adapters[0], Payload: payload}}
+		for _, model := range progressModels(watched) {
+			keys = append(keys, progressKey(adapters[0], model))
+		}
+	}
 	wrapped := func(chunk []byte) error {
 		if bytes.Contains(chunk, []byte(`"prompt_progress"`)) {
 			chunk = progress.takePromptProgress(chunk)
@@ -81,7 +92,16 @@ func (m *Manager) trackLiveProgress(id string, payload json.RawMessage, emit fun
 				return nil
 			}
 		}
-		progress.tokens.Add(countStreamTokens(chunk))
+		tokens := countStreamTokens(chunk)
+		progress.tokens.Add(tokens)
+		if tokens > 0 {
+			for _, key := range keys {
+				if _, safe := m.progress.safe.Load(key); safe {
+					m.progressStarted(context.Background(), watched)
+					break
+				}
+			}
+		}
 		return emit(chunk)
 	}
 	return wrapped, func() { m.liveProgress.byID.Delete(id) }

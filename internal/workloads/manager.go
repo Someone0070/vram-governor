@@ -5590,7 +5590,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			}
 			continue
 		}
-		if !m.progressWorkloadSafe(w) && boundTarget == "" && target.ID != affinityTarget && slowerRouteOnFastestGPUs(fastest, target, speedViews, w.Request, req) {
+		if boundTarget == "" && target.ID != affinityTarget && slowerRouteOnFastestGPUs(fastest, target, speedViews, w.Request, req) {
 			blockers = append(blockers, coded(domain.BlockerCapacity, fmt.Sprintf("%s: waiting for the faster route %s, which shares its GPUs", target.ID, fastest.ID)))
 			continue
 		}
@@ -6257,6 +6257,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				return admitCandidateNext
 			}
 			w = updatedWorkload
+			m.progressStarted(ctx, w)
 			m.placementMu.Lock()
 			reservation.admitted = true
 			m.placementMu.Unlock()
@@ -9787,7 +9788,7 @@ func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) er
 
 	if row, getErr := m.store.GetWorkload(ctx, id); getErr == nil {
 		var stopTracking func()
-		session.emit, stopTracking = m.trackLiveProgress(id, row.Request.Payload, emit)
+		session.emit, stopTracking = m.trackLiveProgress(id, row.Request.Payload, emit, row.Request.Adapter)
 		defer stopTracking()
 	}
 

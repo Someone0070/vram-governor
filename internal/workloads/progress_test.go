@@ -132,11 +132,11 @@ func TestProgressSpeechAdvertisementReplayAndSafeModeDrain(t *testing.T) {
 	if row.StartedAt == nil {
 		t.Fatalf("safe mode did not restore dispatch: %+v", row.Decision)
 	}
-	// Progress alone retains safe mode until the remaining queue has drained.
+	// A start ends safe mode even while the remaining queue is nonempty.
 	createEventWaiter(t, b, "gemma-second", target.Adapter, "gemma")
 	progressTick(m, now.Add(2*bound+runtimeFailureProbeCadence))
-	if !m.progressSafe(target.Adapter, "gemma") {
-		t.Fatal("safe mode ended with queued work")
+	if m.progressSafe(target.Adapter, "gemma") {
+		t.Fatal("safe mode remained after progress with queued work")
 	}
 	second, _ := b.GetWorkload(context.Background(), "gemma-second")
 	second.Status = domain.WorkloadCancelled

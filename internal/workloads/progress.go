@@ -87,6 +87,30 @@ func (m *Manager) progressSafe(adapter, model string) bool {
 	_, ok := m.progress.safe.Load(progressKey(adapter, model))
 	return ok
 }
+
+// progressStarted ends the override at durable admission, before another job
+// can enter on stale safe-mode gates. Sampling remains the fallback for tokens
+// and work started by other recovery paths.
+func (m *Manager) progressStarted(ctx context.Context, w *domain.Workload) {
+	now := time.Now().UTC()
+	for _, model := range progressModels(w) {
+		key := progressKey(w.Request.Adapter, model)
+		m.progress.mu.Lock()
+		e := m.progress.entries[key]
+		if e != nil {
+			e.progressed, e.SafeMode = true, false
+			e.State, e.Step = "progressing", 0
+			e.Since, e.lastStep = now, now
+			if w.StartedAt != nil {
+				e.lastStart = progressLatest(e.lastStart, *w.StartedAt)
+			}
+		}
+		m.progress.safe.Delete(key)
+		m.progress.mu.Unlock()
+		m.progressRestorePlanner(ctx, key)
+	}
+}
+
 func (m *Manager) ProgressStatus() []ProgressStatus {
 	m.progress.mu.Lock()
 	defer m.progress.mu.Unlock()
@@ -507,6 +531,8 @@ func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
 		if progressed || len(eligible) == 0 {
 			if progressed {
 				e.progressed = true
+				e.SafeMode = false
+				m.progress.safe.Delete(key)
 				e.lastStart = starts[key]
 				e.Step = 0
 			}
