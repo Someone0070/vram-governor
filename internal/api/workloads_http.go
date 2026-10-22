@@ -200,6 +200,13 @@ func (s *Server) handlePreviewWorkload(w http.ResponseWriter, r *http.Request) {
 // (override with ?limit=N); unfinished work is always listed.
 const listWorkloadsFinished = 500
 
+// handleListWorkloads returns summaries without request payload, transformation
+// parameters, inline/stream outputs, replay events, plan material or execution
+// opaque data. Creator workflow echoes and continuation references derived from
+// those bodies also require ?full=1. ?limit=N bounds finished rows (default
+// 500); owner filtering happens before the limit. Results are newest first with
+// ID breaking timestamp ties. Pass X-Next-Before as ?before=<created_at,id> to
+// page older finished history; active work appears only on the first page.
 func (s *Server) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
 	if s.workloadsUnavailable(w) {
 		return
@@ -212,19 +219,39 @@ func (s *Server) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
 	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 {
 		finished = v
 	}
-	rows, err := s.workloads.ListRecent(r.Context(), finished)
+	f := ownerWorkloadFilter(p)
+	f.FinishedLimit = finished
+	if value := r.URL.Query().Get("before"); value != "" {
+		timestamp, id, valid := strings.Cut(value, ",")
+		created, err := time.Parse(time.RFC3339Nano, timestamp)
+		if !valid || id == "" || err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "before must be <created_at,id>"})
+			return
+		}
+		f.Before = &store.WorkloadCursor{CreatedAt: created, ID: id}
+	}
+	rows, err := s.workloads.QuerySummaries(r.Context(), f)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	if !hasScope(p, "admin") {
-		filtered := rows[:0]
-		for _, row := range rows {
-			if row.Request.OwnerID == p.OwnerID {
-				filtered = append(filtered, row)
-			}
+	// The cursor follows the oldest finished row, never an active row.
+	for i := len(rows) - 1; i >= 0; i-- {
+		row := rows[i]
+		if !activeListWorkload(row.Status) {
+			w.Header().Set("X-Next-Before", row.CreatedAt.Format(time.RFC3339Nano)+","+row.Request.ID)
+			break
 		}
-		rows = filtered
+	}
+	if r.URL.Query().Get("full") == "1" {
+		for i, row := range rows {
+			full, err := s.workloads.Get(r.Context(), row.Request.ID)
+			if err != nil {
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
+			rows[i] = full
+		}
 	}
 	result := make([]any, 0, len(rows))
 	for _, row := range rows {
@@ -1553,7 +1580,11 @@ func (s *Server) handleComfyHistoryAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "history unavailable"})
 		return
 	}
-	rows, err := s.workloads.List(r.Context())
+	// Validate identities and the existing row cap using owner/plane summaries;
+	// only successful rows need payloads and outputs for history normalization.
+	f := ownerWorkloadFilter(p)
+	f.Plane = domain.PlaneComfy
+	rows, err := s.workloads.QuerySummaries(r.Context(), f)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "history unavailable"})
 		return
@@ -1591,6 +1622,11 @@ func (s *Server) handleComfyHistoryAll(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "history unavailable"})
 			return
 		}
+		row, err := s.workloads.Get(r.Context(), row.Request.ID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "history unavailable"})
+			return
+		}
 		normalized, err := normalizeComfyHistory(row, row.Request.ItemID)
 		if err != nil {
 			if errors.Is(err, errComfyHistoryTooLarge) {
@@ -1625,12 +1661,17 @@ func (s *Server) handleComfyQueue(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, _ := s.workloads.List(r.Context())
+	rows, _ := s.comfyQueueSummaries(r, p)
 	running := []any{}
 	pending := []any{}
 	for _, row := range rows {
 		if row.CancellationOwner != "" || row.Request.Plane != domain.PlaneComfy || (!hasScope(p, "admin") && row.Request.OwnerID != p.OwnerID) {
 			continue
+		}
+		row, err := s.workloads.Get(r.Context(), row.Request.ID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "queue unavailable"})
+			return
 		}
 		entry := []any{0, row.Request.ItemID, json.RawMessage(row.Request.Payload)}
 		if row.Status == domain.WorkloadRunning {
@@ -1676,7 +1717,7 @@ func (s *Server) handleComfyWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
-	rows, _ := s.workloads.List(r.Context())
+	rows, _ := s.comfyQueueSummaries(r, p)
 	queueRemaining := 0
 	for _, row := range rows {
 		if row.CancellationOwner == "" && row.Request.Plane == domain.PlaneComfy && (hasScope(p, "admin") || row.Request.OwnerID == p.OwnerID) && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadRunning) {

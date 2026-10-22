@@ -733,6 +733,7 @@ type WorkloadStore interface {
 	CompareAndSwapWorkload(ctx context.Context, w *domain.Workload, expectedRevision uint64, expectedStatus domain.WorkloadStatus, expectedCancellationOwner string) (*domain.Workload, error)
 	GetWorkload(ctx context.Context, id string) (*domain.Workload, error)
 	ListWorkloads(ctx context.Context) ([]*domain.Workload, error)
+	QueryWorkloadSummaries(ctx context.Context, filter WorkloadSummaryFilter) ([]*domain.Workload, error)
 	ListControllerWorkloads(ctx context.Context) ([]*domain.Workload, error)
 	ListBudgetIntentWorkloads(ctx context.Context) ([]*domain.Workload, error)
 	ListRecentWorkloads(ctx context.Context, since time.Time) ([]*domain.Workload, error)

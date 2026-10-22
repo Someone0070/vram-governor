@@ -228,7 +228,7 @@ func (m *Manager) sweepInference(ctx context.Context, now time.Time) {
 	if retention, ok := m.store.(store.InferenceRetention); ok {
 		rows, err = retention.ListInferenceRetention(ctx)
 	} else {
-		rows, err = m.store.ListWorkloads(ctx)
+		rows, err = m.store.QueryWorkloadSummaries(ctx, store.WorkloadSummaryFilter{Retention: true})
 	}
 	if err != nil {
 		return
@@ -290,7 +290,7 @@ func (m *Manager) HeldInferenceCount(ctx context.Context) (int, error) {
 	if retention, ok := m.store.(store.InferenceRetention); ok {
 		return retention.CountHeldInference(ctx, m.inferenceNow())
 	}
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.store.QueryWorkloadSummaries(ctx, store.WorkloadSummaryFilter{Retention: true})
 	if err != nil {
 		return 0, err
 	}
