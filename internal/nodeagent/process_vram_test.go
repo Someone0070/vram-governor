@@ -259,8 +259,18 @@ func TestProcessVRAMRuntimeTargetValidation(t *testing.T) {
 	if err := c.validateRuntimeTargets(); err != nil {
 		t.Fatal(err)
 	}
+	// Runtime-named controller targets (cmp170-speech on node cmp170-node) are valid,
+	// and one unit may serve a different target on each card.
+	c.RuntimeTargets = []RuntimeTargetConfig{
+		{TargetID: "speech", Unit: "speech.service", AcceleratorID: "node-gpu0"},
+		{TargetID: "speech-gpu1", Unit: "speech.service", AcceleratorID: "node-gpu1"},
+	}
+	if err := c.validateRuntimeTargets(); err != nil {
+		t.Fatal(err)
+	}
 	for _, target := range []RuntimeTargetConfig{
-		{TargetID: "speech", Unit: "speech.service"},
+		{TargetID: "", Unit: "speech.service"},
+		{TargetID: "speech", Unit: "speech.service", AcceleratorID: "other-gpu0"},
 		{TargetID: "node-speech", Unit: ""},
 		{TargetID: "node-speech", Unit: "/system.slice/speech.service"},
 		{TargetID: "node-speech", Unit: " speech.service"},

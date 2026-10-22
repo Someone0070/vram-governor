@@ -534,16 +534,25 @@ func (c *Config) validateRuntimeTargets() error {
 		}
 	}
 	for _, target := range c.RuntimeTargets {
-		if target.TargetID == "" || strings.TrimSpace(target.TargetID) != target.TargetID || !strings.HasPrefix(target.TargetID, c.NodeID+"-") {
-			return fmt.Errorf("runtime_targets target_id must be a full node-prefixed controller ID")
+		// Controller target IDs need not carry the node prefix (speech/ComfyUI
+		// targets are named by runtime); a card scope must belong to this node.
+		if target.TargetID == "" || strings.TrimSpace(target.TargetID) != target.TargetID {
+			return fmt.Errorf("runtime_targets target_id is required")
+		}
+		if target.AcceleratorID != "" && !strings.HasPrefix(target.AcceleratorID, c.NodeID+"-") {
+			return fmt.Errorf("runtime_targets accelerator_id must be one of this node's accelerators")
 		}
 		if strings.TrimSpace(target.Unit) != target.Unit || strings.ContainsAny(target.Unit, "/\\\r\n\x00") || (!strings.HasSuffix(target.Unit, ".service") && !strings.HasSuffix(target.Unit, ".scope")) {
 			return fmt.Errorf("runtime_targets unit must be a systemd service or scope name")
 		}
-		if previous := units[target.Unit]; previous != "" && previous != target.TargetID {
-			return fmt.Errorf("runtime_targets unit %q maps to multiple targets", target.Unit)
+		key := target.Unit
+		if target.AcceleratorID != "" {
+			key += "@" + target.AcceleratorID
 		}
-		units[target.Unit] = target.TargetID
+		if previous := units[key]; previous != "" && previous != target.TargetID {
+			return fmt.Errorf("runtime_targets unit %q maps to multiple targets on the same card", target.Unit)
+		}
+		units[key] = target.TargetID
 	}
 	return nil
 }
