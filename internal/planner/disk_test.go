@@ -186,3 +186,16 @@ func TestDiskEvictionProtectsLastAdvertisedCopyAcrossDirectories(t *testing.T) {
 		t.Fatal("evicted final advertised copy", evict, ok)
 	}
 }
+
+// An unconfigured inventory (no directories, no files) is unknown, not absent:
+// it must not remove on-demand instance candidates (production 2026-10-22).
+func TestAttachDiskUnconfiguredInventoryKeepsCandidates(t *testing.T) {
+	s := Snapshot{
+		Disks:      []DiskInventory{{NodeID: "n"}},
+		Candidates: []Placement{{ID: "n-instance-m", NodeID: "n", Model: "m"}},
+	}
+	out := AttachDisk(s)
+	if len(out.Candidates) != 1 || len(out.Removed) != 0 {
+		t.Fatalf("candidates=%+v removed=%+v", out.Candidates, out.Removed)
+	}
+}

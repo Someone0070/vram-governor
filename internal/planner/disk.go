@@ -195,6 +195,11 @@ func AttachDisk(s Snapshot) Snapshot {
 	out := []Placement{}
 	for _, p := range s.Candidates {
 		inv, known := inventories[p.NodeID]
+		// A node with no configured model directories reports an empty inventory:
+		// that is "unknown", not "absent" (it removed every on-demand instance).
+		if known && len(inv.Directories) == 0 && len(inv.Files) == 0 {
+			known = false
+		}
 		if !known || selectedCurrent(s, p) || p.RuntimeClass != "" {
 			out = append(out, p)
 			continue
