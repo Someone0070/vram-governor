@@ -148,7 +148,9 @@ func refreshMemoryLimitAt(read func(string) ([]byte, error), set func(int64) int
 		set(int64(min(uint64(math.MaxInt64), e.SoftLimit)))
 	}
 	// Compare to the last logged envelope, so sub-evaluation changes accumulate.
-	if processMemory.log != nil && (processMemory.loggedAt.IsZero() || now.Sub(processMemory.loggedAt) >= max(processMemory.cadence, ClockResolution()) || envelopeChanged(processMemory.logged, e)) {
+	// Log the first envelope and material changes only: the refresh cadence is
+	// about a second, so logging per cadence produced ~1.5 lines/s of noise.
+	if processMemory.log != nil && (processMemory.loggedAt.IsZero() || envelopeChanged(processMemory.logged, e)) {
 		processMemory.log.Info("controller memory envelope", "capacity_bytes", e.Capacity, "other_bytes", e.Other, "rss_bytes", e.RSS, "outside_peak_bytes", e.OutsidePeak, "soft_limit_bytes", e.SoftLimit, "planner_remainder_bytes", e.Remainder, "evaluation_peak_bytes", e.EvaluationPeak, "planner_allocation_bytes", e.Allocation)
 		processMemory.logged, processMemory.loggedAt = e, now
 	}

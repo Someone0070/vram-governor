@@ -77,19 +77,20 @@ func TestEnvelopeLoggingBoundedByEvaluationOrCadence(t *testing.T) {
 	if n := strings.Count(output.String(), "controller memory envelope"); n != 1 {
 		t.Fatalf("jitter logged %d envelopes", n)
 	}
+	// A full refresh cadence without a material change logs nothing more.
 	refreshMemoryLimitAt(read, set, now.Add(time.Second))
-	if n := strings.Count(output.String(), "controller memory envelope"); n != 2 {
+	if n := strings.Count(output.String(), "controller memory envelope"); n != 1 {
 		t.Fatalf("cadence logged %d envelopes", n)
 	}
 	rss += 2 << 20
 	refreshMemoryLimitAt(read, set, now.Add(time.Second+time.Millisecond))
-	if n := strings.Count(output.String(), "controller memory envelope"); n != 2 {
-		t.Fatalf("RSS change bypassed refresh cadence: %d", n)
+	if n := strings.Count(output.String(), "controller memory envelope"); n != 1 {
+		t.Fatalf("RSS jitter logged an envelope: %d", n)
 	}
 	// An exhausted planner changes availability immediately, even inside a tick.
 	rss = 8 << 30
 	refreshMemoryLimitAt(read, set, now.Add(time.Second+2*time.Millisecond))
-	if n := strings.Count(output.String(), "controller memory envelope"); n != 3 {
+	if n := strings.Count(output.String(), "controller memory envelope"); n != 2 {
 		t.Fatalf("exhaustion did not log: %d", n)
 	}
 }
