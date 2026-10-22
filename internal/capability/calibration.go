@@ -74,7 +74,7 @@ func ImportCalibration(body []byte, bindings []CalibrationBinding) (CalibrationI
 		}
 		number := func(k string) float64 { var n float64; _ = json.Unmarshal(row[k], &n); return n }
 		text := func(k string) string { var s string; _ = json.Unmarshal(row[k], &s); return s }
-		if number("pool") <= 0 && number("tg") <= 0 && number("slot_tokens") == 0 && row["slot_tokens"] == nil && row["memory"] == nil && row["buffers"] == nil {
+		if number("pool") <= 0 && number("tg") <= 0 && number("tg1") <= 0 && number("tgN") <= 0 && number("slot_tokens") == 0 && row["slot_tokens"] == nil && row["memory"] == nil && row["buffers"] == nil {
 			result.Skipped++
 			continue
 		}

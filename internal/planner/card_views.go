@@ -57,16 +57,6 @@ func expandCardViewsUntil(nodes []Node, views []CapabilityView, deadline time.Ti
 			sourceOverhead /= float64(len(v.Loads))
 		}
 		aggregate.Fixed = math.Max(0, aggregate.Fixed-sourceOverhead)
-		sourceCapacity := 0.0
-		for _, n := range nodes {
-			for _, c := range n.Cards {
-				for _, id := range v.Cards {
-					if c.ID == id {
-						sourceCapacity += c.TotalMiB
-					}
-				}
-			}
-		}
 		for _, n := range nodes {
 			var visit func(int, []Card)
 			visit = func(i int, group []Card) {
@@ -113,20 +103,14 @@ func expandCardViewsUntil(nodes []Node, views []CapabilityView, deadline time.Ti
 					b.Method = "transferred-structural"
 					copy.Fit.Devices[c.ID] = b
 				}
-				// Independent per-card bandwidth takes precedence. If absent, scale the
-				// donor by measured group capacity and retain unidentified transfer scatter.
+				// Transfer speeds only through independently measured bandwidth.
 				dest, source := bandwidthDistribution(ids, views), bandwidthDistribution(v.Cards, views)
 				d, pr := transfer(speedDistribution(v, false), dest, source), transfer(speedDistribution(v, true), dest, source)
-				if d.Mean <= 0 && sourceCapacity > 0 {
-					d = speedDistribution(v, false).Scale(capacity / sourceCapacity)
-					pr = speedDistribution(v, true).Scale(capacity / sourceCapacity)
-					d.Spread = math.Hypot(d.Spread, d.Mean)
-					pr.Spread = math.Hypot(pr.Spread, pr.Mean)
+				// VRAM capacity is not measured bandwidth. A memory-only fit may
+				// propose a shape, but cannot fabricate a service rate for it.
+				if d.Mean > 0 {
+					copy.SpeedCurve = []capability.SpeedPoint{{Concurrency: 1, DecodeTPS: d.Mean, PromptTPS: pr.Mean, Count: d.Count, Decode: d, Prompt: pr}}
 				}
-				if d.Mean <= 0 {
-					return
-				}
-				copy.SpeedCurve = []capability.SpeedPoint{{Concurrency: 1, DecodeTPS: d.Mean, PromptTPS: pr.Mean, Count: d.Count, Decode: d, Prompt: pr}}
 				out = append(out, copy)
 				seen[key] = true
 			}

@@ -7,6 +7,7 @@ import (
 	"time"
 	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 )
 
@@ -77,6 +78,7 @@ func (m *Manager) curveDue(target string, n int, at time.Time) bool {
 }
 func (m *Manager) persistCapabilitySpeed(w *domain.Workload, t Target) {
 	p := w.Execution.Performance
+	normalizeWallClockPerformance(p)
 	if p.DecodeTPS <= 0 || p.PromptTPS <= 0 {
 		return
 	}
@@ -88,8 +90,19 @@ func (m *Manager) persistCapabilitySpeed(w *domain.Workload, t Target) {
 	if n < 1 {
 		n = 1
 	}
-	learned := !shared && p.CompletionTokens >= 16
-	m.appendCapabilitySpeed("speed:"+w.Request.ID, time.Now().UTC(), capability.SpeedObservation{Model: w.Plan.Model, TargetID: t.ID, Concurrency: n, PromptTPS: p.PromptTPS, DecodeTPS: p.DecodeTPS, Learned: learned})
+	learned := n == 1 && !shared && p.CompletionTokens >= 16
+	speed := capability.SpeedObservation{Model: w.Plan.Model, TargetID: t.ID, Concurrency: n, PromptTPS: p.PromptTPS, DecodeTPS: p.DecodeTPS, Learned: learned, ActualSeconds: p.DurationMS / 1000}
+	m.planner.mu.Lock()
+	for _, placement := range m.planner.snapshotCache.Placements {
+		if placement.ID == t.ID && placement.Model == w.Plan.Model {
+			if seconds, known := planner.JobDuration(placement, float64(p.PromptTokens), float64(p.CompletionTokens), n); known {
+				speed.PredictedSeconds = seconds
+			}
+			break
+		}
+	}
+	m.planner.mu.Unlock()
+	m.appendCapabilitySpeed("speed:"+w.Request.ID, time.Now().UTC(), speed)
 }
 func (m *Manager) loadCapabilitySpeeds() {
 	backing, ok := m.store.(store.CapabilityStore)
@@ -158,7 +171,13 @@ func (m *Manager) noteCapabilityConcurrencyLocked(target string) {
 	if m.parkWatch.peakConcurrency == nil {
 		m.parkWatch.peakConcurrency = map[string]int{}
 	}
+	if m.parkWatch.shared == nil {
+		m.parkWatch.shared = map[string]time.Time{}
+	}
 	for _, id := range ids {
+		if len(ids) > 1 {
+			m.parkWatch.shared[id] = time.Now()
+		}
 		if len(ids) > m.parkWatch.peakConcurrency[id] {
 			m.parkWatch.peakConcurrency[id] = len(ids)
 		}

@@ -125,6 +125,10 @@ type SpeedObservation struct {
 	DecodeTPS   float64 `json:"decode_tps"`
 	Learned     bool    `json:"learned"`
 	Curve       bool    `json:"curve"`
+	// Duration forecasts are captured before this finished request is added to
+	// capability evidence. Zero means no forecast was available.
+	PredictedSeconds float64 `json:"predicted_seconds,omitempty"`
+	ActualSeconds    float64 `json:"actual_seconds,omitempty"`
 }
 type DevicePrediction struct {
 	Distribution Distribution `json:"distribution"`

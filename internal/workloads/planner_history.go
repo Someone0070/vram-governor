@@ -83,6 +83,7 @@ func (m *Manager) rememberPlannerHistory(rows []*domain.Workload, capacity int) 
 	defer m.planner.mu.Unlock()
 	if m.planner.historyRows == nil {
 		m.planner.historyRows = map[string]trace.Record{}
+		m.planner.jobMeasurements = map[string]domain.ExecutionPerformance{}
 		m.planner.runtimeFacts = map[string]runtimeSample{}
 		m.planner.historyRevisions = map[string]uint64{}
 	}
@@ -99,6 +100,15 @@ func (m *Manager) rememberPlannerHistory(rows []*domain.Workload, capacity int) 
 			continue
 		}
 		r := trace.FromRow(store.TraceRow{Workload: w})
+		if w.Status == domain.WorkloadSucceeded && w.Execution != nil && w.Execution.Performance != nil {
+			p := *w.Execution.Performance
+			normalizeWallClockPerformance(&p)
+			if m.planner.jobMeasurements == nil {
+				m.planner.jobMeasurements = map[string]domain.ExecutionPerformance{}
+			}
+			m.planner.jobMeasurements[id] = p
+			m.planner.capViews = nil
+		}
 		m.planner.historyRows[id] = r
 		m.planner.historyRevisions[id] = w.Revision
 		if runtimeClass(w.Request.Adapter) != "" && w.Status == domain.WorkloadSucceeded && w.StartedAt != nil {
@@ -117,6 +127,7 @@ func (m *Manager) rememberPlannerHistory(rows []*domain.Workload, capacity int) 
 	})
 	for _, r := range ordered[:max(0, len(ordered)-capacity)] {
 		delete(m.planner.historyRows, r.ID)
+		delete(m.planner.jobMeasurements, r.ID)
 		delete(m.planner.historyRevisions, r.ID)
 		delete(m.planner.runtimeFacts, r.ID)
 	}

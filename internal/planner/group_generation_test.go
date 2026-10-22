@@ -24,8 +24,8 @@ func TestMeasuredMemoryGeneratesThreeCardGroupsForThirtyGB(t *testing.T) {
 		}
 		if len(p.Cards) == 3 {
 			found = true
-			if !p.Exploration || p.Decode.Count != 20 || p.Decode.Spread <= 0 || p.Config.MTPState() != "true" {
-				t.Fatal("transfer lost evidence or flags", p)
+			if !p.SpeedUnknown || p.Decode.Count != 0 || p.DecodeTPS != 0 || p.PromptTPS != 0 || p.Config.MTPState() != "true" {
+				t.Fatal("memory-only transfer fabricated speed or lost flags", p)
 			}
 		}
 		if p.Slots == 2 && p.Context == 1400 && p.MaxContext != 1200 {

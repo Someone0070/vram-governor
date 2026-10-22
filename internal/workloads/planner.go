@@ -51,6 +51,7 @@ type plannerControl struct {
 	capViews                                            []planner.CapabilityView
 	historyAfter                                        time.Time
 	historyRows                                         map[string]trace.Record
+	jobMeasurements                                     map[string]domain.ExecutionPerformance
 	historyRevisions                                    map[string]uint64
 	runtimeFacts                                        map[string]runtimeSample
 	historyMu                                           sync.Mutex

@@ -408,7 +408,7 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 	}
 	w.forgetJobsLocked(running)
 	for id, seen := range w.shared {
-		if now.Sub(seen) > time.Hour {
+		if !running[id] && now.Sub(seen) > time.Hour {
 			delete(w.shared, id)
 			delete(w.peakConcurrency, id)
 		}

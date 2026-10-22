@@ -5,12 +5,12 @@ import (
 	"sort"
 )
 
-// Rate is combined throughput. Exact trusted curve points take precedence;
-// elsewhere measured batching efficiency scales the single-stream speed.
+// Rate is mean aggregate throughput. Prediction risk is accounted for in
+// the objective, rather than applied again as a service-rate slowdown.
 func Rate(p Placement, n int, prompt bool) float64 {
 	if n > 0 {
 		if d := RateEstimate(p, n, prompt); (d.Count > 0 || d.Spread > 0) && d.Mean > 0 {
-			return 1 / d.InverseMean()
+			return d.Mean
 		}
 	}
 	if n <= 0 {
@@ -97,10 +97,10 @@ func drain(p Placement, jobs []Job, start float64, limit int, first map[string]f
 		}
 		pr, dr := 0.0, 0.0
 		if np > 0 {
-			pr = promptRates[np]
+			pr = promptRates[len(active)]
 		}
 		if nd > 0 {
-			dr = decodeRates[nd]
+			dr = decodeRates[len(active)]
 		}
 		dt := math.Inf(1)
 		for _, w := range active {
@@ -135,7 +135,7 @@ func drain(p Placement, jobs []Job, start float64, limit int, first map[string]f
 				if first != nil {
 					first[w.job.ID] = w.first
 					if w.job.OutputTokens > 0 {
-						first[w.job.ID] = math.Min(now, w.first+1/decodeRates[max(1, nd)])
+						first[w.job.ID] = math.Min(now, w.first+1/decodeRates[len(active)])
 					}
 				}
 			} else {

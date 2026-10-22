@@ -473,12 +473,9 @@ func (a *HTTPAdapter) measuredPerformance(startedAt, finishedAt, firstToken cloc
 		}
 	}
 	performance := executionPerformanceWithElapsed(duration, firstTokenElapsed, response, source)
-	// Prompt throughput is part of the gateway timing contract. Keep the
-	// legacy executionPerformance helper's historical shape unchanged while
-	// publishing the complete metric for LocalLLM's clock-sampled paths.
-	if performance.PromptTokens > 0 && performance.DurationMS > 0 {
-		performance.PromptTPS = float64(performance.PromptTokens) / (performance.DurationMS / 1000)
-	}
+	// Wall-clock phase rates include gateway latency in prefill/TTFT, then
+	// measure decode only after the first token. Unknown phase timing stays zero.
+	normalizeWallClockPerformance(performance)
 	return performance
 }
 

@@ -224,7 +224,7 @@ func candidatesWithin(nodes []Node, views []CapabilityView, jobs []Job, warm map
 					p.Exploration = true
 				}
 				p = ResolveEstimates(p, originalViews, tier)
-				if positive(p.DecodeTPS) && p.LoadSeconds > 0 {
+				if p.LoadSeconds > 0 {
 					out = append(out, p)
 				}
 			}
@@ -237,7 +237,7 @@ func candidatesWithin(nodes []Node, views []CapabilityView, jobs []Job, warm map
 				tier = "ram"
 			}
 			p = ResolveEstimates(p, originalViews, tier)
-			if positive(p.DecodeTPS) && p.LoadSeconds > 0 {
+			if p.LoadSeconds > 0 {
 				out = append(out, p)
 			}
 		}

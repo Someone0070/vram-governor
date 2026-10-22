@@ -344,7 +344,7 @@ func TestStartStreamLiveReturnsTransportFailureAtStart(t *testing.T) {
 }
 
 func exactLLMPerformance(performance *domain.ExecutionPerformance, source string, expectTTFT bool) bool {
-	if performance == nil || performance.Source != source || performance.DurationMS != 125 || performance.PromptTokens != 2 || performance.CompletionTokens != 3 || performance.TotalTokens != 5 || performance.PromptTPS != 16 || performance.DecodeTPS != 24 || performance.TotalTPS != 40 {
+	if performance == nil || performance.Source != source || performance.DurationMS != 125 || performance.PromptTokens != 2 || performance.CompletionTokens != 3 || performance.TotalTokens != 5 || performance.PromptTPS != 50 || performance.DecodeTPS != float64(3000)/85 || performance.TotalTPS != 40 {
 		return false
 	}
 	if expectTTFT {

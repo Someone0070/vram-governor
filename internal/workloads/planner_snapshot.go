@@ -180,7 +180,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		})
 		m.planner.capRecords = retainPlannerEvidence(m.planner.capRecords, capacity)
 	}
-	records := append([]capability.Record(nil), m.planner.capRecords...)
+	records := m.repairedPlannerSpeedsLocked(m.planner.capRecords, history)
 	views := m.planner.capViews
 	if len(fresh) > 0 || views == nil {
 		views = planner.Views(records)

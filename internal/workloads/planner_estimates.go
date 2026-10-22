@@ -28,8 +28,27 @@ func (m *Manager) plannerEstimates(p planner.Placement, views []planner.Capabili
 			speeds = append(speeds, *r.Speed)
 		}
 	}
-	for _, point := range capability.SpeedCurve(speeds) {
-		if point.Concurrency == 1 {
+	points := capability.SpeedCurve(speeds)
+	if p.Rates == nil {
+		p.Rates = map[int]planner.RateDistribution{}
+	}
+	for _, point := range points {
+		// Finished-request rates are per job at the observed concurrency.
+		// Planner Rates and Curve are aggregate; preserve every measured point.
+		n := float64(point.Concurrency)
+		p.Rates[point.Concurrency] = planner.RateDistribution{Decode: point.Decode.Scale(n), Prompt: point.Prompt.Scale(n)}
+		found := false
+		for i := range p.Curve {
+			if p.Curve[i].Concurrency == point.Concurrency {
+				p.Curve[i] = planner.Speed{Concurrency: point.Concurrency, DecodeTPS: point.DecodeTPS * n, PromptTPS: point.PromptTPS * n}
+				found = true
+			}
+		}
+		if !found {
+			p.Curve = append(p.Curve, planner.Speed{Concurrency: point.Concurrency, DecodeTPS: point.DecodeTPS * n, PromptTPS: point.PromptTPS * n})
+		}
+		p.CurveEvidence = 1
+		if point.Concurrency == 1 || p.DecodeTPS <= 0 {
 			if point.Decode.Count > 0 {
 				p.Decode, p.DecodeTPS, p.DecodeEvidence = point.Decode, point.Decode.Mean, 1
 			}
@@ -71,9 +90,10 @@ func (m *Manager) plannerEstimates(p planner.Placement, views []planner.Capabili
 			p.Curve = append(p.Curve, planner.Speed{Concurrency: point.Concurrency, DecodeTPS: point.DecodeTPS})
 		}
 	}
-	if len(curve) > 0 {
+	if len(curve) > 0 || len(points) > 0 {
 		p.Exploration = false
 	}
+	p.SpeedUnknown = p.DecodeTPS <= 0 || p.PromptTPS <= 0
 	return p
 }
 

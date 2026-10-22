@@ -46,6 +46,7 @@ func (m *Manager) PlannerStatus(ctx context.Context) (map[string]any, error) {
 	}
 	result["prediction_error"] = margin
 	result["scored_decisions"] = n
+	result["placement_prediction_checks"] = m.plannerPlacementChecks()
 	for key, value := range m.PlannerHealth() {
 		result[key] = value
 	}
@@ -74,7 +75,7 @@ func plannerStatusBase(runtime store.PlannerRuntime) map[string]any {
 		}
 	}
 	sort.Strings(reasons)
-	return map[string]any{"mode_reason": strings.Join(reasons, "; "), "mode": runtime.Mode, "disk_mode": runtime.DiskMode, "objective": runtime.Objective.Effective(), "live_models": runtime.LiveModels, "shadow_models": runtime.ShadowModels, "prediction_error": 0.0, "scored_decisions": 0, "in_flight_actions": []store.PlannerAction{}, "last_actions": []store.PlannerAction{}, "current_plan": nil}
+	return map[string]any{"mode_reason": strings.Join(reasons, "; "), "mode": runtime.Mode, "disk_mode": runtime.DiskMode, "objective": runtime.Objective.Effective(), "live_models": runtime.LiveModels, "shadow_models": runtime.ShadowModels, "prediction_error": 0.0, "scored_decisions": 0, "in_flight_actions": []store.PlannerAction{}, "last_actions": []store.PlannerAction{}, "current_plan": nil, "placement_prediction_checks": []PlacementPredictionCheck{}}
 }
 
 // Durable start failures remain visible while the planning lock is busy.
