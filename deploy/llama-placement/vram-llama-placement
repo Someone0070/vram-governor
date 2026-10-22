@@ -50,12 +50,14 @@ usage: vram-llama-placement [--dry-run | --calibrate | --sweep [model ...]]
 import configparser
 import io
 import json
+import math
 import os
 import re
 import struct
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import urllib.request
 
@@ -721,10 +723,16 @@ def sweep(base, cards, only):
 
 def save_calibration(results):
     os.makedirs(os.path.dirname(CALIBRATION), exist_ok=True)
-    tmp = CALIBRATION + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(results, f, indent=1)
-    os.replace(tmp, CALIBRATION)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(CALIBRATION) + ".", dir=os.path.dirname(CALIBRATION))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, CALIBRATION)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _test_image():
@@ -764,9 +772,25 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
             args += ["--" + key, value]
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     log, healthy = [], False
+    started = time.monotonic()
+    watchdog = None
+
+    def arm_deadline():
+        nonlocal watchdog
+        if watchdog is not None:
+            watchdog.cancel()
+        remaining = reuse_probe["budget"]["deadline"] - time.monotonic()
+        if remaining <= 0:
+            proc.kill()
+            raise TimeoutError("prefix probe budget exhausted")
+        watchdog = threading.Timer(remaining, proc.kill)
+        watchdog.daemon = True
+        watchdog.start()
     reader = threading.Thread(target=lambda: log.extend(proc.stderr), daemon=True)
     reader.start()
     try:
+        if reuse_probe is not None:
+            arm_deadline()
         for _ in range(300):
             if proc.poll() is not None:
                 break
@@ -777,7 +801,8 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
             if healthy:
                 break
             time.sleep(1)
-        if healthy:
+        load_s = time.monotonic() - started
+        if healthy and reuse_probe is None:
             # MTP allocates more on its first draft: a pool that loads can
             # still run out of memory on the first request (27B Q6 at 35584).
             body = json.dumps({"prompt": "Count from one to twenty in words:", "n_predict": 48}).encode()
@@ -798,10 +823,27 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
                 instruction = " shared" * reuse_probe["length"]
                 samples = []
                 for index, suffix in enumerate(("first data", "different data")):
-                    body = json.dumps({"messages": [{"role": "system", "content": instruction}, {"role": "user", "content": suffix}], "max_tokens": reuse_probe["warm_tokens"] if index == 0 else 1, "ignore_eos": True, "temperature": 0, "cache_prompt": True, "id_slot": 0}).encode()
+                    # Exercise projector buffers as well as MTP on these same
+                    # two requests, rather than adding an unbudgeted warm-up.
+                    content = suffix
+                    if projector:
+                        content = [{"type": "text", "text": suffix}, {"type": "image_url", "image_url": {"url": TEST_IMAGE}}]
+                    body = json.dumps({"messages": [{"role": "system", "content": instruction}, {"role": "user", "content": content}], "max_tokens": reuse_probe["warm_tokens"] if index == 0 else 1, "ignore_eos": True, "temperature": 0, "cache_prompt": True, "id_slot": 0}).encode()
                     request = urllib.request.Request("http://127.0.0.1:8098/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
-                    with urllib.request.urlopen(request, timeout=300) as response:
+                    remaining = reuse_probe["budget"]["deadline"] - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("prefix probe budget exhausted")
+                    with urllib.request.urlopen(request, timeout=min(300, remaining)) as response:
                         samples.append(json.load(response))
+                    if index == 0 and "load_s" not in reuse_probe["budget"]:
+                        budget = reuse_probe["budget"]
+                        prefill_s = float(samples[0]["timings"]["prompt_ms"]) / 1000
+                        if not math.isfinite(prefill_s) or prefill_s <= 0:
+                            raise ValueError("missing first-sample prefill time")
+                        budget.update(load_s=load_s, prefill_s=prefill_s)
+                        budget["deadline"] = budget["started"] + budget["candidates"] * (load_s + 2 * prefill_s)
+                        print(f"prefix probe budget: {budget}", flush=True)
+                        arm_deadline()
                 if samples[0].get("usage", {}).get("completion_tokens", 0) < reuse_probe["warm_tokens"]:
                     raise ValueError("probe did not advance far enough to exercise prefix rewind")
                 response = samples[-1]
@@ -809,14 +851,20 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
                 usage = response.get("usage", {})
                 cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", timings.get("cache_n", 0))
                 elapsed = timings.get("prompt_ms")
-                if elapsed is None or elapsed <= 0:
+                if elapsed is None or not math.isfinite(elapsed) or elapsed <= 0:
                     healthy = False
                 else:
                     reuse_probe["result"].update(prompt_ms=elapsed, cached_tokens=cached, prompt_tokens=usage.get("prompt_tokens", 0), flags=dict(preset))
-            except Exception:
+            except Exception as error:
+                print(f"prefix probe failed: {error}", flush=True)
                 healthy = False
     finally:
-        proc.terminate()
+        if watchdog is not None:
+            watchdog.cancel()
+        if reuse_probe is not None:
+            proc.kill()
+        else:
+            proc.terminate()
         try:
             proc.wait(timeout=60)
         except subprocess.TimeoutExpired:
@@ -919,13 +967,8 @@ def sized_slots(model, path, pool, slots, max_request, mtp=None):
 
 
 
-def measured_prefix_settings(model, path, placed, options, cards, allow_probe=True):
-    """Choose at generation time; running routers are never touched.
-    Probe the real chat template twice. The second request changes only user
-    data. SWA/hybrid user-boundary checkpoints and full SWA compete on measured
-    prefill time, and the existing load/buffer oracle rejects memory regressions.
-    A cached result is bound to file, build, placement and context configuration.
-    """
+def measured_prefix_settings(model, path, placed, options, cards, allow_probe=False, check=False):
+    """Read the existing identity-bound cache; only fenced autocal may probe."""
     meta = read_gguf_metadata(path)
     arch = meta.get("general.architecture", "")
     window = int(meta.get(arch + ".attention.sliding_window", 0) or 0)
@@ -952,7 +995,10 @@ def measured_prefix_settings(model, path, placed, options, cards, allow_probe=Tr
     key = "prefix-reuse|v1|" + model + "|" + identity
     calibration = load_calibration()
     if key in calibration:
-        return calibration[key].get("flags", {})
+        flags = calibration[key].get("flags", {})
+        return False if check else flags
+    if check:
+        return True
     if not allow_probe:
         return {}
     # Each candidate must prove both a safe load and useful actual cache reuse.
@@ -964,15 +1010,33 @@ def measured_prefix_settings(model, path, placed, options, cards, allow_probe=Tr
         candidates += [dict(retained, **{"swa-full": "1"})]
     capacity = {name: total - RESERVE_MIB for name, total in cards}
     measured = []
+    started = time.monotonic()
+    # Bootstrap uses the existing load/request timeout ceilings. Once the first
+    # sample arrives, ALL candidates share a deadline derived only from its
+    # measured load and prefill, including time already spent and warm decoding.
+    budget = {"started": started, "deadline": started + 300 + 300, "candidates": len(candidates)}
+    failed = False
     for flags in candidates:
         result, memory = {}, {}
         preset = dict(placed, **flags)
-        if loads_on_gpus(path, preset, options, memory=memory, capacities=capacity,
-                         reuse_probe={"length": length, "warm_tokens": warm_tokens, "result": result}):
+        try:
+            safe = loads_on_gpus(path, preset, options, memory=memory, capacities=capacity,
+                                 reuse_probe={"length": length, "warm_tokens": warm_tokens, "result": result, "budget": budget})
+        except Exception as error:
+            print(f"{model}: prefix candidate {flags} failed: {error}", flush=True)
+            safe = False
+        if safe:
             # Unknown device buffers must not certify fit.
             if all(memory.get(device) for device in preset["device"].split(",")):
                 measured.append((result.get("prompt_ms", float("inf")), flags, result))
-    if not measured:
+                print(f"{model}: prefix candidate {flags}: {result}", flush=True)
+                continue
+        failed = True
+        break
+    if failed or not measured or time.monotonic() >= budget["deadline"]:
+        calibration[key] = {"flags": {}, "error": "probe failed or timed out", "candidates": measured, "budget": budget}
+        save_calibration(calibration)
+        print(f"{model}: prefix probe failed or timed out; keeping plain preset", flush=True)
         return {}
     measured.sort(key=lambda row: row[0])
     _, chosen, evidence = measured[0]
@@ -981,11 +1045,25 @@ def measured_prefix_settings(model, path, placed, options, cards, allow_probe=Tr
         chosen = {}
     calibration[key] = {"flags": chosen, "measurement": evidence, "candidates": measured}
     save_calibration(calibration)
+    print(f"{model}: prefix winner {chosen}; measurements {measured}", flush=True)
     return chosen
+
+
+def prefix_changed(running, flags, options):
+    keys = ("swa-full", "ctx-checkpoints", "checkpoint-min-step", "cache-idle-slots")
+    desired = {k: v for k, v in flags.items() if k in keys}
+    desired.update({k: options[k] for k in keys if k in options})
+    return {k: running[k] for k in keys if k in running} != desired
 
 
 def main():
     dry_run = "--dry-run" in sys.argv
+    prefix_check = "--prefix-check" in sys.argv
+    prefix_calibrate = "--calibrate-prefix" in sys.argv
+    pending = changed = False
+    running = configparser.ConfigParser(interpolation=None, strict=False)
+    if prefix_calibrate:
+        running.read(OUT, encoding="utf-8")
     base = configparser.ConfigParser(interpolation=None, strict=False)
     base.optionxform = str
     if os.path.exists(BASE):
@@ -1049,15 +1127,28 @@ def main():
         if "ctx-size" in placed:
             options = base[model] if base.has_section(model) else {}
             try:
-                placed.update(measured_prefix_settings(model, path, placed, options, cards, allow_probe=not dry_run))
+                if prefix_check:
+                    pending |= bool(measured_prefix_settings(model, path, placed, options, cards, check=True))
+                else:
+                    flags = measured_prefix_settings(model, path, placed, options, cards, allow_probe=prefix_calibrate)
+                    if prefix_calibrate:
+                        changed |= prefix_changed(running[model] if running.has_section(model) else {}, flags, options)
+                    placed.update(flags)
             except Exception as error:
                 note += f"; prefix reuse unmeasured ({error})"
+                if prefix_calibrate:
+                    changed |= prefix_changed(running[model] if running.has_section(model) else {}, {}, options)
+                    print(f"{model}: prefix calibration error {error}; keeping plain preset", flush=True)
         merged = dict(placed)
         merged.update(sections.pop(model, {}))
         lines += [f"; {note}", f"[{model}]"] + [f"{k} = {v}" for k, v in merged.items()] + [""]
     if not role:
         for model, options in sections.items():
             lines += [f"[{model}]"] + [f"{k} = {v}" for k, v in options.items()] + [""]
+    if prefix_check:
+        return 0 if pending else 1
+    if prefix_calibrate:
+        return 10 if changed else 0
     text = "\n".join(lines)
     if dry_run:
         print(text)
@@ -1091,4 +1182,4 @@ def link_role_models(role_dir, included):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -138,6 +138,88 @@ If router restoration fails, the marker remains to keep admission fenced.
 After an untrappable kill or a failed restoration, restore the stopped
 routers and remove both marker files manually before resuming calibration.
 
+## Cached prompt-prefix reuse
+
+Router startup and `--dry-run` only read prefix results from
+`VG_LLAMA_CALIBRATION` (default
+`/var/lib/vram-governor/llama-placement-calibration.json`). They never start a
+probe server or send inference requests. Missing or stale results add no prefix
+flags. The existing `prefix-reuse|v1|` key is unchanged: model ID, file size and
+nanosecond mtime, placement/context dictionary, llama.cpp version output, probe
+length and warm generation length must all match. Operator overrides still win.
+
+Autocal checks `--prefix-check` with each router's systemd environment, even
+when quick calibration has no missing placements. Only after the existing
+sustained-idle checks, exact controller acknowledgement, final slot recheck and
+router stops does it run `--calibrate-prefix`, sequentially per active router.
+This mode only writes the calibration cache; it does not write presets or pools.
+An exit status of 10 requests regeneration when the chosen flags differ from the
+router's generated preset, including removal of old flags after a failed probe.
+Autocal accepts that request only for a router it stopped under its acknowledged
+fence. Its existing cleanup restores stopped routers through cache-only
+ExecStartPre, then releases admission. Unchanged results cause no extra restart.
+Do not run `--calibrate-prefix` against live routers outside this hold.
+
+The first sample measures load time L and prefill time P for the derived probe
+length. All C candidate settings share one deadline, measured from the beginning:
+`C * (L + 2 * P)` seconds (one load and two prompts per candidate). Time already
+spent, including warm generation, counts against it. Before those timings exist,
+the bootstrap ceiling uses the existing 300-second load/request ceilings combined.
+A watchdog kills the temporary server at the deadline, including blocked requests.
+Any error, incomplete rewind, unsafe GPU load, missing timing or timeout records a
+plain result. Slow warm generation can therefore intentionally reject a probe.
+The log includes candidate timings, cached tokens, budget, and the winner or
+fallback. Results use a unique temporary file, flush/fsync, and atomic replace;
+failed results are retried only after their identity changes or that exact prefix
+entry is removed during maintenance. Preserve unrelated placement records.
+
+### Updating CT200 after the 2026-10-21 rollback
+
+Stage these files inside CT200 in a separate directory. Keep the current
+`.before-c1` and `.c1-slow` copies. Stop the autocal timer and path first, and
+let any active autocal invocation finish (check `systemctl status
+vram-llama-autocal.service`); do not replace scripts during calibration. This
+update does not require an immediate router restart.
+
+From the staged `deploy/llama-placement` directory in CT200:
+
+```sh
+systemctl stop vram-llama-autocal.timer vram-llama-autocal.path
+# Verify autocal.service is inactive before continuing.
+backup=$(mktemp -d /root/llama-placement-backup.XXXXXX)
+cp -a /usr/local/sbin/vram-llama-placement /usr/local/sbin/vram-llama-autocal "$backup/"
+cp -a /etc/systemd/system/vram-llama-autocal.* "$backup/"
+# Normalize staging line endings only; preserve UTF-8 and all other characters.
+python3 - <<'PY'
+from pathlib import Path
+for name in ('vram-llama-placement', 'vram-llama-autocal',
+             'vram-llama-autocal.service', 'vram-llama-autocal.path',
+             'vram-llama-autocal.timer'):
+    p = Path(name)
+    p.write_bytes(p.read_bytes().replace(b'\r\n', b'\n'))
+PY
+python3 -m unittest discover -s . -p 'test_*.py' -v
+python3 -m py_compile vram-llama-placement vram-llama-quickcal test_prefix_reuse.py
+bash -n vram-llama-autocal
+install -m 0755 vram-llama-placement /usr/local/sbin/vram-llama-placement.new
+install -m 0755 vram-llama-autocal /usr/local/sbin/vram-llama-autocal.new
+mv /usr/local/sbin/vram-llama-placement.new /usr/local/sbin/vram-llama-placement
+mv /usr/local/sbin/vram-llama-autocal.new /usr/local/sbin/vram-llama-autocal
+install -m 0644 vram-llama-autocal.service vram-llama-autocal.path vram-llama-autocal.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now vram-llama-autocal.timer vram-llama-autocal.path
+systemctl start --no-block vram-llama-autocal.service
+journalctl -u vram-llama-autocal.service -f
+```
+
+The service skips busy or unacknowledged nodes. Let it perform the next eligible
+idle calibration and restoration; verify the candidate/winner logs, router health,
+and generated presets before checking cache-hit improvements in traffic. Unit
+contents need no timeout increase. To roll back, stop timer/path, let autocal
+finish, restore the two backed-up scripts and units, run `daemon-reload`, and
+re-enable timer/path. Apply router changes only at a subsequent fenced idle
+restoration; do not restart a busy router or remove a live maintenance marker.
+
 ## Per-GPU routers
 
 One router per GPU plus one for split models, so the controller can run a

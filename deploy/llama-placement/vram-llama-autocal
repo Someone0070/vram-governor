@@ -102,6 +102,15 @@ sys.exit(0 if pick(new) != pick(old) else 1)' "$pools"; then
     done
 }
 
+# Only request new prefix flags for a changed winner while this invocation
+# owns the acknowledged fence and has stopped the idle router.
+prefix_regeneration_needed() {
+    [ "$1" = 10 ] || return 1
+    [ "$(cat "$MAINTENANCE.ack" 2>/dev/null)" = "$token" ] || return 1
+    case " $stopped " in *" $2 "*) return 0 ;; esac
+    return 1
+}
+
 # A short empty-slot gap is not sufficient. The controller checks queued and
 # recent LB work, then fences admission before acknowledging this exact marker.
 units=""
@@ -179,22 +188,58 @@ idle || { echo "router became busy; trying again next time"; exit 0; }
 # Anything to do? --check is passive; slot-cost measurement and resizing run
 # only under the same hold as full calibration.
 "$QUICKCAL" --slot-costs || echo "slot cost measurement failed"
-if ! "$QUICKCAL" --check; then
+prefix_pending=0
+for entry in $ROUTERS; do
+    unit=${entry%%:*}
+    env=$(systemctl show -p Environment --value "$unit")
+    # Same configuration and identity as ExecStartPre, with no server loads.
+    # shellcheck disable=SC2086
+    env $env "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --prefix-check && prefix_pending=1
+done
+quick_pending=0
+"$QUICKCAL" --check && quick_pending=1
+if [ "$quick_pending" = 0 ] && [ "$prefix_pending" = 0 ]; then
     resize_idle_routers
     exit 0
 fi
 
+idle || { echo "router became busy before calibration; trying again next time"; exit 0; }
 echo "stopping$units for calibration"
 for unit in $units; do
     # Record before stop so a signal during systemctl still restores the unit.
     stopped="$stopped $unit"
     systemctl stop "$unit" || exit 1
 done
-setsid "$QUICKCAL" --missing &
-child=$!
-wait "$child"
-status=$?
-child=""
+if [ "$quick_pending" = 1 ]; then
+    setsid "$QUICKCAL" --missing &
+    child=$!
+    wait "$child"
+    status=$?
+    child=""
+else
+    status=3
+fi
+# Prefix probes run only here: admission is acknowledged/fenced, idle was
+# rechecked, and every active router has been stopped. Restoration regenerates
+# presets through their cache-only ExecStartPre before releasing the fence.
+for entry in $ROUTERS; do
+    unit=${entry%%:*}
+    case " $stopped " in *" $unit "*) ;; *) continue ;; esac
+    env=$(systemctl show -p Environment --value "$unit")
+    # shellcheck disable=SC2086
+    env $env setsid "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --calibrate-prefix &
+    child=$!
+    wait "$child"
+    prefix_status=$?
+    child=""
+    case "$prefix_status" in
+        0) echo "$unit: prefix settings unchanged" ;;
+        10) if prefix_regeneration_needed "$prefix_status" "$unit"; then
+                echo "$unit: prefix winner changed; requesting regeneration on idle fenced restoration"
+            fi ;;
+        *) echo "$unit: prefix calibration failed; keeping plain preset" ;;
+    esac
+done
 # Card sets that gained or lost models get or lose their routers.
 ${ONBOARD:-/usr/local/sbin/vram-gpu-onboard} || echo "vram-gpu-onboard failed"
 echo "calibration exit $status; restoring$stopped"
