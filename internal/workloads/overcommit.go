@@ -195,6 +195,7 @@ func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt 
 		running++
 		model = active.model
 	}
+	used = m.runtimePoolUsageLocked(targetID, used)
 	if reason := m.throughputAllowsLocked(targetID, running); reason != "" {
 		return false, reason
 	}

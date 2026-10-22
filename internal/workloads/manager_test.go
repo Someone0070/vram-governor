@@ -4648,6 +4648,14 @@ func TestRuntimeProfileSchedulerDoesNotSwitchWhileAcceleratorIsActive(t *testing
 		ContextLimit: 8192, Slots: 4, ActiveRuntimeProfile: "ctx-8k", SupportsRuntimeProfileSwitch: true, Enabled: true,
 		RuntimeProfiles: []RuntimeCapacityProfile{{ID: "ctx-8k", ContextLimit: 8192, Slots: 4}, {ID: "ctx-32k", ContextLimit: 32768, Slots: 1}},
 	})
+	// A live placement must have a matching running workload in the store.
+	if _, _, err := mgr.store.CreateWorkload(ctx, &domain.Workload{
+		Request: domain.WorkloadRequest{ID: "active-video", Adapter: "model-mock"},
+		Status:  domain.WorkloadRunning, Plan: &domain.ExecutionPlan{ID: "video-plan", TargetID: "video", AcceleratorID: "gpu-0"},
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	mgr.placementMu.Lock()
 	mgr.activePlacements["active-video"] = activePlacement{workloadID: "active-video", targetID: "video", acceleratorID: "gpu-0"}
 	mgr.placementMu.Unlock()

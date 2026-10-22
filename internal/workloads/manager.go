@@ -75,6 +75,8 @@ type Manager struct {
 	targetActive                   map[string]int
 	targetLeases                   map[string]*domain.AcceleratorLease
 	activePlacements               map[string]activePlacement
+	poolRuntime                    map[string]poolRuntimeUsage
+	poolProgress                   map[string]placementProgressSample
 	residencyRecoveryTargets       map[string]Target
 	targetCapacityReleasedAt       map[string]time.Time
 	targetReleasedAt               map[string]time.Time
@@ -4821,6 +4823,7 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		m.log.Error("list workloads", "err", err)
 		return false
 	}
+	m.reconcileActivePlacements(ctx, rows, "admission_cadence", "")
 	ctx = context.WithValue(ctx, workloadSnapshotKey{}, newWorkloadSnapshot(rows, nil))
 	for _, w := range rows {
 		m.redriveCancellation(ctx, w)
@@ -6239,6 +6242,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				return admitCandidateNext
 			}
 			w = updatedWorkload
+			m.placementMu.Lock()
+			reservation.admitted = true
+			m.placementMu.Unlock()
 			m.recordTraceAdmission(ctx, w, target)
 			// The linked claim is now owned by the durable running workload. Mark
 			// the transfer before any subsequent audit/stream/lifecycle branch so
@@ -7738,25 +7744,27 @@ func (m *Manager) boundTarget(ctx context.Context, req domain.WorkloadRequest) s
 }
 
 type targetReservation struct {
-	targetID         string
-	workloadID       string
-	targetGeneration uint64
-	comfySchemaProof comfySchemaProof
-	lease            *domain.AcceleratorLease
-	shared           bool
-	predictedVRAMMB  int64
-	reserveVRAMMB    int64
-	capacityVRAMMB   int64
-	maxSlowdown      float64
-	exploration      bool
-	profileKey       string
-	workloadClasses  []string
-	runtimeVersion   string
-	exactProfileKey  string
-	releaseRequested bool
-	releaseInFlight  bool
-	released         bool
-	cleanupIntent    *domain.AcceleratorLeaseCleanupIntent
+	targetID          string
+	workloadID        string
+	targetGeneration  uint64
+	comfySchemaProof  comfySchemaProof
+	lease             *domain.AcceleratorLease
+	shared            bool
+	predictedVRAMMB   int64
+	reserveVRAMMB     int64
+	capacityVRAMMB    int64
+	maxSlowdown       float64
+	exploration       bool
+	profileKey        string
+	workloadClasses   []string
+	runtimeVersion    string
+	exactProfileKey   string
+	releaseRequested  bool
+	releaseInFlight   bool
+	released          bool
+	admitted          bool
+	placementReleased bool
+	cleanupIntent     *domain.AcceleratorLeaseCleanupIntent
 	// backendCleanup retains the exact handle/adapter/target while a physical
 	// stop is still unconfirmed. Capacity remains fenced until the retry worker
 	// confirms cancellation and release; a lease cleanup intent alone is not
@@ -7789,6 +7797,7 @@ const (
 )
 
 type activePlacement struct {
+	owner              *targetReservation // exact execution segment; workload IDs are reused on retry
 	workloadID         string
 	targetID           string
 	acceleratorID      string
@@ -8023,6 +8032,10 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 	if current := m.targetByID(target.ID); current.ID != "" {
 		target = current
 	}
+	if m.placementCleanupPending(target) {
+		return nil, false, "prior execution cleanup remains fenced", nil
+	}
+	m.observePoolRuntime(ctx, target, requirements.Model)
 	finishCompanionClaim := m.beginCompanionClaim(ctx, target.ID)
 	defer finishCompanionClaim()
 	if reason := m.unresolvedResidencyBlocker(ctx, target, requirements.Model); reason != "" {
@@ -8158,6 +8171,12 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			return nil, false, "target facts changed before placement", nil
 		}
 		m.placementMu.Lock()
+		if _, exists := m.activePlacements[workloadID]; exists {
+			m.placementMu.Unlock()
+			targetFence.RUnlock()
+			m.residencyAdmissionMu.Unlock()
+			return nil, false, "prior execution placement is still owned", nil
+		}
 		if m.plannerReservationConflictLocked(target, workloadID) {
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
@@ -8181,6 +8200,12 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 				m.placementMu.Unlock()
 				targetFence.RUnlock()
 				m.residencyAdmissionMu.Unlock()
+				if strings.HasPrefix(reason, "context pool is full") && ctx.Value(poolRecheckKey{}) == nil {
+					// Reconcile (store reads) only when the pool would be reported full,
+					// not on every admission attempt.
+					m.reconcileActivePlacements(ctx, nil, "before_pool_admission", target.ID)
+					return m.reserveTarget(context.WithValue(ctx, poolRecheckKey{}, true), target, workload, requirements)
+				}
 				return nil, false, reason, nil
 			}
 		}
@@ -8199,13 +8224,14 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			}
 		}
 		if lease := m.targetLeases[target.ID]; lease != nil {
+			placement.owner = &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: lease}
 			m.targetActive[target.ID]++
 			m.activePlacements[workloadID] = placement
 			m.noteCapabilityConcurrencyLocked(placement.targetID)
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
 			m.residencyAdmissionMu.Unlock()
-			return &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: lease}, true, "", nil
+			return placement.owner, true, "", nil
 		}
 		var sharedLease *domain.AcceleratorLease
 		for _, lease := range m.targetLeases {
@@ -8231,14 +8257,16 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 				}
 			}
 			placement.sharedObserved = true
+			placement.owner = &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: sharedLease}
 			m.activePlacements[workloadID] = placement
 			m.noteCapabilityConcurrencyLocked(placement.targetID)
 			profileKey, classes, runtimeVersions := m.sharingProfileKeyLocked(placement)
 			exactProfileKey := m.sharingExactProfileKeyLocked(placement, profileKey)
+			*placement.owner = targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: sharedLease, shared: true, predictedVRAMMB: predictedVRAM, reserveVRAMMB: reserve, capacityVRAMMB: capacity, maxSlowdown: slowdown, exploration: exploration, profileKey: profileKey, exactProfileKey: exactProfileKey, workloadClasses: classes, runtimeVersion: runtimeVersions}
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
 			m.residencyAdmissionMu.Unlock()
-			return &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: sharedLease, shared: true, predictedVRAMMB: predictedVRAM, reserveVRAMMB: reserve, capacityVRAMMB: capacity, maxSlowdown: slowdown, exploration: exploration, profileKey: profileKey, exactProfileKey: exactProfileKey, workloadClasses: classes, runtimeVersion: runtimeVersions}, true, "", nil
+			return placement.owner, true, "", nil
 		}
 		m.placementMu.Unlock()
 		targetFence.RUnlock()
@@ -8310,6 +8338,10 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			if rollbackErr := m.rollbackAcceleratorLease(context.Background(), lease, workloadID); rollbackErr != nil {
 				return nil, false, "accelerator lease publication requires reconciliation", rollbackErr
 			}
+			if strings.HasPrefix(poolReason, "context pool is full") && ctx.Value(poolRecheckKey{}) == nil {
+				m.reconcileActivePlacements(ctx, nil, "before_pool_admission", target.ID)
+				return m.reserveTarget(context.WithValue(ctx, poolRecheckKey{}, true), target, workload, requirements)
+			}
 			return nil, false, poolReason, nil
 		}
 		if m.targetActive[target.ID] >= slots || m.targetLeases[target.ID] != nil {
@@ -8321,6 +8353,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			}
 			continue
 		}
+		placement.owner = &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: lease}
 		m.targetActive[target.ID] = 1
 		m.targetLeases[target.ID] = lease
 		m.activePlacements[workloadID] = placement
@@ -8328,7 +8361,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		m.placementMu.Unlock()
 		targetFence.Unlock()
 		m.residencyAdmissionMu.Unlock()
-		return &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: lease}, true, "", nil
+		return placement.owner, true, "", nil
 	}
 }
 
@@ -8824,6 +8857,11 @@ func (m *Manager) checkpointCleanupOperationForHandle(ctx context.Context, workl
 // running durable workload; a newcomer CAS conflict can remove that placement
 // after the victim row has already been durably queued.
 func (m *Manager) abandonRestoredCheckpointVictim(ctx context.Context, victim *domain.Workload, target Target, adapter Adapter, handle *domain.ExecutionHandle, lease *domain.AcceleratorLease, keepFence bool) error {
+	var before activePlacement
+	var owned bool
+	if victim != nil {
+		before, owned = m.snapshotAdmissionPlacement(victim.Request.ID)
+	}
 	operationID := checkpointOperationIDFromHandle(handle)
 	if victim != nil {
 		if durableID := m.checkpointCleanupOperationForHandle(context.WithoutCancel(ctx), victim.Request.ID, target.ID, handle, lease); durableID != "" {
@@ -8838,14 +8876,8 @@ func (m *Manager) abandonRestoredCheckpointVictim(ctx context.Context, victim *d
 	}
 	if victim != nil && !keepFence {
 		m.placementMu.Lock()
-		if active, ok := m.activePlacements[victim.Request.ID]; ok && active.targetID == target.ID {
-			delete(m.activePlacements, victim.Request.ID)
-			m.targetReleasedAt[target.ID] = time.Now()
-			if count := m.targetActive[target.ID]; count <= 1 {
-				delete(m.targetActive, target.ID)
-			} else {
-				m.targetActive[target.ID] = count - 1
-			}
+		if active, ok := m.activePlacements[victim.Request.ID]; ok && owned && active == before && active.targetID == target.ID {
+			m.removePlacementLocked(active)
 		}
 		m.placementMu.Unlock()
 	}
@@ -9323,6 +9355,11 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 		return nil
 	}
 	m.placementMu.Lock()
+	if active, ok := m.activePlacements[reservation.workloadID]; ok && !placementOwnedBy(active, reservation) {
+		reservation.released = true
+		m.placementMu.Unlock()
+		return nil
+	}
 	stopped := reservation.backendStopConfirmed
 	if reservation.backendStopPending && !reservation.backendStopConfirmed {
 		reservation.releaseRequested = true
@@ -9351,20 +9388,11 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 		// used for election. This makes the last-releaser decision atomic and
 		// prevents two concurrent finalizers from both issuing Release.
 		reservation.released = true
-		delete(m.activePlacements, reservation.workloadID)
-		m.asyncRuns.Delete(reservation.workloadID)
-		m.clearParkHoldLocked(reservation.targetID, reservation.workloadID)
-		m.targetReleasedAt[reservation.targetID] = time.Now()
-		m.capacityReleases.Add(1)
+		if active, ok := m.activePlacements[reservation.workloadID]; ok && placementOwnedBy(active, reservation) {
+			m.removePlacementLocked(active)
+		}
 		if stopped {
 			m.noteTargetCapacityReleasedLocked(reservation.targetID)
-		}
-		active := m.targetActive[reservation.targetID]
-		if active > 1 {
-			m.targetActive[reservation.targetID] = active - 1
-		} else {
-			delete(m.targetActive, reservation.targetID)
-			delete(m.targetLeases, reservation.targetID)
 		}
 	}
 	m.placementMu.Unlock()
@@ -9482,17 +9510,8 @@ func (m *Manager) finishReleasedReservationLocked(reservation *targetReservation
 	reservation.backendStopConfirmed = true
 	reservation.backendCleanupMessage = ""
 	reservation.backendCleanupTerminal = ""
-	delete(m.activePlacements, reservation.workloadID)
-	m.asyncRuns.Delete(reservation.workloadID)
-	m.clearParkHoldLocked(reservation.targetID, reservation.workloadID)
-	m.targetReleasedAt[reservation.targetID] = time.Now()
-	m.capacityReleases.Add(1)
-	active := m.targetActive[reservation.targetID]
-	if active > 1 {
-		m.targetActive[reservation.targetID] = active - 1
-	} else {
-		delete(m.targetActive, reservation.targetID)
-		delete(m.targetLeases, reservation.targetID)
+	if active, ok := m.activePlacements[reservation.workloadID]; ok && placementOwnedBy(active, reservation) {
+		m.removePlacementLocked(active)
 	}
 }
 
@@ -10396,6 +10415,9 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 		return current, errors.Join(failure, err)
 	}
 	if !clientGone && leaseErr == nil && backendParked(failure) {
+		if releaseErr := m.releaseTarget(ctx, reservation); releaseErr != nil {
+			return current, errors.Join(failure, releaseErr)
+		}
 		if m.retryProviderFailure(ctx, current, target, failure) {
 			latest, getErr := m.store.GetWorkload(ctx, w.Request.ID)
 			if getErr != nil {
