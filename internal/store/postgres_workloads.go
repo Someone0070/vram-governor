@@ -1897,6 +1897,30 @@ func (p *PostgresWorkloadStore) PromoteNodeCommandUncertain(ctx context.Context,
 	return nil, ErrNodeCommandConflict
 }
 
+// ListNodeCommandsOfType returns one node's commands of one type, oldest
+// first. Callers that reduce a single command type must not decode the node's
+// whole command history (it is read on every capability advertisement).
+func (p *PostgresWorkloadStore) ListNodeCommandsOfType(ctx context.Context, nodeID, command string) ([]*domain.NodeCommand, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT body FROM node_commands WHERE node_id=$1 AND body->>'command'=$2 ORDER BY created_at ASC`, nodeID, command)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*domain.NodeCommand
+	for rows.Next() {
+		var body []byte
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		var c domain.NodeCommand
+		if err := json.Unmarshal(body, &c); err != nil {
+			return nil, err
+		}
+		out = append(out, &c)
+	}
+	return out, rows.Err()
+}
+
 func (p *PostgresWorkloadStore) ListNodeCommandRecovery(ctx context.Context, nodeID, reconcilesCommandID string) ([]*domain.NodeCommand, error) {
 	query := `SELECT body FROM node_commands`
 	args := make([]any, 0, 2)
