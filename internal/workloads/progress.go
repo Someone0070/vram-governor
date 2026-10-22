@@ -561,25 +561,27 @@ func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
 		}
 		e := m.progress.entries[key]
 		if e == nil || e.State == "recovered" {
+			// Persisted job age is not controller observation time.
 			since := now
-			for _, job := range jobs {
-				if !job.CreatedAt.IsZero() && job.CreatedAt.Before(since) {
-					since = job.CreatedAt
-				}
-			}
-			if starts[key].After(since) && starts[key].Before(now) {
-				since = starts[key]
-			}
 			e = &progressEntry{ProgressStatus: ProgressStatus{Adapter: adapter, Model: model, State: "watching", Since: since}, lastStep: since, lastStart: starts[key]}
 			m.progress.entries[key] = e
 		}
-		if e.Step > 0 {
-			bound = max(bound, e.Bound)
-		}
+		bound = max(bound, e.Bound)
 		e.Waiting, e.Bound, e.Blockers = len(jobs), bound, blockers
 		progressed := starts[key].After(e.lastStart) || running[key] || tokens[key] > e.lastTokens
 		e.lastTokens = tokens[key]
-		if progressed || len(eligible) == 0 {
+		recent := false
+		capacityBusy := false
+		for _, job := range jobs {
+			recent = recent || !job.CreatedAt.IsZero() && now.Sub(job.CreatedAt) < bound
+			capacityBusy = capacityBusy || progressFastRouteGate(job.Decision.Blocker)
+		}
+		if progressed || recent || capacityBusy || len(eligible) == 0 {
+			e.Step, e.completedStep = 0, 0
+			if progressed || recent || capacityBusy {
+				e.SafeMode = false
+				m.progress.safe.Delete(key)
+			}
 			if progressed {
 				e.progressed = true
 				e.SafeMode = false
@@ -602,7 +604,7 @@ func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
 			m.progress.mu.Unlock()
 			continue
 		}
-		if e.Step == 4 && (e.completedStep != 4 || m.progressAnyRunning(ctx)) {
+		if e.Step == 4 && (e.completedStep != 4 || now.Sub(m.startedAt) < bound || now.Sub(e.Since) < time.Duration(e.Step+1)*bound || m.progressAnyRunning(ctx)) {
 			e.State, e.lastStep = "exit_deferred", now
 			status := e.ProgressStatus
 			m.progress.mu.Unlock()
@@ -1239,6 +1241,7 @@ func (m *Manager) progressStillBlocked(ctx context.Context, status ProgressStatu
 	}
 	baseline := entry.lastStart
 	epoch := entry.lastStep
+	asOf := progressLatest(time.Now().UTC(), epoch)
 	lastTokens := entry.lastTokens
 	m.progress.mu.Unlock()
 	waiting := false
@@ -1252,6 +1255,9 @@ func (m *Manager) progressStillBlocked(ctx context.Context, status ProgressStatu
 		}
 		if live, ok := m.LiveProgress(w.Request.ID); ok {
 			tokens += live.Tokens
+		}
+		if queuedWorkload(w) && (progressFastRouteGate(w.Decision.Blocker) || !w.CreatedAt.IsZero() && asOf.Sub(w.CreatedAt) < status.Bound) {
+			return false
 		}
 		waiting = waiting || queuedWorkload(w)
 	}
@@ -1307,6 +1313,11 @@ func (m *Manager) progressWorkloadSafe(w *domain.Workload) bool {
 		}
 	}
 	return false
+}
+
+// The shared-GPU fast-route preference is an admission capacity gate.
+func progressFastRouteGate(blocker string) bool {
+	return strings.Contains(blocker, "waiting for the faster route ") && strings.Contains(blocker, "which shares its GPUs")
 }
 
 func progressLatest(a, b time.Time) time.Time {

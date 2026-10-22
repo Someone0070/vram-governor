@@ -42,6 +42,7 @@ type signedBoundaryRuntime struct {
 	loadCalls          atomic.Int32
 	unloadCalls        atomic.Int32
 	holdNextLoad       bool
+	holdLoadResponse   bool
 	mismatchNextUnload bool
 }
 
@@ -57,6 +58,14 @@ func (r *signedBoundaryRuntime) ServeHTTP(w http.ResponseWriter, req *http.Reque
 		_ = json.NewEncoder(w).Encode(map[string]any{"default_generation_settings": map[string]any{"n_ctx": 4096}})
 	case req.Method == http.MethodPost && req.URL.Path == "/models/load":
 		r.loadCalls.Add(1)
+		if r.holdLoadResponse {
+			_, _ = io.Copy(io.Discard, req.Body)
+			r.state = "unloaded"
+			r.mu.Unlock()
+			<-req.Context().Done()
+			r.mu.Lock()
+			return
+		}
 		if r.holdNextLoad {
 			r.holdNextLoad = false
 			r.state = "loading"

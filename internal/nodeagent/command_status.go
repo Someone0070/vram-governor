@@ -22,7 +22,9 @@ func (p *commandProcessor) commandStatus(ctx context.Context, command wsproto.Co
 	}
 	status := wsproto.CommandStatusResult{CommandID: id, IdempotencyKey: key, Status: "unknown"}
 	if active, ok := p.activeCommands.Load(id); ok && active == key {
-		status.Status = "running"
+		if !p.runtimeLoadInactive(ctx, id, key) {
+			status.Status = "running"
+		}
 	} else if p.mu.TryLock() {
 		if p.initError == nil && (!p.stateBlocked || p.stateBlockReason == blockReasonWarmTransient) {
 			if result, ok := p.results[id]; ok {

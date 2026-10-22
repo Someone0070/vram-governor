@@ -511,7 +511,7 @@ func TestProgressShortCompletionBetweenSamplesStopsEscalation(t *testing.T) {
 		t.Fatal("short completed execution was missed by destructive escalation")
 	}
 }
-func TestProgressExistingQueueAgeIsObservedImmediately(t *testing.T) {
+func TestProgressExistingQueueAgeRequiresFreshObservation(t *testing.T) {
 	m, b, target := eventTestManager(t)
 	defer m.Close()
 	bound := progressMeasuredFixture(t, m, b, target, "old", time.Second, time.Second)
@@ -520,9 +520,14 @@ func TestProgressExistingQueueAgeIsObservedImmediately(t *testing.T) {
 	if _, err := m.replaceWorkloadCAS(context.Background(), w, workloadStatuses(domain.WorkloadWaiting), ""); err != nil {
 		t.Fatal(err)
 	}
-	progressTick(m, time.Now())
+	now := time.Now()
+	progressTick(m, now)
+	if status := m.ProgressStatus()[0]; status.Step != 0 {
+		t.Fatalf("fresh controller inherited old queue age: %+v", status)
+	}
+	progressTick(m, now.Add(bound))
 	if status := m.ProgressStatus()[0]; status.Step != 1 {
-		t.Fatalf("old queue waited another bound: %+v", status)
+		t.Fatalf("observed bound did not advance: %+v", status)
 	}
 }
 

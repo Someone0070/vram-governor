@@ -22,22 +22,50 @@ import (
 )
 
 func TestLostResidencyResultRecoveredFromNodeLedger(t *testing.T) {
-	for _, variant := range []string{"succeeded", "failed", "unknown", "expired-succeeded", "expired-failed", "expired-unknown", "unknown-loaded", "indeterminate-failed", "measured-succeeded"} {
+	for _, variant := range []string{"succeeded", "failed", "unknown", "expired-succeeded", "expired-failed", "expired-unknown", "unknown-loaded", "indeterminate-failed", "measured-succeeded", "running-unloaded", "running-loaded", "running-post-unloaded"} {
 		t.Run(variant, func(t *testing.T) {
 			state := "unloaded"
 			if variant == "unknown-loaded" {
 				state = "loaded"
 			}
 			outcome := strings.TrimPrefix(strings.TrimPrefix(variant, "expired-"), "measured-")
+			if variant == "running-unloaded" || variant == "running-post-unloaded" {
+				outcome = "failed"
+			}
+			if variant == "running-loaded" {
+				outcome = "succeeded"
+			}
 			node := newSignedBoundaryNode(t, "node-a", state, filepath.Join(t.TempDir(), "ledger.json"))
 			defer node.endpoint.Close()
 			original := node.command(t, "lost-command", "lost-key", "load_model", "hot_vram", 1)
-			if outcome == "failed" {
+			if outcome == "failed" && !strings.HasPrefix(variant, "running-") {
 				original.Args["model"] = "missing"
 				resignBoundaryCommand(t, &original, []byte(node.cfg.CommandSigningSecret))
 			}
 			lostError := ""
-			if outcome != "unknown" && outcome != "unknown-loaded" && variant != "measured-succeeded" {
+			if strings.HasPrefix(variant, "running-") {
+				if variant == "running-post-unloaded" {
+					node.runtime.holdLoadResponse = true
+				} else {
+					node.runtime.holdNextLoad = true
+				}
+				activeCtx, activeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer activeCancel()
+				finished := make(chan struct{})
+				go func() { defer close(finished); node.handler.Handle(activeCtx, original) }()
+				defer func() { activeCancel(); <-finished }()
+				for node.runtime.loadCalls.Load() == 0 {
+					select {
+					case <-activeCtx.Done():
+						t.Fatal("load did not start")
+					case <-time.After(time.Millisecond):
+					}
+				}
+				node.runtime.mu.Lock()
+				node.runtime.state = strings.TrimPrefix(strings.TrimPrefix(variant, "running-"), "post-")
+				node.runtime.mu.Unlock()
+			}
+			if outcome != "unknown" && outcome != "unknown-loaded" && variant != "measured-succeeded" && !strings.HasPrefix(variant, "running-") {
 				commandCtx := context.Background()
 				if variant == "indeterminate-failed" {
 					node.runtime.holdNextLoad = true
@@ -77,9 +105,14 @@ func TestLostResidencyResultRecoveredFromNodeLedger(t *testing.T) {
 				t.Fatalf("register: %v %s", err, ack.Type)
 			}
 			row := &domain.NodeCommand{ID: original.ID, IdempotencyKey: original.IdempotencyKey, NodeID: original.NodeID, Command: original.Command, Args: original.Args, Signature: original.Signature, CreatedAt: original.IssuedAt, ExpiresAt: original.ExpiresAt, Status: domain.NodeCommandSent, Uncertain: true, Attempts: 1, UpdatedAt: time.Now().UTC()}
-			if variant == "measured-succeeded" {
-				row.Uncertain = false
-				row.Status = domain.NodeCommandQueued
+			if variant == "measured-succeeded" || strings.HasPrefix(variant, "running-") {
+				if variant == "measured-succeeded" {
+					row.Uncertain = false
+					row.Status = domain.NodeCommandQueued
+				} else {
+					sent := time.Now().Add(-time.Second)
+					row.SentAt = &sent
+				}
 				finished := time.Now().UTC()
 				sent := finished.Add(-20 * time.Millisecond)
 				if _, _, err := srv.workloadStore.CreateNodeCommand(ctx, &domain.NodeCommand{ID: "measured-load", IdempotencyKey: "measured-load", NodeID: row.NodeID, Command: row.Command, Status: domain.NodeCommandSucceeded, SentAt: &sent, CompletedAt: &finished, CreatedAt: sent, ExpiresAt: finished}); err != nil {
@@ -105,7 +138,12 @@ func TestLostResidencyResultRecoveredFromNodeLedger(t *testing.T) {
 						return
 					}
 					commands <- command.Command
-					result := node.handler.Handle(ctx, command)
+					result := wsproto.CommandResultPayload{}
+					if strings.HasPrefix(variant, "running-") && command.Command == wsproto.CommandStatus {
+						result = wsproto.CommandResultPayload{ID: command.ID, NodeID: "node-a", OK: true, CompletedAt: time.Now().UTC(), Result: map[string]any{"command_id": original.ID, "idempotency_key": original.IdempotencyKey, "status": "running"}}
+					} else {
+						result = node.handler.Handle(ctx, command)
+					}
 					if variant == "measured-succeeded" && command.Command == "load_model" {
 						continue
 					}

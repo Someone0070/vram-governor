@@ -1811,6 +1811,18 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 		}
 	}
 	if to == domain.ResidencyHotVRAM {
+		// Re-registration may change the target generation, but cannot retire
+		// an unresolved command. Reuse recovery of its durable owner before
+		// allocating another manager or adapter transition.
+		prior, err := m.store.ListRecoverableResidencyTransitions(ctx, target.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range prior {
+			if row.Status == domain.ResidencyTransitionPlanned || row.Status == domain.ResidencyTransitionRunning {
+				return row, markIndeterminate(adapterError(ResidencyBlockerTransitionBusy, "load_model", target, model, row.RuntimeIdentity, uint64(maxInt64(row.FencingToken)), "prior router transition awaits authoritative recovery", true, nil))
+			}
+		}
 		if err := m.checkLoadCards(ctx, target, model, workloadID); err != nil {
 			return nil, err
 		}

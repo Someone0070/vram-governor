@@ -15,7 +15,11 @@ func TestProgressSafeModeEndsOnAnyTargetProgressWithQueue(t *testing.T) {
 			now := time.Now().UTC()
 			model := "old"
 			key := progressKey(target.Adapter, model)
-			createEventWaiter(t, b, "waiting", target.Adapter, model)
+			waiting := createEventWaiter(t, b, "waiting", target.Adapter, model)
+			waiting.CreatedAt = now.Add(-time.Hour)
+			if _, err := b.UpdateWorkload(context.Background(), waiting); err != nil {
+				t.Fatal(err)
+			}
 			m.progress.entries = map[string]*progressEntry{key: {ProgressStatus: ProgressStatus{Adapter: target.Adapter, Model: model, State: "escalating", Step: 2, SafeMode: true, Since: now}, lastStep: now, lastStart: now}}
 			m.progress.safe.Store(key, true)
 			other := createEventWaiter(t, b, "other-target", target.Adapter, model)

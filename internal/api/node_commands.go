@@ -142,7 +142,7 @@ func (s *Server) handleCreateNodeCommand(w http.ResponseWriter, r *http.Request)
 			writeJSON(w, http.StatusConflict, map[string]string{"error": guardErr.Error()})
 			return
 		}
-		stored, created, err = s.workloadStore.CreateNodeCommand(r.Context(), command)
+		stored, created, err = s.createRouterCommand(r.Context(), command)
 		releaseTicket()
 		runtimeProfileCommandGuard.Unlock()
 	} else {
@@ -296,6 +296,9 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 	if _, err := s.nodes.GetNode(ctx, nodeID); err != nil {
 		return nil, err
 	}
+	if command == "refresh_capabilities" || command == wsproto.CommandStatus || command == "query_model_state" {
+		idempotencyKey = canonicalReadKey(idempotencyKey, nodeID, command, args)
+	}
 	now := time.Now().UTC()
 	// The controller's wait deadline is deliberately separate from the signed
 	// command's reconciliation window. A caller may cancel while the node is
@@ -323,7 +326,7 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 			runtimeProfileCommandGuard.Unlock()
 			return nil, err
 		}
-		stored, created, err := s.workloadStore.CreateNodeCommand(ctx, row)
+		stored, created, err := s.createRouterCommand(ctx, row)
 		releaseTicket()
 		runtimeProfileCommandGuard.Unlock()
 		if err != nil {
@@ -1386,6 +1389,8 @@ func (s *Server) issueAuthoritativeQuery(ctx context.Context, original *domain.N
 	if checkpoint {
 		queryKey = original.IdempotencyKey + ":checkpoint-state-query"
 	}
+	// Include the full canonical read envelope, including linkage and fence.
+	queryKey = canonicalReadKey(queryKey, original.NodeID, queryCommand, queryArgs)
 	maxAttempt := 0
 	for _, row := range rows {
 		if row == nil || !nodeCommandReplayMatches(row, original.NodeID, queryCommand, queryArgs) || row.ReconcilesCommandID != original.ID {

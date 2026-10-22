@@ -48,6 +48,7 @@ type commandProcessor struct {
 	// checkpoint driver can synchronously re-enter Handle for the signed
 	// command that implements one phase of a refresh; the context marker below
 	// makes that deliberate same-owner re-entry safe while other callers wait.
+	runtimeLoads           sync.Map // command ID -> *runtimeLoadProbe
 	activeCommands         sync.Map // command ID -> idempotency key; excludes read-only ledger lookups
 	handleMu               sync.Mutex
 	mu                     sync.Mutex
@@ -905,6 +906,9 @@ func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPa
 	if command.Command == wsproto.CommandStatus {
 		return p.commandStatus(ctx, command)
 	}
+	if command.Command == "query_model_state" {
+		p.probeRuntimeLoad(ctx, command)
+	}
 	if command.Command == "disk_sync" {
 		return p.handleDiskSync(ctx, command)
 	}
@@ -1238,6 +1242,7 @@ func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPa
 			}
 			commandCtx, cancel := context.WithDeadline(commandCtxBase, command.ExpiresAt)
 			result.Result, result.Error = p.execute(commandCtx, command, func() { sideEffectStarted = true })
+			p.activeCommands.Delete(command.ID)
 			cancel()
 			if !stateLocked {
 				p.mu.Lock()
@@ -4327,10 +4332,20 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 			}
 			return result, ""
 		}
+		mutationCtx, mutationCancel := context.WithCancel(ctx)
+		defer mutationCancel()
+		probe := &runtimeLoadProbe{command: command, check: make(chan struct{}, 1), cancelMutation: mutationCancel}
+		if load {
+			p.runtimeLoads.Store(command.ID, probe)
+			defer p.runtimeLoads.Delete(command.ID)
+		}
 		if markSideEffect != nil {
 			markSideEffect()
 		}
-		if err := mutateRuntimeModel(ctx, server, model, load); err != nil {
+		if err := mutateRuntimeModel(mutationCtx, server, model, load); err != nil {
+			if mutationCtx.Err() != nil && ctx.Err() == nil {
+				return nil, "runtime load interrupted for authoritative recovery"
+			}
 			rollbackStatus := p.rollbackRuntimeModel(server, model, load)
 			if strings.Contains(rollbackStatus, "uncertain") {
 				return nil, rollbackStatus
@@ -4339,6 +4354,8 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 		}
 		observedRuntimeIdentity := runtimeIdentity
 		mutatedAt, sawTransitional := time.Now(), false
+		probe.polling.Store(true)
+		runtimeCheck := false
 		for {
 			observedState, observeErr := discoverLlamaModelState(ctx, server, model)
 			if observeErr != nil {
@@ -4348,7 +4365,7 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 			// A router load that crashed reports unloaded+failed. The model is
 			// confirmed absent, so this is a definite failure, not an uncertain
 			// state to wait out until the command expires.
-			if load && observedState == llamaStateUnloaded && (sawTransitional || time.Since(mutatedAt) > 3*time.Second) && routerModelLoadFailed(ctx, server, model) {
+			if load && observedState == llamaStateUnloaded && (runtimeCheck || (sawTransitional || time.Since(mutatedAt) > 3*time.Second) && routerModelLoadFailed(ctx, server, model)) {
 				if observer, _ := ctx.Value(capabilityObserverKey{}).(*capabilityObserver); observer != nil {
 					observer.finishAsync(server, model, "failed", "")
 				}
@@ -4373,6 +4390,8 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 			select {
 			case <-ctx.Done():
 				return nil, p.rollbackRuntimeModel(server, model, load)
+			case <-probe.check:
+				runtimeCheck = true
 			case <-time.After(100 * time.Millisecond):
 			}
 		}

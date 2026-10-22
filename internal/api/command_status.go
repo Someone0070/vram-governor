@@ -65,6 +65,10 @@ func (s *Server) recoverCommandLedger(ctx context.Context, original *domain.Node
 	}
 	switch status.Status {
 	case "running":
+		if residencyMutation(original.Command) && s.nodeCommandOverdue(ctx, original) {
+			// A ledger activity flag cannot veto a measured runtime check forever.
+			return nil, false, nil
+		}
 		return nil, false, fmt.Errorf("unresolved: node command %s is still running", original.ID)
 	case "unknown":
 		if status.Observation != nil {
@@ -168,4 +172,18 @@ func (s *Server) settleCommandLedger(ctx context.Context, original *domain.NodeC
 		}
 		return result.Result, true, nil
 	}
+}
+
+// Runtime truth is consulted after the measured command envelope, or the
+// signed command window when this node has no successful samples yet.
+func (s *Server) nodeCommandOverdue(ctx context.Context, command *domain.NodeCommand) bool {
+	bound := s.measuredNodeCommandDuration(ctx, command)
+	if bound <= 0 {
+		bound = command.ExpiresAt.Sub(command.CreatedAt)
+	}
+	at := command.CreatedAt
+	if command.SentAt != nil {
+		at = *command.SentAt
+	}
+	return bound > 0 && time.Since(at) >= bound
 }
