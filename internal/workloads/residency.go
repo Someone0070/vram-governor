@@ -2173,7 +2173,7 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 					if m.modelActiveOnTarget(model, foreign.ID) {
 						return transitionIDs, fmt.Errorf("foreign resident %s on %s is running work", model, foreign.ID)
 					}
-				} else if m.modelHasActiveDemand(model) || m.modelHasQueuedDemandAtLeast(ctx, model, reclaimPriority(workload)) {
+				} else if !m.plannerMoveReclaimable(ctx, foreign.ID, model) && (m.modelHasActiveDemand(model) || m.modelHasQueuedDemandAtLeast(ctx, model, reclaimPriority(workload))) {
 					return transitionIDs, fmt.Errorf("foreign resident %s on %s is protected by active or queued demand", model, foreign.ID)
 				}
 				fence := m.reclaimLease(selected, foreign, lease)

@@ -66,20 +66,21 @@ type plannerControl struct {
 	queueIntervals                                      capability.Distribution
 	queueChangedAt                                      time.Time
 
-	runtimes     map[string]runtimePlacementState
-	ramPlan      planner.Plan
-	ramPlanAt    time.Time
-	mu           sync.Mutex
-	mode         string
-	liveModels   []string
-	shadowModels map[string]string
-	failures     map[string]int
-	preferred    map[string]string
-	active       []store.PlannerAction
-	unusable     map[string]bool
-	passMu       sync.Mutex
-	kick         chan struct{}
-	lastDigest   string
+	runtimes      map[string]runtimePlacementState
+	ramPlan       planner.Plan
+	ramPlanAt     time.Time
+	mu            sync.Mutex
+	mode          string
+	liveModels    []string
+	shadowModels  map[string]string
+	failures      map[string]int
+	preferred     map[string]string
+	executorWatch plannerExecutorWatch
+	active        []store.PlannerAction
+	unusable      map[string]bool
+	passMu        sync.Mutex
+	kick          chan struct{}
+	lastDigest    string
 	// A bounded working set of capability observations, read incrementally.
 	capRecords []capability.Record
 	capAfter   int64
@@ -178,14 +179,30 @@ func (m *Manager) PlannerMode() string {
 }
 
 // plannerLoop has its own coalescing wakeup. Plans advance on observed changes,
-// without a timer or a fixed dwell period between placement decisions.
+// with a measured executor deadline when an active action needs a wakeup.
 func (m *Manager) plannerLoop(ctx context.Context) {
 	m.restorePlannerActions(ctx)
 	for {
+		m.planner.mu.Lock()
+		deadline := m.planner.executorWatch.deadline()
+		m.planner.mu.Unlock()
+		var alarm <-chan time.Time
+		var timer *time.Timer
+		if !deadline.IsZero() {
+			timer = time.NewTimer(max(0, time.Until(deadline)))
+			alarm = timer.C
+		}
 		select {
 		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
 			return
 		case <-m.planner.kick:
+		case <-alarm:
+		}
+		if timer != nil {
+			timer.Stop()
 		}
 		if err := m.plannerPass(ctx); err != nil && ctx.Err() == nil {
 			m.log.Warn("planner pass failed", "error", err)
@@ -197,7 +214,8 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	defer m.planner.passMu.Unlock()
 	ctx, finishPass := m.beginPlannerPass(ctx)
 	defer func() { finishPass(passErr) }()
-	if _, err := m.advancePlannerActions(ctx); err != nil {
+	if active, err := m.advancePlannerActions(ctx); active || err != nil {
+		m.plannerNoSearch("executor action advanced or awaiting measured deadline")
 		return err
 	}
 	if m.PlannerMode() == "off" {

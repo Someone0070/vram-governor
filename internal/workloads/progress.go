@@ -295,6 +295,26 @@ func progressCardAliasBusy(target Target, targets []Target, targetID, card strin
 }
 func (m *Manager) progressCardsIdle(ctx context.Context, target Target, targets []Target, rows []*domain.Workload, ignored string) error {
 	cards := targetAccelerators(target)
+	// Resolve retired instance keys as well as current advertisements.
+	m.mu.RLock()
+	for _, t := range m.retiredTargets {
+		// Retired counters are historical; use these rows only for identity.
+		t.QueueRunning, t.QueuePending = 0, 0
+		targets = append(targets, t)
+	}
+	m.mu.RUnlock()
+	if backing, ok := m.store.(store.InstanceStore); ok {
+		instances, err := backing.ListInstances(ctx)
+		if err != nil {
+			return err
+		}
+		for _, v := range instances {
+			if len(v.Spec.Cards) == 0 {
+				continue
+			}
+			targets = append(targets, Target{ID: v.TargetID, NodeID: v.NodeID, AcceleratorID: v.Spec.Cards[0], CompanionAcceleratorIDs: v.Spec.Cards[1:]})
+		}
+	}
 	if len(cards) == 0 || m.nodes == nil {
 		return fmt.Errorf("card telemetry unavailable")
 	}
@@ -318,21 +338,37 @@ func (m *Manager) progressCardsIdle(ctx context.Context, target Target, targets 
 			continue
 		}
 		busyIDs[w.Request.ID] = true
+		// Controller summaries, parked retries and pending admissions can lack
+		// Plan while retaining authoritative placement elsewhere.
+		placements := []domain.ExecutionPlan{{TargetID: w.Decision.TargetID, AcceleratorID: w.Decision.AcceleratorID}}
 		if w.Plan != nil {
-			resolved[w.Request.ID] = w.Plan.AcceleratorID != ""
+			placements = append(placements, *w.Plan)
+		}
+		m.placementMu.Lock()
+		if p, ok := m.activePlacements[w.Request.ID]; ok {
+			placements = append(placements, domain.ExecutionPlan{TargetID: p.targetID, AcceleratorID: p.acceleratorID})
+		}
+		m.placementMu.Unlock()
+		m.mu.RLock()
+		if p := m.pendingStreams[w.Request.ID]; p != nil {
+			placements = append(placements, domain.ExecutionPlan{TargetID: p.target.ID, AcceleratorID: p.target.AcceleratorID})
+		}
+		if r := m.reservations[w.Request.ID]; r != nil {
+			placements = append(placements, domain.ExecutionPlan{TargetID: r.targetID})
+		}
+		m.mu.RUnlock()
+		for _, p := range placements {
+			resolved[w.Request.ID] = resolved[w.Request.ID] || p.AcceleratorID != ""
 			for _, t := range targets {
-				if t.ID == w.Plan.TargetID {
+				if t.ID == p.TargetID && p.TargetID != "" {
 					resolved[w.Request.ID] = true
 				}
 			}
+			if peers[p.TargetID] || progressCardAliasBusy(target, targets, p.TargetID, p.AcceleratorID, progressModels(w)) {
+				return fmt.Errorf("running workload %s on cards", w.Request.ID)
+			}
 		}
-		if w.Plan != nil && (peers[w.Plan.TargetID] || progressCardAliasBusy(target, targets, w.Plan.TargetID, w.Plan.AcceleratorID, progressModels(w))) {
-			return fmt.Errorf("running workload on cards")
-		}
-		// Missing physical placement cannot prove an idle card.
-		if w.Plan == nil {
-			return fmt.Errorf("running workload placement unknown")
-		}
+
 	}
 	if backing, ok := m.store.(store.TraceStore); ok {
 		active, err := backing.ListFleetActive(ctx)
@@ -364,25 +400,38 @@ func (m *Manager) progressCardsIdle(ctx context.Context, target Target, targets 
 	}
 	for id := range busyIDs {
 		if !resolved[id] {
-			return fmt.Errorf("running workload placement unknown")
+			return fmt.Errorf("running workload %s placement unknown", id)
 		}
 	}
-	// The stream inventory also covers streams missing from the store snapshot.
-	orphan := false
-	m.liveProgress.byID.Range(func(id, value any) bool {
+	// A stream absent from this snapshot may belong to a known placement on
+	// another card. Resolve it before turning an orphan into a fleet-wide veto.
+	orphans := map[string]bool{}
+	collect := func(id, _ any) bool {
 		if id.(string) != ignored && !busyIDs[id.(string)] {
-			orphan = true
+			orphans[id.(string)] = true
 		}
 		return true
-	})
-	m.asyncRuns.Range(func(id, _ any) bool {
-		if id.(string) != ignored && !busyIDs[id.(string)] {
-			orphan = true
+	}
+	m.liveProgress.byID.Range(collect)
+	m.asyncRuns.Range(collect)
+	for id := range orphans {
+		m.placementMu.Lock()
+		p, ok := m.activePlacements[id]
+		m.placementMu.Unlock()
+		if ok {
+			if peers[p.targetID] || progressCardAliasBusy(target, targets, p.targetID, p.acceleratorID, []string{p.model}) {
+				return fmt.Errorf("live stream %s on cards", id)
+			}
+			resolved[id] = p.acceleratorID != ""
+			for _, t := range targets {
+				if t.ID == p.targetID {
+					resolved[id] = true
+				}
+			}
 		}
-		return true
-	})
-	if orphan {
-		return fmt.Errorf("live stream placement unknown")
+		if !resolved[id] {
+			return fmt.Errorf("live stream %s placement unknown", id)
+		}
 	}
 	queued := map[string]bool{}
 	for _, w := range rows {

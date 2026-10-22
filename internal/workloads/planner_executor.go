@@ -106,6 +106,12 @@ func (m *Manager) plannerAdmissionBlocked(t Target, model string) bool {
 		return true
 	}
 	for _, a := range m.planner.active {
+		w := m.planner.executorWatch
+		if w.id == a.ID && !time.Now().Before(w.deadline()) {
+			// Physical command/lease fences remain authoritative; expired
+			// advisory intent cannot keep admission drained during node I/O.
+			continue
+		}
 		if a.FinishedAt != nil {
 			continue
 		}
@@ -441,9 +447,25 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 	m.planner.active = rows
 	m.planner.mu.Unlock()
 	if len(rows) == 0 {
+		m.planner.mu.Lock()
+		m.planner.executorWatch = plannerExecutorWatch{}
+		m.planner.mu.Unlock()
 		return false, nil
 	}
+	parentCtx := ctx
 	a := rows[len(rows)-1]
+	if a.Next < len(a.Steps) {
+		deadline, e := m.plannerExecutorDeadline(ctx, a, time.Now().UTC())
+		if e != nil {
+			return true, e
+		}
+		if !time.Now().Before(deadline) {
+			return true, m.abandonPlannerAction(ctx, &a)
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(context.WithValue(ctx, plannerExecutorContextKey{}, a.ID), deadline)
+		defer cancel()
+	}
 	for _, step := range a.Steps {
 		if m.progressPlannerHeld(step.Placement.ID, step.Placement.Model) {
 			return true, nil
@@ -484,6 +506,9 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 	}
 	if err != nil {
 		if ctx.Err() != nil {
+			if parentCtx.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return true, m.abandonPlannerAction(context.WithoutCancel(ctx), &a)
+			}
 			return true, err
 		}
 		if a.Rollback {
@@ -771,6 +796,7 @@ func (m *Manager) finishPlannerAction(ctx context.Context, a *store.PlannerActio
 		m.log.Warn("planner model returned to shadow", "model", failureModel, "reason", reason)
 	}
 	m.planner.active = nil
+	m.planner.executorWatch = plannerExecutorWatch{}
 	m.planner.lastDigest = ""
 	m.planner.factsAt = time.Time{}
 	m.signal()
