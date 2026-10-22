@@ -16,14 +16,14 @@ import (
 func progressMeasuredFixture(t *testing.T, m *Manager, b *store.MemoryStore, target Target, model string, load, first time.Duration) time.Duration {
 	t.Helper()
 	ctx := context.Background()
-	at := time.Now().Add(-time.Hour)
+	at := time.Now().Add(-4 * (load + first + runtimeFailureProbeCadence))
 	end := at.Add(load)
 	_, _, err := b.CreateResidencyTransition(ctx, &domain.ResidencyTransition{ID: newID("measured"), IdempotencyKey: newID("measured"), TargetID: target.ID, Model: model, ToTier: domain.ResidencyHotVRAM, Status: domain.ResidencyTransitionSucceeded, StartedAt: &at, FinishedAt: &end, CreatedAt: at})
 	if err != nil {
 		t.Fatal(err)
 	}
 	payload, _ := json.Marshal(map[string]string{"model": model})
-	_, _, err = b.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: newID("history"), Adapter: target.Adapter, Payload: payload}, Status: domain.WorkloadSucceeded, CreatedAt: at, StartedAt: &at, FinishedAt: &end, Execution: &domain.ExecutionHandle{Performance: &domain.ExecutionPerformance{TTFTMS: float64(first) / float64(time.Millisecond)}}})
+	_, _, err = b.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: newID("history"), Adapter: target.Adapter, Payload: payload}, Status: domain.WorkloadSucceeded, CreatedAt: at, StartedAt: &at, FinishedAt: &end, Execution: &domain.ExecutionHandle{StartedAt: end, Performance: &domain.ExecutionPerformance{TTFTMS: float64(first) / float64(time.Millisecond)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,11 +116,11 @@ func TestProgressSpeechAdvertisementReplayAndSafeModeDrain(t *testing.T) {
 	if m.progressSafe(target.Adapter, "gemma") {
 		t.Fatal("skipped authoritative refresh stage")
 	}
-	progressTick(m, now.Add(2*bound-time.Nanosecond))
+	progressTick(m, m.progress.entries[progressKey(target.Adapter, "gemma")].lastStep.Add(bound-time.Nanosecond))
 	if m.progressSafe(target.Adapter, "gemma") {
 		t.Fatal("escalated before previous step's bound")
 	}
-	progressTick(m, now.Add(2*bound))
+	progressTick(m, m.progress.entries[progressKey(target.Adapter, "gemma")].lastStep.Add(bound))
 	if !m.progressSafe(target.Adapter, "gemma") {
 		t.Fatal("safe mode not enabled")
 	}
@@ -231,7 +231,7 @@ func TestProgressWebhookPrivacyAndContentType(t *testing.T) {
 	}
 }
 
-func TestProgressEscalationPersistsPlannerOffThenExits(t *testing.T) {
+func TestProgressEscalationTemporarilyDisablesPlannerThenExits(t *testing.T) {
 	m, b, target := eventTestManager(t)
 	defer m.Close()
 	bound := progressMeasuredFixture(t, m, b, target, "old", time.Second, time.Second)
@@ -247,26 +247,26 @@ func TestProgressEscalationPersistsPlannerOffThenExits(t *testing.T) {
 	progressTick(m, now)
 	now = m.ProgressStatus()[0].Since
 	for step := 1; step <= 5; step++ {
-		progressTick(m, now.Add(time.Duration(step)*bound-time.Nanosecond))
+		progressTick(m, m.progress.entries[progressKey(target.Adapter, "old")].lastStep.Add(bound-time.Nanosecond))
 		if got := m.ProgressStatus()[0].Step; got != step-1 {
 			t.Fatalf("early step: %d", got)
 		}
-		progressTick(m, now.Add(time.Duration(step)*bound))
+		progressTick(m, m.progress.entries[progressKey(target.Adapter, "old")].lastStep.Add(bound))
 		if got := m.ProgressStatus()[0].Step; got != step {
 			t.Fatalf("step=%d want %d", got, step)
 		}
 	}
-	runtime, err := b.GetPlannerRuntime(context.Background())
-	if err != nil || runtime.Mode != "off" || !strings.Contains(runtime.ShadowModels["old"], "progress watchdog") {
-		t.Fatalf("planner kill switch not durable: %+v %v", runtime, err)
+	runtime := m.PlannerRuntime()
+	if runtime.Mode != "off" || !strings.Contains(runtime.ShadowModels["old"], "progress watchdog") {
+		t.Fatalf("planner override missing: %+v", runtime)
 	}
 	if reason := plannerStatusBase(runtime)["mode_reason"].(string); !strings.Contains(reason, "progress watchdog") {
 		t.Fatalf("planner omitted persisted reason: %s", reason)
 	}
 	restored := NewManager(quietLogger(), b, time.Minute)
 	defer restored.Close()
-	if restored.PlannerMode() != "off" {
-		t.Fatal("planner restart forgot watchdog kill switch")
+	if restored.PlannerMode() == "off" {
+		t.Fatal("temporary watchdog override survived restart")
 	}
 	if exits != 1 {
 		t.Fatalf("last resort exits=%d", exits)
@@ -483,7 +483,7 @@ func TestProgressModelAndAdapterIsolation(t *testing.T) {
 	now := time.Now()
 	progressTick(m, now)
 	progressTick(m, now.Add(bound))
-	progressTick(m, now.Add(2*bound))
+	progressTick(m, m.progress.entries[progressKey(target.Adapter, "next")].lastStep.Add(bound))
 	if !m.progressSafe(target.Adapter, "next") {
 		t.Fatal("unrelated model/adapter progress suppressed the idle spare's watchdog")
 	}
@@ -547,7 +547,7 @@ func TestProgressComfyWeightsHaveIndependentClocksAndSafeMode(t *testing.T) {
 	}
 	progressTick(m, now)
 	progressTick(m, now.Add(bound))
-	progressTick(m, now.Add(2*bound))
+	progressTick(m, m.progress.entries[progressKey("comfy", "a.safetensors")].lastStep.Add(bound))
 	if status := m.ProgressStatus(); len(status) != 1 || status[0].Model != "a.safetensors" || !status[0].SafeMode {
 		t.Fatalf("Comfy clocks conflated: %+v", status)
 	}

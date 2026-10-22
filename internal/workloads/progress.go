@@ -35,11 +35,14 @@ type ProgressStatus struct {
 }
 type progressEntry struct {
 	ProgressStatus
-	lastStep   time.Time
-	lastStart  time.Time
-	progressed bool
-	lastAlert  time.Time
-	lastTokens int64
+	lastStep       time.Time
+	lastStart      time.Time
+	progressed     bool
+	lastAlert      time.Time
+	lastTokens     int64
+	actionPending  bool
+	actionDuration time.Duration
+	completedStep  int
 }
 type progressWatch struct {
 	mu               sync.Mutex
@@ -52,6 +55,9 @@ type progressWatch struct {
 	runtimeReclaimed sync.Map
 	actions          sync.Map
 	alertDone        sync.Map
+	plannerMu        sync.Mutex
+	plannerPrevious  *store.PlannerRuntime
+	plannerHolds     map[string]string
 	recover          func(context.Context, string, time.Duration) error
 	exit             func(int)
 	webhook          string
@@ -93,51 +99,112 @@ func (m *Manager) ProgressStatus() []ProgressStatus {
 	return out
 }
 
-// Bound = longest successful model load + longest measured first token +
-// admission cadence. Unknown load uses the configured transition timeout;
-// unknown first token uses the configured lease TTL. These are fallbacks only,
-// not tuning knobs. Each measurement replaces its fallback, even when shorter.
+// Real request latency includes the admission-to-dispatch interval. Use p95
+// across retained job measurements, never a sum of unrelated TTFT maxima.
 func (m *Manager) progressBound(ctx context.Context, model string, targets []Target, history []*domain.Workload) time.Duration {
-	// Node-measured load times first. Controller transition durations include
-	// controller-side waits (a lock stall once recorded an hour), so they are
-	// only a fallback, and their median is used rather than the worst case.
-	var load, first time.Duration
-	var transitions []time.Duration
-	for _, target := range targets {
+	var samples []time.Duration
+	for _, w := range history {
+		if len(targets) == 0 || w.Request.Adapter != targets[0].Adapter || !hasExact(progressModels(w), model) {
+			continue
+		}
+		if d := progressAdmissionFirst(w); d > 0 {
+			samples = append(samples, d)
+		}
+	}
+	latency := progressP95(samples)
+	if latency <= 0 {
+		latency = m.progressLoadReclaim(ctx, model, targets, false) + m.leaseTTL
+	}
+	// An idle card may still hold weights. Include the largest resident's
+	// measured reclaim plus reload cost, across every overlapping runtime.
+	var displacement time.Duration
+	residencies, err := m.store.ListModelResidencies(ctx)
+	if err != nil {
+		return max(latency, m.residency.TransitionTimeout) + runtimeFailureProbeCadence
+	}
+	for _, peer := range m.Targets() {
+		overlaps := false
+		for _, t := range targets {
+			overlaps = overlaps || progressSharesCards(peer, t)
+		}
+		if !overlaps {
+			continue
+		}
+		models := append([]string(nil), peer.ResidentModels...)
+		for _, r := range residencies {
+			if r.TargetID == peer.ID && r.ObservedTier == domain.ResidencyHotVRAM && !hasExact(models, r.Model) {
+				models = append(models, r.Model)
+			}
+		}
+		for _, resident := range models {
+			if resident != model && m.residentOccupiesCard(ctx, peer, resident) {
+				displacement = max(displacement, m.progressLoadReclaim(ctx, resident, []Target{peer}, true))
+			}
+		}
+	}
+	return latency + displacement + runtimeFailureProbeCadence
+}
+
+func progressAdmissionFirst(w *domain.Workload) time.Duration {
+	if w.StartedAt == nil || w.Execution == nil || w.Execution.Performance == nil || w.Execution.Performance.TTFTMS <= 0 {
+		return 0
+	}
+	first := time.Duration(w.Execution.Performance.TTFTMS * float64(time.Millisecond))
+	if w.Execution.StartedAt.After(*w.StartedAt) {
+		first += w.Execution.StartedAt.Sub(*w.StartedAt)
+	}
+	return first
+}
+func progressP95(samples []time.Duration) time.Duration {
+	if len(samples) == 0 {
+		return 0
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	return samples[(95*len(samples)+99)/100-1]
+}
+func (m *Manager) progressLoadReclaim(ctx context.Context, model string, targets []Target, reclaim bool) time.Duration {
+	var loads, stops []time.Duration
+	for _, t := range targets {
 		if backing, ok := m.store.(store.CapabilityStore); ok {
 			_ = store.WalkCapability(ctx, backing, store.CapabilityQuery{Kind: "load"}, func(r capability.Record) {
-				if r.Load != nil && r.Load.Model == model && r.Load.TargetID == target.ID && r.Load.Outcome == "loaded" {
-					load = max(load, time.Duration(r.Load.WallSeconds*float64(time.Second)))
+				if r.Load != nil && r.Load.Model == model && r.Load.TargetID == t.ID && r.Load.Outcome == "loaded" && r.Load.WallSeconds > 0 {
+					loads = append(loads, time.Duration(r.Load.WallSeconds*float64(time.Second)))
 				}
 			})
 		}
-		rows, err := m.store.ListTargetResidencyTransitions(ctx, target.ID, model)
+		rows, err := m.store.ListTargetResidencyTransitions(ctx, t.ID, model)
 		if err != nil {
 			continue
 		}
 		for _, tr := range rows {
-			if tr.Model == model && tr.ToTier == domain.ResidencyHotVRAM && tr.Status == domain.ResidencyTransitionSucceeded && tr.StartedAt != nil && tr.FinishedAt != nil {
-				transitions = append(transitions, tr.FinishedAt.Sub(*tr.StartedAt))
+			if tr.Status != domain.ResidencyTransitionSucceeded || tr.StartedAt == nil || tr.FinishedAt == nil {
+				continue
+			}
+			d := tr.FinishedAt.Sub(*tr.StartedAt)
+			if d <= 0 {
+				continue
+			}
+			if tr.ToTier == domain.ResidencyHotVRAM {
+				loads = append(loads, d)
+			} else if tr.FromTier == domain.ResidencyHotVRAM {
+				stops = append(stops, d)
 			}
 		}
 	}
-	if load <= 0 && len(transitions) > 0 {
-		sort.Slice(transitions, func(i, j int) bool { return transitions[i] < transitions[j] })
-		load = transitions[len(transitions)/2]
-	}
-	for _, w := range history {
-		if hasExact(progressModels(w), model) && len(targets) > 0 && w.Request.Adapter == targets[0].Adapter && w.Execution != nil && w.Execution.Performance != nil {
-			first = max(first, time.Duration(w.Execution.Performance.TTFTMS*float64(time.Millisecond)))
-		}
-	}
+	load := progressP95(loads)
 	if load <= 0 {
 		load = m.residency.TransitionTimeout
 	}
-	if first <= 0 {
-		first = m.leaseTTL
+	if !reclaim {
+		return load
 	}
-	return max(runtimeFailureProbeCadence, load+first+runtimeFailureProbeCadence)
+	stop := progressP95(stops)
+	if stop <= 0 {
+		stop = m.residency.TransitionTimeout
+	}
+	return load + stop
 }
+
 func (m *Manager) progressLoop(ctx context.Context) {
 	// Operator kill switch: VG_PROGRESS_WATCHDOG=off disables escalation.
 	if strings.EqualFold(os.Getenv("VG_PROGRESS_WATCHDOG"), "off") {
@@ -158,8 +225,136 @@ func (m *Manager) progressLoop(ctx context.Context) {
 	}
 }
 
-// Pending commands and readiness fences must not hide a connected idle card.
-func (m *Manager) progressIdle(target Target, targets []Target, rows []*domain.Workload) bool {
+// Compare physical IDs on the node, independently of target/runtime keys.
+func progressSharesCards(a, b Target) bool {
+	return mustNodeID(a) == mustNodeID(b) && (a.ID == b.ID || targetsShareAccelerator(a, b))
+}
+
+// Pending admission reservations and readiness fences do not represent running
+// work. Durable running jobs, trace card ownership, live streams and telemetry do.
+func (m *Manager) progressIdle(ctx context.Context, target Target, targets []Target, rows []*domain.Workload) bool {
+	return m.progressCardsIdle(ctx, target, targets, rows, "") == nil
+}
+
+// An instance key can change while its primary card stays stable. Expand that
+// physical ID through all advertised split-card runtimes before declaring idle.
+func progressCardAliasBusy(target Target, targets []Target, targetID, card string, models []string) bool {
+	if hasExact(targetAccelerators(target), card) && card != "" {
+		return true
+	}
+	for _, peer := range targets {
+		if peer.ID == targetID {
+			return progressSharesCards(peer, target)
+		}
+	}
+	if card == "" {
+		return false
+	}
+	// Only an unregistered instance needs alias resolution. A known one-card
+	// runtime does not inherit companions from a dormant split runtime.
+	for _, peer := range targets {
+		if peer.AcceleratorID != card || !progressSharesCards(peer, target) {
+			continue
+		}
+		for _, model := range models {
+			if hasExact(peer.Models, model) || hasExact(peer.ResidentModels, model) {
+				return true
+			}
+		}
+	}
+	return false
+}
+func (m *Manager) progressCardsIdle(ctx context.Context, target Target, targets []Target, rows []*domain.Workload, ignored string) error {
+	cards := targetAccelerators(target)
+	if len(cards) == 0 || m.nodes == nil {
+		return fmt.Errorf("card telemetry unavailable")
+	}
+	peers := map[string]bool{}
+	for _, peer := range targets {
+		if progressSharesCards(peer, target) {
+			peers[peer.ID] = true
+			if peer.QueueRunning > 0 {
+				return fmt.Errorf("runtime running work")
+			}
+		}
+	}
+	busyIDs := map[string]bool{}
+	resolved := map[string]bool{}
+	for _, w := range rows {
+		if w.Request.ID == ignored {
+			continue
+		}
+		_, live := m.LiveProgress(w.Request.ID)
+		if w.Status != domain.WorkloadRunning && !live {
+			continue
+		}
+		busyIDs[w.Request.ID] = true
+		if w.Plan != nil {
+			resolved[w.Request.ID] = w.Plan.AcceleratorID != ""
+			for _, t := range targets {
+				if t.ID == w.Plan.TargetID {
+					resolved[w.Request.ID] = true
+				}
+			}
+		}
+		if w.Plan != nil && (peers[w.Plan.TargetID] || progressCardAliasBusy(target, targets, w.Plan.TargetID, w.Plan.AcceleratorID, progressModels(w))) {
+			return fmt.Errorf("running workload on cards")
+		}
+		// Missing physical placement cannot prove an idle card.
+		if w.Plan == nil {
+			return fmt.Errorf("running workload placement unknown")
+		}
+	}
+	if backing, ok := m.store.(store.TraceStore); ok {
+		active, err := backing.ListFleetActive(ctx)
+		if err != nil {
+			return err
+		}
+		for _, row := range active {
+			if row.Workload.Request.ID == ignored {
+				continue
+			}
+			_, live := m.LiveProgress(row.Workload.Request.ID)
+			if row.Workload.Status != domain.WorkloadRunning && !live {
+				continue
+			}
+			for _, fact := range row.Reservations {
+				if fact.ReleasedAt != nil {
+					continue
+				}
+				if len(fact.AcceleratorIDs) > 0 {
+					resolved[row.Workload.Request.ID] = true
+				}
+				for _, id := range fact.AcceleratorIDs {
+					if hasExact(cards, id) {
+						return fmt.Errorf("running reservation on cards")
+					}
+				}
+			}
+		}
+	}
+	for id := range busyIDs {
+		if !resolved[id] {
+			return fmt.Errorf("running workload placement unknown")
+		}
+	}
+	// The stream inventory also covers streams missing from the store snapshot.
+	orphan := false
+	m.liveProgress.byID.Range(func(id, value any) bool {
+		if id.(string) != ignored && !busyIDs[id.(string)] {
+			orphan = true
+		}
+		return true
+	})
+	m.asyncRuns.Range(func(id, _ any) bool {
+		if id.(string) != ignored && !busyIDs[id.(string)] {
+			orphan = true
+		}
+		return true
+	})
+	if orphan {
+		return fmt.Errorf("live stream placement unknown")
+	}
 	queued := map[string]bool{}
 	for _, w := range rows {
 		if queuedWorkload(w) {
@@ -167,32 +362,42 @@ func (m *Manager) progressIdle(target Target, targets []Target, rows []*domain.W
 		}
 	}
 	m.placementMu.Lock()
-	busy := false
-	for _, peer := range targets {
-		if peer.ID == target.ID || targetsShareAccelerator(peer, target) {
-			active := m.targetActive[peer.ID]
-			for _, p := range m.activePlacements {
-				if p.targetID == peer.ID && queued[p.workloadID] {
-					active--
+	defer m.placementMu.Unlock()
+	for _, p := range m.activePlacements {
+		if p.workloadID != ignored && !queued[p.workloadID] && (peers[p.targetID] || progressCardAliasBusy(target, targets, p.targetID, p.acceleratorID, []string{p.model})) {
+			return fmt.Errorf("active stream on cards")
+		}
+	}
+	for id := range peers {
+		count := m.targetActive[id]
+		for _, p := range m.activePlacements {
+			if p.targetID == id && (queued[p.workloadID] || p.workloadID == ignored) {
+				count--
+			}
+		}
+		if count > 0 {
+			return fmt.Errorf("active streams on cards")
+		}
+	}
+	node, err := m.nodes.GetNode(ctx, mustNodeID(target))
+	if err != nil {
+		return err
+	}
+	for _, card := range cards {
+		found := false
+		for _, a := range node.Accelerators {
+			if a.ID == card {
+				found = true
+				if a.UtilizationPct > 0 {
+					return fmt.Errorf("card has in-flight work")
 				}
 			}
-			if active > 0 || peer.QueueRunning > 0 {
-				busy = true
-			}
+		}
+		if !found {
+			return fmt.Errorf("card telemetry unavailable: %s", card)
 		}
 	}
-	m.placementMu.Unlock()
-	for _, w := range rows {
-		if w.Status != domain.WorkloadRunning || w.Plan == nil {
-			continue
-		}
-		for _, peer := range targets {
-			if peer.ID == w.Plan.TargetID && (peer.ID == target.ID || targetsShareAccelerator(peer, target)) {
-				busy = true
-			}
-		}
-	}
-	return !busy
+	return nil
 }
 
 func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
@@ -240,6 +445,7 @@ func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
 				m.progress.safe.Delete(key)
 				recovered := e.ProgressStatus
 				m.progress.mu.Unlock()
+				m.progressRestorePlanner(ctx, key)
 				if status.State != "recovered" && (status.SafeMode || status.Step > 0) {
 					m.progressEvent(ctx, recovered, "recovery", now)
 				}
@@ -260,20 +466,11 @@ func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
 			if sample.Request.PinnedTargetID != "" && sample.Request.PinnedTargetID != t.ID {
 				continue
 			}
-			if m.nodeRecoveryConnected(ctx, mustNodeID(t)) && m.progressIdle(t, targets, rows) {
+			if m.nodeRecoveryConnected(ctx, mustNodeID(t)) && m.progressIdle(ctx, t, targets, rows) {
 				eligible = append(eligible, t)
 			}
 		}
-		m.progress.mu.Lock()
-		previous := m.progress.entries[key]
-		bound := time.Duration(0)
-		if previous != nil && previous.State != "capacity_busy" && previous.State != "recovered" {
-			bound = previous.Bound
-		}
-		m.progress.mu.Unlock()
-		if bound <= 0 {
-			bound = m.progressBound(ctx, model, eligible, rows)
-		}
+		bound := m.progressBound(ctx, model, eligible, rows)
 		blockers := []string{}
 		for _, w := range jobs {
 			if w.Decision.Blocker != "" && !hasExact(blockers, w.Decision.Blocker) {
@@ -299,7 +496,7 @@ func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
 			m.progress.entries[key] = e
 		}
 		if e.Step > 0 {
-			bound = e.Bound
+			bound = max(bound, e.Bound)
 		}
 		e.Waiting, e.Bound, e.Blockers = len(jobs), bound, blockers
 		progressed := starts[key].After(e.lastStart) || running[key] || tokens[key] > e.lastTokens
@@ -314,18 +511,28 @@ func (m *Manager) checkProgress(ctx context.Context, now time.Time) {
 			if progressed {
 				e.State = "progressing"
 			} else {
+				e.Step = 0
 				e.State = "capacity_busy"
 			}
 			m.progress.mu.Unlock()
+			m.progressRestorePlanner(ctx, key)
 			continue
 		}
-		if now.Sub(e.lastStep) < bound || e.Step >= 5 {
+		if e.actionPending || now.Sub(e.lastStep) < max(bound, e.actionDuration) || e.Step >= 5 {
 			m.progress.mu.Unlock()
+			continue
+		}
+		if e.Step == 4 && (e.completedStep != 4 || m.progressAnyRunning(ctx)) {
+			e.State, e.lastStep = "exit_deferred", now
+			status := e.ProgressStatus
+			m.progress.mu.Unlock()
+			m.progressEvent(ctx, status, "exit_deferred", now)
 			continue
 		}
 		e.Step++
 		e.StepReached = max(e.StepReached, e.Step)
 		e.lastStep, e.State = now, "escalating"
+		e.actionPending = true
 		if e.Step >= 2 {
 			e.SafeMode = true
 			m.progress.safe.Store(key, true)
@@ -435,17 +642,39 @@ func sendProgressAlert(ctx context.Context, destination string, status ProgressS
 }
 
 func (m *Manager) progressAction(ctx context.Context, key string, status ProgressStatus, targets []Target, w *domain.Workload) {
-	actionKey := fmt.Sprintf("%s:%d", key, status.Step)
+	started := time.Now()
+	m.progress.mu.Lock()
+	owner := m.progress.entries[key]
+	epoch := time.Time{}
+	if owner != nil {
+		epoch = owner.lastStep
+	}
+	m.progress.mu.Unlock()
+	complete := func() {
+		m.progress.mu.Lock()
+		defer m.progress.mu.Unlock()
+		if e := m.progress.entries[key]; e != nil && e == owner {
+			e.actionPending = false
+			if e.Step == status.Step && e.lastStep.Equal(epoch) {
+				e.completedStep = status.Step
+				e.actionDuration = time.Since(started)
+				e.lastStep = progressLatest(e.lastStep.Add(e.actionDuration), time.Now().UTC())
+			}
+		}
+	}
+	actionKey := fmt.Sprintf("%s:%p:%d", key, owner, status.Step)
 	if _, loaded := m.progress.actions.LoadOrStore(actionKey, true); loaded {
 		return
 	}
 	if !m.trackAsync() {
+		complete()
 		m.progress.actions.Delete(actionKey)
 		return
 	}
 	go func() {
 		defer m.untrackAsync()
 		defer m.progress.actions.Delete(actionKey)
+		defer complete()
 		actionCtx, cancel := context.WithTimeout(ctx, status.Bound)
 		defer cancel()
 		if status.Step >= 3 && !m.progressStillBlocked(actionCtx, status) {
@@ -485,18 +714,7 @@ func (m *Manager) progressAction(ctx context.Context, key string, status Progres
 				}
 			}
 		case 4:
-			v := m.PlannerRuntime()
-			v.Mode = "off"
-			if v.ShadowModels == nil {
-				v.ShadowModels = map[string]string{}
-			}
-			v.ShadowModels[status.Model] = "progress watchdog: " + strings.Join(status.Blockers, "; ")
-			if backing, ok := m.store.(store.PlannerExecutorStore); ok {
-				if err := backing.SavePlannerRuntime(actionCtx, v); err != nil {
-					m.log.Error("progress planner persistence", "error", err)
-				}
-			}
-			m.applyPlannerRuntime(v)
+			m.progressHoldPlanner(actionCtx, key, status)
 		case 5:
 			m.progress.mu.Lock()
 			exit := m.progress.exit
@@ -509,7 +727,21 @@ func (m *Manager) progressAction(ctx context.Context, key string, status Progres
 			}
 			verifyCtx, verifyCancel := context.WithTimeout(ctx, status.Bound)
 			defer verifyCancel()
-			if exit != nil && m.progressStillBlocked(verifyCtx, status) {
+			if m.progressAnyRunning(verifyCtx) {
+				m.progress.mu.Lock()
+				if e := m.progress.entries[key]; e == owner && e.Step == 5 {
+					e.Step = 4
+					e.State = "exit_deferred"
+					status = e.ProgressStatus
+				}
+				m.progress.mu.Unlock()
+				m.progressEvent(ctx, status, "exit_deferred", time.Now().UTC())
+				return
+			}
+			m.progress.mu.Lock()
+			completed := owner != nil && owner.completedStep == 4
+			m.progress.mu.Unlock()
+			if exit != nil && completed && m.progressStillBlocked(verifyCtx, status) && !m.progressAnyRunning(verifyCtx) {
 				exit(1)
 			}
 		}
@@ -632,7 +864,7 @@ func (m *Manager) progressReclaim(ctx context.Context, selected Target, w *domai
 		if t.ID != selected.ID && !targetsShareAccelerator(t, selected) {
 			continue
 		}
-		if t.QueuePending > 0 || !m.progressIdle(t, targets, rows) {
+		if t.QueuePending > 0 || !m.progressIdle(ctx, t, targets, rows) {
 			continue
 		}
 		demand := false
@@ -712,36 +944,98 @@ func (m *Manager) progressPhysicalIdle(ctx context.Context, t Target, exclude ..
 	if len(exclude) > 0 {
 		ignored = exclude[0]
 	}
-	targets := m.Targets()
 	rows, err := m.store.ListControllerWorkloads(ctx)
 	if err != nil {
 		return err
 	}
-	for _, peer := range targets {
-		if peer.ID != t.ID && !targetsShareAccelerator(peer, t) {
-			continue
+	return m.progressCardsIdle(ctx, t, m.Targets(), rows, ignored)
+}
+
+// Exiting affects every model, including streams on unrelated cards/nodes.
+func (m *Manager) progressAnyRunning(ctx context.Context) bool {
+	rows, err := m.store.ListControllerWorkloads(ctx)
+	if err != nil {
+		return true
+	}
+	for _, w := range rows {
+		if w.Status == domain.WorkloadRunning {
+			return true
 		}
-		if peer.QueueRunning > 0 || peer.QueuePending > 0 {
-			return fmt.Errorf("runtime has active or queued work")
-		}
-		m.placementMu.Lock()
-		count := m.targetActive[peer.ID]
-		for _, p := range m.activePlacements {
-			if ignored != "" && p.workloadID == ignored && p.targetID == peer.ID {
-				count--
-			}
-		}
-		m.placementMu.Unlock()
-		if count > 0 {
-			return fmt.Errorf("active streams on cards")
-		}
-		for _, w := range rows {
-			if w.Request.ID != ignored && w.Status == domain.WorkloadRunning && w.Plan != nil && w.Plan.TargetID == peer.ID {
-				return fmt.Errorf("active streams on cards")
-			}
+		if _, ok := m.LiveProgress(w.Request.ID); ok {
+			return true
 		}
 	}
-	return nil
+	live := false
+	m.liveProgress.byID.Range(func(_, _ any) bool { live = true; return false })
+	m.asyncRuns.Range(func(_, _ any) bool { live = true; return false })
+	if live {
+		return true
+	}
+	for _, t := range m.Targets() {
+		if t.QueueRunning > 0 {
+			return true
+		}
+	}
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
+	for _, n := range m.targetActive {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// The watchdog override is temporary. Keep the durable mode intact so a crash
+// cannot strand the planner off; the last recovering stall restores the mode.
+func (m *Manager) progressHoldPlanner(ctx context.Context, key string, status ProgressStatus) {
+	m.progress.plannerMu.Lock()
+	defer m.progress.plannerMu.Unlock()
+	if !m.progressStillBlocked(ctx, status) {
+		return
+	}
+	v := m.PlannerRuntime()
+	if m.progress.plannerPrevious == nil {
+		previous := m.PlannerRuntime()
+		m.progress.plannerPrevious = &previous
+		m.progress.plannerHolds = map[string]string{}
+	}
+	m.progress.plannerHolds[key] = status.Model
+	v.Mode = "off"
+	v.ShadowModels[status.Model] = "progress watchdog: " + strings.Join(status.Blockers, "; ")
+	m.applyPlannerRuntime(v)
+}
+func (m *Manager) progressRestorePlanner(ctx context.Context, key string) {
+	m.progress.plannerMu.Lock()
+	defer m.progress.plannerMu.Unlock()
+	model, ok := m.progress.plannerHolds[key]
+	if !ok {
+		return
+	}
+	v := m.PlannerRuntime()
+	previous := m.progress.plannerPrevious
+	if reason, ok := previous.ShadowModels[model]; ok {
+		v.ShadowModels[model] = reason
+	} else {
+		delete(v.ShadowModels, model)
+	}
+	delete(m.progress.plannerHolds, key)
+	if len(m.progress.plannerHolds) == 0 {
+		if v.Mode == "off" {
+			v.Mode = previous.Mode
+		}
+		// Other planner writes may have persisted the temporary mode during the
+		// stall. Restore it durably before releasing ownership of the override.
+		if backing, ok := m.store.(store.PlannerExecutorStore); ok {
+			if err := backing.SavePlannerRuntime(ctx, v); err != nil {
+				m.progress.plannerHolds[key] = model
+				m.log.Error("progress planner restoration", "error", err)
+				return
+			}
+		}
+		m.progress.plannerPrevious = nil
+	}
+	m.applyPlannerRuntime(v)
 }
 
 // Suspend advisory planner moves involving a model in safe mode. Durable
@@ -763,13 +1057,14 @@ func (m *Manager) progressPlannerHeld(targetID, model string) bool {
 	return held
 }
 
-// Keep only aggregate history in memory. Steady-state watchdog passes read
+// Keep only numeric job measurements in memory. Steady-state watchdog passes read
 // active inventory plus rows updated since the previous read, rather than
 // deserializing every historical prompt once per admission tick.
 type progressMeasurement struct {
 	adapter, model string
-	firstTokenMS   float64
+	admissionFirst time.Duration
 	startedAt      time.Time
+	observedAt     time.Time
 }
 
 func (m *Manager) progressRows(ctx context.Context) ([]*domain.Workload, error) {
@@ -790,9 +1085,16 @@ func (m *Manager) progressRows(ctx context.Context) ([]*domain.Workload, error) 
 	for _, rows := range [][]*domain.Workload{recent, current} {
 		for _, w := range rows {
 			for _, model := range progressModels(w) {
-				key := progressKey(w.Request.Adapter, model)
+				key := progressKey(w.Request.Adapter, model) + "\x00" + w.Request.ID
 				v := m.progress.measurements[key]
 				v.adapter, v.model = w.Request.Adapter, model
+				v.observedAt = progressLatest(w.UpdatedAt, w.CreatedAt)
+				if w.FinishedAt != nil {
+					v.observedAt = progressLatest(v.observedAt, *w.FinishedAt)
+				}
+				if w.StartedAt != nil {
+					v.observedAt = progressLatest(v.observedAt, *w.StartedAt)
+				}
 				if w.StartedAt != nil && w.StartedAt.After(v.startedAt) {
 					v.startedAt = *w.StartedAt
 				}
@@ -801,7 +1103,7 @@ func (m *Manager) progressRows(ctx context.Context) ([]*domain.Workload, error) 
 						v.startedAt = w.Execution.StartedAt
 					}
 					if w.Execution.Performance != nil {
-						v.firstTokenMS = max(v.firstTokenMS, w.Execution.Performance.TTFTMS)
+						v.admissionFirst = progressAdmissionFirst(w)
 					}
 				}
 				m.progress.measurements[key] = v
@@ -810,10 +1112,16 @@ func (m *Manager) progressRows(ctx context.Context) ([]*domain.Workload, error) 
 	}
 	m.progress.historySince = at
 	rows := append([]*domain.Workload(nil), current...)
-	for _, v := range m.progress.measurements {
+	// The existing lease and transition observation deadlines define recency;
+	// there is no independent watchdog history tuning window.
+	for key, v := range m.progress.measurements {
+		if v.observedAt.Before(at.Add(-max(m.leaseTTL, m.residency.TransitionTimeout))) {
+			delete(m.progress.measurements, key)
+			continue
+		}
 		payload, _ := json.Marshal(map[string]string{"model": v.model})
 		start := v.startedAt
-		rows = append(rows, &domain.Workload{Request: domain.WorkloadRequest{Adapter: v.adapter, Payload: payload}, Status: domain.WorkloadSucceeded, StartedAt: &start, Execution: &domain.ExecutionHandle{Performance: &domain.ExecutionPerformance{TTFTMS: v.firstTokenMS}}})
+		rows = append(rows, &domain.Workload{Request: domain.WorkloadRequest{Adapter: v.adapter, Payload: payload}, Status: domain.WorkloadSucceeded, StartedAt: &start, Execution: &domain.ExecutionHandle{Performance: &domain.ExecutionPerformance{TTFTMS: float64(v.admissionFirst) / float64(time.Millisecond)}}})
 	}
 	return rows, nil
 }
@@ -866,7 +1174,7 @@ func (m *Manager) progressStillBlocked(ctx context.Context, status ProgressStatu
 	}
 	targets := m.Targets()
 	for _, t := range targets {
-		if t.Enabled && t.Adapter == status.Adapter && containsString(t.Models, status.Model) && m.nodeRecoveryConnected(ctx, mustNodeID(t)) && m.progressIdle(t, targets, rows) {
+		if t.Enabled && t.Adapter == status.Adapter && containsString(t.Models, status.Model) && m.nodeRecoveryConnected(ctx, mustNodeID(t)) && m.progressIdle(ctx, t, targets, rows) {
 			return true
 		}
 	}
@@ -902,4 +1210,11 @@ func (m *Manager) progressWorkloadSafe(w *domain.Workload) bool {
 		}
 	}
 	return false
+}
+
+func progressLatest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
