@@ -35,6 +35,9 @@ func (s *Server) handleAdminTrace(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "until must be after since"})
 		return
 	}
+	// Load history follows the fleet reader window; publish its boundary so an
+	// older workload trace is never mistaken for a complete load journal.
+	w.Header().Set("X-Residency-History-Since", time.Now().UTC().Add(-store.FleetHistoryWindow).Format(time.RFC3339Nano))
 	// Declare a trailer before streaming: failed exports must not look complete.
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-store")
@@ -79,7 +82,7 @@ func (s *Server) handleAdminFleet(w http.ResponseWriter, r *http.Request) {
 	case "6h":
 		window = 6 * time.Hour
 	case "24h":
-		window = 24 * time.Hour
+		window = store.FleetHistoryWindow
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "window must be 1h, 6h or 24h"})
 		return

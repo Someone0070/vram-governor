@@ -1586,16 +1586,20 @@ func (m *MemoryStore) ListActiveResidencyTransitions(ctx context.Context, target
 func (m *MemoryStore) ListResidencyTransitions(ctx context.Context, limit int) ([]*domain.ResidencyTransition, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	all := limit < 0
-	if limit <= 0 || limit > 1000 {
+	if limit <= 0 || limit > ControllerHistoryLimit {
 		limit = 100
 	}
 	out := make([]*domain.ResidencyTransition, 0, len(m.transitions))
 	for _, transition := range m.transitions {
 		out = append(out, cloneTransition(transition))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
-	if !all && len(out) > limit {
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil
@@ -1822,6 +1826,12 @@ func (m *MemoryStore) ListNodeCommandRecovery(ctx context.Context, nodeID, recon
 		if reconcilesCommandID != "" && command.ReconcilesCommandID != reconcilesCommandID {
 			continue
 		}
+		if reconcilesCommandID == "" && !unsettledCommand(command) {
+			parent := m.nodeCommands[command.ReconcilesCommandID]
+			if parent == nil || !unsettledCommand(parent) {
+				continue
+			}
+		}
 		out = append(out, cloneNodeCommand(command))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
@@ -1841,7 +1851,7 @@ func (m *MemoryStore) GetNodeCommand(ctx context.Context, id string) (*domain.No
 func (m *MemoryStore) ListNodeCommands(ctx context.Context, nodeID string, limit int) ([]*domain.NodeCommand, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if limit <= 0 || limit > 1000 {
+	if limit <= 0 || limit > ControllerHistoryLimit {
 		limit = 100
 	}
 	var out []*domain.NodeCommand
@@ -1850,7 +1860,12 @@ func (m *MemoryStore) ListNodeCommands(ctx context.Context, nodeID string, limit
 			out = append(out, cloneNodeCommand(command))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
 	if len(out) > limit {
 		out = out[:limit]
 	}
@@ -2314,9 +2329,25 @@ func (m *MemoryStore) ListRecoverableResidencyTransitions(ctx context.Context, t
 }
 
 func (m *MemoryStore) ListTargetResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error) {
-	return m.listFilteredTransitions(ctx, func(row *domain.ResidencyTransition) bool {
-		return row.TargetID == targetID && (model == "" || row.Model == model)
-	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var rows []*domain.ResidencyTransition
+	for _, t := range m.transitions {
+		if t.TargetID == targetID && (model == "" || t.Model == model) {
+			rows = append(rows, t)
+		}
+	}
+	keep := targetTransitionWindow(rows)
+	var out []*domain.ResidencyTransition
+	for _, t := range rows {
+		if keep[t.ID] {
+			out = append(out, cloneTransition(t))
+		}
+	}
+	return out, nil
 }
 
 func (m *MemoryStore) listFilteredTransitions(ctx context.Context, include func(*domain.ResidencyTransition) bool) ([]*domain.ResidencyTransition, error) {

@@ -109,6 +109,7 @@ func (s *Server) routes(dashboardFS http.FileSystem) {
 	s.mux.HandleFunc("GET /admin/api/residency", s.handleAdminResidency)
 	s.mux.HandleFunc("POST /admin/api/residency/transition", s.handleAdminResidencyTransition)
 	s.mux.HandleFunc("GET /admin/api/node-commands", s.handleListNodeCommands)
+	s.mux.HandleFunc("GET /admin/api/controller-history", s.handleControllerHistory)
 	s.mux.HandleFunc("POST /admin/api/nodes/{id}/commands", s.handleCreateNodeCommand)
 	s.mux.HandleFunc("POST /admin/api/nodes/{id}/scheduling", s.handleAdminNodeScheduling)
 	s.mux.HandleFunc("POST /admin/api/nodes/{id}/drain", s.handleAdminNodeDrain)

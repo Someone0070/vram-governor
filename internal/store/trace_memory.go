@@ -91,7 +91,7 @@ func (m *MemoryStore) indexTraceLoadLocked(old, next *domain.ResidencyTransition
 	if old != nil && old.FinishedAt != nil {
 		a = &TraceCursor{*old.FinishedAt, old.ID}
 	}
-	if next.FinishedAt != nil {
+	if next != nil && next.FinishedAt != nil {
 		b = &TraceCursor{*next.FinishedAt, next.ID}
 	}
 	m.reporting.loads = replaceReportCursor(m.reporting.loads, a, b)

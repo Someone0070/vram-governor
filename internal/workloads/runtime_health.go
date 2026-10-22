@@ -342,7 +342,8 @@ func (m *Manager) runtimeRecoveryHistory(ctx context.Context, targetID string) (
 }
 
 // Use the longest observed recovery, so a known slow restart gets its full
-// measured opportunity. With no recovery history, use successful model loads.
+// measured opportunity. With no recovery history, use the most recent
+// store.DurationEvidenceSamples successful model loads per transition direction.
 // Unknown timing leaves the stream queued rather than inventing a deadline.
 func (m *Manager) runtimeRecoveryWindow(ctx context.Context, targetID, model string) (time.Duration, error) {
 	if recovery, ok, err := m.runtimeRecoveryHistory(ctx, targetID); err != nil {

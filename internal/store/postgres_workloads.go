@@ -1440,30 +1440,11 @@ func (p *PostgresWorkloadStore) ListActiveResidencyTransitions(ctx context.Conte
 }
 
 func (p *PostgresWorkloadStore) ListResidencyTransitions(ctx context.Context, limit int) ([]*domain.ResidencyTransition, error) {
-	if limit < 0 {
-		rows, err := p.db.QueryContext(ctx, `SELECT body FROM residency_transitions ORDER BY created_at DESC`)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var out []*domain.ResidencyTransition
-		for rows.Next() {
-			var body []byte
-			if err := rows.Scan(&body); err != nil {
-				return nil, err
-			}
-			var transition domain.ResidencyTransition
-			if err := json.Unmarshal(body, &transition); err != nil {
-				return nil, err
-			}
-			out = append(out, &transition)
-		}
-		return out, rows.Err()
-	}
-	if limit <= 0 || limit > 1000 {
+
+	if limit <= 0 || limit > ControllerHistoryLimit {
 		limit = 100
 	}
-	rows, err := p.db.QueryContext(ctx, `SELECT body FROM residency_transitions ORDER BY created_at DESC LIMIT $1`, limit)
+	rows, err := p.db.QueryContext(ctx, `SELECT body FROM residency_transitions ORDER BY created_at DESC, id DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1922,39 +1903,19 @@ func (p *PostgresWorkloadStore) ListNodeCommandsOfType(ctx context.Context, node
 }
 
 func (p *PostgresWorkloadStore) ListNodeCommandRecovery(ctx context.Context, nodeID, reconcilesCommandID string) ([]*domain.NodeCommand, error) {
-	query := `SELECT body FROM node_commands`
-	args := make([]any, 0, 2)
-	where := make([]string, 0, 2)
+	query := `SELECT body FROM node_commands WHERE `
+	args := []any{}
 	if nodeID != "" {
-		where = append(where, "node_id=$1")
+		query += `node_id=$1 AND `
 		args = append(args, nodeID)
 	}
 	if reconcilesCommandID != "" {
-		where = append(where, fmt.Sprintf("body->>'reconciles_command_id'=$%d", len(args)+1))
 		args = append(args, reconcilesCommandID)
+		query += fmt.Sprintf("body->>'reconciles_command_id'=$%d", len(args))
+	} else {
+		query += `(` + unsettledCommandSQL + ` OR body->>'reconciles_command_id' IN (SELECT id FROM node_commands WHERE ` + unsettledCommandSQL + `))`
 	}
-	if len(where) > 0 {
-		query += ` WHERE ` + strings.Join(where, " AND ")
-	}
-	query += ` ORDER BY created_at ASC`
-	rows, err := p.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []*domain.NodeCommand
-	for rows.Next() {
-		var body []byte
-		if err := rows.Scan(&body); err != nil {
-			return nil, err
-		}
-		var command domain.NodeCommand
-		if err := json.Unmarshal(body, &command); err != nil {
-			return nil, err
-		}
-		out = append(out, &command)
-	}
-	return out, rows.Err()
+	return p.listFilteredCommands(ctx, query+` ORDER BY created_at ASC, id ASC`, args...)
 }
 
 func (p *PostgresWorkloadStore) GetNodeCommand(ctx context.Context, id string) (*domain.NodeCommand, error) {
@@ -1970,16 +1931,16 @@ func (p *PostgresWorkloadStore) GetNodeCommand(ctx context.Context, id string) (
 }
 
 func (p *PostgresWorkloadStore) ListNodeCommands(ctx context.Context, nodeID string, limit int) ([]*domain.NodeCommand, error) {
-	if limit <= 0 || limit > 1000 {
+	if limit <= 0 || limit > ControllerHistoryLimit {
 		limit = 100
 	}
 	query := `SELECT body FROM node_commands`
 	var rows *sql.Rows
 	var err error
 	if nodeID == "" {
-		rows, err = p.db.QueryContext(ctx, query+` ORDER BY created_at DESC LIMIT $1`, limit)
+		rows, err = p.db.QueryContext(ctx, query+` ORDER BY created_at DESC, id DESC LIMIT $1`, limit)
 	} else {
-		rows, err = p.db.QueryContext(ctx, query+` WHERE node_id=$1 ORDER BY created_at DESC LIMIT $2`, nodeID, limit)
+		rows, err = p.db.QueryContext(ctx, query+` WHERE node_id=$1 ORDER BY created_at DESC, id DESC LIMIT $2`, nodeID, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -2686,11 +2647,13 @@ func (p *PostgresWorkloadStore) ListRecoverableResidencyTransitions(ctx context.
 }
 
 func (p *PostgresWorkloadStore) ListTargetResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error) {
-	query := `SELECT body FROM residency_transitions WHERE target_id = $1`
+	where := "WHERE target_id=$1"
+	args := []any{targetID}
 	if model != "" {
-		return p.listFilteredTransitions(ctx, query+` AND model = $2 ORDER BY created_at DESC`, targetID, model)
+		where += " AND model=$2"
+		args = append(args, model)
 	}
-	return p.listFilteredTransitions(ctx, query+` ORDER BY created_at DESC`, targetID)
+	return p.listFilteredTransitions(ctx, `SELECT body FROM residency_transitions WHERE id IN (`+targetTransitionWindowSQL(where)+`) ORDER BY created_at DESC,id DESC`, args...)
 }
 
 func (p *PostgresWorkloadStore) listFilteredTransitions(ctx context.Context, query string, args ...any) ([]*domain.ResidencyTransition, error) {

@@ -187,7 +187,7 @@ func progressP95(samples []time.Duration) time.Duration {
 		return 0
 	}
 	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
-	return samples[(95*len(samples)+99)/100-1]
+	return samples[(store.DurationEvidencePercentile*len(samples)+99)/100-1]
 }
 func (m *Manager) progressLoadReclaim(ctx context.Context, model string, targets []Target, reclaim bool) time.Duration {
 	var loads, stops []time.Duration

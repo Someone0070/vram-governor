@@ -2947,7 +2947,7 @@ type gatedRuntimeProfileHistoryStore struct {
 	once    sync.Once
 }
 
-func (s *gatedRuntimeProfileHistoryStore) ListNodeCommandRecovery(ctx context.Context, nodeID, status string) ([]*domain.NodeCommand, error) {
+func (s *gatedRuntimeProfileHistoryStore) ListRuntimeProfileCommandHistory(ctx context.Context, nodeID string) ([]*domain.NodeCommand, error) {
 	s.mu.Lock()
 	gate := s.gate
 	s.mu.Unlock()
@@ -2957,7 +2957,7 @@ func (s *gatedRuntimeProfileHistoryStore) ListNodeCommandRecovery(ctx context.Co
 			<-s.release
 		})
 	}
-	return s.WorkloadStore.ListNodeCommandRecovery(ctx, nodeID, status)
+	return s.WorkloadStore.ListRuntimeProfileCommandHistory(ctx, nodeID)
 }
 
 func TestRuntimeProfileTransitionWinsRegistrationHistoryRace(t *testing.T) {
@@ -3024,17 +3024,17 @@ type retryableRuntimeProfileHistoryStore struct {
 	fail bool
 }
 
-func (s *retryableRuntimeProfileHistoryStore) ListNodeCommandRecovery(ctx context.Context, nodeID, status string) ([]*domain.NodeCommand, error) {
+func (s *retryableRuntimeProfileHistoryStore) ListRuntimeProfileCommandHistory(ctx context.Context, nodeID string) ([]*domain.NodeCommand, error) {
 	s.mu.Lock()
 	fail := s.fail
 	s.mu.Unlock()
 	if fail {
 		return nil, errors.New("transient node command history failure")
 	}
-	return s.WorkloadStore.ListNodeCommandRecovery(ctx, nodeID, status)
+	return s.WorkloadStore.ListRuntimeProfileCommandHistory(ctx, nodeID)
 }
 
-func (s unavailableRuntimeProfileHistoryStore) ListNodeCommandRecovery(context.Context, string, string) ([]*domain.NodeCommand, error) {
+func (s unavailableRuntimeProfileHistoryStore) ListRuntimeProfileCommandHistory(context.Context, string) ([]*domain.NodeCommand, error) {
 	return nil, errors.New("node command history unavailable")
 }
 

@@ -21,11 +21,12 @@ func residencyMutation(command string) bool {
 	return false
 }
 
-// Use successful, completed commands of this type on this node. The longest
+// Use the latest store.DurationEvidenceSamples successful completions on this
+// node. The longest
 // measured duration permits known slow commands without inventing a grace time.
 // With no samples, retain the configured signed command window.
 func (s *Server) measuredNodeCommandDuration(ctx context.Context, command *domain.NodeCommand) time.Duration {
-	rows, err := s.workloadStore.ListNodeCommandRecovery(ctx, command.NodeID, "")
+	rows, err := s.workloadStore.ListNodeCommandDurationSamples(ctx, command.NodeID, command.Command)
 	if err != nil {
 		return 0
 	}

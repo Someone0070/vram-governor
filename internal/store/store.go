@@ -767,9 +767,12 @@ type WorkloadStore interface {
 	GetResidencyTransitionByIdempotency(ctx context.Context, idempotencyKey string) (*domain.ResidencyTransition, error)
 	MaxResidencyFencingToken(ctx context.Context, targetID, model string) (int64, error)
 	ListActiveResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error)
+	// Admin/planner history is bounded by ControllerHistoryLimit; recovery has
+	// its own exhaustive unsettled-row query and never uses an unlimited page.
 	ListResidencyTransitions(ctx context.Context, limit int) ([]*domain.ResidencyTransition, error)
 	ListRecoverableResidencyTransitions(ctx context.Context, targetID string) ([]*domain.ResidencyTransition, error)
 	ListTargetResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error)
+	ResidencyTargetGenerations(ctx context.Context, targetID, fingerprint string) (uint64, uint64, error)
 
 	// Model capacity is separate from residency state: a model may be cold
 	// while its last measured footprint remains authoritative for admission.
@@ -799,10 +802,15 @@ type WorkloadStore interface {
 	// the uncertainty bit.
 	PromoteNodeCommandUncertain(ctx context.Context, id, nodeID string, result json.RawMessage, commandError string) (*domain.NodeCommand, error)
 	GetNodeCommand(ctx context.Context, id string) (*domain.NodeCommand, error)
+	GetNodeCommandByIdempotency(ctx context.Context, nodeID, key string) (*domain.NodeCommand, error)
 	ListNodeCommands(ctx context.Context, nodeID string, limit int) ([]*domain.NodeCommand, error)
-	// ListNodeCommandRecovery is exhaustive for one node (and optional parent
-	// mutation), so recovery correctness never depends on the newest N rows.
+	// Recovery reads only unsettled commands and children reconciling them.
+	// An explicit parent reads its linked children for authoritative settlement.
 	ListNodeCommandRecovery(ctx context.Context, nodeID, reconcilesCommandID string) ([]*domain.NodeCommand, error)
+	ListNodeCommandDurationSamples(ctx context.Context, nodeID, command string) ([]*domain.NodeCommand, error)
+	// Profile admission reads unsettled switches plus latest successful proof
+	// per route, retaining equal-time ambiguity rather than choosing arbitrarily.
+	ListRuntimeProfileCommandHistory(ctx context.Context, nodeID string) ([]*domain.NodeCommand, error)
 
 	ReserveBudget(ctx context.Context, principalID, workloadID string, amountCents, limitCents int64) (*domain.BudgetReservation, bool, error)
 	ReserveBudgetClaim(ctx context.Context, principalID, workloadID string, amountCents, limitCents int64, attemptToken string) (*domain.BudgetReservation, bool, bool, error)

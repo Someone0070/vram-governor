@@ -33,6 +33,7 @@ import (
 // Server wires together the controller's HTTP API, the node<->controller
 // websocket endpoint, the node registry (store), and the liveness monitor.
 type Server struct {
+	controllerHistory    controllerHistoryStatus
 	answers              answerCache
 	adapterRefreshMu     sync.Mutex
 	adapterRefreshErrors map[string]string
@@ -145,8 +146,9 @@ func NewServer(cfg *Config, log *slog.Logger, backing store.Store, jobsMgr *jobs
 	}
 	s.mux.HandleFunc("GET /api/admin/inference/held", s.handleHeldInference)
 	s.routes(dashboardFS)
-	s.recoveryWG.Add(1)
+	s.recoveryWG.Add(2)
 	go s.resumeNodeRecoveries()
+	go s.controllerHistoryLoop()
 	return s
 }
 

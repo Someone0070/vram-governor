@@ -1354,18 +1354,9 @@ func (m *Manager) RegisterTarget(target Target) {
 			}
 		}
 	}
-	if rows, err := m.store.ListTargetResidencyTransitions(context.Background(), target.ID, ""); err == nil {
-		for _, row := range rows {
-			if row == nil || row.TargetID != target.ID {
-				continue
-			}
-			if row.TargetGeneration > durableGenerationAny {
-				durableGenerationAny = row.TargetGeneration
-			}
-			if row.ExecutionFingerprint == registrationFingerprint && row.TargetGeneration > durableGeneration {
-				durableGeneration = row.TargetGeneration
-			}
-		}
+	if generation, anyGeneration, err := m.store.ResidencyTargetGenerations(context.Background(), target.ID, registrationFingerprint); err == nil {
+		durableGeneration = max(durableGeneration, generation)
+		durableGenerationAny = max(durableGenerationAny, anyGeneration)
 	}
 	// Capability advertisements intentionally contain runtime facts, not the
 	// controller's learned envelopes. Preserve the latter across the periodic
@@ -2413,17 +2404,7 @@ func (m *Manager) runtimeProfileQuarantineReason(ctx context.Context, nodeID str
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	// Only profile switches matter here, and this runs per target on every
-	// capability advertisement while the node session is held: read just them.
-	var rows []*domain.NodeCommand
-	var err error
-	if typed, ok := m.store.(interface {
-		ListNodeCommandsOfType(context.Context, string, string) ([]*domain.NodeCommand, error)
-	}); ok {
-		rows, err = typed.ListNodeCommandsOfType(queryCtx, nodeID, "switch_runtime_profile")
-	} else {
-		rows, err = m.store.ListNodeCommandRecovery(queryCtx, nodeID, "")
-	}
+	rows, err := m.store.ListRuntimeProfileCommandHistory(queryCtx, nodeID)
 	if err != nil {
 		return "durable node command history is unavailable"
 	}

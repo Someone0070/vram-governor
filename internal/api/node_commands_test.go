@@ -213,8 +213,12 @@ func assertSignedBoundaryCommandResultComparatorControls(t *testing.T, original 
 	reject("extra result key", func(p *wsproto.CommandResultPayload) { p.Result["unexpected"] = true })
 	reject("action", func(p *wsproto.CommandResultPayload) { p.Result["action"] = "unload_model" })
 	reject("fingerprint", func(p *wsproto.CommandResultPayload) { p.Result["fingerprint"] = "changed" })
-	reject("fence value", func(p *wsproto.CommandResultPayload) { p.Result["fencing_token"] = p.Result["fencing_token"].(float64) + 1 })
-	reject("observed fence value", func(p *wsproto.CommandResultPayload) { p.Result["observed_after_fence"] = p.Result["observed_after_fence"].(float64) + 1 })
+	reject("fence value", func(p *wsproto.CommandResultPayload) {
+		p.Result["fencing_token"] = p.Result["fencing_token"].(float64) + 1
+	})
+	reject("observed fence value", func(p *wsproto.CommandResultPayload) {
+		p.Result["observed_after_fence"] = p.Result["observed_after_fence"].(float64) + 1
+	})
 	reject("marshal error", func(p *wsproto.CommandResultPayload) { p.Result["unmarshalable"] = make(chan int) })
 	afterControls, err := json.Marshal(original)
 	if err != nil || !bytes.Equal(originalJSON, afterControls) {
@@ -1109,7 +1113,7 @@ func TestRuntimeProfileRepeatedSchedulerSwitchesUsePretransitionHistoryBasis(t *
 					t.Fatalf("scheduler did not dispatch all three physical switches; want %v", wantProfiles)
 				}
 			}
-			rows, err := server.workloadStore.ListNodeCommandRecovery(context.Background(), "node-a", "")
+			rows, err := server.workloadStore.ListNodeCommands(context.Background(), "node-a", store.ControllerHistoryLimit)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -270,16 +270,13 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 		originalKey, _ := args["original_idempotency_key"].(string)
 		originalID, _ := args["original_command_id"].(string)
 		if originalID == "" && originalKey != "" {
-			rows, listErr := s.workloadStore.ListNodeCommandRecovery(ctx, nodeID, "")
-			if listErr != nil {
-				return nil, listErr
+			candidate, getErr := s.workloadStore.GetNodeCommandByIdempotency(ctx, nodeID, originalKey)
+			if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
+				return nil, getErr
 			}
-			for _, candidate := range rows {
-				if candidate != nil && candidate.NodeID == nodeID && candidate.IdempotencyKey == originalKey {
-					originalID = candidate.ID
-					args["original_command_id"] = originalID
-					break
-				}
+			if candidate != nil {
+				originalID = candidate.ID
+				args["original_command_id"] = originalID
 			}
 		}
 		if originalID == "" || originalKey == "" {
@@ -467,7 +464,7 @@ func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeComm
 // both pass an empty-history check.
 func (s *Server) rejectUnresolvedRuntimeProfileCommand(ctx context.Context, nodeID string, args map[string]any, idempotencyKey string) error {
 	targetID, _ := args["target_id"].(string)
-	rows, err := s.workloadStore.ListNodeCommandRecovery(ctx, nodeID, "")
+	rows, err := s.workloadStore.ListRuntimeProfileCommandHistory(ctx, nodeID)
 	if err != nil {
 		return err
 	}
