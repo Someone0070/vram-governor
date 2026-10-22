@@ -32,6 +32,15 @@ func (s *Server) measuredNodeCommandDuration(ctx context.Context, command *domai
 	}
 	var duration time.Duration
 	for _, row := range rows {
+		// A runtime observation proves state at recovery time, not when the
+		// original load completed. Never train duration bounds on outage age.
+		if row.EvidenceKind == "authoritative_observation" {
+			continue
+		}
+		var result map[string]any
+		if json.Unmarshal(row.Result, &result) == nil && result["reconciled"] == true {
+			continue
+		}
 		if row.Command == command.Command && row.Status == domain.NodeCommandSucceeded && !row.Uncertain && row.SentAt != nil && row.CompletedAt != nil {
 			duration = max(duration, row.CompletedAt.Sub(*row.SentAt))
 		}
@@ -40,11 +49,31 @@ func (s *Server) measuredNodeCommandDuration(ctx context.Context, command *domai
 }
 
 func (s *Server) promoteResidencyCommand(ctx context.Context, command *domain.NodeCommand) (*domain.NodeCommand, error) {
-	promoted, err := s.workloadStore.PromoteNodeCommandUncertain(ctx, command.ID, command.NodeID, nil, "unresolved: command result missing; querying node ledger")
-	if err == nil && promoted != nil && promoted.Uncertain {
-		s.scheduleNodeRecovery(promoted.ID)
+	for {
+		current, err := s.workloadStore.GetNodeCommand(ctx, command.ID)
+		if err != nil {
+			return nil, err
+		}
+		if current.Uncertain || current.Status == domain.NodeCommandSucceeded || current.Status == domain.NodeCommandFailed {
+			if current.Uncertain {
+				s.scheduleNodeRecovery(current.ID)
+			}
+			return current, nil
+		}
+		revision, uncertain := current.Revision, current.Uncertain
+		current.Status = domain.NodeCommandSent
+		current.Uncertain = true
+		current.Error = "unresolved: command result missing; querying node ledger"
+		current.UpdatedAt = time.Now().UTC()
+		promoted, err := s.workloadStore.CompareAndSwapNodeCommandRevision(ctx, current, revision, current.Attempts, uncertain, domain.NodeCommandQueued, domain.NodeCommandSent, domain.NodeCommandExpired)
+		if errors.Is(err, store.ErrNodeCommandConflict) && ctx.Err() == nil {
+			continue
+		}
+		if err == nil && promoted != nil && promoted.Uncertain {
+			s.scheduleNodeRecovery(promoted.ID)
+		}
+		return promoted, err
 	}
-	return promoted, err
 }
 
 // Each lookup has a fresh signed read-only window. Expiry of the mutation
@@ -53,7 +82,12 @@ func (s *Server) recoverCommandLedger(ctx context.Context, original *domain.Node
 	originalBody, _ := json.Marshal(nodeCommandPayload(original))
 	var originalWire map[string]any
 	_ = json.Unmarshal(originalBody, &originalWire)
-	args := map[string]any{"original_command_id": original.ID, "original_idempotency_key": original.IdempotencyKey, "original_command": originalWire}
+	args := map[string]any{"original_command_id": original.ID, "original_idempotency_key": original.IdempotencyKey}
+	// The signed original authorizes an unknown-ledger runtime observation and
+	// tombstone. Withhold it while a fresh load can still be in progress.
+	if original.Command != "load_model" || s.nodeCommandOverdue(ctx, original) {
+		args["original_command"] = originalWire
+	}
 	result, err := s.executeNodeCommand(ctx, original.NodeID, wsproto.CommandStatus, args, "command-status:"+original.ID+":"+newCommandID())
 	if err != nil {
 		return nil, false, err
@@ -71,6 +105,9 @@ func (s *Server) recoverCommandLedger(ctx context.Context, original *domain.Node
 		}
 		return nil, false, fmt.Errorf("unresolved: node command %s is still running", original.ID)
 	case "unknown":
+		if original.Command == "load_model" && !s.nodeCommandOverdue(ctx, original) {
+			return nil, false, fmt.Errorf("unresolved: load %s remains within its measured recovery bound", original.ID)
+		}
 		if status.Observation != nil {
 			status.Result = status.Observation
 			status.Status = "failed"
@@ -138,6 +175,12 @@ func (s *Server) settleCommandLedger(ctx context.Context, original *domain.NodeC
 		original.Result, _ = json.Marshal(result.Result)
 		original.Uncertain = false
 		original.EvidenceKind = "node_command_ledger"
+		if result.Result["reconciled"] == true && residencyMutation(original.Command) {
+			if err := validateResidencyMutationEvidence(current, result.Result); err != nil {
+				return nil, false, err
+			}
+			original.EvidenceKind = "authoritative_observation"
+		}
 		original.Error = result.Error
 		original.CompletedAt = &result.CompletedAt
 		original.UpdatedAt = time.Now().UTC()
@@ -164,6 +207,11 @@ func (s *Server) settleCommandLedger(ctx context.Context, original *domain.NodeC
 				s.registerAdapterAdvertisements(original.NodeID, capabilities.Adapters)
 			}
 		}
+		if original.Command == "load_model" {
+			if err := workloads.ReconcileLoadCommandTransitions(ctx, s.workloadStore, original); err != nil {
+				return nil, false, err
+			}
+		}
 		if s.workloads != nil {
 			s.workloads.NotifyResidencyRecovery()
 		}
@@ -185,5 +233,5 @@ func (s *Server) nodeCommandOverdue(ctx context.Context, command *domain.NodeCom
 	if command.SentAt != nil {
 		at = *command.SentAt
 	}
-	return bound > 0 && time.Since(at) >= bound
+	return bound > 0 && time.Since(at) >= bound+s.nodeRecoveryDelay(ctx, command)
 }

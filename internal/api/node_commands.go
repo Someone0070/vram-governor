@@ -340,7 +340,7 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 		}
 		return s.waitForNodeCommand(ctx, stored)
 	}
-	stored, created, err := s.workloadStore.CreateNodeCommand(ctx, row)
+	stored, created, err := s.createRouterCommand(ctx, row)
 	if err != nil {
 		return nil, err
 	}
@@ -1566,6 +1566,14 @@ func (s *Server) settleUncertainOriginal(ctx context.Context, originalID string,
 		}
 		return nil, casErr
 	}
+	if original.Command == "load_model" {
+		if err := workloads.ReconcileLoadCommandTransitions(ctx, s.workloadStore, original); err != nil {
+			return nil, err
+		}
+		if s.workloads != nil {
+			s.workloads.NotifyResidencyRecovery()
+		}
+	}
 	if original.Status == domain.NodeCommandFailed {
 		return observed, fmt.Errorf("uncertain node command settled as failed: %s", original.Error)
 	}
@@ -1601,21 +1609,28 @@ func (s *Server) dispatchNodeCommands(ctx context.Context, nodeID string) {
 	if err != nil {
 		return
 	}
+	// One snapshot and one shared deadline: a silent node cannot multiply the
+	// registration recovery budget by the number of unsettled commands.
+	var window time.Duration
 	for _, command := range rows {
-		if command.Status != domain.NodeCommandQueued && command.Status != domain.NodeCommandSent {
+		window = max(window, s.nodeRecoveryWindow(ctx, command))
+	}
+	ctx, cancel := context.WithTimeout(ctx, window)
+	defer cancel()
+	for _, command := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		if !command.Uncertain && command.Status != domain.NodeCommandQueued && command.Status != domain.NodeCommandSent {
 			continue
 		}
-		if residencyMutation(command.Command) && (command.Uncertain || command.Status == domain.NodeCommandSent || time.Now().UTC().After(command.ExpiresAt)) {
-			if promoted, err := s.promoteResidencyCommand(ctx, command); err == nil && promoted != nil {
-				s.scheduleNodeRecovery(promoted.ID)
-			}
-			continue
-		}
-		if command.Uncertain {
-			// An uncertain mutation crossed an external side-effect boundary.
-			// Reconnect recovery is query-first and must never redispatch it.
-			if _, queryErr := s.issueAuthoritativeQuery(ctx, command); queryErr != nil {
-				s.scheduleNodeRecovery(command.ID)
+		if command.Uncertain || command.Status == domain.NodeCommandSent || (residencyMutation(command.Command) && time.Now().UTC().After(command.ExpiresAt)) {
+			_ = s.recoverUnsettledNodeCommand(ctx, command)
+			// Fresh mutations retain normal autonomous recovery after this pass.
+			if residencyMutation(command.Command) {
+				if promoted, err := s.promoteResidencyCommand(ctx, command); err == nil && promoted != nil && promoted.Uncertain {
+					s.scheduleNodeRecovery(promoted.ID)
+				}
 			}
 			continue
 		}

@@ -69,7 +69,7 @@ func TestLostResidencyResultRecoveredFromNodeLedger(t *testing.T) {
 				commandCtx := context.Background()
 				if variant == "indeterminate-failed" {
 					node.runtime.holdNextLoad = true
-					bounded, cancel := context.WithTimeout(commandCtx, 20*time.Millisecond)
+					bounded, cancel := context.WithTimeout(commandCtx, 200*time.Millisecond)
 					defer cancel()
 					commandCtx = bounded
 				}
@@ -80,7 +80,12 @@ func TestLostResidencyResultRecoveredFromNodeLedger(t *testing.T) {
 				}
 				node.handler = nodeagent.NewCommandHandler(node.cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			}
-			if strings.HasPrefix(variant, "expired-") {
+			if outcome == "unknown" || outcome == "unknown-loaded" {
+				original.IssuedAt = time.Now().UTC().Add(-48 * time.Hour)
+				original.ExpiresAt = original.IssuedAt.Add(time.Minute)
+				resignBoundaryCommand(t, &original, []byte(node.cfg.CommandSigningSecret))
+			}
+			if strings.HasPrefix(variant, "expired-") && outcome != "unknown" {
 				original.ExpiresAt = time.Now().UTC().Add(-time.Nanosecond)
 				resignBoundaryCommand(t, &original, []byte(node.cfg.CommandSigningSecret))
 			}
@@ -105,7 +110,7 @@ func TestLostResidencyResultRecoveredFromNodeLedger(t *testing.T) {
 				t.Fatalf("register: %v %s", err, ack.Type)
 			}
 			row := &domain.NodeCommand{ID: original.ID, IdempotencyKey: original.IdempotencyKey, NodeID: original.NodeID, Command: original.Command, Args: original.Args, Signature: original.Signature, CreatedAt: original.IssuedAt, ExpiresAt: original.ExpiresAt, Status: domain.NodeCommandSent, Uncertain: true, Attempts: 1, UpdatedAt: time.Now().UTC()}
-			if variant == "measured-succeeded" || strings.HasPrefix(variant, "running-") {
+			if variant == "measured-succeeded" || variant == "indeterminate-failed" || strings.HasPrefix(variant, "running-") {
 				if variant == "measured-succeeded" {
 					row.Uncertain = false
 					row.Status = domain.NodeCommandQueued

@@ -516,7 +516,17 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	s.dispatchNodeCommands(ctx, reg.NodeID)
+	// Recovery may wait for command-status replies. Keep the websocket reader
+	// available and track the single registration pass through shutdown.
+	s.recoveryLifecycleMu.Lock()
+	if !s.recoveryClosed {
+		s.recoveryWG.Add(1)
+		go func() {
+			defer s.recoveryWG.Done()
+			s.dispatchNodeCommands(ctx, reg.NodeID)
+		}()
+	}
+	s.recoveryLifecycleMu.Unlock()
 
 	for {
 		var env wsproto.Envelope
