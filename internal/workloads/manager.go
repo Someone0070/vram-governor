@@ -6483,7 +6483,11 @@ func (m *Manager) fastestPooledRouteForDemand(sorted []Target, w *domain.Workloa
 		if !pooled || req.ContextTokens > pool.MaxRequestTokens || m.targetRetryCoolingDown(w, *candidate) {
 			continue
 		}
-		if _, _, fenced := m.modelLoadFenced(*candidate, req.Model); fenced {
+		// In a deep queue a route whose last loads failed, even past its
+		// backoff window, must not hold working routes back (production
+		// 22:10: a 3-card load kept OOMing and nothing ran). Shallow queues
+		// still retry it through fastestPooledRoute once its fence expires.
+		if _, failures, fenced := m.modelLoadFenced(*candidate, req.Model); fenced || failures > 0 {
 			continue
 		}
 		if demand <= pool.Slots {
@@ -6521,6 +6525,9 @@ func (m *Manager) slowerRouteOnFastestGPUs(ctx context.Context, fastest *Target,
 	}
 	if demand <= fastPool.Slots || !m.throughputObjective() {
 		return poolSpeedPreference(speedViews[fastest.ID], speedViews[target.ID], workload.Request, req) < 0, ""
+	}
+	if _, failures, _ := m.modelLoadFenced(*fastest, req.Model); failures > 0 {
+		return false, ""
 	}
 	fastRate := m.aggregateRouteRate(fastest.ID, req.Model, fastPool)
 	slowRate := m.aggregateRouteRate(target.ID, req.Model, slowPool)

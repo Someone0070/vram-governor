@@ -261,6 +261,26 @@ func TestGemmaQueueThroughputAdmissionAndManualResidency(t *testing.T) {
 	if poolSpeedPreference(views[split.ID], views[fast.ID], w.Request, req) >= 0 {
 		t.Fatal("single job should prefer split by its per-job calibration")
 	}
+	// Latency mode keeps the per-job preference even for a deep queue.
+	mgr.planner.mu.Lock()
+	mgr.planner.objective = "latency"
+	mgr.planner.mu.Unlock()
+	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 95); blocked {
+		t.Fatal("latency mode must not hold the per-job faster route for the deep-queue route")
+	}
+	mgr.planner.mu.Lock()
+	mgr.planner.objective = "throughput"
+	mgr.planner.mu.Unlock()
+	// Production 22:10: the 3-card load OOMed repeatedly; while it retried, the
+	// gate held split back and nothing ran. A failing route never holds others.
+	mgr.recordModelLoadFailure(fast, model, "cudaMalloc failed: out of memory")
+	if selected := mgr.fastestPooledRouteForDemand([]Target{split, fast}, w, req, views, 95); selected != nil && selected.ID == fast.ID {
+		t.Fatal("a route with unrecovered load failures must not be selected to hold back others")
+	}
+	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 95); blocked {
+		t.Fatal("split must not wait for a route whose loads keep failing")
+	}
+	mgr.clearModelLoadFailure(fast.ID, model)
 	split.ResidencyPolicy = domain.ResidencyManual
 	split.ResidentModels = nil
 	if selected := mgr.fastestPooledRoute([]Target{split, fast}, w, req); selected == nil || selected.ID != fast.ID {
