@@ -29,12 +29,20 @@ func (m *Manager) ObserveRuntimeVRAM(node string, rows []RuntimeVRAMObservation)
 		snapshot.cadence = now.Sub(previous.(runtimeVRAMSnapshot).at)
 	}
 	m.progress.runtimeVRAM.Store(node, snapshot)
+	for _, target := range m.Targets() {
+		if runtimeCacheNodeID(target) == node {
+			m.observeRuntimeCacheIdle(target)
+		}
+	}
 	m.signal()
 }
 func vramAdvertisementNeedsProof(t Target) bool {
 	return strings.EqualFold(t.Adapter, "speech") || strings.EqualFold(t.Adapter, "comfy")
 }
 func (m *Manager) residentOccupiesCard(ctx context.Context, t Target, model string) bool {
+	if model == "runtime-cache" && managedRuntimeCache(t) {
+		return m.runtimeCacheHot(t)
+	}
 	if !vramAdvertisementNeedsProof(t) {
 		return true
 	}

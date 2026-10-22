@@ -306,6 +306,7 @@ func (m *Manager) plannerRuntimeStep(ctx context.Context, a *store.PlannerAction
 	}
 	defer m.releaseTarget(context.WithoutCancel(ctx), reservation)
 	started := time.Now()
+	stopMeasured := !hot
 	if hot {
 		for _, card := range p.Cards {
 			if err = m.setGPUPerformanceProfile(ctx, card, "active", owner.Request.ID+":"+card); err != nil {
@@ -331,7 +332,8 @@ func (m *Manager) plannerRuntimeStep(ctx context.Context, a *store.PlannerAction
 				}
 				return false, e
 			}
-			if tr == nil || tr.Status != domain.ResidencyTransitionSucceeded {
+			stopMeasured = tr != nil
+			if tr != nil && tr.Status != domain.ResidencyTransitionSucceeded {
 				return false, nil
 			}
 		} else if err = reclaimer.ReclaimAccelerator(ctx, target); err != nil {
@@ -346,7 +348,7 @@ func (m *Manager) plannerRuntimeStep(ctx context.Context, a *store.PlannerAction
 	previous, existed := m.planner.runtimes[p.ID]
 	state := previous
 	state.Paused = !hot
-	if !hot {
+	if stopMeasured {
 		state.StopSeconds = time.Since(started).Seconds()
 	}
 	m.planner.runtimes[p.ID] = state

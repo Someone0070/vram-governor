@@ -528,6 +528,9 @@ func (m *Manager) observeTargetResidencyLocked(ctx context.Context, target Targe
 			continue
 		}
 		resident := hasExact(target.ResidentModels, model)
+		if model == "runtime-cache" && managedRuntimeCache(target) {
+			resident = m.runtimeCacheHot(target)
+		}
 		createdNew := false
 		adoptedExisting := false
 		if residency == nil {
@@ -2187,6 +2190,10 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 		if !strings.EqualFold(foreign.Adapter, "comfy") || !foreign.SupportsAcceleratorReclaim {
 			continue
 		}
+		if m.targetFenceMatches(foreign, m.targetGeneration(foreign.ID)) && m.runtimeCacheCold(foreign) {
+			m.progress.runtimeCacheSkips.Add(1)
+			continue
+		}
 		if foreign.ResidencyPolicy == domain.ResidencyPinned || foreign.ResidencyPolicy == domain.ResidencyManual || foreign.ResidencyPolicy == domain.ResidencyOff {
 			return transitionIDs, fmt.Errorf("foreign managed Comfy target %s is protected by %s policy", foreign.ID, foreign.ResidencyPolicy)
 		}
@@ -2240,12 +2247,22 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 	if !m.targetFenceMatches(target, targetGeneration) {
 		return nil, fmt.Errorf("transition target changed before dispatch")
 	}
+	if m.runtimeCacheCold(target) {
+		m.progress.runtimeCacheSkips.Add(1)
+		return nil, nil
+	}
+	// An initial conservative reclaim may have no prior tier evidence. Do not
+	// manufacture a hot observation merely because a command is being issued.
+	from := domain.ResidencyTier("")
+	if m.runtimeCacheHot(target) {
+		from = domain.ResidencyHotVRAM
+	}
 	transition := &domain.ResidencyTransition{
 		// Keyed per lease: a retry under a new fence is a new reclaim (the old
 		// key with new arguments was refused and blocked the request).
 		ID: newID("rtr"), IdempotencyKey: reason + ":" + workload.Request.ID + ":" + target.ID + ":runtime-cache:" + leaseFenceKey(lease),
 		TargetID: target.ID, AcceleratorID: target.AcceleratorID, Model: "runtime-cache",
-		FromTier: domain.ResidencyHotVRAM, ToTier: domain.ResidencyColdDisk,
+		FromTier: from, ToTier: domain.ResidencyColdDisk,
 		Reason: reason, RequestedBy: workload.Request.OwnerID, WorkloadID: workload.Request.ID,
 		CapabilityVersion: target.CapabilityVersion, CapabilityRevision: target.CapabilityRevision,
 		Status: domain.ResidencyTransitionPlanned, CreatedAt: time.Now().UTC(),
@@ -2260,6 +2277,7 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 		}
 		return transition, err
 	}
+	m.beginRuntimeCacheReclaim(target)
 	started := time.Now().UTC()
 	transition.StartedAt, transition.Status = &started, domain.ResidencyTransitionRunning
 	m.persistResidencyTransition(ctx, transition)
@@ -2334,6 +2352,7 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 	}
 	// Authoritative cache reclaim supersedes all earlier process/card samples.
 	m.progress.runtimeReclaimed.Store(target.ID, time.Now().UTC())
+	m.noteRuntimeCacheReclaimed(target)
 	m.auditActor(ctx, workload.Request.OwnerID, "", workload.Request.ID, "residency.transition.succeeded", "info", transition)
 	return transition, nil
 }

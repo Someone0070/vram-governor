@@ -1619,6 +1619,9 @@ func (m *Manager) RegisterTarget(target Target) {
 		// recovery work uses the manager-owned lifecycle context.
 		registrationCtx = context.TODO()
 	}
+	if target.QueueRunning > 0 {
+		m.noteRuntimeCacheWork(target)
+	}
 	if registrationCtx != nil {
 		// Establish the durable resource row synchronously for a newly
 		// discovered target; transition recovery itself remains owned by the
@@ -10682,6 +10685,7 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 			return
 		}
 	}
+	m.noteRuntimeCacheWork(target)
 	if w.CheckpointRef != "" {
 		if aware, ok := adapter.(LeaseAwareCheckpointAdapter); ok && w.Plan != nil {
 			contextLimit := w.Plan.TargetContextLimit

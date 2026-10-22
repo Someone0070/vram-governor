@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"vram-governor/internal/capability"
 
@@ -45,22 +46,24 @@ type progressEntry struct {
 	completedStep  int
 }
 type progressWatch struct {
-	mu               sync.Mutex
-	scanMu           sync.Mutex
-	historySince     time.Time
-	measurements     map[string]progressMeasurement
-	entries          map[string]*progressEntry
-	safe             sync.Map
-	runtimeVRAM      sync.Map
-	runtimeReclaimed sync.Map
-	actions          sync.Map
-	alertDone        sync.Map
-	plannerMu        sync.Mutex
-	plannerPrevious  *store.PlannerRuntime
-	plannerHolds     map[string]string
-	recover          func(context.Context, string, time.Duration) error
-	exit             func(int)
-	webhook          string
+	mu                sync.Mutex
+	scanMu            sync.Mutex
+	historySince      time.Time
+	measurements      map[string]progressMeasurement
+	entries           map[string]*progressEntry
+	safe              sync.Map
+	runtimeVRAM       sync.Map
+	runtimeReclaimed  sync.Map
+	runtimeCache      sync.Map
+	runtimeCacheSkips atomic.Uint64
+	actions           sync.Map
+	alertDone         sync.Map
+	plannerMu         sync.Mutex
+	plannerPrevious   *store.PlannerRuntime
+	plannerHolds      map[string]string
+	recover           func(context.Context, string, time.Duration) error
+	exit              func(int)
+	webhook           string
 }
 
 func progressKey(adapter, model string) string { return adapter + "\x00" + model }

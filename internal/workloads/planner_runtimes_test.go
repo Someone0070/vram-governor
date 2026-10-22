@@ -188,6 +188,8 @@ func TestRuntimeIdleComfyExecutorLoads27BOnThreeCards(t *testing.T) {
 	defer server.Close()
 	m.RegisterAdapter(NewHTTPAdapter("comfy", "comfy", server.Client()))
 	m.RegisterTarget(Target{ID: "comfy-6900xt", Adapter: "comfy", NodeID: "n", AcceleratorID: "n-gpu2", Endpoint: server.URL, RuntimeProtocol: managedComfyProtocol, CapabilityVersion: "managed-comfy-v1", CapabilityRevision: domain.CapabilityContractVersion, SupportsAcceleratorReclaim: true, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsAcceleratorReclaim: true}, Enabled: true, Slots: 1, StandaloneVRAMMB: 10000, StandaloneVRAMVerified: true, Models: []string{"runtime-cache"}, ResidentModels: []string{"runtime-cache"}})
+	// The loaded cache follows actual Comfy work; process presence alone is not hot evidence.
+	m.noteRuntimeCacheWork(m.targetByID("comfy-6900xt"))
 	m.ObserveRuntimeVRAM("n", []RuntimeVRAMObservation{{TargetID: "comfy-6900xt", AcceleratorID: "n-gpu2", Model: "runtime-cache", PID: 20, VRAMUsedMB: 10000, SampledAt: time.Now().Add(-time.Millisecond)}})
 	if err := m.SetPlannerRuntime(context.Background(), "live", []string{"27B", "comfy:*"}); err != nil {
 		t.Fatal(err)
