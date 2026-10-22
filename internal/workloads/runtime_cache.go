@@ -12,12 +12,14 @@ import (
 // quiet samples lower that bound; card totals never establish it. A changed
 // process invalidates the proof.
 type runtimeCacheEvidence struct {
-	mu        sync.Mutex
-	identity  string
-	reclaimed time.Time
-	worked    bool
-	idle      map[string]runtimeCacheSample
-	processes map[string]runtimeCacheSample
+	mu                              sync.Mutex
+	identity                        string
+	reclaimed                       time.Time
+	worked                          bool
+	idle                            map[string]runtimeCacheSample
+	processes                       map[string]runtimeCacheSample
+	skipped, issued                 uint64
+	lastSkipReason, lastIssueReason string
 }
 type runtimeCacheSample struct {
 	pid  int
@@ -123,7 +125,7 @@ func (m *Manager) cacheSamplesReason(t Target) (map[string]runtimeCacheSample, s
 				return nil, "sample_time_missing:" + card
 			case row.SampledAt.After(snapshot.at):
 				return nil, "sample_after_snapshot:" + card
-			case time.Since(row.SampledAt) > freshness:
+			case time.Since(row.SampledAt) > snapshot.sampleFreshness(row, freshness):
 				return nil, "sample_stale:" + card
 			}
 			if old, exists := samples[card]; exists && old.pid != row.PID {
@@ -252,7 +254,7 @@ func (m *Manager) RuntimeCacheEvidence() []map[string]any {
 			return view
 		}
 		e := m.cacheEvidence(t)
-		view := map[string]any{"target_id": t.ID, "accelerator_ids": targetAccelerators(t), "last_reclaim": e.reclaimed, "work_since_reclaim": e.worked, "idle_baseline": export(e.idle), "reclaim_samples": export(e.processes), "latest_samples": export(samples), "cold": cold, "hot": hot, "reason": reason, "sample_reason": sampleReason}
+		view := map[string]any{"target_id": t.ID, "accelerator_ids": targetAccelerators(t), "last_reclaim": e.reclaimed, "work_since_reclaim": e.worked, "idle_baseline": export(e.idle), "reclaim_samples": export(e.processes), "latest_samples": export(samples), "cold": cold, "hot": hot, "reason": reason, "sample_reason": sampleReason, "reclaims_skipped": e.skipped, "reclaims_issued": e.issued, "last_skip_reason": e.lastSkipReason, "last_issue_reason": e.lastIssueReason}
 		e.mu.Unlock()
 		if value, ok := m.progress.runtimeVRAM.Load(runtimeCacheNodeID(t)); ok {
 			snapshot := value.(runtimeVRAMSnapshot)
@@ -274,3 +276,24 @@ func (m *Manager) RuntimeCacheEvidence() []map[string]any {
 // RuntimeCacheReclaimSkips reports avoided command round trips. Skips do not
 // allocate residency transition rows or emit per-admission audit records.
 func (m *Manager) RuntimeCacheReclaimSkips() uint64 { return m.progress.runtimeCacheSkips.Load() }
+
+// Every skip records the same evidence decision exposed by the planner. Counts
+// belong to the target for the manager lifetime, even if its runtime is replaced.
+func (m *Manager) skipRuntimeCacheReclaim(t Target) (bool, string) {
+	cold, _, reason := m.runtimeCacheDecision(t)
+	if cold {
+		e := m.cacheEvidence(t)
+		e.skipped++
+		e.lastSkipReason = reason
+		e.mu.Unlock()
+		m.progress.runtimeCacheSkips.Add(1)
+	}
+	return cold, reason
+}
+
+func (m *Manager) noteRuntimeCacheReclaimIssued(t Target, reason string) {
+	e := m.cacheEvidence(t)
+	e.issued++
+	e.lastIssueReason = reason
+	e.mu.Unlock()
+}

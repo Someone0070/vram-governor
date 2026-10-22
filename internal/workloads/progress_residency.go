@@ -20,13 +20,53 @@ type runtimeVRAMSnapshot struct {
 	at        time.Time
 	cadence   time.Duration
 	processes []RuntimeVRAMObservation
+	receipts  map[runtimeVRAMProcess]runtimeVRAMReceipt
+}
+
+type runtimeVRAMProcess struct {
+	target, card string
+	pid          int
+}
+type runtimeVRAMReceipt struct {
+	sampled, received time.Time
+}
+
+// The agent sends the previous asynchronous scan while starting the next one.
+// Count its measured delivery delay once, not again on each cached replay.
+// A sample already stale on first receipt gets no extra freshness allowance.
+func (s runtimeVRAMSnapshot) sampleFreshness(row RuntimeVRAMObservation, freshness time.Duration) time.Duration {
+	if s.cadence <= 0 {
+		return freshness // no measured delivery cadence yet
+	}
+	receipt, ok := s.receipts[runtimeVRAMProcess{row.TargetID, row.AcceleratorID, row.PID}]
+	if ok && receipt.sampled.Equal(row.SampledAt) {
+		delay := receipt.received.Sub(receipt.sampled)
+		if delay >= 0 && delay <= freshness {
+			return freshness + delay
+		}
+	}
+	return freshness
 }
 
 func (m *Manager) ObserveRuntimeVRAM(node string, rows []RuntimeVRAMObservation) {
-	now := time.Now().UTC()
+	m.observeRuntimeVRAM(node, rows, time.Now().UTC())
+}
+
+func (m *Manager) observeRuntimeVRAM(node string, rows []RuntimeVRAMObservation, now time.Time) {
 	snapshot := runtimeVRAMSnapshot{at: now, processes: append([]RuntimeVRAMObservation(nil), rows...)}
-	if previous, ok := m.progress.runtimeVRAM.Load(node); ok {
-		snapshot.cadence = now.Sub(previous.(runtimeVRAMSnapshot).at)
+	var previous runtimeVRAMSnapshot
+	if value, ok := m.progress.runtimeVRAM.Load(node); ok {
+		previous = value.(runtimeVRAMSnapshot)
+		snapshot.cadence = now.Sub(previous.at)
+	}
+	snapshot.receipts = make(map[runtimeVRAMProcess]runtimeVRAMReceipt, len(rows))
+	for _, row := range rows {
+		key := runtimeVRAMProcess{row.TargetID, row.AcceleratorID, row.PID}
+		receipt := runtimeVRAMReceipt{sampled: row.SampledAt, received: now}
+		if old, ok := previous.receipts[key]; ok && old.sampled.Equal(row.SampledAt) {
+			receipt = old
+		}
+		snapshot.receipts[key] = receipt
 	}
 	m.progress.runtimeVRAM.Store(node, snapshot)
 	for _, target := range m.Targets() {

@@ -807,7 +807,9 @@ func (m *Manager) ensureModelResidentLocked(ctx context.Context, target Target, 
 				if err != nil {
 					return transitionIDs, err
 				}
-				transitionIDs = append(transitionIDs, transition.ID)
+				if transition != nil {
+					transitionIDs = append(transitionIDs, transition.ID)
+				}
 				evicted = append(evicted, victim.Model)
 				target = m.targetByID(target.ID)
 			}
@@ -1716,6 +1718,17 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 	if to == domain.ResidencyWarmRAM && !targetWarmCapabilityAvailable(target) {
 		return nil, fmt.Errorf("target %s does not support warm RAM offload", target.ID)
 	}
+	// Model lifecycle callers can also unload the synthetic cache model. They
+	// must consult the same target/card evidence before allocating a transition.
+	cacheReclaim := model == "runtime-cache" && managedRuntimeCache(target) && to != domain.ResidencyHotVRAM
+	cacheIssueReason := ""
+	if cacheReclaim {
+		skip, reason := m.skipRuntimeCacheReclaim(target)
+		if skip {
+			return nil, nil
+		}
+		cacheIssueReason = reason
+	}
 	runtimeIdentity := strings.Join([]string{target.ID, target.Adapter, target.RuntimeProtocol, target.CapabilityVersion, target.ModelFingerprint}, "|")
 	canonicalReason := reason + " runtime=" + runtimeIdentity
 	targetGeneration := m.targetGeneration(target.ID)
@@ -1880,6 +1893,10 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 	transition.Status = domain.ResidencyTransitionRunning
 	if casErr := m.casResidencyTransition(ctx, transition); casErr != nil {
 		return transition, fmt.Errorf("persist residency transition start: %w", casErr)
+	}
+	if cacheReclaim {
+		m.noteRuntimeCacheReclaimIssued(target, cacheIssueReason)
+		m.beginRuntimeCacheReclaim(target)
 	}
 	m.auditActor(ctx, actor, "", workloadID, "residency.transition.started", "info", transition)
 
@@ -2060,6 +2077,10 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 	if residentErr := m.setTargetResident(target.ID, model, to == domain.ResidencyHotVRAM, targetGeneration); residentErr != nil {
 		return transition, residentErr
 	}
+	if cacheReclaim {
+		m.progress.runtimeReclaimed.Store(target.ID, time.Now().UTC())
+		m.noteRuntimeCacheReclaimed(target)
+	}
 	m.noteTargetCapacityAvailable(target.ID)
 	m.auditActor(context.Background(), actor, "", workloadID, "residency.transition.succeeded", "info", transition)
 	return transition, nil
@@ -2145,7 +2166,7 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 			}
 		}
 		adapter := adapters[foreign.Adapter]
-		if foreign.SupportsModelLifecycle {
+		if foreign.SupportsModelLifecycle && !managedRuntimeCache(foreign) {
 			lifecycle, ok := adapter.(ModelLifecycleAdapter)
 			if !ok {
 				return transitionIDs, fmt.Errorf("target %s advertises model lifecycle without an implementation", foreign.ID)
@@ -2202,9 +2223,10 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 		if !strings.EqualFold(foreign.Adapter, "comfy") || !foreign.SupportsAcceleratorReclaim {
 			continue
 		}
-		if m.targetFenceMatches(foreign, m.targetGeneration(foreign.ID)) && m.runtimeCacheCold(foreign) {
-			m.progress.runtimeCacheSkips.Add(1)
-			continue
+		if m.targetFenceMatches(foreign, m.targetGeneration(foreign.ID)) {
+			if skip, _ := m.skipRuntimeCacheReclaim(foreign); skip {
+				continue
+			}
 		}
 		if foreign.ResidencyPolicy == domain.ResidencyPinned || foreign.ResidencyPolicy == domain.ResidencyManual || foreign.ResidencyPolicy == domain.ResidencyOff {
 			return transitionIDs, fmt.Errorf("foreign managed Comfy target %s is protected by %s policy", foreign.ID, foreign.ResidencyPolicy)
@@ -2259,8 +2281,8 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 	if !m.targetFenceMatches(target, targetGeneration) {
 		return nil, fmt.Errorf("transition target changed before dispatch")
 	}
-	if m.runtimeCacheCold(target) {
-		m.progress.runtimeCacheSkips.Add(1)
+	skip, issueReason := m.skipRuntimeCacheReclaim(target)
+	if skip {
 		return nil, nil
 	}
 	// An initial conservative reclaim may have no prior tier evidence. Do not
@@ -2290,6 +2312,7 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 		}
 		return transition, err
 	}
+	m.noteRuntimeCacheReclaimIssued(target, issueReason)
 	m.beginRuntimeCacheReclaim(target)
 	started := time.Now().UTC()
 	transition.StartedAt, transition.Status = &started, domain.ResidencyTransitionRunning
@@ -3064,7 +3087,9 @@ func (m *Manager) ConfigureResidency(ctx context.Context, targetID, model string
 		if err != nil {
 			return residency, []*domain.ResidencyTransition{transition}, err
 		}
-		transitions = append(transitions, transition)
+		if transition != nil {
+			transitions = append(transitions, transition)
+		}
 	}
 	updated, err := m.store.GetModelResidency(ctx, targetID, model)
 	return updated, transitions, err

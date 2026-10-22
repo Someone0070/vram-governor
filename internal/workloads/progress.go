@@ -967,7 +967,7 @@ func (m *Manager) progressReclaim(ctx context.Context, selected Target, w *domai
 		m.mu.RLock()
 		adapter := m.adapters[t.Adapter]
 		m.mu.RUnlock()
-		if t.SupportsModelLifecycle {
+		if t.SupportsModelLifecycle && !managedRuntimeCache(t) {
 			lifecycle, ok := m.adapterLifecycle(t.Adapter)
 			if !ok {
 				continue

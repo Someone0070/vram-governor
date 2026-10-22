@@ -219,6 +219,17 @@ func TestRuntimeVRAMTelemetryWithoutProgressWatchdog(t *testing.T) {
 	if response.Code != 200 || len(evidence) != 1 {
 		t.Fatalf("%d %s", response.Code, response.Body.String())
 	}
+	for _, field := range []string{"reclaims_skipped", "reclaims_issued"} {
+		if string(evidence[0][field]) != "0" {
+			t.Fatalf("missing zero counter %s: %s", field, response.Body.String())
+		}
+	}
+	for _, field := range []string{"last_skip_reason", "last_issue_reason"} {
+		var reason string
+		if err := json.Unmarshal(evidence[0][field], &reason); err != nil || reason != "" {
+			t.Fatalf("initial %s: %s", field, response.Body.String())
+		}
+	}
 	var samples map[string]map[string]any
 	if err := json.Unmarshal(evidence[0]["latest_samples"], &samples); err != nil {
 		t.Fatal(err)
