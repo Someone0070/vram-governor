@@ -5516,7 +5516,8 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	if affinityTarget != "" {
 		sort.SliceStable(targets, func(i, j int) bool { return targets[i].ID == affinityTarget && targets[j].ID != affinityTarget })
 	}
-	fastest := m.fastestPooledRoute(targets, w, req)
+	modelDemand := m.modelAdmissionDemand(ctx, w, req.Model)
+	fastest := m.fastestPooledRouteForDemand(targets, w, req, speedViews, modelDemand)
 	var blockers []string
 	loadFailures := 0
 	loadFailureBlocker := ""
@@ -5581,9 +5582,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			}
 			continue
 		}
-		if boundTarget == "" && target.ID != affinityTarget && slowerRouteOnFastestGPUs(fastest, target, speedViews, w.Request, req) {
-			blockers = append(blockers, coded(domain.BlockerCapacity, fmt.Sprintf("%s: waiting for the faster route %s, which shares its GPUs", target.ID, fastest.ID)))
-			continue
+		if boundTarget == "" && target.ID != affinityTarget {
+			if blocked, comparison := m.slowerRouteOnFastestGPUs(ctx, fastest, target, speedViews, w, req, modelDemand); blocked {
+				blockers = append(blockers, coded(domain.BlockerCapacity, fmt.Sprintf("%s: waiting for %s; %s", target.ID, fastest.ID, comparison)))
+				continue
+			}
 		}
 		if req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
 			blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, target.ID+": required runtime protocol unavailable"))
@@ -6449,7 +6452,7 @@ func (m *Manager) fastestPooledRoute(sorted []Target, w *domain.Workload, req Re
 	}
 	for i := range sorted {
 		candidate := sorted[i]
-		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.runtimeUnavailable(candidate, req.Model) {
+		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.runtimeUnavailable(candidate, req.Model) || m.routeUnavailableSoon(w, candidate, req.Model) {
 			continue
 		}
 		pool, pooled := modelPool(candidate, req.Model)
@@ -6465,15 +6468,135 @@ func (m *Manager) fastestPooledRoute(sorted []Target, w *domain.Workload, req Re
 	return nil
 }
 
-// slowerRouteOnFastestGPUs reports a route that is slower than the model's
-// fastest route and shares GPUs with it. Such a route is not used: a copy
-// kept busy there would hold those GPUs, and the model would never move to
-// the faster route (the 27B stayed on 4070 + 6900 XT at 31 tok/s while the
-// pipeline kept it busy; the three cards write 41). Routes on other GPUs
-// still take the overflow.
-func slowerRouteOnFastestGPUs(fastest *Target, target Target, speedViews map[string]Target, request domain.WorkloadRequest, req Requirements) bool {
-	return fastest != nil && target.ID != fastest.ID && targetsShareAccelerator(*fastest, target) &&
-		poolSpeedPreference(speedViews[fastest.ID], speedViews[target.ID], request, req) < 0
+func (m *Manager) fastestPooledRouteForDemand(sorted []Target, w *domain.Workload, req Requirements, speedViews map[string]Target, demand int) *Target {
+	if req.Model == "" || demand <= 0 || !m.throughputObjective() {
+		return m.fastestPooledRoute(sorted, w, req)
+	}
+	var selected *Target
+	var selectedRate float64
+	for i := range sorted {
+		candidate := &sorted[i]
+		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.routeUnavailableSoon(w, *candidate, req.Model) {
+			continue
+		}
+		pool, pooled := modelPool(*candidate, req.Model)
+		if !pooled || req.ContextTokens > pool.MaxRequestTokens || m.targetRetryCoolingDown(w, *candidate) {
+			continue
+		}
+		if _, _, fenced := m.modelLoadFenced(*candidate, req.Model); fenced {
+			continue
+		}
+		if demand <= pool.Slots {
+			return m.fastestPooledRoute(sorted, w, req)
+		}
+		rate := m.aggregateRouteRate(candidate.ID, req.Model, modelPoolOr(speedViews[candidate.ID], req.Model, pool))
+		if rate > selectedRate {
+			selected, selectedRate = candidate, rate
+		}
+	}
+	return selected
+}
+
+func modelPoolOr(target Target, model string, fallback ModelPool) ModelPool {
+	if pool, ok := modelPool(target, model); ok {
+		return pool
+	}
+	return fallback
+}
+
+// slowerRouteOnFastestGPUs defers a shared-GPU route when the best eligible
+// route has the lower estimated drain time. Shallow demand keeps the
+// per-request comparison; deeper demand compares aggregate route rates.
+func (m *Manager) slowerRouteOnFastestGPUs(ctx context.Context, fastest *Target, target Target, speedViews map[string]Target, workload *domain.Workload, req Requirements, demand int) (bool, string) {
+	if fastest == nil || target.ID == fastest.ID || !targetsShareAccelerator(*fastest, target) {
+		return false, ""
+	}
+	if m.routeUnavailableSoon(workload, *fastest, req.Model) {
+		return false, ""
+	}
+	fastPool, fastOK := modelPool(speedViews[fastest.ID], req.Model)
+	slowPool, slowOK := modelPool(speedViews[target.ID], req.Model)
+	if !fastOK || !slowOK {
+		return false, ""
+	}
+	if demand <= fastPool.Slots || !m.throughputObjective() {
+		return poolSpeedPreference(speedViews[fastest.ID], speedViews[target.ID], workload.Request, req) < 0, ""
+	}
+	fastRate := m.aggregateRouteRate(fastest.ID, req.Model, fastPool)
+	slowRate := m.aggregateRouteRate(target.ID, req.Model, slowPool)
+	if fastRate <= 0 || slowRate <= 0 || fastRate <= slowRate {
+		return false, ""
+	}
+	output := workload.Request.Bounds.MaxOutput
+	if output <= 0 {
+		output = defaultReservedOutputTokens
+	}
+	prompt := req.ContextTokens - output
+	if prompt < 0 {
+		prompt = 0
+	}
+	jobTokens := float64(prompt + output)
+	fastSeconds := float64(demand) * jobTokens / fastRate
+	slowSeconds := float64(demand) * jobTokens / slowRate
+	if fastSeconds >= slowSeconds {
+		return false, ""
+	}
+	return true, fmt.Sprintf("%s drains %d jobs in %.0f s vs %s %.0f s", fastest.ID, demand, fastSeconds, target.ID, slowSeconds)
+}
+
+func (m *Manager) modelAdmissionDemand(ctx context.Context, w *domain.Workload, model string) int {
+	if model == "" {
+		return 1
+	}
+	rows, err := m.listWorkloads(ctx)
+	if err != nil {
+		return 1
+	}
+	demand := 0
+	for _, row := range rows {
+		active := row != nil && (queuedWorkload(row) || row.Status == domain.WorkloadRunning && row.CancellationOwner == "")
+		if active && row.Request.ID != w.Request.ID && row.Request.Adapter == w.Request.Adapter && workloadModel(row) == model {
+			demand++
+		}
+	}
+	return demand + 1
+}
+
+func (m *Manager) aggregateRouteRate(targetID, model string, pool ModelPool) float64 {
+	if pool.Slots <= 0 || pool.DecodeTPS <= 0 {
+		return 0
+	}
+	concurrency := pool.Slots
+	m.parkWatch.mu.Lock()
+	// A stale measurement still beats slots x single-stream speed, which
+	// overstates batched decode; using it keeps a route from looking faster
+	// only because its own curve aged while it was not serving.
+	if stat := m.parkWatch.curves[targetID][concurrency]; stat != nil && stat.model == model && stat.count > 0 {
+		rate := stat.mean
+		m.parkWatch.mu.Unlock()
+		return rate
+	}
+	m.parkWatch.mu.Unlock()
+	return float64(pool.Slots) * pool.DecodeTPS
+}
+
+func (m *Manager) routeUnavailableSoon(w *domain.Workload, target Target, model string) bool {
+	if !target.Enabled || target.Quarantined || m.runtimeUnavailable(target, model) || m.targetRetryCoolingDown(w, target) {
+		return true
+	}
+	if _, open := m.providerCircuitOpen(target.ID); open {
+		return true
+	}
+	if _, _, fenced := m.modelLoadFenced(target, model); fenced {
+		return true
+	}
+	if !containsString(target.ResidentModels, model) && (target.ResidencyPolicy == domain.ResidencyManual || target.ResidencyPolicy == domain.ResidencyOff) {
+		return true
+	}
+	if m.nodes != nil && !m.targetNodeAvailable(context.Background(), target) {
+		return true
+	}
+	return false
 }
 
 // poolSpeedPreference orders two targets that both hold the requested model

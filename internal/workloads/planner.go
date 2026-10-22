@@ -516,3 +516,11 @@ func (m *Manager) prunePlannerScores(capacity int) {
 		delete(m.planner.pendingScores, oldest)
 	}
 }
+
+// throughputObjective reports the operator's planner objective. Latency mode
+// keeps the per-request route preference even for deep queues.
+func (m *Manager) throughputObjective() bool {
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	return m.planner.objective.Effective() == planner.Throughput
+}

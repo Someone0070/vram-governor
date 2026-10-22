@@ -197,10 +197,10 @@ func TestSlowerRouteOnTheFastestRoutesGPUsIsNotUsed(t *testing.T) {
 	if fastest == nil || fastest.ID != "triple" {
 		t.Fatalf("fastest route %v", fastest)
 	}
-	if !slowerRouteOnFastestGPUs(fastest, split, views, w.Request, req) {
+	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 9); !blocked {
 		t.Fatal("the slower route on the same GPUs would take the overflow")
 	}
-	if slowerRouteOnFastestGPUs(fastest, elsewhere, views, w.Request, req) {
+	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, elsewhere, views, w, req, 9); blocked {
 		t.Fatal("a route on other GPUs was refused")
 	}
 	// A fenced load must leave the overlapping route available.
@@ -209,7 +209,7 @@ func TestSlowerRouteOnTheFastestRoutesGPUsIsNotUsed(t *testing.T) {
 	if fastest == nil || fastest.ID != "split" {
 		t.Fatalf("fastest route while the 3-card route is fenced: %v", fastest)
 	}
-	if slowerRouteOnFastestGPUs(fastest, split, views, w.Request, req) {
+	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 9); blocked {
 		t.Fatal("the 2-card route was refused while the 3-card route is fenced")
 	}
 	// Retry the faster route once its load fence expires.
@@ -226,6 +226,45 @@ func TestSlowerRouteOnTheFastestRoutesGPUsIsNotUsed(t *testing.T) {
 	w.TargetRetryAfter = map[string]time.Time{"triple": time.Now().Add(time.Minute)}
 	if fastest := mgr.fastestPooledRoute([]Target{triple, split, elsewhere}, w, req); fastest == nil || fastest.ID != "split" {
 		t.Fatalf("fastest route while the 3-card route cools down: %v", fastest)
+	}
+}
+
+func TestGemmaQueueThroughputAdmissionAndManualResidency(t *testing.T) {
+	mgr := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	defer mgr.Close()
+	model := "gemma-4-31b-it"
+	pool := func(slots int, decode float64) map[string]ModelPool {
+		return map[string]ModelPool{model: {PoolTokens: 900000, Slots: slots, MaxRequestTokens: 65536, DecodeTPS: decode, PromptTPS: 1000}}
+	}
+	fast := Target{ID: "gpus0-1-2", Adapter: "llm", Enabled: true, AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1", "gpu2"}, ResidencyPolicy: domain.ResidencyAuto, ResidentModels: []string{model}, ModelPools: pool(12, 5.6)}
+	split := Target{ID: "split", Adapter: "llm", Enabled: true, AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1"}, ResidencyPolicy: domain.ResidencyAuto, ResidentModels: []string{model}, ModelPools: pool(4, 22.3)}
+	views := map[string]Target{fast.ID: fast, split.ID: split}
+	mgr.parkWatch.mu.Lock()
+	mgr.parkWatch.curves = map[string]map[int]*tpsStat{
+		fast.ID:  {12: {model: model, mean: 67.3, count: curveMinSamples, last: time.Now()}},
+		split.ID: {4: {model: model, mean: 31, count: curveMinSamples, last: time.Now()}},
+	}
+	mgr.parkWatch.mu.Unlock()
+	w := &domain.Workload{Request: domain.WorkloadRequest{Adapter: "llm", Bounds: domain.WorkloadBounds{MaxOutput: 120}}}
+	req := Requirements{Model: model, ContextTokens: 6120}
+	fastest := &fast
+	if selected := mgr.fastestPooledRouteForDemand([]Target{split, fast}, w, req, views, 95); selected == nil || selected.ID != fast.ID {
+		t.Fatalf("deep queue should select route with greatest aggregate rate: %+v", selected)
+	}
+	blocked, comparison := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 95)
+	if !blocked || !strings.Contains(comparison, "gpus0-1-2 drains 95 jobs") {
+		t.Fatalf("large queue gate: blocked=%v comparison=%q", blocked, comparison)
+	}
+	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 1); blocked {
+		t.Fatal("single job should keep the split route's per-job preference")
+	}
+	if poolSpeedPreference(views[split.ID], views[fast.ID], w.Request, req) >= 0 {
+		t.Fatal("single job should prefer split by its per-job calibration")
+	}
+	split.ResidencyPolicy = domain.ResidencyManual
+	split.ResidentModels = nil
+	if selected := mgr.fastestPooledRoute([]Target{split, fast}, w, req); selected == nil || selected.ID != fast.ID {
+		t.Fatalf("unloaded manual route blocked faster eligible route: %+v", selected)
 	}
 }
 
