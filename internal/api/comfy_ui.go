@@ -246,7 +246,10 @@ func writeComfyUIFailure(w http.ResponseWriter, row *domain.Workload) {
 }
 
 func (s *Server) comfyUIWorkloads(r *http.Request, p Principal) []*domain.Workload {
-	rows, err := s.workloads.List(r.Context())
+	f := ownerWorkloadFilter(p)
+	f.TargetID = s.cfg.ComfyUI.TargetID
+	f.Statuses = activeWorkloadStatuses()
+	rows, err := s.workloads.QuerySummaries(r.Context(), f)
 	if err != nil {
 		return nil
 	}
@@ -320,6 +323,10 @@ func (s *Server) comfyUIQueue(w http.ResponseWriter, r *http.Request, p Principa
 	number := 1 << 30
 	for _, row := range s.comfyUIWorkloads(r, p) {
 		if !activeComfyUIStatus(row.Status) || row.Execution != nil {
+			continue
+		}
+		row, err := s.workloads.Get(r.Context(), row.Request.ID)
+		if err != nil {
 			continue
 		}
 		var body struct {

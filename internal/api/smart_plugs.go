@@ -262,7 +262,11 @@ func (s *Server) handleAdminSmartPlugPower(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "workload state is unavailable"})
 			return
 		}
-		rows, err := s.workloads.List(r.Context())
+		accelerators := make([]string, 0, len(node.Accelerators))
+		for _, accelerator := range node.Accelerators {
+			accelerators = append(accelerators, accelerator.ID)
+		}
+		rows, err := s.workloads.QuerySummaries(r.Context(), store.WorkloadSummaryFilter{AcceleratorIDs: accelerators, Limit: 1, Statuses: []domain.WorkloadStatus{domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval}})
 		if err != nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "workload state is unavailable"})
 			return

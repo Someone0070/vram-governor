@@ -4528,26 +4528,28 @@ func (m *Manager) List(ctx context.Context) ([]*domain.Workload, error) {
 	return m.store.ListWorkloads(ctx)
 }
 
-// ListRecent is List bounded to unfinished work plus the newest finished rows
-// when the store can filter; the full history can exceed the controller's memory.
+// ListRecent returns selected active and finished rows, hydrating only selected IDs.
 func (m *Manager) ListRecent(ctx context.Context, finished int) ([]*domain.Workload, error) {
-	if recent, ok := m.store.(interface {
-		ListLatestWorkloads(context.Context, int) ([]*domain.Workload, error)
-	}); ok {
-		return recent.ListLatestWorkloads(ctx, finished)
+	rows, err := m.ListRecentSummaries(ctx, finished)
+	if err != nil {
+		return nil, err
 	}
-	return m.store.ListWorkloads(ctx)
+	for i, row := range rows {
+		rows[i], err = m.store.GetWorkload(ctx, row.Request.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
 }
 
-// ListRecentSummaries is ListRecent without request payloads, outputs and plan
-// material when the store can strip them before decoding.
+// ListRecentSummaries applies filtering and projection in storage.
 func (m *Manager) ListRecentSummaries(ctx context.Context, finished int) ([]*domain.Workload, error) {
-	if recent, ok := m.store.(interface {
-		ListLatestWorkloadSummaries(context.Context, int) ([]*domain.Workload, error)
-	}); ok {
-		return recent.ListLatestWorkloadSummaries(ctx, finished)
+	f := store.WorkloadSummaryFilter{FinishedLimit: finished}
+	if finished <= 0 {
+		f.Statuses = []domain.WorkloadStatus{domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval}
 	}
-	return m.ListRecent(ctx, finished)
+	return m.store.QueryWorkloadSummaries(ctx, f)
 }
 
 // mutateWorkloadCAS is the single controller-side workload mutation boundary.

@@ -744,7 +744,9 @@ func (s *Server) handleCreatorBatchStatus(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	rows, err := s.workloads.List(r.Context())
+	f := ownerWorkloadFilter(principal)
+	f.Plane, f.BatchID, f.CreatorResponse = domain.PlaneCreatorStudio, r.PathValue("batch_id"), true
+	rows, err := s.workloads.QuerySummaries(r.Context(), f)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

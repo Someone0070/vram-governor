@@ -27,8 +27,8 @@ func comfyHistoryRow(t *testing.T, srv *Server, owner, publicID, status, payload
 	}
 	row, _, err := srv.workloadStore.CreateWorkload(context.Background(), &domain.Workload{
 		Request: domain.WorkloadRequest{ID: "work-" + publicID, OwnerID: owner, Plane: domain.PlaneComfy, Adapter: "comfy", ItemID: publicID, Payload: []byte(payload)},
-		Status: domain.WorkloadStatus(status), InlineOutput: []byte(output),
-		Plan: plan,
+		Status:  domain.WorkloadStatus(status), InlineOutput: []byte(output),
+		Plan:      plan,
 		Execution: &domain.ExecutionHandle{ExternalID: executionID},
 	})
 	if err != nil {
@@ -268,7 +268,7 @@ func TestComfyHistoryAuthorizationAndOwners(t *testing.T) {
 
 type comfyHistoryListFailure struct{ store.WorkloadStore }
 
-func (s comfyHistoryListFailure) ListWorkloads(context.Context) ([]*domain.Workload, error) {
+func (s comfyHistoryListFailure) QueryWorkloadSummaries(context.Context, store.WorkloadSummaryFilter) ([]*domain.Workload, error) {
 	return nil, context.DeadlineExceeded
 }
 
@@ -337,7 +337,7 @@ func TestComfyHistoryInvalidAndStoreFailures(t *testing.T) {
 	} {
 		row, _, err := srv.workloadStore.CreateWorkload(context.Background(), &domain.Workload{
 			Request: domain.WorkloadRequest{ID: "identity-" + invalidIdentity.publicID, OwnerID: "owner", Plane: invalidIdentity.plane, Adapter: invalidIdentity.adapter, ItemID: invalidIdentity.itemID, Payload: []byte(`{"prompt":{"1":{"class_type":"SaveImage"}}}`)},
-			Status: domain.WorkloadSucceeded, Plan: &domain.ExecutionPlan{TargetID: "target-a"}, InlineOutput: []byte(comfyHistoryRecord("backend-identity", "artifact-identity")),
+			Status:  domain.WorkloadSucceeded, Plan: &domain.ExecutionPlan{TargetID: "target-a"}, InlineOutput: []byte(comfyHistoryRecord("backend-identity", "artifact-identity")),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -355,7 +355,7 @@ func TestComfyHistoryInvalidAndStoreFailures(t *testing.T) {
 	comfyHistoryRow(t, srv, "owner", "mapping-corruption", "succeeded", `{"prompt":{"1":{"class_type":"SaveImage"}}}`, comfyHistoryRecord("backend-mapping", "artifact-mapping"), "backend-mapping")
 	if _, _, err := backingStore.CreateWorkload(context.Background(), &domain.Workload{
 		Request: domain.WorkloadRequest{ID: "mapping-sibling-workload", OwnerID: "owner", Plane: domain.PlaneComfy, Adapter: "comfy", ItemID: "mapping-sibling"},
-		Status: domain.WorkloadWaiting, Plan: &domain.ExecutionPlan{TargetID: "target-a"},
+		Status:  domain.WorkloadWaiting, Plan: &domain.ExecutionPlan{TargetID: "target-a"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +418,7 @@ func TestComfyHistoryInvalidAndStoreFailures(t *testing.T) {
 		publicID := "bounded-row-" + strconv.Itoa(index)
 		_, _, err := boundedServer.workloadStore.CreateWorkload(context.Background(), &domain.Workload{
 			Request: domain.WorkloadRequest{ID: "bounded-work-" + strconv.Itoa(index), OwnerID: "owner", Plane: domain.PlaneComfy, Adapter: "comfy", ItemID: publicID},
-			Status: domain.WorkloadWaiting,
+			Status:  domain.WorkloadWaiting,
 		})
 		if err != nil {
 			t.Fatal(err)
