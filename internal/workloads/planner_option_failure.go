@@ -82,7 +82,7 @@ func plannerOptionState(s planner.Snapshot, p planner.Placement) string {
 // Caller holds planner.mu. The original load step retains its fingerprint in
 // both completed and rollback journals, so restart restores the same exclusion.
 func (m *Manager) rememberPlannerFailureLocked(a store.PlannerAction) {
-	if a.Error == "" || a.Error == "planner switched to shadow" {
+	if a.Error == "" || a.Error == "planner switched to shadow" || plannerDrainTimeout(a) {
 		return
 	}
 	model, id := a.FailureModel, a.FailedPlacement
@@ -107,5 +107,37 @@ func (m *Manager) rememberPlannerFailureLocked(a store.PlannerAction) {
 			m.planner.failures = map[string]int{}
 		}
 		m.planner.failures[plannerOptionFailurePrefix+key] = 1
+	}
+}
+
+// Older controllers mistook a healthy source drain for a destination start
+// failure. The step journal disambiguates this exact executor error from real
+// command failures. Explicit stream stalls retain the usual option backoff.
+func plannerDrainTimeout(a store.PlannerAction) bool {
+	if a.State != "abandoned" || a.Next < 0 || a.Next >= len(a.Steps) || strings.Contains(a.Error, "; source stream stalled") {
+		return false
+	}
+	step := a.Steps[a.Next]
+	if step.Kind != "unload" && step.Kind != "park" {
+		return false
+	}
+	prefix := fmt.Sprintf("executor made no progress within measured bound at step %d (%s %s on %s)", a.Next, step.Kind, step.Placement.Model, step.Placement.ID)
+	return a.Error == prefix || strings.HasPrefix(a.Error, prefix+"; ")
+}
+
+func (m *Manager) clearPlannerDrainFailureLocked(a store.PlannerAction) {
+	if !plannerDrainTimeout(a) {
+		return
+	}
+	for _, step := range a.Steps {
+		p := step.Placement
+		if a.Action.FailedOption != nil {
+			p = *a.Action.FailedOption
+		} else if p.ID != a.FailedPlacement && p.ID != a.Action.To {
+			continue
+		}
+		key := plannerOptionKey(p) + "/" + p.StartState
+		delete(m.planner.unusable, key)
+		delete(m.planner.failures, plannerOptionFailurePrefix+key)
 	}
 }

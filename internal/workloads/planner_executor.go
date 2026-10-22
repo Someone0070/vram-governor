@@ -126,7 +126,7 @@ func (m *Manager) plannerAdmissionBlocked(t Target, model string) bool {
 			continue
 		}
 		for i, step := range a.Steps {
-			if step.Kind == "unload" && step.Placement.ID == t.ID && step.Placement.Model == model && (!a.Rollback || i >= a.Next) {
+			if (step.Kind == "unload" || step.Kind == "park") && step.Placement.ID == t.ID && step.Placement.Model == model && (!a.Rollback || i >= a.Next) {
 				return true
 			}
 		}
@@ -241,12 +241,23 @@ func (m *Manager) restorePlannerActions(ctx context.Context) {
 			return
 		}
 		m.planner.mu.Lock()
+		before := len(m.planner.failures)
+		for _, a := range history {
+			m.clearPlannerDrainFailureLocked(a)
+		}
+		migrated := len(m.planner.failures) != before
 		for _, a := range history {
 			if a.State == "abandoned" || a.Rollback {
 				m.rememberPlannerFailureLocked(a)
 			}
 		}
+		runtime := m.plannerRuntimeLocked()
 		m.planner.mu.Unlock()
+		if migrated {
+			if err := backing.SavePlannerRuntime(ctx, runtime); err != nil {
+				m.log.Warn("persist planner drain timeout migration", "error", err)
+			}
+		}
 	}
 }
 func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.PlannerStore, d store.PlannerDecision, s planner.Snapshot) error {

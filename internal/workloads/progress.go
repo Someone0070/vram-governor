@@ -1143,10 +1143,15 @@ func (m *Manager) progressPlannerHeld(targetID, model string) bool {
 // active inventory plus rows updated since the previous read, rather than
 // deserializing every historical prompt once per admission tick.
 type progressMeasurement struct {
-	adapter, model string
-	admissionFirst time.Duration
-	startedAt      time.Time
-	observedAt     time.Time
+	adapter, model   string
+	target, id       string
+	finishedAt       time.Time
+	status           domain.WorkloadStatus
+	completionTokens int64
+	duration         time.Duration
+	admissionFirst   time.Duration
+	startedAt        time.Time
+	observedAt       time.Time
 }
 
 func (m *Manager) progressRows(ctx context.Context) ([]*domain.Workload, error) {
@@ -1171,6 +1176,13 @@ func (m *Manager) progressRowsAt(ctx context.Context, at time.Time) ([]*domain.W
 	var recent []*domain.Workload
 	if projected, ok := m.store.(store.ControllerProjectionStore); ok {
 		recent, err = projected.ListProgressWorkloadSamples(ctx, since, store.DurationEvidenceSamples*m.plannerEvidenceCapacity())
+		if err == nil {
+			// The first-token projection omits placement. Bounded planner samples
+			// supply target identity for completed stream drain measurements.
+			var completed []*domain.Workload
+			completed, err = projected.ListPlannerWorkloadSamples(ctx, since, store.DurationEvidenceSamples*m.plannerEvidenceCapacity())
+			recent = append(recent, completed...)
+		}
 	} else {
 		recent, err = m.store.ListRecentWorkloads(ctx, since)
 	}
@@ -1186,6 +1198,17 @@ func (m *Manager) progressRowsAt(ctx context.Context, at time.Time) ([]*domain.W
 				key := progressKey(w.Request.Adapter, model) + "\x00" + w.Request.ID
 				v := m.progress.measurements[key]
 				v.adapter, v.model = w.Request.Adapter, model
+				v.id = w.Request.ID
+				if target := plannerDrainTarget(w); target != "" {
+					v.target = target
+				}
+				if w.FinishedAt != nil {
+					v.status = w.Status
+					v.finishedAt = *w.FinishedAt
+					if w.Status == domain.WorkloadSucceeded && w.StartedAt != nil {
+						v.duration = w.FinishedAt.Sub(*w.StartedAt)
+					}
+				}
 				v.observedAt = progressLatest(w.UpdatedAt, w.CreatedAt)
 				if w.FinishedAt != nil {
 					v.observedAt = progressLatest(v.observedAt, *w.FinishedAt)
@@ -1202,6 +1225,7 @@ func (m *Manager) progressRowsAt(ctx context.Context, at time.Time) ([]*domain.W
 					}
 					if w.Execution.Performance != nil {
 						v.admissionFirst = progressAdmissionFirst(w)
+						v.completionTokens = w.Execution.Performance.CompletionTokens
 					}
 				}
 				m.progress.measurements[key] = v
@@ -1219,7 +1243,19 @@ func (m *Manager) progressRowsAt(ctx context.Context, at time.Time) ([]*domain.W
 		}
 		payload, _ := json.Marshal(map[string]string{"model": v.model})
 		start := v.startedAt
-		rows = append(rows, &domain.Workload{Request: domain.WorkloadRequest{Adapter: v.adapter, Payload: payload}, Status: domain.WorkloadSucceeded, StartedAt: &start, Execution: &domain.ExecutionHandle{Performance: &domain.ExecutionPerformance{TTFTMS: float64(v.admissionFirst) / float64(time.Millisecond)}}})
+		if v.duration > 0 {
+			start = v.finishedAt.Add(-v.duration)
+		}
+		sample := &domain.Workload{Request: domain.WorkloadRequest{ID: v.id, Adapter: v.adapter, Payload: payload}, Status: domain.WorkloadSucceeded, StartedAt: &start, Decision: domain.AdmissionDecision{TargetID: v.target}, Execution: &domain.ExecutionHandle{Performance: &domain.ExecutionPerformance{TTFTMS: float64(v.admissionFirst) / float64(time.Millisecond), CompletionTokens: v.completionTokens}}}
+		if v.finishedAt.IsZero() {
+			sample.Request.ID = ""
+		}
+		if !v.finishedAt.IsZero() {
+			finish := v.finishedAt
+			sample.FinishedAt = &finish
+			sample.Status = v.status
+		}
+		rows = append(rows, sample)
 	}
 	m.progress.snapshot, m.progress.snapshotRows = snapshot, rows
 	return rows, nil

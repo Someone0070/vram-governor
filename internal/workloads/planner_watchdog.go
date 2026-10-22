@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"time"
+	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
 )
 
@@ -14,6 +15,9 @@ type plannerExecutorWatch struct {
 	rollback bool
 	since    time.Time
 	bound    time.Duration
+	stop     time.Duration
+	jobs     map[string]plannerDrainWatch
+	stalled  bool
 }
 
 func (w plannerExecutorWatch) deadline() time.Time {
@@ -23,7 +27,7 @@ func (w plannerExecutorWatch) deadline() time.Time {
 	return w.since.Add(w.bound)
 }
 
-// Only completed steps and durable job starts refresh the executor deadline.
+// Completed steps, source completions and durable job starts refresh the watch.
 // An unload drain has its own action bound even if jobs start elsewhere. Polling,
 // command retries, instance discovery and recovery holds are not progress.
 func (m *Manager) plannerExecutorDeadline(ctx context.Context, a store.PlannerAction, now time.Time) (time.Time, error) {
@@ -47,12 +51,12 @@ func (m *Manager) plannerExecutorDeadline(ctx context.Context, a store.PlannerAc
 				t = Target{ID: s.Placement.ID, NodeID: s.Placement.NodeID, AcceleratorID: primaryPlannerCard(s.Placement.Cards)}
 			}
 			w.bound = m.progressLoadReclaim(ctx, s.Placement.Model, []Target{t}, false)
-			if s.Kind == "unload" {
+			if s.Kind == "unload" || s.Kind == "park" {
 				// Reclaim evidence includes stop plus reload; the unload deadline
-				// needs only its measured stop time and reservation lifetime.
+				// starts with measured stop time; stream drain is added below.
 				w.bound = m.progressLoadReclaim(ctx, s.Placement.Model, []Target{t}, true) - w.bound
 			}
-			if s.Kind == "park" || s.Kind == "resume" {
+			if s.Kind == "resume" {
 				w.bound = m.progressBound(ctx, s.Placement.Model, []Target{t}, rows)
 			}
 			// The journal retains measurements for generated instance IDs whose
@@ -70,7 +74,15 @@ func (m *Manager) plannerExecutorDeadline(ctx context.Context, a store.PlannerAc
 				w.bound = time.Duration((measured.Mean + math.Sqrt(measured.PredictiveVariance())) * float64(time.Second))
 			}
 			w.bound += m.leaseTTL
+			w.stop = w.bound
 		}
+	}
+	if a.Next < len(a.Steps) && (a.Steps[a.Next].Kind == "unload" || a.Steps[a.Next].Kind == "park") {
+		m.plannerDrainDeadline(ctx, a.Steps[a.Next], rows, now, &w)
+		m.planner.mu.Lock()
+		m.planner.executorWatch = w
+		m.planner.mu.Unlock()
+		return w.deadline(), nil
 	}
 	instanceStart := a.Next < len(a.Steps) && a.Steps[a.Next].Kind == "load" && a.Steps[a.Next].Mechanism == "instance"
 	for _, job := range rows {
@@ -87,6 +99,107 @@ func (m *Manager) plannerExecutorDeadline(ctx context.Context, a store.PlannerAc
 	m.planner.mu.Unlock()
 	return w.deadline(), nil
 }
+
+// Keep the actual placement identity: another route on the same node is not
+// evidence for this source's stream durations.
+func plannerDrainTarget(w *domain.Workload) string {
+	if w.Plan != nil && w.Plan.TargetID != "" {
+		return w.Plan.TargetID
+	}
+	return w.Decision.TargetID
+}
+
+type plannerDrainWatch struct {
+	at             time.Time
+	tokens, prompt int64
+	finish         time.Time
+}
+
+func (m *Manager) plannerDrainDeadline(ctx context.Context, step store.PlannerStep, rows []*domain.Workload, now time.Time, w *plannerExecutorWatch) {
+	p := step.Placement
+	t := m.targetByID(p.ID)
+	if t.ID == "" {
+		t = Target{ID: p.ID, NodeID: p.NodeID}
+	}
+	fallback := m.progressBound(ctx, p.Model, []Target{t}, rows)
+	if w.jobs == nil {
+		w.jobs = map[string]plannerDrainWatch{}
+	}
+	// Completion on the source is progress; polling and starts elsewhere are not.
+	for _, job := range rows {
+		if workloadModel(job) == p.Model && plannerDrainTarget(job) == p.ID && job.StartedAt != nil && job.FinishedAt != nil && job.FinishedAt.After(w.since) && !job.FinishedAt.After(now) {
+			w.since = *job.FinishedAt
+		}
+	}
+	drain := time.Duration(0)
+	stallDeadline := time.Time{}
+	active := map[string]bool{}
+	for _, job := range rows {
+		if job.Status != domain.WorkloadRunning || workloadModel(job) != p.Model || plannerDrainTarget(job) != p.ID {
+			continue
+		}
+		active[job.Request.ID] = true
+		watch, seen := w.jobs[job.Request.ID]
+		if !seen {
+			var samples []time.Duration
+			limit := requestOutputLimit(job.Request.Payload)
+			for _, sample := range rows {
+				if sample.Status != domain.WorkloadSucceeded || sample.Request.Adapter != job.Request.Adapter || workloadModel(sample) != p.Model || plannerDrainTarget(sample) != p.ID || sample.StartedAt == nil || sample.FinishedAt == nil {
+					continue
+				}
+				d := sample.FinishedAt.Sub(*sample.StartedAt)
+				if d <= 0 {
+					continue
+				}
+				if limit > 0 && sample.Execution != nil && sample.Execution.Performance != nil && sample.Execution.Performance.CompletionTokens > 0 {
+					d = time.Duration(float64(d) * float64(limit) / float64(sample.Execution.Performance.CompletionTokens))
+				}
+				samples = append(samples, d)
+			}
+			expected := progressP95(samples)
+			if expected <= 0 {
+				expected = fallback
+			}
+			start := w.since
+			if job.StartedAt != nil {
+				start = *job.StartedAt
+			}
+			watch.at = progressLatest(start, w.since)
+			if len(samples) == 0 {
+				start = watch.at
+			}
+			watch.finish = start.Add(expected)
+		}
+		// Keep the measured finish fixed when history ages out during a drain.
+		drain = max(drain, watch.finish.Sub(w.since))
+		live, streaming := m.LiveProgress(job.Request.ID)
+		if !streaming {
+			// No token evidence: only its measured duration bounds the drain.
+			w.jobs[job.Request.ID] = watch
+			continue
+		}
+		if live.Tokens > watch.tokens || live.PromptProcessed > watch.prompt {
+			watch.at = now
+		}
+		watch.tokens, watch.prompt = live.Tokens, live.PromptProcessed
+		w.jobs[job.Request.ID] = watch
+		deadline := watch.at.Add(fallback)
+		if stallDeadline.IsZero() || deadline.Before(stallDeadline) {
+			stallDeadline = deadline
+		}
+	}
+	for id := range w.jobs {
+		if !active[id] {
+			delete(w.jobs, id)
+		}
+	}
+	w.bound = w.stop + drain
+	w.stalled = !stallDeadline.IsZero() && !now.Before(stallDeadline)
+	if w.stalled && stallDeadline.Before(w.deadline()) {
+		w.bound = stallDeadline.Sub(w.since)
+	}
+}
+
 func primaryPlannerCard(cards []string) string {
 	if len(cards) > 0 {
 		return cards[0]
@@ -110,8 +223,14 @@ func (m *Manager) abandonPlannerAction(ctx context.Context, a *store.PlannerActi
 	}
 	a.FailureModel, a.FailedPlacement = p.Model, p.ID
 	a.Action.FailedOption = &p
+	m.planner.mu.Lock()
+	stalled := m.planner.executorWatch.stalled
+	m.planner.mu.Unlock()
 	pendingError := a.Error
 	a.Error = fmt.Sprintf("executor made no progress within measured bound at step %d (%s %s on %s)", a.Next, step.Kind, step.Placement.Model, step.Placement.ID)
+	if stalled {
+		a.Error += "; source stream stalled"
+	}
 	if pendingError != "" {
 		a.Error += "; " + pendingError
 	}
