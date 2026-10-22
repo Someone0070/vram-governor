@@ -959,13 +959,25 @@ type HeartbeatPayload struct {
 	Ready  bool   `json:"ready"`
 }
 
+// RuntimeVRAMObservation is one process allocation on a physical accelerator.
+// SampledAt remains unchanged when an agent reuses a cached sample.
+type RuntimeVRAMObservation struct {
+	TargetID      string    `json:"target_id"`
+	AcceleratorID string    `json:"accelerator_id"`
+	Model         string    `json:"model"`
+	PID           int       `json:"pid"`
+	VRAMUsedMB    int64     `json:"vram_used_mb"`
+	SampledAt     time.Time `json:"sampled_at"`
+}
+
 // TelemetryPayload carries GPU telemetry gathered from the active driver.
 type TelemetryPayload struct {
-	RAM          json.RawMessage        `json:"ram,omitempty"`
-	NodeID       string                 `json:"node_id"`
-	Accelerators []AcceleratorTelemetry `json:"accelerators"`
-	System       SystemTelemetry        `json:"system"`
-	AgentLogs    []LogEntry             `json:"agent_logs,omitempty"`
+	Processes    []RuntimeVRAMObservation `json:"processes"`
+	RAM          json.RawMessage          `json:"ram,omitempty"`
+	NodeID       string                   `json:"node_id"`
+	Accelerators []AcceleratorTelemetry   `json:"accelerators"`
+	System       SystemTelemetry          `json:"system"`
+	AgentLogs    []LogEntry               `json:"agent_logs,omitempty"`
 }
 
 type SystemTelemetry struct {

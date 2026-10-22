@@ -259,7 +259,7 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 	go modelDiskLoop(sessionCtx, commands.modelDisk(), diskCh)
 	go capabilityDiscoveryLoop(sessionCtx, cfg, log, capabilitiesCh, commands)
 	go commands.reconciliationLoop(sessionCtx, commandResultsCh, acknowledgedResults)
-	go telemetrySamplingLoop(sessionCtx, cfg, log, sampler, logs, QueryGPUTelemetry, telemetryCh)
+	go telemetrySamplingLoop(sessionCtx, cfg, log, sampler, logs, QueryGPUTelemetry, telemetryCh, newProcessVRAMSampler(cfg, commands.instanceManager()))
 
 	// Reader goroutine verifies and executes only the node agent's fixed
 	// command allowlist. Results go through the single writer goroutine.
@@ -552,13 +552,18 @@ func sendHeartbeat(ctx context.Context, conn *websocket.Conn, nodeID string, rea
 	return sendEnvelope(ctx, conn, wsproto.MsgHeartbeat, wsproto.HeartbeatPayload{NodeID: nodeID, Ready: ready})
 }
 
-func telemetrySamplingLoop(ctx context.Context, cfg *Config, log *slog.Logger, sampler *SystemSampler, logs func() []logging.Entry, query func(context.Context) ([]wsproto.AcceleratorTelemetry, error), out chan wsproto.TelemetryPayload) {
+func telemetrySamplingLoop(ctx context.Context, cfg *Config, log *slog.Logger, sampler *SystemSampler, logs func() []logging.Entry, query func(context.Context) ([]wsproto.AcceleratorTelemetry, error), out chan wsproto.TelemetryPayload, processSamplers ...*processVRAMSampler) {
 	interval := time.Duration(cfg.HeartbeatIntervalSeconds) * time.Second
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	processSampler := newProcessVRAMSampler(cfg, nil)
+	if len(processSamplers) > 0 && processSamplers[0] != nil {
+		processSampler = processSamplers[0]
+	}
+	var previousSample time.Time
 	var lastAccelerators []wsproto.AcceleratorTelemetry
 	for {
 		queryTimeout := 5 * time.Second
@@ -574,7 +579,14 @@ func telemetrySamplingLoop(ctx context.Context, cfg *Config, log *slog.Logger, s
 		} else {
 			lastAccelerators = append(lastAccelerators[:0], accelerators...)
 		}
-		telemetry := wsproto.TelemetryPayload{NodeID: cfg.NodeID, Accelerators: accelerators, System: sampler.Sample(), RAM: readWarmStatus(cfg.WarmStatusPath)}
+		now := time.Now()
+		cadence := interval
+		if !previousSample.IsZero() {
+			cadence = now.Sub(previousSample)
+		}
+		previousSample = now
+		processes := processSampler.sample(ctx, cadence, accelerators)
+		telemetry := wsproto.TelemetryPayload{Processes: processes, NodeID: cfg.NodeID, Accelerators: accelerators, System: sampler.Sample(), RAM: readWarmStatus(cfg.WarmStatusPath)}
 		if logs != nil {
 			for _, entry := range logs() {
 				telemetry.AgentLogs = append(telemetry.AgentLogs, wsproto.LogEntry{Timestamp: entry.Timestamp, Level: entry.Level, Message: entry.Message, Attributes: entry.Attributes})

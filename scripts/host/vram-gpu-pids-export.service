@@ -1,0 +1,12 @@
+[Unit]
+Description=Host GPU PID map for container node agents (host_pid -> container pid)
+After=nvidia-persistenced.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/libexec/vram-gpu-pids-export.py
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

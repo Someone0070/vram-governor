@@ -15,6 +15,10 @@ import (
 
 // Config is the node agent's configuration file shape (configs/node-agent.yaml).
 type Config struct {
+	// RuntimeTargets binds speech, managed/native ComfyUI, and other runtime units
+	// to controller target IDs. Router journal_unit mappings are added automatically.
+	RuntimeTargets []RuntimeTargetConfig `yaml:"runtime_targets"`
+
 	ModelDirectories              []string          `yaml:"model_directories"`
 	ModelSources                  []ModelSource     `yaml:"model_sources"`
 	ModelFiles                    map[string]string `yaml:"model_files"`
@@ -58,6 +62,9 @@ type Config struct {
 	// (vram-warm-keeper pins them in RAM first). Default: next to the
 	// command state, warm-hint.json.
 	WarmStatusPath string           `yaml:"warm_status_path"`
+	// HostPIDMapPath is a JSON file written by a host-side exporter mapping host
+	// PIDs (what nvidia-smi reports inside a container) to this namespace's PIDs.
+	HostPIDMapPath string `yaml:"host_pid_map_path"`
 	WarmHintPath   string           `yaml:"warm_hint_path"`
 	WarmRAM        WarmRAMConfig    `yaml:"warm_ram"`
 	Checkpoint     CheckpointConfig `yaml:"checkpoint"`
@@ -81,6 +88,15 @@ type Config struct {
 		PublicEndpoint   string `yaml:"public_endpoint"`
 		AcceleratorIndex int    `yaml:"accelerator_index"`
 	} `yaml:"comfyui"`
+}
+
+// RuntimeTargetConfig uses the full controller target_id and systemd unit name.
+type RuntimeTargetConfig struct {
+	TargetID string `yaml:"target_id"`
+	Unit     string `yaml:"unit"`
+	// AcceleratorID scopes the mapping to one card, for a unit (the speech
+	// server) that serves a different target on each card.
+	AcceleratorID string `yaml:"accelerator_id"`
 }
 
 type CheckpointConfig struct {
@@ -270,6 +286,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.NodeID == "" {
 		return nil, fmt.Errorf("node_id is required")
+	}
+	if err := c.validateRuntimeTargets(); err != nil {
+		return nil, err
 	}
 	// Server IDs and their advertised node-prefixed aliases share one
 	// namespace.  Reject collisions before any target can be canonicalized
@@ -499,4 +518,32 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	c.AgentVersion = AgentVersion
 	return &c, nil
+}
+
+// validateRuntimeTargets rejects ambiguous unit ownership before it can produce
+// apparently authoritative process observations for the wrong controller target.
+func (c *Config) validateRuntimeTargets() error {
+	units := map[string]string{}
+	for _, server := range c.LlamaCPP.Servers {
+		if server.JournalUnit != "" {
+			target := (&processVRAMCollector{cfg: c}).routerTarget(server)
+			if previous := units[server.JournalUnit]; previous != "" && previous != target {
+				return fmt.Errorf("router journal_unit %q maps to multiple targets", server.JournalUnit)
+			}
+			units[server.JournalUnit] = target
+		}
+	}
+	for _, target := range c.RuntimeTargets {
+		if target.TargetID == "" || strings.TrimSpace(target.TargetID) != target.TargetID || !strings.HasPrefix(target.TargetID, c.NodeID+"-") {
+			return fmt.Errorf("runtime_targets target_id must be a full node-prefixed controller ID")
+		}
+		if strings.TrimSpace(target.Unit) != target.Unit || strings.ContainsAny(target.Unit, "/\\\r\n\x00") || (!strings.HasSuffix(target.Unit, ".service") && !strings.HasSuffix(target.Unit, ".scope")) {
+			return fmt.Errorf("runtime_targets unit must be a systemd service or scope name")
+		}
+		if previous := units[target.Unit]; previous != "" && previous != target.TargetID {
+			return fmt.Errorf("runtime_targets unit %q maps to multiple targets", target.Unit)
+		}
+		units[target.Unit] = target.TargetID
+	}
+	return nil
 }
