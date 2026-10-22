@@ -2253,10 +2253,11 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 	}
 	// An initial conservative reclaim may have no prior tier evidence. Do not
 	// manufacture a hot observation merely because a command is being issued.
-	from := domain.ResidencyTier("")
-	if m.runtimeCacheHot(target) {
-		from = domain.ResidencyHotVRAM
-	}
+	// The from-tier is part of the canonical idempotent arguments, and a retry
+	// under the same lease reuses the key: it must not depend on evidence that
+	// changes between attempts (that refused every retry with "canonical
+	// transition arguments differ"). Cold evidence skips the reclaim above.
+	from := domain.ResidencyHotVRAM
 	transition := &domain.ResidencyTransition{
 		// Keyed per lease: a retry under a new fence is a new reclaim (the old
 		// key with new arguments was refused and blocked the request).
