@@ -171,3 +171,64 @@ func TestProgressGenericLedgerResultDoesNotRequireResidencyFields(t *testing.T) 
 		t.Fatalf("generic result not durable: %+v %v", got, err)
 	}
 }
+
+func TestRuntimeVRAMTelemetryWithoutProgressWatchdog(t *testing.T) {
+	srv, _, stop := testServer(t)
+	defer stop()
+	// This manager is never started or configured with the progress watchdog.
+	manager := workloads.NewManager(srv.log, srv.workloadStore, time.Minute)
+	srv.workloads = manager
+	gateway := httptest.NewServer(srv.Handler())
+	defer gateway.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(gateway.URL, "http")+"/ws/node", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer node-a-token"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	if err := wsjson.Write(ctx, conn, wsproto.Envelope{Type: wsproto.MsgRegister, Payload: mustJSON(wsproto.RegisterPayload{NodeID: "node-a"})}); err != nil {
+		t.Fatal(err)
+	}
+	var ack wsproto.Envelope
+	if err := wsjson.Read(ctx, conn, &ack); err != nil || ack.Type != wsproto.MsgAck {
+		t.Fatalf("register: %v %s", err, ack.Type)
+	}
+	target := workloads.Target{ID: "cmp170-video-managed", Adapter: "comfy", NodeID: "node-a", AcceleratorID: "cmp170-node-gpu0", RuntimeProtocol: "managed_comfy_v1", SupportsAcceleratorReclaim: true}
+	manager.RegisterTarget(target)
+	at := time.Now().UTC()
+	payload := map[string]any{"node_id": "node-a", "processes": []workloads.RuntimeVRAMObservation{
+		{TargetID: target.ID, AcceleratorID: target.AcceleratorID, PID: 232, VRAMUsedMB: 182, SampledAt: at},
+		{TargetID: target.ID, AcceleratorID: "cmp170-node-gpu2", PID: 232, VRAMUsedMB: 156, SampledAt: at},
+	}}
+	if err := wsjson.Write(ctx, conn, wsproto.Envelope{Type: wsproto.MsgTelemetry, Payload: mustJSON(payload)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Read(ctx, conn, &ack); err != nil || ack.Type != wsproto.MsgAck {
+		t.Fatalf("telemetry: %v %s", err, ack.Type)
+	}
+	response := capabilityAdminRequest(t, srv, "/v1/admin/planner", "admin-token", nil)
+	var view map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	var evidence []map[string]json.RawMessage
+	if err := json.Unmarshal(view["runtime_cache_evidence"], &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != 200 || len(evidence) != 1 {
+		t.Fatalf("%d %s", response.Code, response.Body.String())
+	}
+	var samples map[string]map[string]any
+	if err := json.Unmarshal(evidence[0]["latest_samples"], &samples); err != nil {
+		t.Fatal(err)
+	}
+	var processes []workloads.RuntimeVRAMObservation
+	if err := json.Unmarshal(evidence[0]["latest_processes"], &processes); err != nil {
+		t.Fatal(err)
+	}
+	sample := samples[target.AcceleratorID]
+	if string(evidence[0]["target_id"]) != "\""+target.ID+"\"" || string(evidence[0]["reason"]) != "\"successful_reclaim_missing\"" || sample["pid"] != float64(232) || sample["vram_used_mb"] != float64(182) || len(samples) != 1 || len(processes) != 2 {
+		t.Fatalf("evidence: %s", response.Body.String())
+	}
+}

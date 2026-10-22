@@ -1,14 +1,16 @@
 package workloads
 
 import (
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
 // Cache evidence belongs to a physical runtime, not to a lease or advertisement.
-// Idle is measured after an authoritative reclaim, never inferred from card-wide
-// telemetry or a fixed VRAM threshold. A changed process invalidates that proof.
+// A successful authoritative reclaim binds a measured process footprint. Later
+// quiet samples lower that bound; card totals never establish it. A changed
+// process invalidates the proof.
 type runtimeCacheEvidence struct {
 	mu        sync.Mutex
 	identity  string
@@ -72,15 +74,32 @@ func (m *Manager) noteRuntimeCacheReclaimed(t Target) {
 	e := m.cacheEvidence(t)
 	e.reclaimed = time.Now().UTC()
 	e.worked = false
+	// The authoritative result proves the cache was freed. Bind the fresh
+	// pre-command footprint now: waiting for a later collector scan allows
+	// admissions to reset reclaimed forever while the agent reuses its scan.
+	for card, sample := range e.processes {
+		idle, ok := e.idle[card]
+		if !ok || idle.pid != sample.pid || sample.used < idle.used {
+			if e.idle == nil {
+				e.idle = map[string]runtimeCacheSample{}
+			}
+			e.idle[card] = sample
+		}
+	}
 	e.mu.Unlock()
 }
 
 // Require one attributed process sample on every runtime card. Multiple PIDs
 // are ambiguous during process replacement, so fail closed until it settles.
 func (m *Manager) cacheSamples(t Target) (map[string]runtimeCacheSample, bool) {
+	samples, reason := m.cacheSamplesReason(t)
+	return samples, reason == ""
+}
+
+func (m *Manager) cacheSamplesReason(t Target) (map[string]runtimeCacheSample, string) {
 	value, ok := m.progress.runtimeVRAM.Load(runtimeCacheNodeID(t))
 	if !ok {
-		return nil, false
+		return nil, "telemetry_missing"
 	}
 	snapshot := value.(runtimeVRAMSnapshot)
 	freshness := snapshot.cadence + runtimeFailureProbeCadence
@@ -88,27 +107,38 @@ func (m *Manager) cacheSamples(t Target) (map[string]runtimeCacheSample, bool) {
 		freshness = m.leaseTTL
 	}
 	if time.Since(snapshot.at) > freshness {
-		return nil, false
+		return nil, "snapshot_stale"
 	}
 	samples := map[string]runtimeCacheSample{}
 	for _, card := range targetAccelerators(t) {
 		for _, row := range snapshot.processes {
+			// A process may touch additional cards outside this target's route.
 			if row.TargetID != t.ID || row.AcceleratorID != card {
 				continue
 			}
-			if row.PID <= 0 || row.VRAMUsedMB < 0 || row.SampledAt.IsZero() || row.SampledAt.After(snapshot.at) || time.Since(row.SampledAt) > freshness {
-				return nil, false
+			switch {
+			case row.PID <= 0 || row.VRAMUsedMB < 0:
+				return nil, "sample_invalid:" + card
+			case row.SampledAt.IsZero():
+				return nil, "sample_time_missing:" + card
+			case row.SampledAt.After(snapshot.at):
+				return nil, "sample_after_snapshot:" + card
+			case time.Since(row.SampledAt) > freshness:
+				return nil, "sample_stale:" + card
 			}
 			if old, exists := samples[card]; exists && old.pid != row.PID {
-				return nil, false
+				return nil, "multiple_pids:" + card
 			}
 			samples[card] = runtimeCacheSample{row.PID, row.VRAMUsedMB, row.SampledAt}
 		}
 		if _, ok := samples[card]; !ok {
-			return nil, false
+			return nil, "card_sample_missing:" + card
 		}
 	}
-	return samples, len(samples) > 0
+	if len(samples) == 0 {
+		return nil, "target_cards_missing"
+	}
+	return samples, ""
 }
 
 // Called only on new telemetry. The first quiet post-reclaim observation is
@@ -143,46 +173,102 @@ func (m *Manager) observeRuntimeCacheIdle(t Target) {
 	}
 }
 func (m *Manager) runtimeCacheCold(t Target) bool {
-	if !managedRuntimeCache(t) || t.QueueRunning > 0 {
-		return false
-	}
-	samples, ok := m.cacheSamples(t)
-	if !ok {
-		return false
-	}
-	e := m.cacheEvidence(t)
-	defer e.mu.Unlock()
-	if e.reclaimed.IsZero() || e.worked {
-		return false
-	}
-	for card, s := range samples {
-		idle, ok := e.idle[card]
-		if !ok || idle.pid != s.pid || !s.at.After(e.reclaimed) || s.used > idle.used {
-			return false
-		}
-	}
-	return true
+	cold, _, _ := m.runtimeCacheDecision(t)
+	return cold
 }
-func (m *Manager) runtimeCacheHot(t Target) bool {
+func (m *Manager) runtimeCacheDecision(t Target) (bool, bool, string) {
 	if !managedRuntimeCache(t) {
-		return false
+		return false, false, "unmanaged_runtime"
 	}
-	samples, measured := m.cacheSamples(t)
+	if t.QueueRunning > 0 {
+		return false, true, "work_active"
+	}
+	samples, reason := m.cacheSamplesReason(t)
 	e := m.cacheEvidence(t)
 	defer e.mu.Unlock()
 	if e.worked {
-		return true
+		return false, true, "work_since_reclaim"
 	}
-	if !measured {
-		return false
+	if reason != "" {
+		return false, false, reason
 	}
-	for card, s := range samples {
-		idle, ok := e.idle[card]
-		if ok && idle.pid == s.pid && s.at.After(e.reclaimed) && s.used > idle.used {
-			return true
+	// Hot evidence on any owned card remains useful even while a reclaim
+	// is pending or another card has no idle baseline yet.
+	for card, sample := range samples {
+		idle, known := e.idle[card]
+		if known && idle.pid == sample.pid && sample.at.After(e.reclaimed) && sample.used > idle.used {
+			return false, true, "above_idle_baseline:" + card
 		}
 	}
-	return false
+	if e.reclaimed.IsZero() {
+		return false, false, "successful_reclaim_missing"
+	}
+	reusedScan := false
+	for _, card := range targetAccelerators(t) {
+		sample := samples[card]
+		idle, ok := e.idle[card]
+		if !ok {
+			return false, false, "idle_baseline_missing:" + card
+		}
+		if idle.pid != sample.pid {
+			return false, false, "pid_changed:" + card
+		}
+		// The exact scan bound to the successful command may still be
+		// cached by the agent. It cannot demonstrate a new allocation.
+		reclaimedSample, bound := e.processes[card]
+		if bound && reclaimedSample.pid == sample.pid && sample.at.Equal(reclaimedSample.at) && sample.used == reclaimedSample.used {
+			reusedScan = true
+			continue
+		}
+		if sample.used > idle.used {
+			return false, true, "above_idle_baseline:" + card
+		}
+	}
+	if reusedScan {
+		return true, false, "reclaimed_scan_unchanged"
+	}
+	return true, false, "reclaimed_at_or_below_idle"
+}
+func (m *Manager) runtimeCacheHot(t Target) bool {
+	_, hot, _ := m.runtimeCacheDecision(t)
+	return hot
+}
+
+// RuntimeCacheEvidence exposes the same decisions used by admission. It contains
+// process evidence only, never route fingerprints or endpoint credentials.
+func (m *Manager) RuntimeCacheEvidence() []map[string]any {
+	result := []map[string]any{}
+	for _, t := range m.Targets() {
+		if !managedRuntimeCache(t) {
+			continue
+		}
+		cold, hot, reason := m.runtimeCacheDecision(t)
+		samples, sampleReason := m.cacheSamplesReason(t)
+		export := func(rows map[string]runtimeCacheSample) map[string]any {
+			view := map[string]any{}
+			for card, row := range rows {
+				view[card] = map[string]any{"pid": row.pid, "vram_used_mb": row.used, "sampled_at": row.at}
+			}
+			return view
+		}
+		e := m.cacheEvidence(t)
+		view := map[string]any{"target_id": t.ID, "accelerator_ids": targetAccelerators(t), "last_reclaim": e.reclaimed, "work_since_reclaim": e.worked, "idle_baseline": export(e.idle), "reclaim_samples": export(e.processes), "latest_samples": export(samples), "cold": cold, "hot": hot, "reason": reason, "sample_reason": sampleReason}
+		e.mu.Unlock()
+		if value, ok := m.progress.runtimeVRAM.Load(runtimeCacheNodeID(t)); ok {
+			snapshot := value.(runtimeVRAMSnapshot)
+			view["snapshot_at"], view["snapshot_cadence"] = snapshot.at, snapshot.cadence.String()
+			rows := []RuntimeVRAMObservation{}
+			for _, row := range snapshot.processes {
+				if row.TargetID == t.ID {
+					rows = append(rows, row)
+				}
+			}
+			view["latest_processes"] = rows
+		}
+		result = append(result, view)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i]["target_id"].(string) < result[j]["target_id"].(string) })
+	return result
 }
 
 // RuntimeCacheReclaimSkips reports avoided command round trips. Skips do not

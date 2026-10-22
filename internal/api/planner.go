@@ -32,6 +32,7 @@ func (s *Server) handlePlanner(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.workloads != nil {
+		result["runtime_cache_evidence"] = s.workloads.RuntimeCacheEvidence()
 		view, err := s.workloads.PlannerStatus(r.Context())
 		if err != nil {
 			writeJSON(w, 503, map[string]string{"error": err.Error()})
