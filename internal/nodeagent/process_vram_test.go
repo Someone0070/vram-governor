@@ -370,3 +370,29 @@ func TestProcessVRAMTranslatesHostPIDs(t *testing.T) {
 		t.Fatalf("%+v", rows)
 	}
 }
+
+// An unreadable process (another user's, as seen by the unprivileged agent)
+// is skipped; it must not fail the whole AMD scan.
+func TestProcessVRAMSkipsUnreadableProcesses(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("permission checks do not apply to root")
+	}
+	root := t.TempDir()
+	processFixture(t, root, "10/fdinfo/3", "drm-pdev:\t0000:05:00.0\ndrm-memory-vram:\t1024 KiB\n")
+	locked := filepath.Join(root, "11", "fdinfo")
+	if err := os.MkdirAll(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(locked, 0o755)
+	c := processVRAMCollector{cfg: &Config{NodeID: "node"}, procRoot: root, drmRoot: t.TempDir()}
+	rows, err := c.amdProcesses(context.Background(), map[string]string{"0000:05:00.0": "node-gpu1"}, time.Now())
+	if err != nil {
+		t.Fatalf("unreadable process failed the scan: %v", err)
+	}
+	if len(rows) != 1 || rows[0].PID != 10 {
+		t.Fatalf("%+v", rows)
+	}
+}

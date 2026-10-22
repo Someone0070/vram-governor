@@ -247,7 +247,9 @@ func (c *processVRAMCollector) amdProcesses(ctx context.Context, pci map[string]
 		base := filepath.Join(c.procRoot, entry.Name())
 		fds, err := os.ReadDir(filepath.Join(base, "fdinfo"))
 		if err != nil {
-			if os.IsNotExist(err) {
+			// Processes of other users are not readable by the unprivileged agent;
+			// skip them instead of failing the whole sample (NVIDIA rows included).
+			if os.IsNotExist(err) || os.IsPermission(err) {
 				continue
 			}
 			return nil, err
@@ -260,14 +262,15 @@ func (c *processVRAMCollector) amdProcesses(ctx context.Context, pci map[string]
 			}
 			raw, err := os.ReadFile(filepath.Join(base, "fdinfo", fd.Name()))
 			if err != nil {
-				if os.IsNotExist(err) {
+				if os.IsNotExist(err) || os.IsPermission(err) {
 					continue
 				}
 				return nil, err
 			}
 			info, err := parseProcessFDInfo(string(raw))
 			if err != nil {
-				return nil, err
+				// One malformed fd entry must not discard every other process.
+				continue
 			}
 			if !info.present {
 				continue
