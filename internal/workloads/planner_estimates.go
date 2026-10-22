@@ -12,6 +12,22 @@ import (
 
 func (m *Manager) plannerEstimates(p planner.Placement, views []planner.CapabilityView, records []capability.Record, tier string) planner.Placement {
 	p = planner.ResolveEstimates(p, views, tier)
+	// Historical speed records can outlive a slot/config change. Enforce the
+	// current placement's advertised bound before records enter its curve.
+	if p.Slots > 0 {
+		for n := range p.Rates {
+			if n > p.Slots {
+				delete(p.Rates, n)
+			}
+		}
+		curve := p.Curve[:0]
+		for _, point := range p.Curve {
+			if point.Concurrency > 0 && point.Concurrency <= p.Slots {
+				curve = append(curve, point)
+			}
+		}
+		p.Curve = curve
+	}
 	p = measuredPlacementMemory(p, records)
 	t := m.targetByID(p.ID)
 	if t.StandaloneVRAMVerified && len(p.Cards) > 0 && len(p.VRAMMiB) == 0 {
@@ -33,6 +49,9 @@ func (m *Manager) plannerEstimates(p planner.Placement, views []planner.Capabili
 		p.Rates = map[int]planner.RateDistribution{}
 	}
 	for _, point := range points {
+		if p.Slots > 0 && point.Concurrency > p.Slots {
+			continue
+		}
 		// Finished-request rates are per job at the observed concurrency.
 		// Planner Rates and Curve are aggregate; preserve every measured point.
 		n := float64(point.Concurrency)
@@ -72,6 +91,9 @@ func (m *Manager) plannerEstimates(p planner.Placement, views []planner.Capabili
 	}
 	m.parkWatch.mu.Unlock()
 	for _, point := range curve {
+		if p.Slots > 0 && point.Concurrency > p.Slots {
+			continue
+		}
 		p.CurveEvidence = 1
 		rate := p.Rates[point.Concurrency]
 		rate.Decode = point.Decode

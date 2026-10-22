@@ -263,6 +263,23 @@ func TestThroughputGovernorStopsAdmittingWhenMoreJobsAreSlower(t *testing.T) {
 	}
 }
 
+func TestThroughputGovernorAgesPastMeasuredFairShare(t *testing.T) {
+	mgr, adapter, target, pool := overcommitFixture(t)
+	start := time.Now().Add(-time.Minute)
+	feedCurve(mgr, target.ID, 4, 62, start)
+	feedCurve(mgr, target.ID, 5, 50, start)
+	for _, id := range []string{"a", "b", "c", "d"} {
+		place(mgr, adapter, target, id, 2000, 2000, 500, true)
+	}
+	waiting := &domain.Workload{Request: domain.WorkloadRequest{ID: "starved", Priority: 1}, Status: domain.WorkloadWaiting, CreatedAt: time.Now().Add(-45 * time.Minute)}
+	mgr.placementMu.Lock()
+	_, reason := mgr.poolAdmitForWorkloadLocked(target.ID, pool, 4000, 2000, waiting, "qwen")
+	mgr.placementMu.Unlock()
+	if reason != "" {
+		t.Fatalf("aged request did not receive the next free slot: %q", reason)
+	}
+}
+
 func TestThroughputGovernorPausesWhenFewerJobsWereFaster(t *testing.T) {
 	mgr, adapter, target, _ := overcommitFixture(t)
 	start := time.Now().Add(-time.Minute)

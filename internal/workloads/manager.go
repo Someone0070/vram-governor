@@ -4826,7 +4826,17 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 	}
 	m.reconcileRunningNodeLoss(ctx, rows)
 	m.reconcileRunningGhosts(ctx, rows, time.Now())
+	agedForFairShare := make(map[string]bool)
+	for _, row := range rows {
+		if row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadQueued {
+			agedForFairShare[row.Request.ID] = m.workloadAgedForFairShare(row)
+		}
+	}
 	sort.SliceStable(rows, func(i, j int) bool {
+		iAged, jAged := agedForFairShare[rows[i].Request.ID], agedForFairShare[rows[j].Request.ID]
+		if iAged != jAged {
+			return iAged
+		}
 		iPriority, jPriority := effectiveWorkloadPriority(rows[i]), effectiveWorkloadPriority(rows[j])
 		if iPriority != jPriority {
 			return iPriority > jPriority
@@ -8187,13 +8197,19 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			return nil, false, "accelerator residency recovery in progress", nil
 		}
 		if m.targetActive[target.ID] >= slots {
+			if m.waitedFairShareLocked(target.ID, m.targetActive[target.ID], requirements.Model, workload, time.Now()) {
+				m.placementMu.Unlock()
+				targetFence.RUnlock()
+				m.residencyAdmissionMu.Unlock()
+				return nil, false, "all execution slots are busy; aged admission priority will take the next free slot on this route", nil
+			}
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
 			m.residencyAdmissionMu.Unlock()
 			return nil, false, "all execution slots are busy", nil
 		}
 		if pooled {
-			if _, reason := m.poolAdmitLocked(target.ID, pool, requirements.ContextTokens, m.poolPrompt(workload, requirements), true, requirements.Model); reason != "" {
+			if _, reason := m.poolAdmitForWorkloadLocked(target.ID, pool, requirements.ContextTokens, m.poolPrompt(workload, requirements), workload, requirements.Model); reason != "" {
 				m.placementMu.Unlock()
 				targetFence.RUnlock()
 				m.residencyAdmissionMu.Unlock()

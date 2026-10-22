@@ -115,7 +115,12 @@ func finishObjective(s Snapshot, p Plan) Plan {
 		p.ExpectedCost += math.Max(0, expectedMax-p.Makespan)
 	}
 	scatter := s.PredictionScatter
-	variance += p.ExpectedCost * p.ExpectedCost * (scatter.Mean*scatter.Mean + scatter.PredictiveVariance())
+	// Scatter stores predicted/actual ratios. A ratio near one is accurate;
+	// its bias contribution is the squared distance from one, not its full mean.
+	if scatter.Count > 0 {
+		bias := scatter.Mean - 1
+		variance += p.ExpectedCost * p.ExpectedCost * (bias*bias + scatter.PredictiveVariance())
+	}
 	p.CostSpread = math.Sqrt(variance)
 	return p
 }

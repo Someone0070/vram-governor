@@ -183,6 +183,10 @@ func (m *Manager) placementUsage(p activePlacement) (used int, written int64) {
 // fit. Streaming and background requests use the same admission rule.
 // Callers hold placementMu.
 func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt int, _ bool, models ...string) (bool, string) {
+	return m.poolAdmitForWorkloadLocked(targetID, pool, need, prompt, nil, models...)
+}
+
+func (m *Manager) poolAdmitForWorkloadLocked(targetID string, pool ModelPool, need, prompt int, workload *domain.Workload, models ...string) (bool, string) {
 	reserved, used, running := 0, 0, 0
 	model := ""
 	for _, active := range m.activePlacements {
@@ -197,7 +201,13 @@ func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt 
 	}
 	used = m.runtimePoolUsageLocked(targetID, used)
 	if reason := m.throughputAllowsLocked(targetID, running); reason != "" {
-		return false, reason
+		model := ""
+		if len(models) > 0 {
+			model = models[0]
+		}
+		if workload == nil || !m.waitedFairShareLocked(targetID, running, model, workload, time.Now()) {
+			return false, reason
+		}
 	}
 	if reserved == 0 || reserved+need <= pool.PoolTokens {
 		return false, ""
@@ -213,6 +223,70 @@ func (m *Manager) poolAdmitLocked(targetID string, pool ModelPool, need, prompt 
 		return false, fmt.Sprintf("context pool is full: %d of %d tokens in use, %d more needed", used, pool.PoolTokens, prompt+growth)
 	}
 	return true, ""
+}
+
+// waitedFairShareLocked lets a long-waiting request take a newly free slot
+// after at least one measured job-duration of queueing. The route's observed
+// aggregate curve supplies per-job throughput; active request bounds supply
+// the workload duration. Unknown evidence never triggers aging admission.
+func (m *Manager) waitedFairShareLocked(targetID string, running int, model string, waiting *domain.Workload, now time.Time) bool {
+	if running < 1 || model == "" || waiting.CreatedAt.IsZero() {
+		return false
+	}
+	var output float64
+	for _, row := range m.activePlacements {
+		if row.targetID == targetID && row.outputTokens > 0 {
+			output += float64(row.outputTokens)
+		}
+	}
+	w := &m.parkWatch
+	w.mu.Lock()
+	stat := w.curves[targetID][running]
+	mean := 0.0
+	if stat != nil && stat.trusted(now) {
+		mean = stat.mean
+	}
+	w.mu.Unlock()
+	if output <= 0 || mean <= 0 {
+		return false
+	}
+	bound := output / mean
+	if bound <= 0 {
+		return false
+	}
+	return now.Sub(waiting.CreatedAt) >= time.Duration(bound*float64(time.Second))
+}
+
+func (m *Manager) workloadAgedForFairShare(waiting *domain.Workload) bool {
+	if waiting == nil || (waiting.Status != domain.WorkloadWaiting && waiting.Status != domain.WorkloadQueued) {
+		return false
+	}
+	model := workloadModel(waiting)
+	if model == "" {
+		return false
+	}
+	targets := m.Targets()
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
+	for _, target := range targets {
+		if !target.Enabled || target.Cloud {
+			continue
+		}
+		pool, ok := modelPool(target, model)
+		if !ok || pool.Slots <= 0 {
+			continue
+		}
+		running := 0
+		for _, active := range m.activePlacements {
+			if active.targetID == target.ID {
+				running++
+			}
+		}
+		if m.waitedFairShareLocked(target.ID, running, model, waiting, time.Now()) {
+			return true
+		}
+	}
+	return false
 }
 
 // clearParkHoldLocked notes a job leaving a route: the paused run ending

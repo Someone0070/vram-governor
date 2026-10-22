@@ -59,6 +59,17 @@ func groups(s Snapshot) []group {
 	return out
 }
 func valid(s Snapshot, p Placement, jobs []Job) bool {
+	// A transferred estimate may seed exploration, but it cannot displace a
+	// measured resident route that can serve this work. This preserves measured
+	// service while still allowing the exploration policy to select a trial.
+	if !selectedCurrent(s, p) {
+		for _, resident := range s.Placements {
+			if resident.Model == p.Model && !resident.SpeedUnknown && speedKnown(resident, jobs) &&
+				resident.DecodeEvidence > 0 && p.DecodeEvidence > resident.DecodeEvidence {
+				return false
+			}
+		}
+	}
 	for _, old := range s.Placements {
 		if overlap(old, p) && !Same(old, p) && (runtimeRunning(s, old) || old.UnloadSeconds < 0) {
 			return false

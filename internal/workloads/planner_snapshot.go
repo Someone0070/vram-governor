@@ -351,6 +351,15 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			m.parkWatch.mu.Unlock()
 			s.Candidates = append(s.Candidates, p)
 			resident := containsString(t.ResidentModels, model)
+			// Running work is authoritative evidence that this target currently
+			// hosts the model. Residency projections can lag admission/runtime
+			// state, and omitting this placement makes Keep model a cold reload.
+			for _, job := range s.Jobs {
+				if job.Running && job.PlacementID == t.ID && job.Model == model {
+					resident = true
+					break
+				}
+			}
 			for _, r := range residencies {
 				if r.TargetID == t.ID && r.Model == model && r.ObservedTier == domain.ResidencyHotVRAM {
 					resident = true

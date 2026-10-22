@@ -3,8 +3,10 @@ package planner
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
+	"vram-governor/internal/capability"
 )
 
 func scenario27(n int, output float64) Snapshot {
@@ -207,5 +209,18 @@ func TestSearchWithBudgetCapsWorkAndRemainsDeterministic(t *testing.T) {
 	b := SearchWithBudget(s, 1)
 	if !reflect.DeepEqual(a, b) {
 		t.Fatal("work cap depends on execution timing")
+	}
+}
+
+func TestKeepMakespanUsesPerJobDurationAcrossSlots(t *testing.T) {
+	p := Placement{ID: "split", NodeID: "node", Model: "gemma-4-31b-it", Cards: []string{"gpu0", "gpu1", "gpu2"}, Slots: 4, Context: 10000, MaxContext: 10000, DecodeTPS: 5, Efficiency: 1, Rates: map[int]RateDistribution{4: {Decode: capability.Distribution{Mean: 20}}}}
+	s := Snapshot{Nodes: []Node{{ID: "node", Cards: []Card{{ID: "gpu0"}, {ID: "gpu1"}, {ID: "gpu2"}}}}, Placements: []Placement{p}}
+	for i := 0; i < 9; i++ {
+		s.Jobs = append(s.Jobs, Job{ID: fmt.Sprintf("gemma-%d", i), Model: p.Model, OutputTokens: 1500, Context: 1500})
+	}
+	keep := Keep(s)
+	want := float64(len(s.Jobs)) * 300 / float64(p.Slots)
+	if len(keep.Unplaced) != 0 || math.Abs(keep.Makespan-want) > 300 {
+		t.Fatalf("keep makespan=%v want approximately %v, plan=%+v", keep.Makespan, want, keep)
 	}
 }

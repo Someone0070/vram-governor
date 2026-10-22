@@ -198,3 +198,25 @@ func TestHistoricalConcurrencyCountsSimultaneousOverlap(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestProductionCurveClipsHistoryToPlacementSlots(t *testing.T) {
+	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	defer m.Close()
+	var records []capability.Record
+	for _, sample := range []struct {
+		n      int
+		decode float64
+	}{{1, 7}, {5, 38}, {6, 66}, {7, 19}} {
+		speed := capability.SpeedObservation{Model: "gemma-4-31b-it", TargetID: "split", Concurrency: sample.n, DecodeTPS: sample.decode, PromptTPS: 6}
+		records = append(records, capability.Record{Speed: &speed})
+	}
+	p := m.plannerEstimates(planner.Placement{ID: "split", Model: "gemma-4-31b-it", Slots: 4, Context: 65536, Curve: []planner.Speed{{Concurrency: 1, DecodeTPS: 7}}}, nil, records, "disk")
+	if len(p.Curve) != 1 || p.Curve[0].Concurrency != 1 {
+		t.Fatalf("curve exceeds four slots: %+v", p.Curve)
+	}
+	for n := range p.Rates {
+		if n > 4 {
+			t.Fatalf("rate evidence exceeds four slots: %v", p.Rates)
+		}
+	}
+}
