@@ -38,6 +38,7 @@ func QueryGPUTelemetry(ctx context.Context) ([]wsproto.AcceleratorTelemetry, err
 				// models across both; report the AMD cards too, numbered after
 				// the NVIDIA ones so accelerator ids stay unique.
 				if amd, amdErr := queryAMDGPUTelemetry(ctx, "/sys/class/drm"); amdErr == nil {
+					amd = withoutReportedCards(rows, amd)
 					for i := range amd {
 						amd[i].Index = len(rows) + i
 					}
@@ -133,4 +134,34 @@ func parseNvidiaSMICSV(csv string) ([]wsproto.AcceleratorTelemetry, error) {
 func optionalFloat(value string) float64 {
 	parsed, _ := strconv.ParseFloat(strings.TrimSpace(value), 64)
 	return parsed
+}
+
+// withoutReportedCards drops amdgpu cards the nvidia-smi query already
+// listed: the same PCI address, or an nvidia-smi stand-in that reports an AMD
+// card (the 780M node advertised its one iGPU twice, doubling fleet VRAM).
+// The nvidia-smi row is kept because targets may already be bound to its id.
+func withoutReportedCards(reported, amd []wsproto.AcceleratorTelemetry) []wsproto.AcceleratorTelemetry {
+	buses := map[string]bool{}
+	standIns := 0
+	for _, row := range reported {
+		if row.PCIBusID != "" {
+			buses[strings.ToLower(row.PCIBusID)] = true
+		}
+		name := strings.ToLower(row.Name)
+		if strings.Contains(name, "radeon") || strings.HasPrefix(name, "amd ") {
+			standIns++
+		}
+	}
+	out := make([]wsproto.AcceleratorTelemetry, 0, len(amd))
+	for _, card := range amd {
+		if card.PCIBusID != "" && buses[strings.ToLower(card.PCIBusID)] {
+			continue
+		}
+		if standIns > 0 {
+			standIns--
+			continue
+		}
+		out = append(out, card)
+	}
+	return out
 }
