@@ -134,7 +134,10 @@ type WorkloadRequest struct {
 	CompatibilityToken     string                 `json:"compatibility_token,omitempty"`
 	Payload                json.RawMessage        `json:"payload,omitempty"`
 	ArtifactRefs           []string               `json:"artifact_refs,omitempty"`
-	ItemID                 string                 `json:"item_id"`
+	// ComfyInputPaths preserves each gateway upload's exact node-visible path
+	// while keeping artifact storage identities separate from Comfy filenames.
+	ComfyInputPaths map[string]string `json:"comfy_input_paths,omitempty"`
+	ItemID          string            `json:"item_id"`
 	// PinnedTargetID restricts placement to one target. It is set by the
 	// controller itself (the LB-hosted ComfyUI); client requests cannot set it.
 	PinnedTargetID   string                  `json:"pinned_target_id,omitempty"`

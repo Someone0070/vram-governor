@@ -1279,6 +1279,10 @@ func (m *Manager) nodeControlForTarget(ctx context.Context, target Target) (Node
 }
 
 func (m *Manager) RegisterTarget(target Target) {
+	if target.ComfyInventoryPolicy != "" && target.ComfyInventoryPolicy != "allow" && target.ComfyInventoryPolicy != "deny" {
+		m.log.Warn("rejecting target with invalid Comfy inventory policy", "target", target.ID)
+		return
+	}
 	if err := validateCapacityByteFields(target); err != nil {
 		m.log.Warn("rejecting target with invalid byte envelope", "target", target.ID, "error", err)
 		return
@@ -5559,6 +5563,8 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	modelDemand := m.modelAdmissionDemand(ctx, w, req.Model)
 	fastest := m.fastestPooledRouteForDemand(ctx, targets, w, req, speedViews, modelDemand)
 	var blockers []string
+	comfyGraphFailure := ""
+	comfyPolicyFailure := ""
 	loadFailures := 0
 	loadFailureBlocker := ""
 	contextTooLarge := 0
@@ -5660,7 +5666,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		for _, model := range req.RequiredModels {
 			// The web UI's ComfyUI checks its own models and nodes and reports
 			// failures to the browser (node_errors) more precisely than the LB.
-			if target.ComfyUI {
+			if target.ComfyUI || target.Adapter == "comfy" && builtInComfyHTTPAdapter(adapter) {
 				break
 			}
 			if !containsString(target.Models, model) {
@@ -5681,7 +5687,18 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			var schemaErr error
 			comfyProof, schemaErr = m.ComfySchema(ctx, target, comfySchemaGeneration, w.Request)
 			if schemaErr != nil {
+				var graphErr *comfyGraphValidationError
+				if errors.As(schemaErr, &graphErr) {
+					comfyGraphFailure = comfyGraphFailureResponse(graphErr)
+					blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, target.ID+": "+schemaErr.Error()))
+					continue
+				}
 				blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, target.ID+": workflow schema unavailable or incompatible"))
+				continue
+			}
+			if policyBlocker := comfyInventoryPolicyBlocker(target, req); policyBlocker != "" {
+				comfyPolicyFailure = policyBlocker
+				blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, target.ID+": "+policyBlocker))
 				continue
 			}
 		}
@@ -5855,7 +5872,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			// An empty list means a statically configured backend with unknown
 			// inventory. Discovered Comfy backends advertise the complete class
 			// set, so absence there is authoritative.
-			if len(target.CustomNodes) > 0 && !containsString(target.CustomNodes, node) {
+			if !(target.Adapter == "comfy" && builtInComfyHTTPAdapter(adapter)) && len(target.CustomNodes) > 0 && !containsString(target.CustomNodes, node) {
 				missingNode = true
 				break
 			}
@@ -6424,9 +6441,12 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	blockerCode := dominantBlockerCode(codes)
 	// A model's per-request maximum is fixed: a request beyond it on every
 	// route would only wait until its deadline.
-	permanentlyBlocked := loadFailures > 0 || contextTooLarge > 0
+	permanentlyBlocked := loadFailures > 0 || contextTooLarge > 0 || comfyGraphFailure != "" || comfyPolicyFailure != ""
 	for _, code := range codes {
 		permanentlyBlocked = permanentlyBlocked && code == domain.BlockerRuntimeUnsupported
+	}
+	if comfyGraphFailure != "" || comfyPolicyFailure != "" {
+		permanentlyBlocked = true
 	}
 	if w.Request.Plane == domain.PlaneCreatorStudio && !creatorProfileMatched {
 		// No profile serves this operation anywhere; other targets' transient
@@ -6452,6 +6472,31 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			}
 		}
 	}
+	if comfyGraphFailure != "" {
+		for _, blocker := range blockers {
+			if strings.Contains(blocker, "Comfy graph validation failed:") {
+				primaryBlocker = blocker
+				break
+			}
+		}
+	}
+	if comfyPolicyFailure != "" {
+		primaryBlocker = comfyPolicyFailure
+	}
+	if strings.EqualFold(w.Request.Adapter, "comfy") && !permanentlyBlocked {
+		reason := "waiting for an execution slot"
+		for _, blocker := range blockers {
+			if strings.Contains(blocker, "accelerator is busy") || strings.Contains(blocker, "running or queued work") {
+				reason = "waiting for shared-card work to drain"
+				break
+			}
+		}
+		if !estimatedStart.IsZero() {
+			primaryBlocker = fmt.Sprintf("%s; estimated start %s", reason, estimatedStart.UTC().Format(time.RFC3339))
+		} else {
+			primaryBlocker = reason + "; ETA unavailable until a route duration is measured"
+		}
+	}
 	w.Decision = domain.AdmissionDecision{Admitted: false, Blocker: primaryBlocker, BlockerCode: blockerCode, EstimatedStart: &estimatedStart, EstimatedEnd: &estimatedEnd, Confidence: estimateConfidence, Alternatives: blockers}
 	if protectedUntil != nil {
 		// A min_residency window is a known instant, not a statistical guess:
@@ -6461,7 +6506,23 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		w.Decision.RetryAfter = &retry
 	}
 	w.UpdatedAt = time.Now().UTC()
-	if w.Request.QueuePolicy == domain.QueueFailFast {
+	if comfyGraphFailure != "" {
+		for _, blocker := range blockers {
+			if strings.Contains(blocker, "Comfy graph validation failed:") {
+				w.Decision.Blocker = blocker
+				break
+			}
+		}
+		w.Status = domain.WorkloadRejected
+		w.Error = "comfy backend returned 400: " + comfyGraphFailure
+		now := time.Now().UTC()
+		w.FinishedAt = &now
+	} else if comfyPolicyFailure != "" {
+		w.Status = domain.WorkloadRejected
+		w.Error = comfyPolicyFailure
+		now := time.Now().UTC()
+		w.FinishedAt = &now
+	} else if w.Request.QueuePolicy == domain.QueueFailFast {
 		// Keep the generic first line for older clients; the real per-target
 		// causes stay in Alternatives and drive BlockerCode.
 		w.Decision.Blocker = "no eligible capacity (fail_fast)"

@@ -12,6 +12,30 @@ import (
 	"vram-governor/internal/store"
 )
 
+func TestComfyWorkloadAgesAfterMeasuredSharedLLMTurn(t *testing.T) {
+	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	defer m.Close()
+	now := time.Now()
+	m.RegisterTarget(Target{ID: "comfy", Adapter: "comfy", AcceleratorID: "gpu0", Enabled: true, Slots: 1})
+	m.RegisterTarget(Target{ID: "llm", Adapter: "llamacpp", AcceleratorID: "gpu0", Enabled: true, Slots: 1})
+	waiting := &domain.Workload{Request: domain.WorkloadRequest{ID: "comfy-wait", Adapter: "comfy"}, Status: domain.WorkloadWaiting, CreatedAt: now.Add(-3 * time.Second)}
+	m.placementMu.Lock()
+	m.activePlacements = make(map[string]activePlacement)
+	m.activePlacements["llm-active"] = activePlacement{workloadID: "llm-active", targetID: "llm", acceleratorID: "gpu0", outputTokens: 20}
+	m.placementMu.Unlock()
+	m.parkWatch.mu.Lock()
+	m.parkWatch.curves = make(map[string]map[int]*tpsStat)
+	m.parkWatch.curves["llm"] = map[int]*tpsStat{1: {mean: 10, count: curveMinSamples, last: now}}
+	m.parkWatch.mu.Unlock()
+	if !m.workloadAgedForFairShare(waiting) {
+		t.Fatal("Comfy did not age after one measured 2s LLM turn on the shared card")
+	}
+	waiting.CreatedAt = now.Add(-time.Second)
+	if m.workloadAgedForFairShare(waiting) {
+		t.Fatal("Comfy aged before one measured LLM turn elapsed")
+	}
+}
+
 // parkingAdapter is a background-run adapter whose runs report set progress
 // and record pauses.
 type parkingAdapter struct {

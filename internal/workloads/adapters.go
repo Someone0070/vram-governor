@@ -13,6 +13,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -2782,13 +2783,27 @@ func (a *HTTPAdapter) stageComfyInputs(ctx context.Context, req domain.WorkloadR
 		}
 		var body bytes.Buffer
 		writer := multipart.NewWriter(&body)
-		part, err := writer.CreateFormFile("image", artifactID)
+		name, subfolder := comfyStagingLocation(req.Payload, artifact.ID, artifact.Name)
+		if inputPath := req.ComfyInputPaths[artifact.ID]; inputPath != "" {
+			inputPath = strings.ReplaceAll(inputPath, "\\", "/")
+			name, subfolder = path.Base(inputPath), path.Dir(inputPath)
+			if subfolder == "." {
+				subfolder = ""
+			}
+		}
+		part, err := writer.CreateFormFile("image", name)
 		if err == nil {
 			_, err = io.Copy(part, reader)
 		}
 		reader.Close()
 		if err == nil {
 			err = writer.WriteField("type", "input")
+		}
+		if err == nil {
+			err = writer.WriteField("subfolder", subfolder)
+		}
+		if err == nil {
+			err = writer.WriteField("overwrite", "true")
 		}
 		closeErr := writer.Close()
 		if err != nil {
@@ -2816,6 +2831,57 @@ func (a *HTTPAdapter) stageComfyInputs(ctx context.Context, req domain.WorkloadR
 		}
 	}
 	return nil
+}
+
+func comfyStagingLocation(payload json.RawMessage, artifactID, artifactName string) (string, string) {
+	name := artifactName
+	var envelope struct {
+		Prompt map[string]struct {
+			Class  string                     `json:"class_type"`
+			Inputs map[string]json.RawMessage `json:"inputs"`
+		} `json:"prompt"`
+		ManagedChunks []struct {
+			Prompt map[string]struct {
+				Class  string                     `json:"class_type"`
+				Inputs map[string]json.RawMessage `json:"inputs"`
+			} `json:"prompt"`
+		} `json:"managed_chunks"`
+	}
+	_ = json.Unmarshal(payload, &envelope)
+	graphs := []map[string]struct {
+		Class  string                     `json:"class_type"`
+		Inputs map[string]json.RawMessage `json:"inputs"`
+	}{envelope.Prompt}
+	for _, chunk := range envelope.ManagedChunks {
+		graphs = append(graphs, chunk.Prompt)
+	}
+	for _, graph := range graphs {
+		for _, node := range graph {
+			if !strings.HasPrefix(node.Class, "Load") {
+				continue
+			}
+			for _, key := range []string{"image", "video", "audio", "file"} {
+				var ref string
+				if json.Unmarshal(node.Inputs[key], &ref) != nil || (ref != artifactID && ref != artifactName && path.Base(ref) != artifactName) {
+					continue
+				}
+				if ref == artifactID {
+					name = artifactID
+				} else {
+					name = path.Base(ref)
+				}
+				subfolder := path.Dir(ref)
+				if subfolder == "." || ref == artifactID || ref == artifactName {
+					subfolder = ""
+				}
+				if subfolder == "" {
+					_ = json.Unmarshal(node.Inputs["subfolder"], &subfolder)
+				}
+				return name, strings.Trim(subfolder, "/")
+			}
+		}
+	}
+	return artifactID, ""
 }
 
 func (a *HTTPAdapter) collectComfyOutputs(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, raw json.RawMessage, target Target) (json.RawMessage, []string, error) {

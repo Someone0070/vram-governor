@@ -17,9 +17,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"vram-governor/internal/domain"
@@ -35,6 +35,27 @@ const (
 )
 
 var errComfyDiscoveryUnavailable = errors.New("Comfy discovery unavailable")
+
+// comfyGraphValidationError is a property of the submitted graph, rather
+// than a failure to reach or understand the live ComfyUI catalog.
+type comfyGraphValidationError struct {
+	NodeID   string
+	NodePath string
+	Class    string
+	Input    string
+	Reason   string
+}
+
+func (e *comfyGraphValidationError) Error() string {
+	where := e.NodePath
+	if where == "" {
+		where = e.NodeID
+	}
+	if e.Input != "" {
+		where += "." + e.Input
+	}
+	return fmt.Sprintf("Comfy graph validation failed: %s (%s): %s", where, e.Class, e.Reason)
+}
 
 type ComfyDiscoveryTarget struct {
 	Target     Target
@@ -89,7 +110,9 @@ func (m *Manager) ComfyDiscoveryTargets(ctx context.Context, egress string) ([]C
 			continue
 		}
 		if t.NodeID != "" {
-			if m.nodes == nil { continue }
+			if m.nodes == nil {
+				continue
+			}
 			node, err := m.nodes.GetNode(ctx, t.NodeID)
 			if err != nil || node == nil || node.Observed.Connectivity != domain.ConnectivityConnected || !node.Observed.Ready || node.SchedulingState != domain.SchedulingEnabled || !node.Desired.SchedulingEnabled {
 				continue
@@ -147,7 +170,9 @@ func cloneComfyTarget(t Target) Target {
 }
 
 func cloneJSONSchema(schema domain.JSONSchema) domain.JSONSchema {
-	if schema == nil { return nil }
+	if schema == nil {
+		return nil
+	}
 	cloned, _ := cloneJSONValue(map[string]any(schema)).(map[string]any)
 	return domain.JSONSchema(cloned)
 }
@@ -156,11 +181,15 @@ func cloneJSONValue(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
 		copyMap := make(map[string]any, len(typed))
-		for key, child := range typed { copyMap[key] = cloneJSONValue(child) }
+		for key, child := range typed {
+			copyMap[key] = cloneJSONValue(child)
+		}
 		return copyMap
 	case []any:
 		copySlice := make([]any, len(typed))
-		for i, child := range typed { copySlice[i] = cloneJSONValue(child) }
+		for i, child := range typed {
+			copySlice[i] = cloneJSONValue(child)
+		}
 		return copySlice
 	default:
 		return value
@@ -173,7 +202,9 @@ func validComfyEndpoint(raw string) bool {
 }
 
 func copyComfyHTTPClient(client *http.Client) *http.Client {
-	if client == nil { client = http.DefaultClient }
+	if client == nil {
+		client = http.DefaultClient
+	}
 	clientCopy := *client
 	clientCopy.Timeout = comfyFetchTimeout
 	clientCopy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -187,7 +218,9 @@ func comfyRouteURL(endpoint, route string) (string, error) {
 	}
 	escapedPath := strings.TrimRight(u.EscapedPath(), "/") + "/" + route
 	decodedPath, err := url.PathUnescape(escapedPath)
-	if err != nil { return "", errComfyDiscoveryUnavailable }
+	if err != nil {
+		return "", errComfyDiscoveryUnavailable
+	}
 	u.Path, u.RawPath = decodedPath, escapedPath
 	return u.String(), nil
 }
@@ -273,11 +306,16 @@ func (m *Manager) ComfyFleetDiscovery(ctx context.Context, egress string) (Comfy
 			if result.err == nil {
 				for name, class := range result.info {
 					sanitized, err := sanitizeComfyClassDefinition(class)
-					if !comfyNodeClassName(name) || err != nil { delete(result.info, name); continue }
+					if !comfyNodeClassName(name) || err != nil {
+						delete(result.info, name)
+						continue
+					}
 					result.info[name] = sanitized
 				}
 			}
-			if result.err == nil && !m.ComfyTargetStillCurrent(target) { result.err = errComfyDiscoveryUnavailable }
+			if result.err == nil && !m.ComfyTargetStillCurrent(target) {
+				result.err = errComfyDiscoveryUnavailable
+			}
 			results[i] = result
 		}(i, target)
 	}
@@ -292,14 +330,20 @@ func (m *Manager) ComfyFleetDiscovery(ctx context.Context, egress string) (Comfy
 		}
 		composed.Available++
 		keys := make([]string, 0, len(result.info))
-		for key := range result.info { keys = append(keys, key) }
+		for key := range result.info {
+			keys = append(keys, key)
+		}
 		sort.Strings(keys)
 		for _, class := range keys {
-			if conflictedClass[class] { continue }
+			if conflictedClass[class] {
+				continue
+			}
 			previous, found := composed.ObjectInfo[class]
 			if !found && !seenClass[class] {
 				composedBytes += len(class) + len(result.info[class])
-				if composedBytes > comfyObjectInfoLimit { return ComfyDiscoveryResult{}, errComfyDiscoveryUnavailable }
+				if composedBytes > comfyObjectInfoLimit {
+					return ComfyDiscoveryResult{}, errComfyDiscoveryUnavailable
+				}
 				composed.ObjectInfo[class] = append(json.RawMessage(nil), result.info[class]...)
 				seenClass[class] = true
 			} else if found && !bytes.Equal(previous, result.info[class]) {
@@ -319,20 +363,33 @@ func (m *Manager) ComfyFleetDiscovery(ctx context.Context, egress string) (Comfy
 	composed.Conflicts = compactComfyConflictStrings(composed.Conflicts)
 	sort.Slice(composed.Devices, func(i, j int) bool {
 		left, right := composed.Devices[i], composed.Devices[j]
-		leftTarget, _ := left["target_id"].(string); rightTarget, _ := right["target_id"].(string)
-		if leftTarget != rightTarget { return leftTarget < rightTarget }
+		leftTarget, _ := left["target_id"].(string)
+		rightTarget, _ := right["target_id"].(string)
+		if leftTarget != rightTarget {
+			return leftTarget < rightTarget
+		}
 		return fmt.Sprint(left["index"]) < fmt.Sprint(right["index"])
 	})
-	if composed.Available == 0 { return ComfyDiscoveryResult{}, errComfyDiscoveryUnavailable }
+	if composed.Available == 0 {
+		return ComfyDiscoveryResult{}, errComfyDiscoveryUnavailable
+	}
 	encoded, err := json.Marshal(composed.ObjectInfo)
-	if err != nil || len(encoded) > comfyObjectInfoLimit { return ComfyDiscoveryResult{}, errComfyDiscoveryUnavailable }
+	if err != nil || len(encoded) > comfyObjectInfoLimit {
+		return ComfyDiscoveryResult{}, errComfyDiscoveryUnavailable
+	}
 	return composed, nil
 }
 
 func compactComfyConflictStrings(items []string) []string {
-	if len(items) < 2 { return items }
+	if len(items) < 2 {
+		return items
+	}
 	out := items[:1]
-	for _, item := range items[1:] { if item != out[len(out)-1] { out = append(out, item) } }
+	for _, item := range items[1:] {
+		if item != out[len(out)-1] {
+			out = append(out, item)
+		}
+	}
 	return out
 }
 
@@ -340,11 +397,16 @@ func safeComfyDevices(targetID string, stats map[string]any) []map[string]any {
 	var devices []map[string]any
 	deviceValues, _ := stats["devices"].([]any)
 	for _, raw := range deviceValues {
-		device, ok := raw.(map[string]any); if !ok { continue }
+		device, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
 		clean := map[string]any{"target_id": targetID}
 		clean["available"] = true
 		for _, key := range []string{"name", "type", "index", "vram_total", "vram_free", "torch_vram_total", "torch_vram_free"} {
-			if value, exists := device[key]; exists && safeStatPrimitive(value) { clean[key] = value }
+			if value, exists := device[key]; exists && safeStatPrimitive(value) {
+				clean[key] = value
+			}
 		}
 		devices = append(devices, clean)
 	}
@@ -352,12 +414,27 @@ func safeComfyDevices(targetID string, stats map[string]any) []map[string]any {
 }
 
 func safeStatPrimitive(value any) bool {
-	switch v := value.(type) { case string: return len(v) <= 256 && !strings.ContainsAny(v, "\\/@") && !strings.Contains(v, "://"); case float64: return v >= 0 && v < 1e18; case bool: return true; default: return false }
+	switch v := value.(type) {
+	case string:
+		return len(v) <= 256 && !strings.ContainsAny(v, "\\/@") && !strings.Contains(v, "://")
+	case float64:
+		return v >= 0 && v < 1e18
+	case bool:
+		return true
+	default:
+		return false
+	}
 }
 
 func safeComfyClassName(value string) bool {
-	if value == "" || len(value) > 256 { return false }
-	for _, r := range value { if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-') { return false } }
+	if value == "" || len(value) > 256 {
+		return false
+	}
+	for _, r := range value {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-') {
+			return false
+		}
+	}
 	return true
 }
 
@@ -380,9 +457,13 @@ func comfyNodeClassName(value string) bool {
 
 func mergeComfySchemaEnums(leftRaw, rightRaw json.RawMessage) (json.RawMessage, bool) {
 	var left, right any
-	if json.Unmarshal(leftRaw, &left) != nil || json.Unmarshal(rightRaw, &right) != nil { return nil, false }
+	if json.Unmarshal(leftRaw, &left) != nil || json.Unmarshal(rightRaw, &right) != nil {
+		return nil, false
+	}
 	merged, compatible := mergeComfySchemaValue(left, right, nil)
-	if !compatible { return nil, false }
+	if !compatible {
+		return nil, false
+	}
 	body, err := json.Marshal(merged)
 	return body, err == nil
 }
@@ -390,63 +471,151 @@ func mergeComfySchemaEnums(leftRaw, rightRaw json.RawMessage) (json.RawMessage, 
 func mergeComfySchemaValue(left, right any, path []string) (any, bool) {
 	switch l := left.(type) {
 	case map[string]any:
-		r, ok := right.(map[string]any); if !ok || len(l) != len(r) { return nil, false }
+		r, ok := right.(map[string]any)
+		if !ok || len(l) != len(r) {
+			return nil, false
+		}
 		out := make(map[string]any, len(l))
-		for key, lv := range l { rv, exists := r[key]; if !exists { return nil, false }; merged, ok := mergeComfySchemaValue(lv, rv, append(path, key)); if !ok { return nil, false }; out[key] = merged }
+		for key, lv := range l {
+			rv, exists := r[key]
+			if !exists {
+				return nil, false
+			}
+			merged, ok := mergeComfySchemaValue(lv, rv, append(path, key))
+			if !ok {
+				return nil, false
+			}
+			out[key] = merged
+		}
 		return out, true
 	case []any:
-		r, ok := right.([]any); if !ok || len(l) != len(r) { return nil, false }
+		r, ok := right.([]any)
+		if !ok || len(l) != len(r) {
+			return nil, false
+		}
 		if len(path) == 3 && path[0] == "input" && (path[1] == "required" || path[1] == "optional") && len(l) > 0 {
 			if kind, ok := l[0].(string); ok && (kind == "COMBO" || kind == "COMFY_DYNAMICCOMBO_V3") && reflect.DeepEqual(kind, r[0]) && len(l) == 2 {
-				leftOptions, leftOK := l[1].(map[string]any); rightOptions, rightOK := r[1].(map[string]any)
+				leftOptions, leftOK := l[1].(map[string]any)
+				rightOptions, rightOK := r[1].(map[string]any)
 				if leftOK && rightOK && len(leftOptions) == len(rightOptions) {
 					out := make(map[string]any, len(leftOptions))
 					for key, leftValue := range leftOptions {
-						rightValue, exists := rightOptions[key]; if !exists { return nil, false }
+						rightValue, exists := rightOptions[key]
+						if !exists {
+							return nil, false
+						}
 						if key == "options" {
-							leftChoices, lok := primitiveChoices(leftValue); rightChoices, rok := primitiveChoices(rightValue)
-							if !lok || !rok { return nil, false }
+							leftChoices, lok := primitiveChoices(leftValue)
+							rightChoices, rok := primitiveChoices(rightValue)
+							if !lok || !rok {
+								return nil, false
+							}
 							union := make(map[string]any)
-							for _, choices := range [][]any{leftChoices,rightChoices} { for _, choice := range choices { encoded, err := json.Marshal(choice); if err != nil { return nil, false }; union[string(encoded)] = choice } }
-							keys := make([]string,0,len(union)); for key := range union { keys=append(keys,key) }; sort.Strings(keys)
-							choices := make([]any,0,len(keys)); for _, key := range keys { choices=append(choices,union[key]) }; out[key]=choices
-						} else { merged, compatible := mergeComfySchemaValue(leftValue,rightValue,append(path,key)); if !compatible { return nil,false }; out[key]=merged }
+							for _, choices := range [][]any{leftChoices, rightChoices} {
+								for _, choice := range choices {
+									encoded, err := json.Marshal(choice)
+									if err != nil {
+										return nil, false
+									}
+									union[string(encoded)] = choice
+								}
+							}
+							keys := make([]string, 0, len(union))
+							for key := range union {
+								keys = append(keys, key)
+							}
+							sort.Strings(keys)
+							choices := make([]any, 0, len(keys))
+							for _, key := range keys {
+								choices = append(choices, union[key])
+							}
+							out[key] = choices
+						} else {
+							merged, compatible := mergeComfySchemaValue(leftValue, rightValue, append(path, key))
+							if !compatible {
+								return nil, false
+							}
+							out[key] = merged
+						}
 					}
-					return []any{kind,out},true
+					return []any{kind, out}, true
 				}
 			}
-			leftChoices, leftOK := primitiveChoices(l[0]); rightChoices, rightOK := primitiveChoices(r[0])
+			leftChoices, leftOK := primitiveChoices(l[0])
+			rightChoices, rightOK := primitiveChoices(r[0])
 			if leftOK && rightOK {
 				union := make(map[string]any)
-				add := func(values []any) bool { for _, value := range values { keyBytes, err := json.Marshal(value); if err != nil { return false }; union[string(keyBytes)] = value }; return true }
-				if !add(leftChoices) || !add(rightChoices) { return nil, false }
-				keys := make([]string, 0, len(union)); for key := range union { keys = append(keys, key) }; sort.Strings(keys)
-				choices := make([]any, 0, len(keys)); for _, key := range keys { choices = append(choices, union[key]) }
-				out := append([]any(nil), l...); out[0] = choices
-				for i := 1; i < len(l); i++ { merged, ok := mergeComfySchemaValue(l[i], r[i], append(path, fmt.Sprint(i))); if !ok { return nil, false }; out[i] = merged }
+				add := func(values []any) bool {
+					for _, value := range values {
+						keyBytes, err := json.Marshal(value)
+						if err != nil {
+							return false
+						}
+						union[string(keyBytes)] = value
+					}
+					return true
+				}
+				if !add(leftChoices) || !add(rightChoices) {
+					return nil, false
+				}
+				keys := make([]string, 0, len(union))
+				for key := range union {
+					keys = append(keys, key)
+				}
+				sort.Strings(keys)
+				choices := make([]any, 0, len(keys))
+				for _, key := range keys {
+					choices = append(choices, union[key])
+				}
+				out := append([]any(nil), l...)
+				out[0] = choices
+				for i := 1; i < len(l); i++ {
+					merged, ok := mergeComfySchemaValue(l[i], r[i], append(path, fmt.Sprint(i)))
+					if !ok {
+						return nil, false
+					}
+					out[i] = merged
+				}
 				return out, true
 			}
 		}
-		out := make([]any, len(l)); for i := range l { merged, ok := mergeComfySchemaValue(l[i], r[i], append(path, fmt.Sprint(i))); if !ok { return nil, false }; out[i] = merged }; return out, true
+		out := make([]any, len(l))
+		for i := range l {
+			merged, ok := mergeComfySchemaValue(l[i], r[i], append(path, fmt.Sprint(i)))
+			if !ok {
+				return nil, false
+			}
+			out[i] = merged
+		}
+		return out, true
 	default:
 		return left, reflect.DeepEqual(left, right)
 	}
 }
 
 func primitiveChoices(value any) ([]any, bool) {
-	items, ok := value.([]any); if !ok || len(items) == 0 { return nil, false }
-	for _, item := range items { switch item.(type) { case string, bool, float64: default: return nil, false } }
+	items, ok := value.([]any)
+	if !ok || len(items) == 0 {
+		return nil, false
+	}
+	for _, item := range items {
+		switch item.(type) {
+		case string, bool, float64:
+		default:
+			return nil, false
+		}
+	}
 	return items, true
 }
 
 // ComfySchema fetches a candidate's live schema and binds its digest to the
 // exact target identity/generation. A mock adapter is intentionally excluded.
 type comfySchemaProof struct {
-	targetID          string
-	targetIdentity    string
-	targetGeneration  uint64
-	graphDigest       string
-	schemaDigest      string
+	targetID         string
+	targetIdentity   string
+	targetGeneration uint64
+	graphDigest      string
+	schemaDigest     string
 }
 
 func (m *Manager) ComfySchema(ctx context.Context, expected Target, generation uint64, request domain.WorkloadRequest) (comfySchemaProof, error) {
@@ -457,15 +626,23 @@ func (m *Manager) ComfySchema(ctx context.Context, expected Target, generation u
 	adapter := m.adapters[expected.Adapter]
 	m.mu.RUnlock()
 	httpAdapter, ok := adapter.(*HTTPAdapter)
-	if !ok || httpAdapter.kind != "comfy" { return comfySchemaProof{}, errComfyDiscoveryUnavailable }
+	if !ok || httpAdapter.kind != "comfy" {
+		return comfySchemaProof{}, errComfyDiscoveryUnavailable
+	}
 	client := httpAdapter.client
-	if client == nil { client = http.DefaultClient }
+	if client == nil {
+		client = http.DefaultClient
+	}
 	clientCopy := copyComfyHTTPClient(client)
 	source := ComfyDiscoveryTarget{Target: cloneComfyTarget(expected), Generation: generation, client: clientCopy}
 	body, err := fetchComfyJSON(ctx, source, "object_info", comfyObjectInfoLimit)
-	if err != nil { return comfySchemaProof{}, err }
+	if err != nil {
+		return comfySchemaProof{}, err
+	}
 	var schema map[string]json.RawMessage
-	if json.Unmarshal(body, &schema) != nil || schema == nil || len(schema) > 4096 { return comfySchemaProof{}, errComfyDiscoveryUnavailable }
+	if json.Unmarshal(body, &schema) != nil || schema == nil || len(schema) > 4096 {
+		return comfySchemaProof{}, errComfyDiscoveryUnavailable
+	}
 	// ComfyUI adds node metadata fields release by release. A class this
 	// controller cannot fully validate is left out of the usable catalog
 	// rather than poisoning every other class; a graph that references it
@@ -476,12 +653,32 @@ func (m *Manager) ComfySchema(ctx context.Context, expected Target, generation u
 			usable[className] = classDefinition
 		}
 	}
-	if err := validateComfyRequestSchema(request, usable); err != nil { return comfySchemaProof{}, err }
+	uploads := make(map[string]bool, len(request.ArtifactRefs)*2)
+	for _, ref := range request.ArtifactRefs {
+		uploads[ref] = true
+		if inputPath := request.ComfyInputPaths[ref]; inputPath != "" {
+			uploads[inputPath] = true
+		}
+		if m.artifacts != nil {
+			artifact, reader, openErr := m.artifacts.Open(ctx, ref)
+			if reader != nil {
+				_ = reader.Close()
+			}
+			if openErr == nil && artifact != nil {
+				uploads[artifact.Name] = true
+			}
+		}
+	}
+	if err := validateComfyRequestSchemaWithUploads(request, usable, uploads); err != nil {
+		return comfySchemaProof{}, err
+	}
 	m.mu.RLock()
 	current, ok := m.targets[expected.ID]
 	currentGeneration := m.targetGenerations[expected.ID]
 	m.mu.RUnlock()
-	if !ok || !targetIdentityMatches(expected, current) || currentGeneration != generation { return comfySchemaProof{}, errComfyDiscoveryUnavailable }
+	if !ok || !targetIdentityMatches(expected, current) || currentGeneration != generation {
+		return comfySchemaProof{}, errComfyDiscoveryUnavailable
+	}
 	schemaDigest := comfySchemaDigest(usable)
 	graphDigest := sha256.Sum256(request.Payload)
 	return comfySchemaProof{
@@ -545,17 +742,27 @@ func comfySchemaProofMatches(admitted, current comfySchemaProof) bool {
 }
 
 func validateComfyRequestSchema(request domain.WorkloadRequest, schema map[string]json.RawMessage) error {
+	uploads := make(map[string]bool, len(request.ArtifactRefs))
+	for _, ref := range request.ArtifactRefs {
+		uploads[ref] = true
+	}
+	return validateComfyRequestSchemaWithUploads(request, schema, uploads)
+}
+
+func validateComfyRequestSchemaWithUploads(request domain.WorkloadRequest, schema map[string]json.RawMessage, uploads map[string]bool) error {
 	var payload map[string]json.RawMessage
-	if len(request.Payload) > comfyObjectInfoLimit || !boundedComfyJSONDepth(request.Payload, 32) || json.Unmarshal(request.Payload, &payload) != nil || payload == nil { return errComfyDiscoveryUnavailable }
+	if len(request.Payload) > comfyObjectInfoLimit || !boundedComfyJSONDepth(request.Payload, 32) || json.Unmarshal(request.Payload, &payload) != nil || payload == nil {
+		return errComfyDiscoveryUnavailable
+	}
 	// Uploaded inputs are staged into the backend after admission, so an
 	// upload-capable input naming one of the request's own artifacts is valid
 	// even though the backend's file list cannot contain it yet.
-	uploads := make(map[string]bool, len(request.ArtifactRefs))
-	for _, ref := range request.ArtifactRefs { uploads[ref] = true }
 	graphs := []map[string]json.RawMessage{}
 	if chunksRaw, ok := payload["managed_chunks"]; ok {
 		var chunks []map[string]json.RawMessage
-		if json.Unmarshal(chunksRaw, &chunks) != nil || len(chunks) == 0 || len(chunks) > 1024 { return errComfyDiscoveryUnavailable }
+		if json.Unmarshal(chunksRaw, &chunks) != nil || len(chunks) == 0 || len(chunks) > 1024 {
+			return errComfyDiscoveryUnavailable
+		}
 		graphs = chunks
 	} else {
 		graphs = append(graphs, payload)
@@ -563,10 +770,14 @@ func validateComfyRequestSchema(request domain.WorkloadRequest, schema map[strin
 	for _, graph := range graphs {
 		if promptRaw, ok := graph["prompt"]; ok {
 			var prompt map[string]json.RawMessage
-			if json.Unmarshal(promptRaw, &prompt) != nil || prompt == nil { return errComfyDiscoveryUnavailable }
+			if json.Unmarshal(promptRaw, &prompt) != nil || prompt == nil {
+				return errComfyDiscoveryUnavailable
+			}
 			graph = prompt
 		}
-		if err := validateComfyGraphWithUploads(graph, schema, uploads); err != nil { return err }
+		if err := validateComfyGraphWithUploads(graph, schema, uploads); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -585,21 +796,57 @@ func validateComfyGraph(graph map[string]json.RawMessage, schemas map[string]jso
 	return validateComfyGraphWithUploads(graph, schemas, nil)
 }
 
-func validateComfyGraphWithUploads(graph map[string]json.RawMessage, schemas map[string]json.RawMessage, uploads map[string]bool) error {
-	if len(graph) == 0 || len(graph) > 10000 { return fmt.Errorf("%w: graph has %d nodes", errComfyDiscoveryUnavailable, len(graph)) }
+func validateComfyGraphWithUploads(graph map[string]json.RawMessage, schemas map[string]json.RawMessage, uploads map[string]bool) (resultErr error) {
+	defer func() {
+		var graphErr *comfyGraphValidationError
+		if !errors.As(resultErr, &graphErr) || graphErr.Class != "" {
+			return
+		}
+		// Node IDs are arbitrary strings. Find the longest matching ID prefix
+		// so IDs containing dots remain unambiguous when an input is included.
+		ids := make([]string, 0, len(graph))
+		for id := range graph {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return len(ids[i]) > len(ids[j]) })
+		for _, id := range ids {
+			if graphErr.NodePath == id || strings.HasPrefix(graphErr.NodePath, id+".") {
+				graphErr.Input = strings.TrimPrefix(strings.TrimPrefix(graphErr.NodePath, id), ".")
+				graphErr.NodeID = id
+				var node comfyNode
+				if json.Unmarshal(graph[id], &node) == nil {
+					graphErr.Class = node.Class
+				}
+				return
+			}
+		}
+	}()
+	if len(graph) == 0 || len(graph) > 10000 {
+		return fmt.Errorf("%w: graph has %d nodes", errComfyDiscoveryUnavailable, len(graph))
+	}
 	nodes := make(map[string]comfyNode, len(graph))
 	classes := make(map[string]comfyClass, len(graph))
 	for id, raw := range graph {
-		if len(id) == 0 || len(id) > 256 || len(raw) > 1<<20 || !boundedComfyJSONDepth(raw, 16) { return comfyGraphError(1, id) }
+		if len(id) == 0 || len(id) > 256 || len(raw) > 1<<20 || !boundedComfyJSONDepth(raw, 16) {
+			return comfyGraphError(1, id)
+		}
 		var node comfyNode
-		if json.Unmarshal(raw, &node) != nil || !comfyNodeClassName(node.Class) || node.Inputs == nil || len(node.Inputs) > 2048 { return comfyGraphError(2, id) }
+		if json.Unmarshal(raw, &node) != nil || !comfyNodeClassName(node.Class) || node.Inputs == nil || len(node.Inputs) > 2048 {
+			return comfyGraphError(2, id)
+		}
 		classRaw, ok := schemas[node.Class]
-		if !ok { return comfyGraphError(3, id) }
+		if !ok {
+			return comfyGraphError(3, id)
+		}
 		var class comfyClass
-		if json.Unmarshal(classRaw, &class) != nil || class.Input == nil { return comfyGraphError(4, id) }
+		if json.Unmarshal(classRaw, &class) != nil || class.Input == nil {
+			return comfyGraphError(4, id)
+		}
 		nodes[id], classes[id] = node, class
 	}
-	if len(nodes) == 0 { return fmt.Errorf("%w: graph has no nodes", errComfyDiscoveryUnavailable) }
+	if len(nodes) == 0 {
+		return fmt.Errorf("%w: graph has no nodes", errComfyDiscoveryUnavailable)
+	}
 	edges := make(map[string][]string, len(nodes))
 	for id, node := range nodes {
 		class := classes[id]
@@ -608,15 +855,26 @@ func validateComfyGraphWithUploads(graph map[string]json.RawMessage, schemas map
 		dynamicInputOwner := make(map[string]string)
 		for name, spec := range required {
 			if children, requiredChildren, autogrow := comfyAutogrowChildren(name, spec); autogrow {
-				for child, childSpec := range children { allowedInputs[child] = childSpec }
-				for _, child := range requiredChildren { if _, exists := node.Inputs[child]; !exists { return comfyGraphError(5, id+"."+child) } }
+				for child, childSpec := range children {
+					allowedInputs[child] = childSpec
+				}
+				for _, child := range requiredChildren {
+					if _, exists := node.Inputs[child]; !exists {
+						return comfyGraphError(5, id+"."+child)
+					}
+				}
 				continue
 			}
-			allowedInputs[name] = spec; if _, exists := node.Inputs[name]; !exists { return comfyGraphError(5, id+"."+name) }
+			allowedInputs[name] = spec
+			if _, exists := node.Inputs[name]; !exists {
+				return comfyGraphError(5, id+"."+name)
+			}
 		}
 		for name, spec := range optional {
 			if children, _, autogrow := comfyAutogrowChildren(name, spec); autogrow {
-				for child, childSpec := range children { allowedInputs[child] = childSpec }
+				for child, childSpec := range children {
+					allowedInputs[child] = childSpec
+				}
 				continue
 			}
 			allowedInputs[name] = spec
@@ -628,10 +886,16 @@ func validateComfyGraphWithUploads(graph map[string]json.RawMessage, schemas map
 			changed := false
 			for name, value := range node.Inputs {
 				spec, exists := allowedInputs[name]
-				if !exists { continue }
+				if !exists {
+					continue
+				}
 				childRequired, childOptional, dynamic, selected := comfyDynamicChildInputsExact(spec, value)
-				if !dynamic { continue }
-				if !selected { return comfyGraphError(6, id+"."+name) }
+				if !dynamic {
+					continue
+				}
+				if !selected {
+					return comfyGraphError(6, id+"."+name)
+				}
 				for bareName, childSpec := range childRequired {
 					// ComfyUI's API keys a selected option's inputs as "<parent>.<child>";
 					// the bare child name is accepted for graphs written before that.
@@ -640,25 +904,47 @@ func validateComfyGraphWithUploads(graph map[string]json.RawMessage, schemas map
 					// (ComfyUI V3 keeps a static fallback, e.g. SaveVideo.codec); only
 					// two different dynamic owners of one child are a conflict.
 					if old, exists := allowedInputs[childName]; exists && dynamicInputOwner[childName] != "" {
-						if dynamicInputOwner[childName] != name || !bytes.Equal(old, childSpec) { return comfyGraphError(7, id+"."+childName) }
-					} else if !exists || dynamicInputOwner[childName] == "" && !bytes.Equal(old, childSpec) { allowedInputs[childName] = childSpec; dynamicInputOwner[childName] = name; changed = true }
-					if _, exists := node.Inputs[childName]; !exists { return comfyGraphError(8, id+"."+childName) }
+						if dynamicInputOwner[childName] != name || !bytes.Equal(old, childSpec) {
+							return comfyGraphError(7, id+"."+childName)
+						}
+					} else if !exists || dynamicInputOwner[childName] == "" && !bytes.Equal(old, childSpec) {
+						allowedInputs[childName] = childSpec
+						dynamicInputOwner[childName] = name
+						changed = true
+					}
+					if _, exists := node.Inputs[childName]; !exists {
+						return comfyGraphError(8, id+"."+childName)
+					}
 				}
 				for bareName, childSpec := range childOptional {
 					childName := comfyDynamicChildKey(node.Inputs, name, bareName)
 					if old, exists := allowedInputs[childName]; exists && dynamicInputOwner[childName] != "" {
-						if dynamicInputOwner[childName] != name || !bytes.Equal(old, childSpec) { return comfyGraphError(9, id+"."+childName) }
-					} else if !exists || dynamicInputOwner[childName] == "" && !bytes.Equal(old, childSpec) { allowedInputs[childName] = childSpec; dynamicInputOwner[childName] = name; changed = true }
+						if dynamicInputOwner[childName] != name || !bytes.Equal(old, childSpec) {
+							return comfyGraphError(9, id+"."+childName)
+						}
+					} else if !exists || dynamicInputOwner[childName] == "" && !bytes.Equal(old, childSpec) {
+						allowedInputs[childName] = childSpec
+						dynamicInputOwner[childName] = name
+						changed = true
+					}
 				}
 			}
-			if !changed { break }
-			if round == len(node.Inputs) { return comfyGraphError(10, id) }
+			if !changed {
+				break
+			}
+			if round == len(node.Inputs) {
+				return comfyGraphError(10, id)
+			}
 		}
 		for name, value := range node.Inputs {
 			spec, exists := allowedInputs[name]
-			if !exists { return comfyGraphError(11, id+"."+name) }
+			if !exists {
+				return comfyGraphError(11, id+"."+name)
+			}
 			if comfySchemaMultiselect(spec) {
-				if !comfyLiteralSupported(spec, value) { return comfyGraphError(12, id+"."+name) }
+				if !comfyLiteralSupported(spec, value) {
+					return comfyGraphError(12, id+"."+name)
+				}
 				continue
 			}
 			var link []json.RawMessage
@@ -671,39 +957,68 @@ func validateComfyGraphWithUploads(graph map[string]json.RawMessage, schemas map
 						return comfyGraphError(13, id+"."+name)
 					}
 					outputIndex64, parseErr := strconv.ParseInt(string(outputNumber), 10, 32)
-					if parseErr != nil || outputIndex64 < 0 { return comfyGraphError(14, id+"."+name) }
+					if parseErr != nil || outputIndex64 < 0 {
+						return comfyGraphError(14, id+"."+name)
+					}
 					outputIndex := int(outputIndex64)
 					producerClass, ok := classes[producerID]
-					if !ok || outputIndex >= len(producerClass.Output) || !comfyInputAccepts(spec, producerClass.Output[outputIndex]) { return comfyGraphError(15, id+"."+name) }
+					if !ok || outputIndex >= len(producerClass.Output) || !comfyInputAccepts(spec, producerClass.Output[outputIndex]) {
+						return comfyGraphError(15, id+"."+name)
+					}
 					edges[producerID] = append(edges[producerID], id)
 					continue
 				}
-				if len(link) == 2 { return comfyGraphError(16, id+"."+name) }
+				if len(link) == 2 {
+					return comfyGraphError(16, id+"."+name)
+				}
 			}
-			if comfyForceInput(spec) { return comfyGraphError(17, id+"."+name) }
-			if comfyUploadedInput(spec, value, uploads) { continue }
-			if !comfyLiteralSupported(spec, value) { return comfyGraphError(18, id+"."+name) }
+			if comfyForceInput(spec) {
+				return comfyGraphError(17, id+"."+name)
+			}
+			if comfyUploadedInput(spec, value, uploads) {
+				continue
+			}
+			if !comfyLiteralSupported(spec, value) {
+				return comfyGraphError(18, id+"."+name)
+			}
 		}
 	}
 	visiting, visited := make(map[string]bool), make(map[string]bool)
 	var visit func(string) bool
 	visit = func(id string) bool {
-		if visiting[id] { return false }
-		if visited[id] { return true }
+		if visiting[id] {
+			return false
+		}
+		if visited[id] {
+			return true
+		}
 		visiting[id] = true
-		for _, next := range edges[id] { if !visit(next) { return false } }
-		delete(visiting, id); visited[id] = true
+		for _, next := range edges[id] {
+			if !visit(next) {
+				return false
+			}
+		}
+		delete(visiting, id)
+		visited[id] = true
 		return true
 	}
-	for id := range nodes { if !visit(id) { return fmt.Errorf("%w: graph contains a cycle at node %s", errComfyDiscoveryUnavailable, id) } }
+	for id := range nodes {
+		if !visit(id) {
+			return fmt.Errorf("%w: graph contains a cycle at node %s", errComfyDiscoveryUnavailable, id)
+		}
+	}
 	return nil
 }
 
 func comfyForceInput(raw json.RawMessage) bool {
 	var spec []json.RawMessage
-	if json.Unmarshal(raw, &spec) != nil || len(spec) < 2 { return false }
+	if json.Unmarshal(raw, &spec) != nil || len(spec) < 2 {
+		return false
+	}
 	var options map[string]any
-	if json.Unmarshal(spec[1], &options) != nil { return false }
+	if json.Unmarshal(spec[1], &options) != nil {
+		return false
+	}
 	force, _ := options["forceInput"].(bool)
 	return force
 }
@@ -712,17 +1027,27 @@ func comfyForceInput(raw json.RawMessage) bool {
 // the fields clients and the scheduler use, so backend-specific or unknown
 // metadata (paths, tokens in free text, future fields) is never republished.
 func sanitizeComfyClassDefinition(raw json.RawMessage) (json.RawMessage, error) {
-	if err := validateComfyClassDefinition(raw); err != nil { return nil, err }
+	if err := validateComfyClassDefinition(raw); err != nil {
+		return nil, err
+	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil { return nil, errComfyDiscoveryUnavailable }
+	if json.Unmarshal(raw, &fields) != nil {
+		return nil, errComfyDiscoveryUnavailable
+	}
 	projected := make(map[string]json.RawMessage, 10)
 	for _, key := range []string{"input", "input_order", "output", "output_is_list", "output_name", "output_node", "name", "display_name", "category"} {
-		if value, ok := fields[key]; ok && string(bytes.TrimSpace(value)) != "null" { projected[key] = value }
+		if value, ok := fields[key]; ok && string(bytes.TrimSpace(value)) != "null" {
+			projected[key] = value
+		}
 	}
 	var description string
-	if json.Unmarshal(fields["description"], &description) == nil && safeComfyDisplayText(description) { projected["description"] = fields["description"] }
+	if json.Unmarshal(fields["description"], &description) == nil && safeComfyDisplayText(description) {
+		projected["description"] = fields["description"]
+	}
 	encoded, err := json.Marshal(projected)
-	if err != nil { return nil, errComfyDiscoveryUnavailable }
+	if err != nil {
+		return nil, errComfyDiscoveryUnavailable
+	}
 	return encoded, nil
 }
 
@@ -732,26 +1057,46 @@ func validateComfyClassDefinition(raw json.RawMessage) error {
 	// changes with every ComfyUI release and is deliberately ignored, while
 	// size and depth bounds still apply to the whole definition.
 	var fields map[string]json.RawMessage
-	if len(raw) > 1<<20 || !boundedComfyJSONDepth(raw, 32) || json.Unmarshal(raw, &fields) != nil || fields == nil || len(fields) > 128 { return errComfyDiscoveryUnavailable }
+	if len(raw) > 1<<20 || !boundedComfyJSONDepth(raw, 32) || json.Unmarshal(raw, &fields) != nil || fields == nil || len(fields) > 128 {
+		return errComfyDiscoveryUnavailable
+	}
 	var inputs map[string]map[string]json.RawMessage
-	if json.Unmarshal(fields["input"], &inputs) != nil || inputs == nil { return errComfyDiscoveryUnavailable }
+	if json.Unmarshal(fields["input"], &inputs) != nil || inputs == nil {
+		return errComfyDiscoveryUnavailable
+	}
 	for group, definitions := range inputs {
-		if group != "required" && group != "optional" && group != "hidden" { continue }
-		if len(definitions) > 2048 { return errComfyDiscoveryUnavailable }
+		if group != "required" && group != "optional" && group != "hidden" {
+			continue
+		}
+		if len(definitions) > 2048 {
+			return errComfyDiscoveryUnavailable
+		}
 		for name, spec := range definitions {
-			if len(name) == 0 || len(name) > 256 || len(spec) > 1<<16 { return errComfyDiscoveryUnavailable }
-			if group == "hidden" { continue }
+			if len(name) == 0 || len(name) > 256 || len(spec) > 1<<16 {
+				return errComfyDiscoveryUnavailable
+			}
+			if group == "hidden" {
+				continue
+			}
 			var parts []json.RawMessage
-			if json.Unmarshal(spec, &parts) != nil || len(parts) == 0 || len(parts) > 2 { return errComfyDiscoveryUnavailable }
+			if json.Unmarshal(spec, &parts) != nil || len(parts) == 0 || len(parts) > 2 {
+				return errComfyDiscoveryUnavailable
+			}
 			var typeName string
 			var choices []any
-			if json.Unmarshal(parts[0], &typeName) != nil && (json.Unmarshal(parts[0], &choices) != nil || len(choices) > 1<<14) { return errComfyDiscoveryUnavailable }
+			if json.Unmarshal(parts[0], &typeName) != nil && (json.Unmarshal(parts[0], &choices) != nil || len(choices) > 1<<14) {
+				return errComfyDiscoveryUnavailable
+			}
 		}
 	}
 	var outputs []string
-	if json.Unmarshal(fields["output"], &outputs) != nil || outputs == nil || len(outputs) > 256 { return errComfyDiscoveryUnavailable }
+	if json.Unmarshal(fields["output"], &outputs) != nil || outputs == nil || len(outputs) > 256 {
+		return errComfyDiscoveryUnavailable
+	}
 	for _, outputType := range outputs {
-		if len(outputType) == 0 || len(outputType) > 256 { return errComfyDiscoveryUnavailable }
+		if len(outputType) == 0 || len(outputType) > 256 {
+			return errComfyDiscoveryUnavailable
+		}
 	}
 	return nil
 }
@@ -760,19 +1105,32 @@ func boundedComfyJSONDepth(raw []byte, maximum int) bool {
 	inString, escaped := false, false
 	for _, value := range raw {
 		if inString {
-			if escaped { escaped = false; continue }
-			if value == '\\' { escaped = true; continue }
-			if value == '"' { inString = false }
+			if escaped {
+				escaped = false
+				continue
+			}
+			if value == '\\' {
+				escaped = true
+				continue
+			}
+			if value == '"' {
+				inString = false
+			}
 			continue
 		}
 		switch value {
-		case '"': inString = true
+		case '"':
+			inString = true
 		case '{', '[':
 			depth++
-			if depth > maximum { return false }
+			if depth > maximum {
+				return false
+			}
 		case '}', ']':
 			depth--
-			if depth < 0 { return false }
+			if depth < 0 {
+				return false
+			}
 		}
 	}
 	return !inString && depth == 0
@@ -783,23 +1141,33 @@ func validComfyInputDefinition(raw json.RawMessage) bool {
 }
 
 func validComfyInputDefinitionFor(raw json.RawMessage, allowHidden bool, depth int) bool {
-	if len(raw) > 1<<16 || depth > 16 { return false }
+	if len(raw) > 1<<16 || depth > 16 {
+		return false
+	}
 	if allowHidden {
 		var sentinel string
-		if json.Unmarshal(raw, &sentinel) == nil { return sentinel == "PROMPT" || sentinel == "EXTRA_PNGINFO" || sentinel == "UNIQUE_ID" || sentinel == "DYNPROMPT" || sentinel == "API_KEY_COMFY_ORG" || sentinel == "AUTH_TOKEN_COMFY_ORG" || sentinel == "COMFY_USAGE_SOURCE" }
+		if json.Unmarshal(raw, &sentinel) == nil {
+			return sentinel == "PROMPT" || sentinel == "EXTRA_PNGINFO" || sentinel == "UNIQUE_ID" || sentinel == "DYNPROMPT" || sentinel == "API_KEY_COMFY_ORG" || sentinel == "AUTH_TOKEN_COMFY_ORG" || sentinel == "COMFY_USAGE_SOURCE"
+		}
 	}
 	var spec []json.RawMessage
-	if json.Unmarshal(raw, &spec) != nil || len(spec) == 0 || len(spec) > 2 { return false }
+	if json.Unmarshal(raw, &spec) != nil || len(spec) == 0 || len(spec) > 2 {
+		return false
+	}
 	var name string
 	isChoices := false
 	if json.Unmarshal(spec[0], &name) != nil {
 		var choices []any
-		if json.Unmarshal(spec[0], &choices) != nil || len(choices) == 0 || len(choices) > 4096 { return false }
+		if json.Unmarshal(spec[0], &choices) != nil || len(choices) == 0 || len(choices) > 4096 {
+			return false
+		}
 		isChoices = true
 		for _, choice := range choices {
 			switch typed := choice.(type) {
 			case string:
-				if !safeComfyMetadataText(typed, true) { return false }
+				if !safeComfyMetadataText(typed, true) {
+					return false
+				}
 			case bool, float64:
 			default:
 				return false
@@ -807,62 +1175,132 @@ func validComfyInputDefinitionFor(raw json.RawMessage, allowHidden bool, depth i
 		}
 	} else if strings.Contains(name, ",") {
 		parts := strings.Split(name, ",")
-		if len(parts) < 2 || len(parts) > 32 { return false }
+		if len(parts) < 2 || len(parts) > 32 {
+			return false
+		}
 		seen := make(map[string]bool, len(parts))
-		for _, part := range parts { if !safeComfyTypeToken(part) || seen[part] { return false }; seen[part] = true }
+		for _, part := range parts {
+			if !safeComfyTypeToken(part) || seen[part] {
+				return false
+			}
+			seen[part] = true
+		}
 	} else if !safeComfyTypeToken(name) {
 		return false
 	}
-	if len(spec) == 1 && (name == "COMBO" || name == "COMFY_DYNAMICCOMBO_V3") { return false }
+	if len(spec) == 1 && (name == "COMBO" || name == "COMFY_DYNAMICCOMBO_V3") {
+		return false
+	}
 	if len(spec) == 2 {
 		var options map[string]json.RawMessage
-		if json.Unmarshal(spec[1], &options) != nil || options == nil { return false }
+		if json.Unmarshal(spec[1], &options) != nil || options == nil {
+			return false
+		}
 		if name == "COMBO" || name == "COMFY_DYNAMICCOMBO_V3" {
 			return validComfyComboOptions(name, options, depth)
 		}
-		allowed := map[string]bool{"default":true,"min":true,"max":true,"step":true,"round":true,"display":true,"multiline":true,"placeholder":true,"dynamicPrompts":true,"forceInput":true,"lazy":true,"tooltip":true,"advanced":true,"rawLink":true,"control_after_generate":true,"choices":true,"serialize":true,"deprecated":true,"options":true,"multiselect":true,"socketless":true,"display_name":true,"hidden":true,"template":true,"accept":true,"upload":true,"file_upload":true,"directory":true,"image_upload":true,"audio_upload":true,"video_upload":true,"component":true,"widgetType":true,"remote":true,"image_folder":true,"label_off":true,"label_on":true}
+		allowed := map[string]bool{"default": true, "min": true, "max": true, "step": true, "round": true, "display": true, "multiline": true, "placeholder": true, "dynamicPrompts": true, "forceInput": true, "lazy": true, "tooltip": true, "advanced": true, "rawLink": true, "control_after_generate": true, "choices": true, "serialize": true, "deprecated": true, "options": true, "multiselect": true, "socketless": true, "display_name": true, "hidden": true, "template": true, "accept": true, "upload": true, "file_upload": true, "directory": true, "image_upload": true, "audio_upload": true, "video_upload": true, "component": true, "widgetType": true, "remote": true, "image_folder": true, "label_off": true, "label_on": true}
 		numericOptionSeen := false
 		for key, value := range options {
-			if !allowed[key] || len(value) > 4096 { return false }
+			if !allowed[key] || len(value) > 4096 {
+				return false
+			}
 			var primitive any
-			if json.Unmarshal(value, &primitive) != nil { return false }
+			if json.Unmarshal(value, &primitive) != nil {
+				return false
+			}
 			switch key {
 			case "min", "max", "step", "round":
-				number, ok := primitive.(float64); if !ok || math.IsNaN(number) || math.IsInf(number, 0) { return false }
-				if key == "step" && number <= 0 { return false }
+				number, ok := primitive.(float64)
+				if !ok || math.IsNaN(number) || math.IsInf(number, 0) {
+					return false
+				}
+				if key == "step" && number <= 0 {
+					return false
+				}
 				numericOptionSeen = true
 			case "forceInput", "lazy", "advanced", "multiline", "dynamicPrompts", "serialize", "deprecated", "rawLink", "multiselect", "socketless", "hidden":
-				if _, ok := primitive.(bool); !ok { return false }
+				if _, ok := primitive.(bool); !ok {
+					return false
+				}
 			case "label_off", "label_on":
-				text, ok := primitive.(string); if !ok || !safeComfyDisplayText(text) { return false }
+				text, ok := primitive.(string)
+				if !ok || !safeComfyDisplayText(text) {
+					return false
+				}
 			case "upload", "file_upload", "directory", "image_upload", "audio_upload", "video_upload":
-				if !validComfyUploadOption(primitive) { return false }
+				if !validComfyUploadOption(primitive) {
+					return false
+				}
 			case "accept":
-				if !validComfyAcceptOption(primitive) { return false }
+				if !validComfyAcceptOption(primitive) {
+					return false
+				}
 			case "tooltip", "placeholder", "display_name", "template":
-				text, ok := primitive.(string); if !ok || !safeComfyDisplayText(text) { return false }
+				text, ok := primitive.(string)
+				if !ok || !safeComfyDisplayText(text) {
+					return false
+				}
 			case "choices":
-				choices, ok := primitive.([]any); if !ok { return false }
-				for _, choice := range choices { if !safeComfyPrimitive(choice) { return false } }
+				choices, ok := primitive.([]any)
+				if !ok {
+					return false
+				}
+				for _, choice := range choices {
+					if !safeComfyPrimitive(choice) {
+						return false
+					}
+				}
 			case "default":
-				if !safeComfyPrimitive(primitive) && !validComfyStructuredDefault(name, primitive) { return false }
-				if valueText, ok := primitive.(string); ok && !safeComfyDisplayText(valueText) { return false }
+				if !safeComfyPrimitive(primitive) && !validComfyStructuredDefault(name, primitive) {
+					return false
+				}
+				if valueText, ok := primitive.(string); ok && !safeComfyDisplayText(valueText) {
+					return false
+				}
 			case "component", "widgetType", "image_folder":
-				text, ok := primitive.(string); if !ok || !safeComfyMetadataText(text, true) { return false }
+				text, ok := primitive.(string)
+				if !ok || !safeComfyMetadataText(text, true) {
+					return false
+				}
 			case "remote":
-				if !validComfyRemoteDescriptor(primitive) { return false }
+				if !validComfyRemoteDescriptor(primitive) {
+					return false
+				}
 			case "options":
-				if !validComfyOptionsValue(primitive, depth+1) { return false }
+				if !validComfyOptionsValue(primitive, depth+1) {
+					return false
+				}
 			default:
-				if !safeComfyPrimitive(primitive) { return false }
-				if text, ok := primitive.(string); ok && !safeComfyMetadataText(text, false) { return false }
+				if !safeComfyPrimitive(primitive) {
+					return false
+				}
+				if text, ok := primitive.(string); ok && !safeComfyMetadataText(text, false) {
+					return false
+				}
 			}
 		}
-		if numericOptionSeen && (isChoices || ((name != "INT" && name != "FLOAT") && !comfyNumericUnion(name))) { return false }
+		if numericOptionSeen && (isChoices || ((name != "INT" && name != "FLOAT") && !comfyNumericUnion(name))) {
+			return false
+		}
 		var minimum, maximum *float64
-		if rawMin, exists := options["min"]; exists { var value float64; if json.Unmarshal(rawMin,&value)!=nil { return false }; minimum=&value }
-		if rawMax, exists := options["max"]; exists { var value float64; if json.Unmarshal(rawMax,&value)!=nil { return false }; maximum=&value }
-		if minimum != nil && maximum != nil && *minimum > *maximum { return false }
+		if rawMin, exists := options["min"]; exists {
+			var value float64
+			if json.Unmarshal(rawMin, &value) != nil {
+				return false
+			}
+			minimum = &value
+		}
+		if rawMax, exists := options["max"]; exists {
+			var value float64
+			if json.Unmarshal(rawMax, &value) != nil {
+				return false
+			}
+			maximum = &value
+		}
+		if minimum != nil && maximum != nil && *minimum > *maximum {
+			return false
+		}
 	}
 	return true
 }
@@ -880,15 +1318,24 @@ func validComfyUploadOption(value any) bool {
 
 func validComfyAcceptOption(value any) bool {
 	valid := func(text string) bool {
-		if !safeComfyDisplayText(text) || len(text) > 256 { return false }
-		return strings.Contains(text,"/") || text == "image" || text == "audio" || text == "video"
+		if !safeComfyDisplayText(text) || len(text) > 256 {
+			return false
+		}
+		return strings.Contains(text, "/") || text == "image" || text == "audio" || text == "video"
 	}
 	switch typed := value.(type) {
 	case string:
 		return valid(typed)
 	case []any:
-		if len(typed) == 0 || len(typed) > 64 { return false }
-		for _, item := range typed { text, ok := item.(string); if !ok || !valid(text) { return false } }
+		if len(typed) == 0 || len(typed) > 64 {
+			return false
+		}
+		for _, item := range typed {
+			text, ok := item.(string)
+			if !ok || !valid(text) {
+				return false
+			}
+		}
 		return true
 	default:
 		return false
@@ -896,24 +1343,36 @@ func validComfyAcceptOption(value any) bool {
 }
 
 func validComfyComboOptions(kind string, options map[string]json.RawMessage, depth int) bool {
-	if depth > 16 { return false }
+	if depth > 16 {
+		return false
+	}
 	for key, raw := range options {
 		switch key {
 		case "options":
 			var value any
-			if json.Unmarshal(raw, &value) != nil || !validComfyOptionsValue(value, depth+1) { return false }
+			if json.Unmarshal(raw, &value) != nil || !validComfyOptionsValue(value, depth+1) {
+				return false
+			}
 		case "multiselect", "socketless", "hidden", "image_upload":
 			var flag bool
-			if json.Unmarshal(raw, &flag) != nil { return false }
+			if json.Unmarshal(raw, &flag) != nil {
+				return false
+			}
 		case "default":
 			var value any
-			if json.Unmarshal(raw, &value) != nil || !safeComfySchemaMetadata(value, depth+1) { return false }
+			if json.Unmarshal(raw, &value) != nil || !safeComfySchemaMetadata(value, depth+1) {
+				return false
+			}
 		case "display_name", "tooltip", "template", "placeholder", "component", "widgetType", "image_folder":
 			var value string
-			if json.Unmarshal(raw, &value) != nil || !safeComfyDisplayText(value) { return false }
+			if json.Unmarshal(raw, &value) != nil || !safeComfyDisplayText(value) {
+				return false
+			}
 		case "remote":
 			var value any
-			if json.Unmarshal(raw, &value) != nil || !validComfyRemoteDescriptor(value) { return false }
+			if json.Unmarshal(raw, &value) != nil || !validComfyRemoteDescriptor(value) {
+				return false
+			}
 		default:
 			return false
 		}
@@ -924,53 +1383,86 @@ func validComfyComboOptions(kind string, options map[string]json.RawMessage, dep
 }
 
 func validComfyOptionsValue(value any, depth int) bool {
-	if depth > 16 { return false }
+	if depth > 16 {
+		return false
+	}
 	switch typed := value.(type) {
 	case []any:
-		if len(typed) > 4096 { return false }
+		if len(typed) > 4096 {
+			return false
+		}
 		seenKeys := make(map[string]bool)
 		for _, item := range typed {
 			if entry, ok := item.(map[string]any); ok {
-				if key, ok := entry["key"].(string); ok { if seenKeys[key] { return false }; seenKeys[key] = true }
+				if key, ok := entry["key"].(string); ok {
+					if seenKeys[key] {
+						return false
+					}
+					seenKeys[key] = true
+				}
 			}
-			if !validComfyOptionsValue(item, depth+1) { return false }
+			if !validComfyOptionsValue(item, depth+1) {
+				return false
+			}
 		}
 		return len(typed) > 0
 	case map[string]any:
 		_, hasOptionKey := typed["key"]
 		_, hasInputs := typed["inputs"]
 		if !hasOptionKey && !hasInputs {
-			if len(typed) == 0 || len(typed) > 256 { return false }
+			if len(typed) == 0 || len(typed) > 256 {
+				return false
+			}
 			for key, item := range typed {
-				if !safeComfyClassName(key) { return false }
+				if !safeComfyClassName(key) {
+					return false
+				}
 				if child, ok := item.(map[string]any); ok {
 					if rawInputs, exists := child["inputs"]; exists {
-						if !validComfyOptionsValue(map[string]any{"key":key,"inputs":rawInputs}, depth+1) { return false }
+						if !validComfyOptionsValue(map[string]any{"key": key, "inputs": rawInputs}, depth+1) {
+							return false
+						}
 						continue
 					}
 				}
-				if !safeComfySchemaMetadata(item, depth+1) { return false }
+				if !safeComfySchemaMetadata(item, depth+1) {
+					return false
+				}
 			}
 			return true
 		}
-		if len(typed) > 16 { return false }
+		if len(typed) > 16 {
+			return false
+		}
 		for key, item := range typed {
 			if key == "key" {
 				text, ok := item.(string)
-				if !ok || !safeComfyClassName(text) { return false }
+				if !ok || !safeComfyClassName(text) {
+					return false
+				}
 			} else if key == "inputs" {
 				groups, ok := item.(map[string]any)
-				if !ok || len(groups) > 3 { return false }
+				if !ok || len(groups) > 3 {
+					return false
+				}
 				for group, rawInputs := range groups {
-					if group != "required" && group != "optional" { return false }
+					if group != "required" && group != "optional" {
+						return false
+					}
 					inputs, ok := rawInputs.(map[string]any)
-					if !ok || len(inputs) > 128 { return false }
+					if !ok || len(inputs) > 128 {
+						return false
+					}
 					for name, spec := range inputs {
 						encoded, err := json.Marshal(spec)
-						if err != nil || !safeComfyClassName(name) || !validComfyInputDefinitionFor(encoded, false, depth+1) { return false }
+						if err != nil || !safeComfyClassName(name) || !validComfyInputDefinitionFor(encoded, false, depth+1) {
+							return false
+						}
 					}
 				}
-			} else if !safeComfySchemaMetadata(item, depth+1) { return false }
+			} else if !safeComfySchemaMetadata(item, depth+1) {
+				return false
+			}
 		}
 		_, key := typed["key"]
 		_, inputs := typed["inputs"]
@@ -981,19 +1473,33 @@ func validComfyOptionsValue(value any, depth int) bool {
 }
 
 func safeComfySchemaMetadata(value any, depth int) bool {
-	if depth > 16 { return false }
+	if depth > 16 {
+		return false
+	}
 	switch typed := value.(type) {
 	case nil, bool, float64:
 		return true
 	case string:
 		return safeComfyMetadataText(typed, true)
 	case []any:
-		if len(typed) > 4096 { return false }
-		for _, item := range typed { if !safeComfySchemaMetadata(item, depth+1) { return false } }
+		if len(typed) > 4096 {
+			return false
+		}
+		for _, item := range typed {
+			if !safeComfySchemaMetadata(item, depth+1) {
+				return false
+			}
+		}
 		return true
 	case map[string]any:
-		if len(typed) > 64 { return false }
-		for key, item := range typed { if !safeComfyClassName(key) || !safeComfySchemaMetadata(item, depth+1) { return false } }
+		if len(typed) > 64 {
+			return false
+		}
+		for key, item := range typed {
+			if !safeComfyClassName(key) || !safeComfySchemaMetadata(item, depth+1) {
+				return false
+			}
+		}
 		return true
 	default:
 		return false
@@ -1002,10 +1508,14 @@ func safeComfySchemaMetadata(value any, depth int) bool {
 
 func comfyInputAccepts(raw json.RawMessage, outputType string) bool {
 	var spec []json.RawMessage
-	if json.Unmarshal(raw, &spec) != nil || len(spec) == 0 { return false }
+	if json.Unmarshal(raw, &spec) != nil || len(spec) == 0 {
+		return false
+	}
 	// A MatchType output takes the concrete type of its matched inputs, which
 	// ComfyUI resolves at execution; the preflight cannot narrow it further.
-	if outputType == comfyMatchType { return true }
+	if outputType == comfyMatchType {
+		return true
+	}
 	var encoded string
 	if json.Unmarshal(spec[0], &encoded) == nil {
 		if encoded == comfyMatchType {
@@ -1015,9 +1525,15 @@ func comfyInputAccepts(raw json.RawMessage, outputType string) bool {
 					AllowedTypes string `json:"allowed_types"`
 				} `json:"template"`
 			}
-			if len(spec) > 1 && json.Unmarshal(spec[1], &options) == nil && options.Template.AllowedTypes != "" { encoded = options.Template.AllowedTypes }
+			if len(spec) > 1 && json.Unmarshal(spec[1], &options) == nil && options.Template.AllowedTypes != "" {
+				encoded = options.Template.AllowedTypes
+			}
 		}
-		for _, alternative := range strings.Split(encoded, ",") { if alternative == "*" || alternative == outputType { return true } }
+		for _, alternative := range strings.Split(encoded, ",") {
+			if alternative == "*" || alternative == outputType {
+				return true
+			}
+		}
 		return false
 	}
 	return false
@@ -1028,15 +1544,25 @@ const comfyMatchType = "COMFY_MATCHTYPE_V3"
 // comfyUploadedInput reports whether value names one of the request's staged
 // artifacts on an input that takes uploads (LoadImage's image_upload, etc.).
 func comfyUploadedInput(raw, value json.RawMessage, uploads map[string]bool) bool {
-	if len(uploads) == 0 { return false }
+	if len(uploads) == 0 {
+		return false
+	}
 	var name string
-	if json.Unmarshal(value, &name) != nil || !uploads[name] { return false }
+	if json.Unmarshal(value, &name) != nil || !uploads[name] {
+		return false
+	}
 	var spec []json.RawMessage
-	if json.Unmarshal(raw, &spec) != nil || len(spec) < 2 { return false }
+	if json.Unmarshal(raw, &spec) != nil || len(spec) < 2 {
+		return false
+	}
 	var options map[string]any
-	if json.Unmarshal(spec[1], &options) != nil { return false }
+	if json.Unmarshal(spec[1], &options) != nil {
+		return false
+	}
 	for _, key := range []string{"image_upload", "video_upload", "audio_upload", "upload"} {
-		if enabled, _ := options[key].(bool); enabled { return true }
+		if enabled, _ := options[key].(bool); enabled {
+			return true
+		}
 	}
 	return false
 }
@@ -1046,8 +1572,12 @@ func comfyUploadedInput(raw, value json.RawMessage, uploads map[string]bool) boo
 // child name when only that form is present.
 func comfyDynamicChildKey(inputs map[string]json.RawMessage, parent, child string) string {
 	dotted := parent + "." + child
-	if _, ok := inputs[dotted]; ok { return dotted }
-	if _, ok := inputs[child]; ok { return child }
+	if _, ok := inputs[dotted]; ok {
+		return dotted
+	}
+	if _, ok := inputs[child]; ok {
+		return child
+	}
 	return dotted
 }
 
@@ -1057,9 +1587,13 @@ func comfyDynamicChildKey(inputs map[string]json.RawMessage, parent, child strin
 // template input itself is required.
 func comfyAutogrowChildren(name string, raw json.RawMessage) (map[string]json.RawMessage, []string, bool) {
 	var spec []json.RawMessage
-	if json.Unmarshal(raw, &spec) != nil || len(spec) < 2 { return nil, nil, false }
+	if json.Unmarshal(raw, &spec) != nil || len(spec) < 2 {
+		return nil, nil, false
+	}
 	var kind string
-	if json.Unmarshal(spec[0], &kind) != nil || kind != "COMFY_AUTOGROW_V3" { return nil, nil, false }
+	if json.Unmarshal(spec[0], &kind) != nil || kind != "COMFY_AUTOGROW_V3" {
+		return nil, nil, false
+	}
 	var options struct {
 		Template struct {
 			Input  map[string]map[string]json.RawMessage `json:"input"`
@@ -1069,63 +1603,101 @@ func comfyAutogrowChildren(name string, raw json.RawMessage) (map[string]json.Ra
 			Max    int                                   `json:"max"`
 		} `json:"template"`
 	}
-	if json.Unmarshal(spec[1], &options) != nil { return map[string]json.RawMessage{}, nil, true }
+	if json.Unmarshal(spec[1], &options) != nil {
+		return map[string]json.RawMessage{}, nil, true
+	}
 	template := options.Template
 	var childSpec json.RawMessage
 	templateRequired := false
 	for _, group := range []string{"required", "optional"} {
-		for _, value := range template.Input[group] { childSpec, templateRequired = value, group == "required"; break }
-		if childSpec != nil { break }
+		for _, value := range template.Input[group] {
+			childSpec, templateRequired = value, group == "required"
+			break
+		}
+		if childSpec != nil {
+			break
+		}
 	}
 	names := template.Names
 	if len(names) == 0 && template.Prefix != nil {
-		for i := 0; i < template.Max && i < 100; i++ { names = append(names, fmt.Sprintf("%s%d", *template.Prefix, i)) }
+		for i := 0; i < template.Max && i < 100; i++ {
+			names = append(names, fmt.Sprintf("%s%d", *template.Prefix, i))
+		}
 	}
-	if len(names) > 100 { names = names[:100] }
+	if len(names) > 100 {
+		names = names[:100]
+	}
 	children := make(map[string]json.RawMessage, len(names))
 	var required []string
-	if childSpec == nil { return children, nil, true }
+	if childSpec == nil {
+		return children, nil, true
+	}
 	for i, child := range names {
 		key := name + "." + child
 		children[key] = childSpec
-		if templateRequired && i < template.Min { required = append(required, key) }
+		if templateRequired && i < template.Min {
+			required = append(required, key)
+		}
 	}
 	return children, required, true
 }
 
 func safeComfyTypeToken(value string) bool {
-	if value == "INT" || value == "FLOAT" || value == "BOOLEAN" || value == "STRING" || value == "*" { return true }
+	if value == "INT" || value == "FLOAT" || value == "BOOLEAN" || value == "STRING" || value == "*" {
+		return true
+	}
 	return safeComfyClassName(value)
 }
 
 func comfyNumericUnion(kind string) bool {
 	parts := strings.Split(kind, ",")
-	if len(parts) < 2 { return false }
-	for _, part := range parts { if part != "INT" && part != "FLOAT" { return false } }
+	if len(parts) < 2 {
+		return false
+	}
+	for _, part := range parts {
+		if part != "INT" && part != "FLOAT" {
+			return false
+		}
+	}
 	return true
 }
 
 func comfySchemaMultiselect(rawSpec json.RawMessage) bool {
 	var spec []json.RawMessage
-	if json.Unmarshal(rawSpec, &spec) != nil || len(spec) < 2 { return false }
+	if json.Unmarshal(rawSpec, &spec) != nil || len(spec) < 2 {
+		return false
+	}
 	var options map[string]json.RawMessage
-	if json.Unmarshal(spec[1], &options) != nil { return false }
+	if json.Unmarshal(spec[1], &options) != nil {
+		return false
+	}
 	var enabled bool
 	return json.Unmarshal(options["multiselect"], &enabled) == nil && enabled
 }
 
 func validComfyRemoteDescriptor(value any) bool {
 	remote, ok := value.(map[string]any)
-	if !ok || len(remote) > 8 { return false }
+	if !ok || len(remote) > 8 {
+		return false
+	}
 	for key, item := range remote {
 		switch key {
 		case "route":
-			text, ok := item.(string); if !ok || len(text) > 256 || !safeComfyDisplayText(text) { return false }
+			text, ok := item.(string)
+			if !ok || len(text) > 256 || !safeComfyDisplayText(text) {
+				return false
+			}
 		case "refresh_button":
-			if _, ok := item.(bool); !ok { return false }
+			if _, ok := item.(bool); !ok {
+				return false
+			}
 		case "control_after_refresh":
-			text, ok := item.(string); if !ok || len(text) > 256 || !safeComfyDisplayText(text) { return false }
-		default: return false
+			text, ok := item.(string)
+			if !ok || len(text) > 256 || !safeComfyDisplayText(text) {
+				return false
+			}
+		default:
+			return false
 		}
 	}
 	return true
@@ -1135,117 +1707,224 @@ func validComfyStructuredDefault(kind string, value any) bool {
 	switch kind {
 	case "BOUNDING_BOX":
 		object, ok := value.(map[string]any)
-		if !ok || len(object) != 4 { return false }
-		for _, key := range []string{"x","y","width","height"} { if _, ok := object[key].(float64); !ok { return false } }
+		if !ok || len(object) != 4 {
+			return false
+		}
+		for _, key := range []string{"x", "y", "width", "height"} {
+			if _, ok := object[key].(float64); !ok {
+				return false
+			}
+		}
 		return safeComfySchemaMetadata(value, 0)
 	case "BOUNDING_BOXES", "COLORS", "COMPOSITOR", "CURVE":
 		// These are UI-only structured defaults in the live catalog. Keep their
 		// shape bounded and inert; custom connection types still accept no literals.
-		return safeComfySchemaMetadata(value, 0) && (func() bool { switch value.(type) { case []any, map[string]any: return true; default: return false } })()
-	default: return false
-	}
-}
-
-func comfyLiteralSupported(rawSpec, rawValue json.RawMessage) bool {
-	var spec []json.RawMessage
-	if json.Unmarshal(rawSpec, &spec) != nil || len(spec) == 0 { return false }
-	var choices []any
-	if json.Unmarshal(spec[0], &choices) == nil && len(choices) > 0 {
-		var value any
-		if json.Unmarshal(rawValue, &value) != nil { return false }
-		multiselect := false
-		if len(spec) > 1 { var options map[string]any; if json.Unmarshal(spec[1], &options) != nil { return false }; multiselect, _ = options["multiselect"].(bool) }
-		if multiselect {
-			selected, ok := value.([]any); if !ok { return false }
-			for _, item := range selected { if !choiceInList(choices, item) { return false } }
-			return true
-		}
-		return choiceInList(choices, value)
-	}
-	var kind string
-	if json.Unmarshal(spec[0], &kind) != nil { return false }
-	if strings.Contains(kind, ",") {
-		if comfyNumericUnion(kind) {
-			if number, ok := comfyJSONRational(rawValue); ok { return comfyRationalInNumericBounds(number, spec) }
-			return false
-		}
-		for _, member := range strings.Split(kind, ",") {
-			switch member {
-			case "INT":
-				if comfyIntegerInBounds(rawValue, spec) { return true }
-			case "FLOAT":
-				if number, ok := comfyJSONRational(rawValue); ok && comfyRationalInNumericBounds(number, spec) { return true }
-			case "BOOLEAN":
-				var value any; if json.Unmarshal(rawValue,&value) == nil { if _, ok := value.(bool); ok { return true } }
-			case "STRING":
-				var value any; if json.Unmarshal(rawValue,&value) == nil { if _, ok := value.(string); ok { return true } }
-			case "*":
-				var value any; if json.Unmarshal(rawValue,&value) == nil { switch value.(type) { case nil,bool,float64,string: return true } }
-		}
-		}
-		return false
-	}
-	if kind == "INT" { return comfyIntegerInBounds(rawValue, spec) }
-	var value any
-	if json.Unmarshal(rawValue, &value) != nil { return false }
-	if kind == "COMBO" || kind == "COMFY_DYNAMICCOMBO_V3" {
-		var options map[string]any
-		if len(spec) > 1 { if json.Unmarshal(spec[1], &options) != nil { return false } }
-		if multiselect, _ := options["multiselect"].(bool); multiselect {
-			selected, ok := value.([]any); if !ok { return false }
-			for _, item := range selected { if !comfyOptionValueContains(spec,item) { return false } }
-			return true
-		}
-		return comfyOptionValueContains(spec,value)
-	}
-	switch kind {
-	case "FLOAT":
-		number, ok := comfyJSONRational(rawValue); return ok && comfyRationalInNumericBounds(number, spec)
-	case "BOOLEAN":
-		_, ok := value.(bool); return ok
-	case "STRING":
-		_, ok := value.(string); return ok
-	case "*":
-		switch value.(type) { case nil, bool, float64, string: return true; default: return false }
+		return safeComfySchemaMetadata(value, 0) && (func() bool {
+			switch value.(type) {
+			case []any, map[string]any:
+				return true
+			default:
+				return false
+			}
+		})()
 	default:
 		return false
 	}
 }
 
-func choiceInList(choices []any, value any) bool { for _, choice := range choices { if reflect.DeepEqual(choice,value) { return true } }; return false }
+func comfyLiteralSupported(rawSpec, rawValue json.RawMessage) bool {
+	var spec []json.RawMessage
+	if json.Unmarshal(rawSpec, &spec) != nil || len(spec) == 0 {
+		return false
+	}
+	var choices []any
+	if json.Unmarshal(spec[0], &choices) == nil && len(choices) > 0 {
+		var value any
+		if json.Unmarshal(rawValue, &value) != nil {
+			return false
+		}
+		multiselect := false
+		if len(spec) > 1 {
+			var options map[string]any
+			if json.Unmarshal(spec[1], &options) != nil {
+				return false
+			}
+			multiselect, _ = options["multiselect"].(bool)
+		}
+		if multiselect {
+			selected, ok := value.([]any)
+			if !ok {
+				return false
+			}
+			for _, item := range selected {
+				if !choiceInList(choices, item) {
+					return false
+				}
+			}
+			return true
+		}
+		return choiceInList(choices, value)
+	}
+	var kind string
+	if json.Unmarshal(spec[0], &kind) != nil {
+		return false
+	}
+	if strings.Contains(kind, ",") {
+		if comfyNumericUnion(kind) {
+			if number, ok := comfyJSONRational(rawValue); ok {
+				return comfyRationalInNumericBounds(number, spec)
+			}
+			return false
+		}
+		for _, member := range strings.Split(kind, ",") {
+			switch member {
+			case "INT":
+				if comfyIntegerInBounds(rawValue, spec) {
+					return true
+				}
+			case "FLOAT":
+				if number, ok := comfyJSONRational(rawValue); ok && comfyRationalInNumericBounds(number, spec) {
+					return true
+				}
+			case "BOOLEAN":
+				var value any
+				if json.Unmarshal(rawValue, &value) == nil {
+					if _, ok := value.(bool); ok {
+						return true
+					}
+				}
+			case "STRING":
+				var value any
+				if json.Unmarshal(rawValue, &value) == nil {
+					if _, ok := value.(string); ok {
+						return true
+					}
+				}
+			case "*":
+				var value any
+				if json.Unmarshal(rawValue, &value) == nil {
+					switch value.(type) {
+					case nil, bool, float64, string:
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if kind == "INT" {
+		return comfyIntegerInBounds(rawValue, spec)
+	}
+	var value any
+	if json.Unmarshal(rawValue, &value) != nil {
+		return false
+	}
+	if kind == "COMBO" || kind == "COMFY_DYNAMICCOMBO_V3" {
+		var options map[string]any
+		if len(spec) > 1 {
+			if json.Unmarshal(spec[1], &options) != nil {
+				return false
+			}
+		}
+		if multiselect, _ := options["multiselect"].(bool); multiselect {
+			selected, ok := value.([]any)
+			if !ok {
+				return false
+			}
+			for _, item := range selected {
+				if !comfyOptionValueContains(spec, item) {
+					return false
+				}
+			}
+			return true
+		}
+		return comfyOptionValueContains(spec, value)
+	}
+	switch kind {
+	case "FLOAT":
+		number, ok := comfyJSONRational(rawValue)
+		return ok && comfyRationalInNumericBounds(number, spec)
+	case "BOOLEAN":
+		_, ok := value.(bool)
+		return ok
+	case "STRING":
+		_, ok := value.(string)
+		return ok
+	case "*":
+		switch value.(type) {
+		case nil, bool, float64, string:
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func choiceInList(choices []any, value any) bool {
+	for _, choice := range choices {
+		if reflect.DeepEqual(choice, value) {
+			return true
+		}
+	}
+	return false
+}
 
 func comfyIntegerInBounds(rawValue json.RawMessage, spec []json.RawMessage) bool {
 	value, ok := comfyJSONRational(rawValue)
-	return ok && value.IsInt() && comfyRationalInNumericBounds(value,spec)
+	return ok && value.IsInt() && comfyRationalInNumericBounds(value, spec)
 }
 
 func comfyJSONRational(raw json.RawMessage) (*big.Rat, bool) {
-	decoder := json.NewDecoder(bytes.NewReader(raw)); decoder.UseNumber()
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
 	var value any
-	if decoder.Decode(&value) != nil { return nil,false }
-	number, ok := value.(json.Number); if !ok { return nil,false }
+	if decoder.Decode(&value) != nil {
+		return nil, false
+	}
+	number, ok := value.(json.Number)
+	if !ok {
+		return nil, false
+	}
 	return comfyBoundedRational(number.String())
 }
 
 func comfyRationalInNumericBounds(value *big.Rat, spec []json.RawMessage) bool {
-	if value == nil || len(spec)<2 { return value != nil }
-	var options map[string]json.RawMessage
-	if json.Unmarshal(spec[1],&options)!=nil { return false }
-	var minimum, maximum *big.Rat
-	for key, target := range map[string]**big.Rat{"min":&minimum,"max":&maximum} {
-		if raw, exists := options[key]; exists { parsed,ok:=comfyJSONRational(raw); if !ok { return false }; *target=parsed }
+	if value == nil || len(spec) < 2 {
+		return value != nil
 	}
-	if minimum!=nil && value.Cmp(minimum)<0 || maximum!=nil && value.Cmp(maximum)>0 { return false }
+	var options map[string]json.RawMessage
+	if json.Unmarshal(spec[1], &options) != nil {
+		return false
+	}
+	var minimum, maximum *big.Rat
+	for key, target := range map[string]**big.Rat{"min": &minimum, "max": &maximum} {
+		if raw, exists := options[key]; exists {
+			parsed, ok := comfyJSONRational(raw)
+			if !ok {
+				return false
+			}
+			*target = parsed
+		}
+	}
+	if minimum != nil && value.Cmp(minimum) < 0 || maximum != nil && value.Cmp(maximum) > 0 {
+		return false
+	}
 	// Comfy's step is widget increment metadata; backend acceptance is bounded
 	// by min/max and does not require values to land on an increment multiple.
 	return true
 }
 
 func comfyBoundedRational(value string) (*big.Rat, bool) {
-	if len(value) == 0 || len(value) > 128 { return nil, false }
-	if index := strings.IndexAny(value,"eE"); index >= 0 {
+	if len(value) == 0 || len(value) > 128 {
+		return nil, false
+	}
+	if index := strings.IndexAny(value, "eE"); index >= 0 {
 		exponent, err := strconv.Atoi(value[index+1:])
-		if err != nil || exponent < -1000 || exponent > 1000 { return nil, false }
+		if err != nil || exponent < -1000 || exponent > 1000 {
+			return nil, false
+		}
 	}
 	return new(big.Rat).SetString(value)
 }
@@ -1255,23 +1934,41 @@ func comfyChoiceContains(spec []json.RawMessage, selected string) bool {
 }
 
 func comfyOptionValueContains(spec []json.RawMessage, selected any) bool {
-	if len(spec) < 2 { return false }
+	if len(spec) < 2 {
+		return false
+	}
 	var options map[string]any
-	if json.Unmarshal(spec[1], &options) != nil { return false }
+	if json.Unmarshal(spec[1], &options) != nil {
+		return false
+	}
 	values, ok := options["options"]
-	if !ok { return false }
+	if !ok {
+		return false
+	}
 	var walk func(any) bool
 	walk = func(value any) bool {
 		switch typed := value.(type) {
 		case []any:
-			for _, item := range typed { if walk(item) { return true } }
+			for _, item := range typed {
+				if walk(item) {
+					return true
+				}
+			}
 		case map[string]any:
-			if key, ok := typed["key"].(string); ok && reflect.DeepEqual(key,selected) { return true }
-			if key, ok := selected.(string); ok { if _, hasKey := typed["key"]; !hasKey { if _, optionMap := typed[key]; optionMap { return true } } }
+			if key, ok := typed["key"].(string); ok && reflect.DeepEqual(key, selected) {
+				return true
+			}
+			if key, ok := selected.(string); ok {
+				if _, hasKey := typed["key"]; !hasKey {
+					if _, optionMap := typed[key]; optionMap {
+						return true
+					}
+				}
+			}
 		case string:
-			return reflect.DeepEqual(typed,selected)
+			return reflect.DeepEqual(typed, selected)
 		case float64, bool:
-			return reflect.DeepEqual(typed,selected)
+			return reflect.DeepEqual(typed, selected)
 		}
 		return false
 	}
@@ -1280,31 +1977,50 @@ func comfyOptionValueContains(spec []json.RawMessage, selected any) bool {
 
 func comfyDynamicChildInputsExact(rawSpec, rawValue json.RawMessage) (map[string]json.RawMessage, map[string]json.RawMessage, bool, bool) {
 	var spec []json.RawMessage
-	if json.Unmarshal(rawSpec, &spec) != nil || len(spec) < 2 { return nil, nil, false, false }
+	if json.Unmarshal(rawSpec, &spec) != nil || len(spec) < 2 {
+		return nil, nil, false, false
+	}
 	var kind string
-	if json.Unmarshal(spec[0], &kind) != nil || kind != "COMFY_DYNAMICCOMBO_V3" { return nil, nil, false, false }
+	if json.Unmarshal(spec[0], &kind) != nil || kind != "COMFY_DYNAMICCOMBO_V3" {
+		return nil, nil, false, false
+	}
 	var selected string
-	if json.Unmarshal(rawValue, &selected) != nil { return nil, nil, true, false }
+	if json.Unmarshal(rawValue, &selected) != nil {
+		return nil, nil, true, false
+	}
 	var options map[string]any
-	if json.Unmarshal(spec[1], &options) != nil { return nil, nil, true, false }
+	if json.Unmarshal(spec[1], &options) != nil {
+		return nil, nil, true, false
+	}
 	var find func(any) (map[string]json.RawMessage, map[string]json.RawMessage, bool)
 	find = func(value any) (map[string]json.RawMessage, map[string]json.RawMessage, bool) {
 		switch typed := value.(type) {
 		case []any:
-			for _, item := range typed { if required, optional, found := find(item); found { return required, optional, true } }
+			for _, item := range typed {
+				if required, optional, found := find(item); found {
+					return required, optional, true
+				}
+			}
 		case map[string]any:
 			if key, ok := typed["key"].(string); ok {
-				if key != selected { return nil, nil, false }
+				if key != selected {
+					return nil, nil, false
+				}
 				inputs, _ := typed["inputs"].(map[string]any)
 				required := jsonRawInputGroup(inputs["required"])
 				optional := jsonRawInputGroup(inputs["optional"])
 				return required, optional, true
 			}
 			if rawInputs, exists := typed["inputs"]; exists {
-				groups, ok := rawInputs.(map[string]any); if !ok { return nil,nil,false }
-				return jsonRawInputGroup(groups["required"]),jsonRawInputGroup(groups["optional"]),true
+				groups, ok := rawInputs.(map[string]any)
+				if !ok {
+					return nil, nil, false
+				}
+				return jsonRawInputGroup(groups["required"]), jsonRawInputGroup(groups["optional"]), true
 			}
-			if item, exists := typed[selected]; exists { return find(item) }
+			if item, exists := typed[selected]; exists {
+				return find(item)
+			}
 		}
 		return nil, nil, false
 	}
@@ -1315,7 +2031,12 @@ func comfyDynamicChildInputsExact(rawSpec, rawValue json.RawMessage) (map[string
 func jsonRawInputGroup(value any) map[string]json.RawMessage {
 	group, _ := value.(map[string]any)
 	result := make(map[string]json.RawMessage, len(group))
-	for key, value := range group { encoded, err := json.Marshal(value); if err == nil { result[key] = encoded } }
+	for key, value := range group {
+		encoded, err := json.Marshal(value)
+		if err == nil {
+			result[key] = encoded
+		}
+	}
 	return result
 }
 
@@ -1336,23 +2057,49 @@ func safeComfyMetadataText(value string, allowRelativePath bool) bool {
 	}
 	lower := strings.ToLower(value)
 	for _, marker := range []string{"authorization:", "bearer ", "password=", "token=", "secret=", "api_key="} {
-		if strings.Contains(lower, marker) { return false }
+		if strings.Contains(lower, marker) {
+			return false
+		}
 	}
-	if value == "" { return true }
-	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, "~") || (len(value) >= 2 && value[1] == ':') { return false }
+	if value == "" {
+		return true
+	}
+	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, "~") || (len(value) >= 2 && value[1] == ':') {
+		return false
+	}
 	if strings.Contains(value, "/") {
-		if !allowRelativePath { return false }
-		for _, part := range strings.Split(value, "/") { if part == "" || part == "." || part == ".." { return false } }
+		if !allowRelativePath {
+			return false
+		}
+		for _, part := range strings.Split(value, "/") {
+			if part == "" || part == "." || part == ".." {
+				return false
+			}
+		}
 	}
-	for _, r := range value { if r < 0x20 || r == 0x7f { return false } }
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
 	return true
 }
 
 func safeComfyDisplayText(value string) bool {
-	if len(value) > 16384 || !utf8.ValidString(value) || strings.ContainsAny(value, "\x00") { return false }
+	if len(value) > 16384 || !utf8.ValidString(value) || strings.ContainsAny(value, "\x00") {
+		return false
+	}
 	lower := strings.ToLower(value)
-	for _, marker := range []string{"authorization:", "bearer ", "password=", "token=", "secret=", "api_key="} { if strings.Contains(lower, marker) { return false } }
-	for _, r := range value { if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f { return false } }
+	for _, marker := range []string{"authorization:", "bearer ", "password=", "token=", "secret=", "api_key="} {
+		if strings.Contains(lower, marker) {
+			return false
+		}
+	}
+	for _, r := range value {
+		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f {
+			return false
+		}
+	}
 	return true
 }
 
@@ -1373,5 +2120,60 @@ func comfyGraphError(check int, nodeID string) error {
 	if reason == "" {
 		reason = "graph check " + strconv.Itoa(check) + " failed"
 	}
-	return fmt.Errorf("%w: %s: %s", errComfyDiscoveryUnavailable, nodeID, reason)
+	return &comfyGraphValidationError{NodePath: nodeID, Reason: reason}
+}
+
+func comfyGraphFailureResponse(graphErr *comfyGraphValidationError) string {
+	message := graphErr.Reason
+	if graphErr.Input != "" {
+		message += ": " + graphErr.Input
+	}
+	extra := map[string]any{"class_type": graphErr.Class}
+	if graphErr.Input != "" {
+		extra["input_name"] = graphErr.Input
+	}
+	body := map[string]any{
+		"error": map[string]any{"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation", "details": "", "extra_info": map[string]any{}},
+		"node_errors": map[string]any{graphErr.NodeID: map[string]any{
+			"class_type":        graphErr.Class,
+			"errors":            []any{map[string]any{"type": "required_input_missing", "message": message, "details": graphErr.Reason, "extra_info": extra}},
+			"dependent_outputs": []string{},
+		}},
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return `{"error":{"type":"prompt_outputs_failed_validation","message":"Prompt outputs failed validation","details":"","extra_info":{}},"node_errors":{}}`
+	}
+	return string(encoded)
+}
+
+// comfyInventoryPolicyBlocker applies target-local YAML inventories only
+// when an operator explicitly selects allow or deny. The live /object_info
+// catalog remains the source of runtime availability in either case.
+func comfyInventoryPolicyBlocker(target Target, requirements Requirements) string {
+	policy := strings.ToLower(strings.TrimSpace(target.ComfyInventoryPolicy))
+	if policy != "allow" && policy != "deny" {
+		return ""
+	}
+	check := func(kind, item string, inventory []string) string {
+		listed := containsString(inventory, item)
+		if policy == "allow" && len(inventory) > 0 && !listed {
+			return fmt.Sprintf("%s %q is excluded by the Comfy inventory allow policy", kind, item)
+		}
+		if policy == "deny" && listed {
+			return fmt.Sprintf("%s %q is excluded by the Comfy inventory deny policy", kind, item)
+		}
+		return ""
+	}
+	for _, node := range requirements.CustomNodes {
+		if blocker := check("custom node", node, target.CustomNodes); blocker != "" {
+			return blocker
+		}
+	}
+	for _, model := range requirements.RequiredModels {
+		if blocker := check("model", model, target.Models); blocker != "" {
+			return blocker
+		}
+	}
+	return ""
 }

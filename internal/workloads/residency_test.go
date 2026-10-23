@@ -828,11 +828,11 @@ func TestDemandLoadEvictsLeastProtectedResidentUnderOneLease(t *testing.T) {
 		ID: "router", Adapter: "llamacpp", Endpoint: backend.URL, AcceleratorID: "gpu-0", Models: []string{"small", "large"},
 		ResidentModels: []string{"small"}, SupportsModelLifecycle: true, MaxResidentModels: 1, ResidencyPolicy: domain.ResidencyAuto,
 		CapabilityVersion: "router-runtime-v1", CapabilityRevision: domain.CapabilityContractVersion,
-		Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true, MaxResidentModels: 1},
+		Capabilities:     domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true, MaxResidentModels: 1},
 		ModelFingerprint: "router-model-fp",
-		ContextLimit: 8192, Slots: 1, ActiveRuntimeProfile: "router-profile",
-		RuntimeProfiles: []RuntimeCapacityProfile{{ID: "router-profile", ContextLimit: 8192, Slots: 1}},
-		Capacity: domain.CapacityBudget{VRAMTotalBytes: 16 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 16 << 30},
+		ContextLimit:     8192, Slots: 1, ActiveRuntimeProfile: "router-profile",
+		RuntimeProfiles:  []RuntimeCapacityProfile{{ID: "router-profile", ContextLimit: 8192, Slots: 1}},
+		Capacity:         domain.CapacityBudget{VRAMTotalBytes: 16 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 16 << 30},
 		CapacityVerified: true, CapacitySource: "runtime:/slots", Enabled: true,
 	}
 	mgr.RegisterTarget(target)
@@ -893,28 +893,34 @@ func TestLeasedHistoricalReplayFailsBeforeResidencyReconciliation(t *testing.T) 
 		ID: "leased-history-target", Adapter: "mock", Endpoint: "in-process", AcceleratorID: "leased-history-gpu",
 		Models: []string{"history-model"}, Enabled: true, SupportsModelLifecycle: true,
 		CapabilityVersion: "leased-history-v1", CapabilityRevision: domain.CapabilityContractVersion,
-		Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
+		Capabilities:     domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
 		ModelFingerprint: "leased-history-fingerprint",
 	}
 	manager.RegisterTarget(target)
 	current := manager.targetByID(target.ID)
 	initialGeneration := manager.targetGeneration(target.ID)
 	lease, acquired, err := backing.AcquireAcceleratorLease(ctx, target.AcceleratorID, "current-admission", time.Minute)
-	if err != nil || !acquired { t.Fatalf("acquire current admission lease: acquired=%t err=%v", acquired, err) }
+	if err != nil || !acquired {
+		t.Fatalf("acquire current admission lease: acquired=%t err=%v", acquired, err)
+	}
 
 	identity, _, err := canonicalResidencyIdentity(current, "history-model", false)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	finished := time.Now().UTC()
 	legacy := &domain.ResidencyTransition{
 		ID: "historical-unleased-replay", IdempotencyKey: "historical-unleased-replay-key", TargetID: current.ID,
 		AcceleratorID: current.AcceleratorID, Model: "history-model", FromTier: domain.ResidencyColdDisk, ToTier: domain.ResidencyHotVRAM,
-		Reason: "historical-replay runtime=" + strings.Join([]string{current.ID, current.Adapter, current.RuntimeProtocol, current.CapabilityVersion, current.ModelFingerprint}, "|"),
+		Reason:      "historical-replay runtime=" + strings.Join([]string{current.ID, current.Adapter, current.RuntimeProtocol, current.CapabilityVersion, current.ModelFingerprint}, "|"),
 		RequestedBy: "current-admission", WorkloadID: "current-workload", CapabilityVersion: current.CapabilityVersion,
 		CapabilityRevision: current.CapabilityRevision, TargetGeneration: initialGeneration, ExecutionFingerprint: targetExecutionFingerprint(current),
 		Status: domain.ResidencyTransitionPlanned, CreatedAt: finished,
 	}
 	allocated, _, err := backing.AllocateResidencyTransition(ctx, legacy)
-	if err != nil { t.Fatalf("allocate historical unleased row: %v", err) }
+	if err != nil {
+		t.Fatalf("allocate historical unleased row: %v", err)
+	}
 	succeeded := *allocated
 	succeeded.Status = domain.ResidencyTransitionSucceeded
 	succeeded.ObservedTier = domain.ResidencyHotVRAM
@@ -932,12 +938,18 @@ func TestLeasedHistoricalReplayFailsBeforeResidencyReconciliation(t *testing.T) 
 		DesiredTier: domain.ResidencyColdDisk, UpdatedAt: time.Now().UTC(),
 	}
 	storedProjection, err := backing.UpsertModelResidency(ctx, projection)
-	if err != nil { t.Fatalf("seed newer durable residency generation: %v", err) }
+	if err != nil {
+		t.Fatalf("seed newer durable residency generation: %v", err)
+	}
 
 	_, err = manager.transitionModel(ctx, nil, current, "history-model", domain.ResidencyHotVRAM,
 		"historical-replay", "current-admission", "current-workload", legacy.IdempotencyKey, lease)
-	if !errors.Is(err, store.ErrResidencyTransitionConflict) { t.Fatalf("leased caller accepted legacy unleased replay: %v", err) }
-	if got := manager.targetGeneration(target.ID); got != initialGeneration { t.Fatalf("rejected leased replay rebound in-memory target generation: got=%d want=%d", got, initialGeneration) }
+	if !errors.Is(err, store.ErrResidencyTransitionConflict) {
+		t.Fatalf("leased caller accepted legacy unleased replay: %v", err)
+	}
+	if got := manager.targetGeneration(target.ID); got != initialGeneration {
+		t.Fatalf("rejected leased replay rebound in-memory target generation: got=%d want=%d", got, initialGeneration)
+	}
 	after, err := backing.GetModelResidency(ctx, target.ID, "history-model")
 	if err != nil || after == nil || after.Revision != storedProjection.Revision || after.TargetGeneration != storedProjection.TargetGeneration || after.ObservedTier != storedProjection.ObservedTier {
 		t.Fatalf("rejected leased replay changed the durable projection: before=%+v after=%+v err=%v", storedProjection, after, err)
@@ -952,14 +964,16 @@ func TestLeasedEmptyIdempotencyKeyFailsBeforeResidencyReconciliation(t *testing.
 		ID: "leased-empty-key-target", Adapter: "mock", Endpoint: "in-process", AcceleratorID: "leased-empty-key-gpu",
 		Models: []string{"empty-key-model"}, Enabled: true, SupportsModelLifecycle: true,
 		CapabilityVersion: "leased-empty-key-v1", CapabilityRevision: domain.CapabilityContractVersion,
-		Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
+		Capabilities:     domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true},
 		ModelFingerprint: "leased-empty-key-fingerprint",
 	}
 	manager.RegisterTarget(target)
 	current := manager.targetByID(target.ID)
 	initialGeneration := manager.targetGeneration(target.ID)
 	lease, acquired, err := backing.AcquireAcceleratorLease(ctx, target.AcceleratorID, "empty-key-admission", time.Minute)
-	if err != nil || !acquired { t.Fatalf("acquire current admission lease: acquired=%t err=%v", acquired, err) }
+	if err != nil || !acquired {
+		t.Fatalf("acquire current admission lease: acquired=%t err=%v", acquired, err)
+	}
 
 	projection := &domain.ModelResidency{
 		ID: current.ID + "::empty-key-model", TargetID: current.ID, AcceleratorID: current.AcceleratorID,
@@ -968,11 +982,15 @@ func TestLeasedEmptyIdempotencyKeyFailsBeforeResidencyReconciliation(t *testing.
 		DesiredTier: domain.ResidencyColdDisk, UpdatedAt: time.Now().UTC(),
 	}
 	storedProjection, err := backing.UpsertModelResidency(ctx, projection)
-	if err != nil { t.Fatalf("seed newer durable residency generation: %v", err) }
+	if err != nil {
+		t.Fatalf("seed newer durable residency generation: %v", err)
+	}
 
 	_, err = manager.transitionModel(ctx, nil, current, "empty-key-model", domain.ResidencyHotVRAM,
 		"empty-key", "empty-key-admission", "empty-key-workload", "", lease)
-	if !errors.Is(err, store.ErrResidencyTransitionConflict) { t.Fatalf("leased empty idempotency key was not rejected: %v", err) }
+	if !errors.Is(err, store.ErrResidencyTransitionConflict) {
+		t.Fatalf("leased empty idempotency key was not rejected: %v", err)
+	}
 	if got := manager.targetGeneration(target.ID); got != initialGeneration {
 		t.Fatalf("rejected empty-key request rebound in-memory generation: got=%d want=%d", got, initialGeneration)
 	}
@@ -1938,6 +1956,7 @@ func (a *admissionLifecycleAdapter) Requirements(ctx context.Context, req domain
 	}
 	return Requirements{Model: payload.Model, AcceleratorRequired: true}, nil
 }
+
 // The in-process admission fixture has no separate request allocation. This
 // zero-byte proof is test-only; production adapters must obtain their own
 // identity-bound runtime observation or use the verified initialized-pool
@@ -2075,6 +2094,38 @@ func TestReclaimForeignTargetsProtectsActiveQueuedPinnedManualAndOffResidents(t 
 				t.Fatalf("managed Comfy protection mismatch: err=%v wantError=%t", err, tc.wantError)
 			}
 		})
+	}
+}
+
+func TestComfyReclaimsIdleLLMResidentBeforeExecution(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	mgr := NewManager(quietLogger(), backing, time.Second)
+	defer mgr.Close()
+	llm := newAdmissionLifecycleAdapter("llamacpp")
+	llm.SetLoaded("resident-model", true)
+	mgr.RegisterAdapter(llm)
+	selected := Target{ID: "comfy", Adapter: "comfy", AcceleratorID: "shared-gpu", Enabled: true}
+	foreign := Target{ID: "llm", Adapter: "llamacpp", AcceleratorID: "shared-gpu", Models: []string{"resident-model"}, ResidentModels: []string{"resident-model"}, CapabilityVersion: "runtime-v1", CapabilityRevision: domain.CapabilityContractVersion, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true, MaxResidentModels: 1}, SupportsModelLifecycle: true, MaxResidentModels: 1, ResidencyPolicy: domain.ResidencyAuto, Enabled: true}
+	mgr.RegisterTarget(selected)
+	mgr.RegisterTarget(foreign)
+	if err := seedHotResidency(ctx, backing, foreign, "resident-model", domain.ResidencyAuto); err != nil {
+		t.Fatal(err)
+	}
+	workload := &domain.Workload{Request: domain.WorkloadRequest{ID: "comfy-waiter", OwnerID: "owner", Adapter: "comfy"}}
+	started := time.Now()
+	ids, err := mgr.reclaimForeignTargets(ctx, selected, workload, nil)
+	elapsed := time.Since(started)
+	if err != nil || len(ids) != 1 || elapsed > time.Second {
+		t.Fatalf("idle LLM VRAM was not reclaimed promptly: ids=%v elapsed=%s err=%v", ids, elapsed, err)
+	}
+	_, unloads := llm.Counts()
+	if unloads != 1 {
+		t.Fatalf("idle resident unload calls=%d, want 1", unloads)
+	}
+	transition, err := backing.GetResidencyTransition(ctx, ids[0])
+	if err != nil || transition.Status != domain.ResidencyTransitionSucceeded || transition.StartedAt == nil || transition.FinishedAt == nil || transition.FinishedAt.Before(*transition.StartedAt) {
+		t.Fatalf("measured reclaim transition missing: transition=%+v err=%v", transition, err)
 	}
 }
 

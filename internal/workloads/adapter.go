@@ -96,6 +96,7 @@ type Target struct {
 	Profiles                     []domain.RuntimeProfile                     `json:"profiles,omitempty" yaml:"profiles"`
 	ResidentModels               []string                                    `json:"resident_models,omitempty" yaml:"resident_models"`
 	CustomNodes                  []string                                    `json:"custom_nodes,omitempty" yaml:"custom_nodes"`
+	ComfyInventoryPolicy         string                                      `json:"comfy_inventory_policy,omitempty" yaml:"comfy_inventory_policy,omitempty"`
 	ContextLimit                 int                                         `json:"context_limit,omitempty" yaml:"context_limit"`
 	Slots                        int                                         `json:"slots" yaml:"slots"`
 	Active                       int                                         `json:"active" yaml:"-"`

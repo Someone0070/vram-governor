@@ -11,6 +11,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -1246,6 +1248,13 @@ func (s *Server) handleComfyPrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.Unmarshal(body, &parsed)
 	req := domain.WorkloadRequest{Plane: domain.PlaneComfy, Adapter: "comfy", WorkloadType: "comfy.workflow", Payload: body, ArtifactRefs: comfyArtifactRefs(body), ItemID: publicID, OperationVersion: "v1", IdempotencyKey: r.Header.Get("Idempotency-Key"), QoS: domain.QoSNormal, QueuePolicy: domain.QueueWait, Disruption: domain.DisruptionLocked, Egress: domain.EgressLocalOnly, Recoverable: true}
+	refs, paths, missing := s.comfyInputArtifacts(p.OwnerID, body)
+	if len(missing) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing Comfy input file(s): " + strings.Join(missing, ", ")})
+		return
+	}
+	req.ArtifactRefs = uniqueStrings(append(req.ArtifactRefs, refs...))
+	req.ComfyInputPaths = paths
 	if err := s.prepareRequest(r, p, &req); err != nil {
 		writeJSON(w, 403, map[string]string{"error": err.Error()})
 		return
@@ -1266,11 +1275,145 @@ func (s *Server) handleComfyPrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"prompt_id": publicID, "number": 0, "node_errors": map[string]any{}})
+	response := map[string]any{"prompt_id": publicID, "number": 0, "node_errors": map[string]any{}}
+	if row.Decision.Blocker != "" {
+		response["lb_blocker"] = row.Decision.Blocker
+	}
+	if row.Decision.EstimatedStart != nil {
+		response["lb_eta"] = row.Decision.EstimatedStart.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func newPublicID() string {
 	return strings.TrimPrefix(fmt.Sprintf("%d-%d", time.Now().UnixNano(), time.Now().UnixMilli()), "-")
+}
+
+func comfyUploadKey(owner, subfolder, name string) string {
+	return owner + "\x00" + strings.Trim(strings.ReplaceAll(subfolder, "\\", "/"), "/") + "\x00" + name
+}
+
+// comfyInputArtifacts resolves upload-capable Load nodes before admission. This
+// avoids spending queue time on a graph that refers to a file the gateway has
+// never received.
+func (s *Server) comfyInputArtifacts(owner string, body []byte) ([]string, map[string]string, []string) {
+	var envelope struct {
+		Prompt        map[string]json.RawMessage `json:"prompt"`
+		ManagedChunks []struct {
+			Prompt map[string]json.RawMessage `json:"prompt"`
+		} `json:"managed_chunks"`
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return nil, nil, nil
+	}
+	graphs := []map[string]json.RawMessage{envelope.Prompt}
+	for _, chunk := range envelope.ManagedChunks {
+		graphs = append(graphs, chunk.Prompt)
+	}
+	s.comfyUploadMu.RLock()
+	uploads := make(map[string]string, len(s.comfyUploads))
+	for key, ref := range s.comfyUploads {
+		uploads[key] = ref
+	}
+	s.comfyUploadMu.RUnlock()
+	var refs, missing []string
+	paths := make(map[string]string)
+	seenRefs, seenMissing := map[string]bool{}, map[string]bool{}
+	for _, prompt := range graphs {
+		for _, raw := range prompt {
+			var node struct {
+				Class  string                     `json:"class_type"`
+				Inputs map[string]json.RawMessage `json:"inputs"`
+			}
+			if json.Unmarshal(raw, &node) != nil || node.Inputs == nil || !strings.HasPrefix(node.Class, "Load") {
+				continue
+			}
+			for _, key := range []string{"image", "video", "audio", "file"} {
+				var name string
+				if json.Unmarshal(node.Inputs[key], &name) != nil || name == "" {
+					continue
+				}
+				var subfolder string
+				_ = json.Unmarshal(node.Inputs["subfolder"], &subfolder)
+				if strings.ContainsAny(name, "/\\") {
+					name = strings.ReplaceAll(name, "\\", "/")
+					folder := strings.Trim(strings.ReplaceAll(filepath.Dir(name), "\\", "/"), "/")
+					if folder != "." && folder != "" {
+						subfolder = folder
+					}
+					name = filepath.Base(name)
+				}
+				artifactID := uploads[comfyUploadKey(owner, subfolder, name)]
+				if artifactID == "" {
+					// Older clients often omit subfolder when the uploaded file is in
+					// the input root, so this also validates that canonical location.
+					artifactID = uploads[comfyUploadKey(owner, "", name)]
+				}
+				if artifactID == "" && s.comfyInputExists(name, subfolder) {
+					continue
+				}
+				if artifactID == "" {
+					label := name
+					if subfolder != "" {
+						label = subfolder + "/" + name
+					}
+					if !seenMissing[label] {
+						missing = append(missing, label)
+						seenMissing[label] = true
+					}
+				} else if !seenRefs[artifactID] {
+					refs = append(refs, artifactID)
+					seenRefs[artifactID] = true
+					paths[artifactID] = strings.Trim(strings.Trim(subfolder, "/")+"/"+name, "/")
+				}
+			}
+		}
+	}
+	sort.Strings(missing)
+	return refs, paths, missing
+}
+
+func (s *Server) comfyInputExists(name, subfolder string) bool {
+	if s.workloads == nil {
+		return false
+	}
+	query := url.Values{"filename": []string{name}, "subfolder": []string{subfolder}, "type": []string{"input"}}
+	for _, target := range s.workloads.Targets() {
+		if target.Adapter != "comfy" || !target.Enabled {
+			continue
+		}
+		requestURL := strings.TrimRight(target.Endpoint, "/") + "/view?" + query.Encode()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
+		if err == nil && target.Authorization != "" {
+			request.Header.Set("Authorization", target.Authorization)
+		}
+		if err == nil {
+			response, requestErr := http.DefaultClient.Do(request)
+			if requestErr == nil {
+				_ = response.Body.Close()
+				cancel()
+				if response.StatusCode == http.StatusOK {
+					return true
+				}
+				continue
+			}
+		}
+		cancel()
+	}
+	return false
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if value != "" && !seen[value] {
+			seen[value] = true
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
 func comfyArtifactRefs(body []byte) []string {
@@ -1783,18 +1926,68 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid multipart upload"})
 		return
 	}
+	name := strings.TrimSpace(filepath.Base(strings.ReplaceAll(r.FormValue("filename"), "\\", "/")))
 	file, header, err := r.FormFile("image")
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": "image part is required"})
 		return
 	}
 	defer file.Close()
-	artifact, err := s.artifacts.Put(r.Context(), p.OwnerID, "", header.Filename, header.Header.Get("Content-Type"), file)
+	if name == "." || name == "" {
+		name = filepath.Base(strings.ReplaceAll(header.Filename, "\\", "/"))
+	}
+	subfolder := strings.Trim(strings.ReplaceAll(r.FormValue("subfolder"), "\\", "/"), "/")
+	for _, part := range strings.Split(subfolder, "/") {
+		if part == ".." || part == "." {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid subfolder"})
+			return
+		}
+	}
+	if name == "." || name == "" || strings.Contains(name, "/") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid filename"})
+		return
+	}
+	typeName := r.FormValue("type")
+	if typeName == "" {
+		typeName = "input"
+	}
+	if typeName != "input" && typeName != "temp" && typeName != "output" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid upload type"})
+		return
+	}
+	key := comfyUploadKey(p.OwnerID, subfolder, name)
+	s.comfyUploadMu.Lock()
+	if s.comfyUploads == nil {
+		s.comfyUploads = make(map[string]string)
+	}
+	if s.comfyUploadNames == nil {
+		s.comfyUploadNames = make(map[string]bool)
+	}
+	sharedKey := comfyUploadKey("", subfolder, name)
+	if (s.comfyUploadNames[sharedKey] || s.comfyInputExists(name, subfolder)) && r.FormValue("overwrite") != "true" {
+		ext := filepath.Ext(name)
+		stem := strings.TrimSuffix(name, ext)
+		for n := 1; ; n++ {
+			candidate := fmt.Sprintf("%s_%d%s", stem, n, ext)
+			candidateKey := comfyUploadKey(p.OwnerID, subfolder, candidate)
+			candidateSharedKey := comfyUploadKey("", subfolder, candidate)
+			if !s.comfyUploadNames[candidateSharedKey] && !s.comfyInputExists(candidate, subfolder) {
+				name, key = candidate, candidateKey
+				sharedKey = candidateSharedKey
+				break
+			}
+		}
+	}
+	artifact, err := s.artifacts.Put(r.Context(), p.OwnerID, "", name, header.Header.Get("Content-Type"), file)
 	if err != nil {
+		s.comfyUploadMu.Unlock()
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"name": artifact.ID, "subfolder": "", "type": "input", "artifact": artifact})
+	s.comfyUploads[key] = artifact.ID
+	s.comfyUploadNames[sharedKey] = true
+	s.comfyUploadMu.Unlock()
+	writeJSON(w, 200, map[string]any{"name": name, "subfolder": subfolder, "type": typeName})
 }
 
 func (s *Server) handleViewArtifact(w http.ResponseWriter, r *http.Request) {
@@ -1810,8 +2003,18 @@ func (s *Server) handleViewArtifact(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = r.URL.Query().Get("filename")
 	}
-	if id == "" {
-		id = r.URL.Query().Get("filename")
+	if id != "" && !strings.HasPrefix(id, "art-") {
+		filename := strings.ReplaceAll(id, "\\", "/")
+		subfolder := r.URL.Query().Get("subfolder")
+		if strings.Contains(filename, "/") {
+			if folder := filepath.Dir(filename); folder != "." && folder != "" {
+				subfolder = folder
+			}
+			filename = filepath.Base(filename)
+		}
+		s.comfyUploadMu.RLock()
+		id = s.comfyUploads[comfyUploadKey(p.OwnerID, subfolder, filename)]
+		s.comfyUploadMu.RUnlock()
 	}
 	artifact, reader, err := s.artifacts.Open(r.Context(), id)
 	if err != nil || artifact == nil || reader == nil {

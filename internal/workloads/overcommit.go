@@ -262,6 +262,20 @@ func (m *Manager) workloadAgedForFairShare(waiting *domain.Workload) bool {
 		return false
 	}
 	model := workloadModel(waiting)
+	if model == "" && strings.EqualFold(waiting.Request.Adapter, "comfy") {
+		targets := m.Targets()
+		m.placementMu.Lock()
+		defer m.placementMu.Unlock()
+		for _, target := range targets {
+			if !target.Enabled || target.Cloud || !strings.EqualFold(target.Adapter, "comfy") || target.AcceleratorID == "" {
+				continue
+			}
+			if m.waitedFairShareForAcceleratorLocked(target.AcceleratorID, waiting, time.Now()) {
+				return true
+			}
+		}
+		return false
+	}
 	if model == "" {
 		return false
 	}
@@ -283,6 +297,38 @@ func (m *Manager) workloadAgedForFairShare(waiting *domain.Workload) bool {
 			}
 		}
 		if m.waitedFairShareLocked(target.ID, running, model, waiting, time.Now()) {
+			return true
+		}
+	}
+	return false
+}
+
+// Comfy jobs usually have no model identity, but still need a measured
+// one-job turn on an LLM route that shares their physical accelerator.
+func (m *Manager) waitedFairShareForAcceleratorLocked(acceleratorID string, waiting *domain.Workload, now time.Time) bool {
+	byTarget := make(map[string]struct{ running, output int })
+	for _, active := range m.activePlacements {
+		if active.acceleratorID != acceleratorID {
+			continue
+		}
+		row := byTarget[active.targetID]
+		row.running++
+		row.output += active.outputTokens
+		byTarget[active.targetID] = row
+	}
+	for targetID, usage := range byTarget {
+		if usage.output <= 0 || usage.running <= 0 {
+			continue
+		}
+		w := &m.parkWatch
+		w.mu.Lock()
+		stat := w.curves[targetID][usage.running]
+		mean := 0.0
+		if stat != nil && stat.trusted(now) {
+			mean = stat.mean
+		}
+		w.mu.Unlock()
+		if mean > 0 && now.Sub(waiting.CreatedAt) >= time.Duration(float64(usage.output)/mean*float64(time.Second)) {
 			return true
 		}
 	}

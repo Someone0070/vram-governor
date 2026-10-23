@@ -1,6 +1,7 @@
 package workloads
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,9 +12,49 @@ import (
 	"testing"
 	"time"
 
+	"vram-governor/internal/artifacts"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
 )
+
+func TestComfyInputStagingUsesGraphFilenameAndSubfolder(t *testing.T) {
+	var gotName, gotSubfolder string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/upload/image" {
+			t.Errorf("unexpected request path %s", r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("parse upload: %v", err)
+			return
+		}
+		_, header, err := r.FormFile("image")
+		if err != nil {
+			t.Errorf("read image part: %v", err)
+			return
+		}
+		_ = r.MultipartForm.RemoveAll()
+		gotName, gotSubfolder = header.Filename, r.FormValue("subfolder")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+	backing, err := artifacts.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := backing.Put(context.Background(), "owner", "", "porsche_car_01.png", "image/png", bytes.NewReader([]byte("image bytes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewHTTPAdapter("comfy", "comfy", backend.Client())
+	adapter.SetArtifactStore(backing)
+	request := domain.WorkloadRequest{ArtifactRefs: []string{artifact.ID}, ComfyInputPaths: map[string]string{artifact.ID: "cars/porsche_car_01.png"}, Payload: json.RawMessage(`{"prompt":{"4":{"class_type":"LoadImage","inputs":{"image":"porsche_car_01.png","subfolder":"cars"}}}}`)}
+	if err := adapter.stageComfyInputs(context.Background(), request, Target{ID: "comfy", Endpoint: backend.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if gotName != "porsche_car_01.png" || gotSubfolder != "cars" {
+		t.Fatalf("staged path=%s/%s", gotSubfolder, gotName)
+	}
+}
 
 func TestLocalLLMInstantPerformanceIsAlwaysPublished(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -706,6 +706,7 @@ type WorkloadTargetConfig struct {
 	Profiles                   []domain.RuntimeProfile      `yaml:"profiles"`
 	ResidentModels             []string                     `yaml:"resident_models"`
 	CustomNodes                []string                     `yaml:"custom_nodes"`
+	ComfyInventoryPolicy       string                       `yaml:"comfy_inventory_policy,omitempty"`
 	ContextLimit               int                          `yaml:"context_limit"`
 	Slots                      int                          `yaml:"slots"`
 	CapabilityVersion          string                       `yaml:"capability_version"`

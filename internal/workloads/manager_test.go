@@ -557,13 +557,21 @@ func TestComfyRequirementsAreInferredFromWorkflowLoadersAndNodeClasses(t *testin
 	backing := store.NewMemoryStore()
 	manager := NewManager(quietLogger(), backing, time.Second)
 	manager.RegisterAdapter(adapter)
-	manager.RegisterTarget(Target{ID: "incomplete", Adapter: "comfy", Endpoint: "http://comfy.invalid", Models: []string{"z_image.safetensors"}, CustomNodes: []string{"PrivateSampler", "UNETLoader", "VAELoader"}, Enabled: true})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/object_info" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"UNETLoader":{"input":{"required":{"unet_name":[["z_image.safetensors"]]}},"output":["MODEL"]},"VAELoader":{"input":{"required":{"vae_name":[["other.safetensors"]]}},"output":["VAE"]},"PrivateSampler":{"input":{"required":{"seed":["INT"]}},"output":[]}}`))
+	}))
+	defer backend.Close()
+	manager.RegisterTarget(Target{ID: "incomplete", Adapter: "comfy", Endpoint: backend.URL, Models: []string{"z_image.safetensors"}, CustomNodes: []string{"PrivateSampler", "UNETLoader", "VAELoader"}, Enabled: true})
 	row, _, err := manager.Submit(context.Background(), domain.WorkloadRequest{OwnerID: "u", Adapter: "comfy", Payload: payload})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.Status != domain.WorkloadWaiting || !strings.Contains(row.Decision.Alternatives[0], "ae.safetensors") {
-		t.Fatalf("backend missing a workflow artifact was admitted: %+v", row.Decision)
+	if row.Status != domain.WorkloadRejected || !strings.Contains(row.Decision.Blocker, "2.vae_name") {
+		t.Fatalf("live Comfy model inventory did not reject the unavailable model promptly: status=%s decision=%+v", row.Status, row.Decision)
 	}
 }
 

@@ -54,6 +54,9 @@ type Server struct {
 	workloadStore              store.WorkloadStore
 	incidentStore              store.IncidentStore
 	artifacts                  artifacts.Store
+	comfyUploadMu              sync.RWMutex
+	comfyUploads               map[string]string // owner + input path -> artifact id
+	comfyUploadNames           map[string]bool    // shared Comfy input paths reserved by any owner
 	credentials                []storedCredential
 	adminNets                  []*net.IPNet
 	authSessions               store.BrowserSessionStore
