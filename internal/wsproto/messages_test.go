@@ -361,6 +361,11 @@ func TestAdapterAdvertisementAcceptsOnlyCanonicalModelPools(t *testing.T) {
 	if err := validateAdapterAdvertisementJSON([]byte(valid)); err != nil {
 		t.Fatalf("valid pools refused: %v", err)
 	}
+	// Placement marks text-only copies (pve5 2026-10-23): the vision flag is canonical.
+	withVision := `{"id":"a","adapter":"llamacpp","endpoint":"http://x","models":["m"],"model_pools":{"m":{"pool_tokens":16384,"slots":2,"max_request_tokens":16384,"vision":false}}}`
+	if err := validateAdapterAdvertisementJSON([]byte(withVision)); err != nil {
+		t.Fatalf("pool with vision flag refused: %v", err)
+	}
 	for _, bad := range []string{
 		`{"id":"a","adapter":"llamacpp","endpoint":"http://x","model_pools":{"m":{"pool_tokens":1,"slots":1,"max_request_tokens":1,"extra":1}}}`,
 		`{"id":"a","adapter":"llamacpp","endpoint":"http://x","model_pools":{"m":{"pool_tokens":null,"slots":1,"max_request_tokens":1}}}`,

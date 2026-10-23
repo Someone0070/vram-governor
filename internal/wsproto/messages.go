@@ -626,7 +626,7 @@ func validateAdapterAdvertisementJSON(raw []byte) error {
 			return fmt.Errorf("adapter advertisement model_pools must be an object")
 		}
 		for model, pool := range pools {
-			poolFields, err := strictObjectFields(pool, "model pool "+model, map[string]struct{}{"pool_tokens": {}, "slots": {}, "max_request_tokens": {}, "decode_tps": {}, "prompt_tps": {}})
+			poolFields, err := strictObjectFields(pool, "model pool "+model, map[string]struct{}{"pool_tokens": {}, "slots": {}, "max_request_tokens": {}, "decode_tps": {}, "prompt_tps": {}, "vision": {}})
 			if err != nil {
 				return err
 			}
