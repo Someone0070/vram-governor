@@ -6864,6 +6864,12 @@ func (m *Manager) aggregateRouteRate(targetID, model string, pool ModelPool) flo
 	return float64(pool.Slots) * pool.DecodeTPS
 }
 
+// BurstAggregateRouteRate exposes the planner's measured aggregate route rate
+// to the power controller so startup decisions share the scheduling speed model.
+func (m *Manager) BurstAggregateRouteRate(targetID, model string, pool ModelPool) float64 {
+	return m.aggregateRouteRate(targetID, model, pool)
+}
+
 func (m *Manager) routeUnavailableSoon(w *domain.Workload, target Target, model string) bool {
 	if !target.Enabled || target.Quarantined || m.runtimeUnavailable(target, model) || m.targetRetryCoolingDown(w, target) {
 		return true

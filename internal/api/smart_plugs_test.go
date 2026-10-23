@@ -58,6 +58,32 @@ func TestSmartPlugReadsWebTelemetryWithoutUsingToggle(t *testing.T) {
 	}
 }
 
+func TestTasmotaCommandAPIDisabledIsReportedAndNeverFallsBackForControl(t *testing.T) {
+	commands := 0
+	device := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cm" {
+			commands++
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<html>not found</html>"))
+			return
+		}
+		_, _ = w.Write([]byte(smartPlugFixture))
+	}))
+	defer device.Close()
+	plug := SmartPlugConfig{NodeID: "rig", URL: device.URL, ControlEnabled: true}
+	status := readSmartPlug(context.Background(), plug)
+	if status.Error != "plug command API disabled" || !status.Reachable || status.Power != "ON" {
+		t.Fatalf("disabled command API was not exposed with telemetry: %+v", status)
+	}
+	if err := (TasmotaPower{Plug: plug}).Off(context.Background()); err == nil || err.Error() != "plug command API disabled" {
+		t.Fatalf("control endpoint failure was not identified: %v", err)
+	}
+	if commands < 2 {
+		t.Fatalf("expected command API probe and control request, got %d", commands)
+	}
+}
+
 func TestSmartPlugReadsJSONWithSameOriginReferer(t *testing.T) {
 	device := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/cm" || r.URL.Query().Get("cmnd") != "Status 0" || r.Header.Get("Referer") != "http://"+r.Host+"/" {

@@ -4,11 +4,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -403,6 +407,37 @@ func main() {
 
 	serviceCtx, cancelService := context.WithCancel(context.Background())
 	defer cancelService()
+	burstStateDir := cfg.BurstStateDir
+	if burstStateDir == "" {
+		burstStateDir = filepath.Join("/var/lib/vram-governor", "burst")
+	}
+	for _, node := range cfg.BurstNodes {
+		if node.Mode != "burst" {
+			continue
+		}
+		ip := net.ParseIP(node.PoweroffSSH.Host)
+		if ip == nil || !ip.IsPrivate() || node.PoweroffSSH.User == "" || node.PoweroffSSH.KeyFile == "" || node.PoweroffSSH.KnownHosts == "" {
+			log.Error("burst controller disabled: invalid poweroff_ssh configuration", "node_id", node.NodeID)
+			continue
+		}
+		var plugConfig *api.SmartPlugConfig
+		for i := range cfg.SmartPlugs {
+			if cfg.SmartPlugs[i].NodeID == node.Plug {
+				plugConfig = &cfg.SmartPlugs[i]
+				break
+			}
+		}
+		if plugConfig == nil || !plugConfig.ControlEnabled {
+			log.Error("burst controller disabled: no enabled smart plug mapped to node", "node_id", node.NodeID, "reason", "no enabled smart plug")
+			continue
+		}
+		engine, err := workloads.NewBurstController(workloads.BurstConfig{NodeID: node.NodeID, Host: node.PoweroffSSH.Host, IdleOff: time.Duration(node.IdleOffSeconds) * time.Second, PlugCutDelay: time.Duration(node.PlugCutDelaySeconds) * time.Second, CycleCap: node.MaxPowerCyclesPerHour, StartupMargin: time.Duration(node.StartupMarginSeconds) * time.Second, DefaultTimeToUseful: time.Duration(node.DefaultTimeToUsefulSeconds) * time.Second}, filepath.Join(burstStateDir, node.NodeID+".json"), api.TasmotaPower{Plug: *plugConfig}, workloads.SSHPoweroff{User: node.PoweroffSSH.User, Host: node.PoweroffSSH.Host, KeyFile: node.PoweroffSSH.KeyFile, KnownHosts: node.PoweroffSSH.KnownHosts}, workloads.TCPReachability{}, controllerBurstFleet{nodes: controllerStore, workloads: workloadMgr, plugNodeID: plugConfig.NodeID}, nil, log)
+		if err != nil {
+			log.Error("burst controller initialization failed", "node_id", node.NodeID, "error", err)
+			continue
+		}
+		go engine.Run(serviceCtx)
+	}
 	jobsMgr.Start(serviceCtx)
 	workloadMgr.Start(serviceCtx)
 	go srv.RunLivenessMonitor(serviceCtx)
@@ -420,6 +455,179 @@ func main() {
 		os.Exit(0)
 	}
 
+}
+
+type controllerBurstFleet struct {
+	nodes      store.NodeStore
+	workloads  *workloads.Manager
+	plugNodeID string
+}
+
+func (f controllerBurstFleet) PlugMatchesNode(id string) bool { return f.plugNodeID == id }
+func (f controllerBurstFleet) ServablePools(_ context.Context, id string) (map[string]workloads.ModelPool, map[string]float64, error) {
+	out := map[string]workloads.ModelPool{}
+	rates := map[string]float64{}
+	for _, target := range f.workloads.Targets() {
+		if target.NodeID == id {
+			for model, pool := range target.ModelPools {
+				if previous, found := out[model]; found {
+					// The node can serve a feature when any advertised route can.
+					// Unknown capability remains unrestricted, matching placement rules.
+					if previous.Vision == nil || pool.Vision == nil {
+						pool.Vision = nil
+					} else {
+						vision := *previous.Vision || *pool.Vision
+						pool.Vision = &vision
+					}
+				}
+				out[model] = pool
+				if rate := f.workloads.BurstAggregateRouteRate(target.ID, model, pool); rate > 0 {
+					rates[model] += rate
+				}
+			}
+		}
+	}
+	return out, rates, nil
+}
+
+func (f controllerBurstFleet) NodeConnected(ctx context.Context, id string) (bool, error) {
+	n, err := f.nodes.GetNode(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return n.Observed.Connectivity == domain.ConnectivityConnected, nil
+}
+func (f controllerBurstFleet) summaries(ctx context.Context, id string, statuses ...domain.WorkloadStatus) ([]*domain.Workload, error) {
+	filter := store.WorkloadSummaryFilter{Statuses: statuses, Limit: 10000}
+	if id != "" {
+		n, err := f.nodes.GetNode(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range n.Accelerators {
+			filter.AcceleratorIDs = append(filter.AcceleratorIDs, a.ID)
+		}
+	}
+	return f.workloads.QuerySummaries(ctx, filter)
+}
+func (f controllerBurstFleet) RunningOn(ctx context.Context, id string) (int, error) {
+	rows, err := f.summaries(ctx, id, domain.WorkloadRunning)
+	return len(rows), err
+}
+func (f controllerBurstFleet) AdmissibleDemand(ctx context.Context, id string, burstPools map[string]workloads.ModelPool, burstRates map[string]float64) (int, float64, float64, float64, error) {
+	rows, err := f.summaries(ctx, "", domain.WorkloadQueued, domain.WorkloadWaiting)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if len(burstPools) == 0 {
+		return 0, 0, 0, 0, nil
+	}
+	eligible := burstEligibleDemand(rows, burstPools)
+	jobs := len(eligible)
+	if jobs == 0 {
+		return 0, 0, 0, 0, nil
+	}
+	workByModel := map[string]float64{}
+	for _, row := range eligible {
+		work := float64(max(row.Request.Bounds.ContextTokens, row.Request.Bounds.MaxOutput))
+		if work <= 0 {
+			work = 1
+		}
+		workByModel[burstWorkloadModel(row)] += work
+	}
+	// Route rates use the planner's measured aggregate route model.
+	// If any eligible model has no measured rate, fail conservatively rather than inventing drain seconds.
+	rates := map[string]float64{}
+	for _, target := range f.workloads.Targets() {
+		if !target.Enabled {
+			continue
+		}
+		n, e := f.nodes.GetNode(ctx, target.NodeID)
+		if e != nil || n.Observed.Connectivity != domain.ConnectivityConnected {
+			continue
+		}
+		for model, pool := range target.ModelPools {
+			rates[model] += f.workloads.BurstAggregateRouteRate(target.ID, model, pool)
+		}
+	}
+	for model, pool := range burstPools {
+		if burstRates[model] <= 0 {
+			if rate := f.workloads.BurstAggregateRouteRate("", model, pool); rate > 0 {
+				burstRates[model] = rate
+			}
+		}
+	}
+	online, withNode, known := burstDrainTimes(workByModel, rates, burstRates)
+	if !known {
+		return jobs, 0, 0, 0, nil
+	}
+	return jobs, online, withNode, 0, nil
+}
+func burstEligibleDemand(rows []*domain.Workload, burstPools map[string]workloads.ModelPool) []*domain.Workload {
+	var eligible []*domain.Workload
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		model := burstWorkloadModel(row)
+		pool, ok := burstPools[model]
+		if model == "" || !ok {
+			continue
+		}
+		if strings.Contains(strings.ToLower(row.Request.Adapter+" "+row.Request.WorkloadType), "image") && pool.Vision != nil && !*pool.Vision {
+			continue
+		}
+		vision := false
+		for _, feature := range row.Request.CapabilityRequirements.Features {
+			if strings.EqualFold(feature, "vision") {
+				vision = true
+			}
+		}
+		if vision && pool.Vision != nil && !*pool.Vision {
+			continue
+		}
+		eligible = append(eligible, row)
+	}
+	return eligible
+}
+func burstDrainTimes(workByModel, rates, burstRates map[string]float64) (float64, float64, bool) {
+	var online, withNode float64
+	for model, work := range workByModel {
+		rate := rates[model]
+		added := burstRates[model]
+		if added <= 0 {
+			return 0, 0, false
+		}
+		if rate <= 0 {
+			// no connected node serves this model (e.g. the main node is
+			// down): the backlog never drains without the burst node
+			online = math.Inf(1)
+		} else {
+			online += work / rate
+		}
+		withNode += work / (rate + added)
+	}
+	if online <= 0 {
+		return 0, 0, false
+	}
+	return online, withNode, true
+}
+func burstWorkloadModel(w *domain.Workload) string {
+	var body struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(w.Request.Payload, &body)
+	return body.Model
+}
+func (f controllerBurstFleet) SetScheduling(ctx context.Context, id string, enabled bool) error {
+	return f.nodes.UpdateDesired(ctx, id, func(d *domain.Desired, s *domain.SchedulingState) {
+		d.SchedulingEnabled = enabled
+		if enabled {
+			*s = domain.SchedulingEnabled
+		} else {
+			*s = domain.SchedulingDraining
+		}
+	})
 }
 
 // importCalibrationPath is a one-shot maintenance mode: no listener starts.

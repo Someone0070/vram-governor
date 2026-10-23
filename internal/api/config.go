@@ -98,7 +98,9 @@ type Config struct {
 		OpenAIDefaultQueuePolicy    string `yaml:"openai_default_queue_policy"`
 		OpenAIDefaultMaxWaitSeconds int    `yaml:"openai_default_max_wait_seconds"`
 	} `yaml:"workloads"`
-	SmartPlugs []SmartPlugConfig `yaml:"smart_plugs"`
+	SmartPlugs    []SmartPlugConfig `yaml:"smart_plugs"`
+	BurstNodes    []BurstNodeConfig `yaml:"burst_nodes"`
+	BurstStateDir string            `yaml:"burst_state_dir"`
 
 	// WorkflowTemplates is loaded from Workloads.WorkflowTemplatesDir.
 	WorkflowTemplates *workflowtpl.Registry `yaml:"-"`
@@ -303,6 +305,35 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("smart plug node IDs and addresses must be unique")
 		}
 		seenPlugNodes[plug.NodeID], seenPlugHosts[parsed.Host] = true, true
+	}
+	seenBurstNodes := map[string]bool{}
+	for i := range c.BurstNodes {
+		burst := &c.BurstNodes[i]
+		if burst.Mode == "" {
+			burst.Mode = "burst"
+		}
+		if burst.IdleOffSeconds == 0 {
+			burst.IdleOffSeconds = 300
+		}
+		if burst.PlugCutDelaySeconds == 0 {
+			burst.PlugCutDelaySeconds = 60
+		}
+		if burst.MaxPowerCyclesPerHour == 0 {
+			burst.MaxPowerCyclesPerHour = 4
+		}
+		if burst.DefaultTimeToUsefulSeconds == 0 {
+			burst.DefaultTimeToUsefulSeconds = 120
+		}
+		if burst.NodeID == "" || seenBurstNodes[burst.NodeID] || (burst.Mode != "burst" && burst.Mode != "always_on" && burst.Mode != "manual") {
+			return nil, fmt.Errorf("burst_nodes require unique node_id and mode burst, always_on or manual")
+		}
+		if burst.IdleOffSeconds < 1 || burst.PlugCutDelaySeconds < 1 || burst.MaxPowerCyclesPerHour < 1 {
+			return nil, fmt.Errorf("burst node %q timing and cycle limits must be positive", burst.NodeID)
+		}
+		if burst.StartupMarginSeconds < 0 || burst.DefaultTimeToUsefulSeconds < 1 {
+			return nil, fmt.Errorf("burst node %q startup margin must be nonnegative and default time-to-useful must be positive", burst.NodeID)
+		}
+		seenBurstNodes[burst.NodeID] = true
 	}
 	seenModelPolicies := make(map[string]struct{}, len(c.Workloads.ModelCapacityPolicies))
 	for _, policy := range c.Workloads.ModelCapacityPolicies {
@@ -640,6 +671,27 @@ type SmartPlugConfig struct {
 	NodeID         string `yaml:"node_id"`
 	URL            string `yaml:"url"`
 	ControlEnabled bool   `yaml:"control_enabled"`
+}
+
+// BurstNodeConfig defines a powered-off worker that can be started when
+// measured queue pressure justifies its boot and model-load time.
+type BurstNodeConfig struct {
+	NodeID                     string            `yaml:"node_id" json:"node_id"`
+	Mode                       string            `yaml:"mode" json:"mode"`
+	Plug                       string            `yaml:"plug" json:"plug"`
+	PoweroffSSH                PoweroffSSHConfig `yaml:"poweroff_ssh" json:"-"`
+	IdleOffSeconds             int               `yaml:"idle_off_seconds" json:"idle_off_seconds"`
+	PlugCutDelaySeconds        int               `yaml:"plug_cut_delay_seconds" json:"plug_cut_delay_seconds"`
+	MaxPowerCyclesPerHour      int               `yaml:"max_power_cycles_per_hour" json:"max_power_cycles_per_hour"`
+	StartupMarginSeconds       int               `yaml:"startup_margin_seconds" json:"startup_margin_seconds"`
+	DefaultTimeToUsefulSeconds int               `yaml:"default_time_to_useful_seconds" json:"default_time_to_useful_seconds"`
+}
+
+type PoweroffSSHConfig struct {
+	Host       string `yaml:"host" json:"-"`
+	User       string `yaml:"user" json:"-"`
+	KeyFile    string `yaml:"key_file" json:"-"`
+	KnownHosts string `yaml:"known_hosts" json:"-"`
 }
 
 type NotificationConfig struct {

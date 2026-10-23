@@ -143,11 +143,15 @@ func (s *Server) configuredPlug(nodeID string) (SmartPlugConfig, bool) {
 
 func readSmartPlug(ctx context.Context, plug SmartPlugConfig) SmartPlugStatus {
 	status := SmartPlugStatus{NodeID: plug.NodeID, Configured: true, ControlEnabled: plug.ControlEnabled, Power: "UNKNOWN"}
+	commandAPIDisabled := false
 	request, err := tasmotaRequest(ctx, plug, "Status 0")
 	if err == nil {
 		response, requestErr := smartPlugClient().Do(request)
 		if requestErr == nil {
 			body, readErr := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+			if response.StatusCode >= 400 || strings.Contains(strings.ToLower(http.DetectContentType(body)), "text/html") {
+				commandAPIDisabled = true
+			}
 			response.Body.Close()
 			if response.StatusCode == http.StatusOK && readErr == nil {
 				if measured, parseErr := parseTasmotaJSONStatus(body); parseErr == nil {
@@ -188,8 +192,67 @@ func readSmartPlug(ctx context.Context, plug SmartPlugConfig) SmartPlugStatus {
 	}
 	measured.NodeID, measured.Configured, measured.ControlEnabled = plug.NodeID, true, plug.ControlEnabled
 	measured.Reachable, measured.ObservedAt = true, time.Now().UTC()
+	if commandAPIDisabled {
+		measured.Error = "plug command API disabled"
+	}
 	return measured
 }
+
+// TasmotaPower exposes the configured relay to the controller-side burst
+// lifecycle engine. Automatic control is deliberately unavailable unless the
+// matching smart_plugs entry explicitly enables it.
+type TasmotaPower struct{ Plug SmartPlugConfig }
+
+func (p TasmotaPower) Status(ctx context.Context) (bool, error) {
+	if !p.Plug.ControlEnabled {
+		return false, errors.New("smart plug control is disabled")
+	}
+	status := readSmartPlug(ctx, p.Plug)
+	if !status.Reachable || (status.Power != "ON" && status.Power != "OFF") {
+		return false, fmt.Errorf("smart plug status unavailable: %s", status.Error)
+	}
+	return status.Power == "ON", nil
+}
+
+func (p TasmotaPower) set(ctx context.Context, state string) error {
+	if !p.Plug.ControlEnabled {
+		return errors.New("smart plug control is disabled")
+	}
+	before, err := p.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if (state == "ON") == before {
+		return nil
+	}
+	request, err := tasmotaRequest(ctx, p.Plug, "Power "+state)
+	if err != nil {
+		return err
+	}
+	response, err := smartPlugClient().Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	commandBody, readErr := io.ReadAll(io.LimitReader(response.Body, 4<<10))
+	if response.StatusCode >= 400 || strings.Contains(strings.ToLower(http.DetectContentType(commandBody)), "text/html") {
+		return errors.New("plug command API disabled")
+	}
+	var result map[string]string
+	if readErr != nil || json.Unmarshal(commandBody, &result) != nil || (result["POWER"] != state && result["POWER1"] != state) {
+		return fmt.Errorf("Tasmota did not confirm relay %s", state)
+	}
+	after, err := p.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if (state == "ON") != after {
+		return fmt.Errorf("Tasmota relay did not remain %s", state)
+	}
+	return nil
+}
+func (p TasmotaPower) On(ctx context.Context) error  { return p.set(ctx, "ON") }
+func (p TasmotaPower) Off(ctx context.Context) error { return p.set(ctx, "OFF") }
 
 func (s *Server) handleAdminSmartPlugs(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
