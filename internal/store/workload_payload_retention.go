@@ -238,7 +238,7 @@ func (p *PostgresWorkloadStore) PruneWorkloadPayloads(ctx context.Context, cutof
 						jsonb_set(
 			(w.body - 'output_refs' - 'inline_output' - 'stream_output' - 'resume_delivered' - 'outputs' - 'output' - 'results' - 'result' - 'transcripts' - 'transcript' - 'stream_transcripts' - 'stream_transcript' - 'artifacts' - 'artifact' - 'artifact_data')
 			|| jsonb_build_object('payload_retention',jsonb_build_object('payload_stripped_at',now(),'payload_days',$2,'message','payload expired after ' || $2::text || ' days','trace_card',c.trace_card)),
-							'{request}', (w.body->'request' - 'payload' - 'artifact_refs' - 'comfy_input_paths' - 'transformation_parameters'), true),
+							'{request}', ((w.body->'request') - 'payload' - 'artifact_refs' - 'comfy_input_paths' - 'transformation_parameters'), true),
 							'{plan}', COALESCE(w.body->'plan','{}'::jsonb) - 'material', true),
 							'{execution}', COALESCE(w.body->'execution','{}'::jsonb) - 'opaque', true),
 							'{error}', to_jsonb(left(COALESCE(w.body->>'error',''),256)), true),
