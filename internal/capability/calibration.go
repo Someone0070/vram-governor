@@ -151,15 +151,29 @@ func ImportCalibration(body []byte, bindings []CalibrationBinding) (CalibrationI
 			o.Incomplete = append(o.Incomplete, "buffer measurement context unavailable")
 		}
 		result.Loads = append(result.Loads, o)
-		decode := number("tg1")
-		if decode == 0 {
-			decode = number("tg")
+		var curve []struct {
+			Concurrency int     `json:"concurrency"`
+			TG          float64 `json:"tg"`
+			PP          float64 `json:"pp"`
 		}
-		if decode > 0 && number("pp") > 0 {
-			result.Speeds = append(result.Speeds, SpeedObservation{Model: model, TargetID: o.TargetID, Concurrency: 1, PromptTPS: number("pp"), DecodeTPS: decode})
-		}
-		if number("tgN") > 0 && c.Slots > 1 {
-			result.Speeds = append(result.Speeds, SpeedObservation{Model: model, TargetID: o.TargetID, Concurrency: c.Slots, PromptTPS: number("pp"), DecodeTPS: number("tgN") / float64(c.Slots)})
+		_ = json.Unmarshal(row["curve"], &curve)
+		if len(curve) > 0 {
+			for _, point := range curve {
+				if point.Concurrency > 0 && point.TG > 0 && point.PP > 0 {
+					result.Speeds = append(result.Speeds, SpeedObservation{Model: model, TargetID: o.TargetID, Concurrency: point.Concurrency, PromptTPS: point.PP / float64(point.Concurrency), DecodeTPS: point.TG / float64(point.Concurrency), Curve: true})
+				}
+			}
+		} else {
+			decode := number("tg1")
+			if decode == 0 {
+				decode = number("tg")
+			}
+			if decode > 0 && number("pp") > 0 {
+				result.Speeds = append(result.Speeds, SpeedObservation{Model: model, TargetID: o.TargetID, Concurrency: 1, PromptTPS: number("pp"), DecodeTPS: decode})
+			}
+			if number("tgN") > 0 && c.Slots > 1 {
+				result.Speeds = append(result.Speeds, SpeedObservation{Model: model, TargetID: o.TargetID, Concurrency: c.Slots, PromptTPS: number("pp"), DecodeTPS: number("tgN") / float64(c.Slots)})
+			}
 		}
 	}
 	return result, nil

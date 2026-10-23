@@ -1,6 +1,7 @@
 package capability
 
 import (
+	"encoding/json"
 	"testing"
 )
 
@@ -53,5 +54,30 @@ func TestCalibrationIncompleteAndLegacy(t *testing.T) {
 	}
 	if CalibrationRecordID("source", 3) != "calibration:source:3" {
 		t.Fatal("record ID unstable")
+	}
+}
+
+func TestImportCalibrationCurve(t *testing.T) {
+	body, err := json.Marshal(map[string]any{
+		"sweep|model|123|456|gpu0:card": map[string]any{
+			"pool": 32768, "slots": 2, "tg1": 10, "pp": 100, "tgN": 22,
+			"curve": []map[string]any{
+				{"concurrency": 1, "tg": 10, "pp": 100},
+				{"concurrency": 2, "tg": 22, "pp": 180},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ImportCalibration(body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Speeds) != 2 {
+		t.Fatalf("got %d speed observations, want 2", len(got.Speeds))
+	}
+	if got.Speeds[1].Concurrency != 2 || got.Speeds[1].DecodeTPS != 11 || got.Speeds[1].PromptTPS != 90 || !got.Speeds[1].Curve {
+		t.Fatalf("unexpected curve observation: %+v", got.Speeds[1])
 	}
 }
