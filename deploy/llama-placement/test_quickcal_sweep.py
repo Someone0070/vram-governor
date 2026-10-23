@@ -8,7 +8,7 @@ SCRIPT = os.path.join(os.path.dirname(__file__), "vram-llama-quickcal")
 tree = ast.parse(open(SCRIPT, encoding="utf-8").read())
 names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_cards",
          "_job_priority", "schedule_lanes", "context_for_streams", "sweep_stop",
-         "yield_requested", "budget_allows", "save_incrementally", "slot_file_identity",
+         "yield_requested", "budget_allows", "measured_run_seconds", "save_incrementally", "slot_file_identity",
          "slot_cost_cached", "import_slot_cost_records", "split_from_memory",
          "pool_from_kv", "keep_previous", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
@@ -20,6 +20,7 @@ quickcal.SERVER_SLOTS = 8
 quickcal.CALIBRATION_PORT_BASE = 8191
 quickcal.RUN_CAP_FORMULA = "N + 3 * (MAX_SET_CARDS + 2)"
 quickcal.MAX_SET_CARDS = 4
+quickcal.DEFAULT_RUN_SECONDS = 120.0
 quickcal.os = os
 exec(compile(ast.fix_missing_locations(module), SCRIPT, "exec"), quickcal.__dict__)
 
@@ -146,6 +147,16 @@ class SweepTests(unittest.TestCase):
         slots = min(8, pool // 8192)
         swa_mib = 5000 / 8192 * (-(-(1024 * slots + 512) // 256) * 256)
         self.assertLessEqual(9000 + 500 + swa_mib + 1000 / 8192 * pool + 1024, 16384 + 1)
+
+    def test_budget_never_blocks_the_first_run(self):
+        self.assertTrue(quickcal.budget_allows(64, 676, 600, started_any=False))
+        self.assertFalse(quickcal.budget_allows(64, 676, 600, started_any=True))
+
+    def test_run_estimate_comes_from_measured_runs(self):
+        results = {"role|split|qwen|1|2|x": {"run_s": 90.3}, "role|gpu0|qwen|1|2|x": {"run_s": 23.8},
+                   "role|split|gemma|1|2|x": {"run_s": 300}, "sweep|qwen|1|2|x": {"run_s": 999}}
+        self.assertEqual(quickcal.measured_run_seconds(results, "qwen"), 90.3)
+        self.assertEqual(quickcal.measured_run_seconds({}, "qwen"), quickcal.DEFAULT_RUN_SECONDS)
 
     def test_failed_confirm_keeps_production_record(self):
         results = {"k": {"pool": 49408, "slots": 4}, "s": {"skip": True}, "small": {"pool": 4096}}

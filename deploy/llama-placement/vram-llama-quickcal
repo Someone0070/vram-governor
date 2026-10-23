@@ -261,8 +261,22 @@ def yield_requested():
     return False
 
 
-def budget_allows(elapsed, estimated_duration, budget_seconds):
+def budget_allows(elapsed, estimated_duration, budget_seconds, started_any=True):
+    # the first run always starts: a budget that admits nothing measures
+    # nothing (a fixed 35 s/GiB guess once refused every 27B run up front)
+    if not started_any:
+        return True
     return elapsed + max(1.0, float(estimated_duration)) <= budget_seconds
+
+
+DEFAULT_RUN_SECONDS = 120.0  # until a model has a measured run time
+
+
+def measured_run_seconds(results, model):
+    """Longest measured whole-run time recorded for this model's routes."""
+    times = [float(v["run_s"]) for k, v in (results or {}).items()
+             if isinstance(v, dict) and v.get("run_s") and k.startswith("role|") and f"|{model}|" in k]
+    return max(times) if times else DEFAULT_RUN_SECONDS
 
 
 def save_incrementally(results, saver):
@@ -276,6 +290,7 @@ def run_continuously(jobs, worker, slots, budget_seconds=None, started=None):
     running = {}
     busy = set()
     started_at = started if started is not None else time.time()
+    started_any = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, slots)) as pool:
         while pending or running:
             did_start = False
@@ -287,7 +302,7 @@ def run_continuously(jobs, worker, slots, budget_seconds=None, started=None):
                 if budget_seconds is not None:
                     elapsed = time.time() - (started_at or time.time())
                     reserved = sum(entry[3] for entry in running.values())
-                    if not budget_allows(elapsed + reserved, job.get("duration", 1), budget_seconds):
+                    if not budget_allows(elapsed + reserved, job.get("duration", 1), budget_seconds, started_any):
                         pending.clear()
                         break
                 pending.remove(job)
@@ -296,7 +311,7 @@ def run_continuously(jobs, worker, slots, budget_seconds=None, started=None):
                 port = available_calibration_port([entry[1] for entry in running.values()], slots)
                 future = pool.submit(worker, job, port, [j["path"] for j in pending[:4] if j.get("path")])
                 running[future] = (job, port, cards, max(1.0, float(job.get("duration", 1))))
-                did_start = True
+                did_start = started_any = True
             if running:
                 done, _ = concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)
                 for future in done:
@@ -1101,7 +1116,7 @@ def main():
     print("| model | placement | load / whole run | gen 1 stream | gen N streams | prompt |\n|---|---|---|---|---|---|", flush=True)
     jobs = []
     for model, path, options, mtp, single, multi in work:
-        estimate_duration = max(75.0, os.path.getsize(path) / GIB * 35) if os.path.exists(path) else 75.0
+        estimate_duration = measured_run_seconds(results, model)
         for c in single:
             jobs.append({"model": model, "path": path, "options": options, "mtp": mtp, "config": c,
                          "duration": estimate_duration, "priority": (0, 0)})
@@ -1229,7 +1244,7 @@ def main():
                                       sweep_limit=measured.get("sweep_limit", 1), stream_limit=measured.get("stream_limit", SERVER_SLOTS),
                                       stream_cap=measured.get("stream_cap", SERVER_SLOTS),
                                       reason=measured.get("reason", ""), stop=measured.get("stop", "server error"),
-                                      jobs=score["jobs_per_min"] / 60) if pool else None
+                                      jobs=score["jobs_per_min"] / 60, run_s=measured.get("run_s")) if pool else None
             record = confirmed[key]
             label = config["device"] + (" " + config["tensor-split"] if config.get("tensor-split") else "")
             print(f"| {model} | {route} | {label} | {record['pool'] if record else ''} | {record['slots'] if record else ''} | {measured['tg1']:.1f} | {measured['pp']:.0f} | {record['jobs'] * 60 if record else 0:.1f} | {'✅' if record and record['pool'] >= needed else '❌'} |", flush=True)
