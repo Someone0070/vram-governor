@@ -159,13 +159,13 @@ func TestAdminSmartPlugRequiresAdminAndSafeExplicitPower(t *testing.T) {
 	if got := getTelemetry("admin-token"); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"active_power_w":145`) {
 		t.Fatalf("admin telemetry response %d: %s", got.Code, got.Body.String())
 	}
-	node := &domain.Node{ID: "rig", SchedulingState: domain.SchedulingEnabled, Desired: domain.Desired{SchedulingEnabled: true, PowerControlMode: domain.PowerModeAuto}, Observed: domain.Observed{Connectivity: domain.ConnectivityConnected}, Accelerators: []domain.Accelerator{{ID: "gpu-rig"}}}
+	node := &domain.Node{ID: "rig", Name: "Rig", SchedulingState: domain.SchedulingEnabled, Desired: domain.Desired{SchedulingEnabled: true, PowerControlMode: domain.PowerModeAuto}, Observed: domain.Observed{Connectivity: domain.ConnectivityConnected}, Accelerators: []domain.Accelerator{{ID: "gpu-rig"}}}
 	if _, err := srv.nodes.UpsertNode(context.Background(), node); err != nil {
 		t.Fatal(err)
 	}
 	url := "/admin/api/smart-plugs/rig/power"
 	post := func(token, key, state string, ack bool) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(`{"state":"`+state+`","acknowledge_hard_power_cut":`+map[bool]string{true: "true", false: "false"}[ack]+`}`))
+		req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(`{"state":"`+state+`","confirm":true,"confirm_node_name":"Rig","acknowledge_hard_power_cut":`+map[bool]string{true: "true", false: "false"}[ack]+`}`))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		if key != "" {
@@ -254,10 +254,10 @@ func TestAdminSmartPlugCommandFailureDoesNotUseBlindToggle(t *testing.T) {
 	srv, _, cancel := testServer(t)
 	defer cancel()
 	srv.cfg.SmartPlugs = []SmartPlugConfig{{NodeID: "rig", URL: device.URL, ControlEnabled: true}}
-	if _, err := srv.nodes.UpsertNode(context.Background(), &domain.Node{ID: "rig", SchedulingState: domain.SchedulingDisabled, Desired: domain.Desired{PowerControlMode: domain.PowerModeManual}}); err != nil {
+	if _, err := srv.nodes.UpsertNode(context.Background(), &domain.Node{ID: "rig", Name: "Rig", SchedulingState: domain.SchedulingDisabled, Desired: domain.Desired{PowerControlMode: domain.PowerModeManual}}); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/admin/api/smart-plugs/rig/power", strings.NewReader(`{"state":"OFF","acknowledge_hard_power_cut":true}`))
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/smart-plugs/rig/power", strings.NewReader(`{"state":"OFF","confirm":true,"confirm_node_name":"Rig","acknowledge_hard_power_cut":true}`))
 	req.Header.Set("Authorization", "Bearer admin-token")
 	req.Header.Set("Idempotency-Key", "failed-command")
 	req.Header.Set("Content-Type", "application/json")

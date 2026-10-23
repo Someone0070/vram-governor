@@ -412,14 +412,8 @@ func main() {
 		burstStateDir = filepath.Join("/var/lib/vram-governor", "burst")
 	}
 	for _, node := range cfg.BurstNodes {
-		if node.Mode != "burst" {
-			continue
-		}
 		ip := net.ParseIP(node.PoweroffSSH.Host)
-		if ip == nil || !ip.IsPrivate() || node.PoweroffSSH.User == "" || node.PoweroffSSH.KeyFile == "" || node.PoweroffSSH.KnownHosts == "" {
-			log.Error("burst controller disabled: invalid poweroff_ssh configuration", "node_id", node.NodeID)
-			continue
-		}
+		sshValid := ip != nil && ip.IsPrivate() && node.PoweroffSSH.User != "" && node.PoweroffSSH.KeyFile != "" && node.PoweroffSSH.KnownHosts != ""
 		var plugConfig *api.SmartPlugConfig
 		for i := range cfg.SmartPlugs {
 			if cfg.SmartPlugs[i].NodeID == node.Plug {
@@ -427,15 +421,32 @@ func main() {
 				break
 			}
 		}
-		if plugConfig == nil || !plugConfig.ControlEnabled {
-			log.Error("burst controller disabled: no enabled smart plug mapped to node", "node_id", node.NodeID, "reason", "no enabled smart plug")
+		plugEnabled := plugConfig != nil && plugConfig.ControlEnabled
+		if !sshValid && !plugEnabled {
+			log.Info("power controls unavailable: configure poweroff_ssh or an enabled smart plug", "node_id", node.NodeID)
 			continue
 		}
-		engine, err := workloads.NewBurstController(workloads.BurstConfig{NodeID: node.NodeID, Host: node.PoweroffSSH.Host, IdleOff: time.Duration(node.IdleOffSeconds) * time.Second, PlugCutDelay: time.Duration(node.PlugCutDelaySeconds) * time.Second, CycleCap: node.MaxPowerCyclesPerHour, StartupMargin: time.Duration(node.StartupMarginSeconds) * time.Second, DefaultTimeToUseful: time.Duration(node.DefaultTimeToUsefulSeconds) * time.Second}, filepath.Join(burstStateDir, node.NodeID+".json"), api.TasmotaPower{Plug: *plugConfig}, workloads.SSHPoweroff{User: node.PoweroffSSH.User, Host: node.PoweroffSSH.Host, KeyFile: node.PoweroffSSH.KeyFile, KnownHosts: node.PoweroffSSH.KnownHosts}, workloads.TCPReachability{}, controllerBurstFleet{nodes: controllerStore, workloads: workloadMgr, plugNodeID: plugConfig.NodeID}, nil, log)
+		var plug workloads.Plug
+		if plugEnabled {
+			plug = api.TasmotaPower{Plug: *plugConfig}
+		}
+		var host workloads.HostPower
+		var reach workloads.Reachability
+		if sshValid {
+			host = workloads.SSHPoweroff{User: node.PoweroffSSH.User, Host: node.PoweroffSSH.Host, KeyFile: node.PoweroffSSH.KeyFile, KnownHosts: node.PoweroffSSH.KnownHosts}
+			reach = workloads.TCPReachability{}
+		}
+		plugNodeID := ""
+		if plugEnabled {
+			plugNodeID = plugConfig.NodeID
+		}
+		powersController := plugConfig != nil && plugConfig.PowersController
+		engine, err := workloads.NewBurstController(workloads.BurstConfig{NodeID: node.NodeID, Host: node.PoweroffSSH.Host, PowersController: powersController, Mode: node.Mode, IdleOff: time.Duration(node.IdleOffSeconds) * time.Second, PlugCutDelay: time.Duration(node.PlugCutDelaySeconds) * time.Second, CycleCap: node.MaxPowerCyclesPerHour, StartupMargin: time.Duration(node.StartupMarginSeconds) * time.Second, DefaultTimeToUseful: time.Duration(node.DefaultTimeToUsefulSeconds) * time.Second}, filepath.Join(burstStateDir, node.NodeID+".json"), plug, host, reach, controllerBurstFleet{nodes: controllerStore, workloads: workloadMgr, plugNodeID: plugNodeID}, nil, log)
 		if err != nil {
 			log.Error("burst controller initialization failed", "node_id", node.NodeID, "error", err)
 			continue
 		}
+		srv.SetBurstController(node.NodeID, engine)
 		go engine.Run(serviceCtx)
 	}
 	jobsMgr.Start(serviceCtx)

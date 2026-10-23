@@ -54,5 +54,6 @@ export type Overview = {
 export type TelemetrySnapshot = {timestamp:string;system:SystemTelemetry;accelerators:Accelerator[]};
 export type TelemetryHistory = {node_id:string;range_minutes:number;samples:TelemetrySnapshot[]};
 export type SmartPlug = {node_id:string;configured:boolean;control_enabled:boolean;reachable:boolean;power:string;voltage_v?:number;current_a?:number;active_power_w?:number;apparent_power_va?:number;reactive_power_var?:number;power_factor?:number;energy_today_kwh?:number;energy_yesterday_kwh?:number;energy_total_kwh?:number;observed_at?:string;error?:string};
+export type NodePower = {node_id:string;node_name:string;plug_configured:boolean;plug_control_enabled:boolean;poweroff_ssh_configured:boolean;poweroff_ssh_restart:boolean;plug_cut_delay_seconds:number;idle_off_seconds:number;burst_mode:string;disabled_reason?:string;running_jobs:number;state:{phase:string;phase_since:string;last_decision?:string;override?:string;last_on?:string;last_off?:string;disabled_reason?:string}};
 export type NodeEnrollment = {node_id:string;node_name:string;status:"active"|"revoked";created_at:string;updated_at:string};
 

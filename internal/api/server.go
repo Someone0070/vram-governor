@@ -56,7 +56,7 @@ type Server struct {
 	artifacts                  artifacts.Store
 	comfyUploadMu              sync.RWMutex
 	comfyUploads               map[string]string // owner + input path -> artifact id
-	comfyUploadNames           map[string]bool    // shared Comfy input paths reserved by any owner
+	comfyUploadNames           map[string]bool   // shared Comfy input paths reserved by any owner
 	credentials                []storedCredential
 	adminNets                  []*net.IPNet
 	authSessions               store.BrowserSessionStore
@@ -94,17 +94,54 @@ type Server struct {
 	activeConnections     map[*nodeConnection]struct{}
 	connectionWG          sync.WaitGroup
 	plugMu                sync.Mutex
-	nodeConnections       map[string]*nodeConnection
-	telemetryMu           sync.RWMutex
-	telemetryHistory      map[string][]telemetrySnapshot
-	ramReports            map[string]json.RawMessage
-	ramHints              map[string]wsproto.WarmHintPayload
-	diskReports           map[string]wsproto.DiskInventoryPayload
-	diskPlan              planner.Plan
-	diskOnce              sync.Once
-	mux                   *http.ServeMux
+	burstMu               sync.RWMutex
+	powerActionMu         sync.Mutex
+	powerActions          map[string]powerActionRecord
+	burstControllers      map[string]interface {
+		State() workloads.BurstState
+		ManualPower(context.Context, string) error
+		SetMode(context.Context, string) error
+	}
+	nodeConnections  map[string]*nodeConnection
+	telemetryMu      sync.RWMutex
+	telemetryHistory map[string][]telemetrySnapshot
+	ramReports       map[string]json.RawMessage
+	ramHints         map[string]wsproto.WarmHintPayload
+	diskReports      map[string]wsproto.DiskInventoryPayload
+	diskPlan         planner.Plan
+	diskOnce         sync.Once
+	mux              *http.ServeMux
 
 	modelReconnectDeadlines map[string]time.Time
+}
+
+type powerActionRecord struct{ NodeID, Action string }
+
+func (s *Server) SetBurstController(nodeID string, controller interface {
+	State() workloads.BurstState
+	ManualPower(context.Context, string) error
+	SetMode(context.Context, string) error
+}) {
+	s.burstMu.Lock()
+	defer s.burstMu.Unlock()
+	if s.burstControllers == nil {
+		s.burstControllers = make(map[string]interface {
+			State() workloads.BurstState
+			ManualPower(context.Context, string) error
+			SetMode(context.Context, string) error
+		})
+	}
+	s.burstControllers[nodeID] = controller
+}
+
+func (s *Server) burstController(nodeID string) interface {
+	State() workloads.BurstState
+	ManualPower(context.Context, string) error
+	SetMode(context.Context, string) error
+} {
+	s.burstMu.RLock()
+	defer s.burstMu.RUnlock()
+	return s.burstControllers[nodeID]
 }
 
 func (s *Server) SetCheckpointRecovery(recover func() error) { s.checkpointRecovery = recover }
@@ -120,6 +157,7 @@ func NewServer(cfg *Config, log *slog.Logger, backing store.Store, jobsMgr *jobs
 	}
 	recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, log: log, nodes: backing, engines: backing, profiles: backing, jobs: jobsMgr, workloadStore: backing, incidentStore: backing, authSessions: backing, enrollments: backing, commandSecret: []byte(commandSecret), checkpointProofNonces: make(map[string]string), checkpointProofIssuedAt: make(map[string]time.Time), checkpointProofSessions: make(map[string]string), checkpointProofHighWater: make(map[string]uint64), checkpointProofFences: make(map[string]uint64), checkpointProofGenerations: make(map[string]uint64), nodeConnections: make(map[string]*nodeConnection), nodeRecoveryTimers: make(map[string]*nodeRecoveryTimer), recoveryReadFailures: make(map[string]int), activeConnections: make(map[*nodeConnection]struct{}), recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel, telemetryHistory: make(map[string][]telemetrySnapshot), mux: http.NewServeMux()}
+	s.powerActions = make(map[string]powerActionRecord)
 	if cfg.Workloads.Checkpoint.Enabled && cfg.Workloads.Checkpoint.Root != "" {
 		s.checkpointProofNoncePath = filepath.Join(cfg.Workloads.Checkpoint.Root, ".proof-nonces.json")
 		if err := s.loadCheckpointProofNonces(); err != nil {

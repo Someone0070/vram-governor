@@ -671,6 +671,9 @@ type SmartPlugConfig struct {
 	NodeID         string `yaml:"node_id"`
 	URL            string `yaml:"url"`
 	ControlEnabled bool   `yaml:"control_enabled"`
+	// PowersController marks a plug that also feeds the controller's own
+	// host: the LB never switches it off, manually or automatically.
+	PowersController bool `yaml:"powers_controller"`
 }
 
 // BurstNodeConfig defines a powered-off worker that can be started when
@@ -688,10 +691,11 @@ type BurstNodeConfig struct {
 }
 
 type PoweroffSSHConfig struct {
-	Host       string `yaml:"host" json:"-"`
-	User       string `yaml:"user" json:"-"`
-	KeyFile    string `yaml:"key_file" json:"-"`
-	KnownHosts string `yaml:"known_hosts" json:"-"`
+	Host            string `yaml:"host" json:"-"`
+	User            string `yaml:"user" json:"-"`
+	KeyFile         string `yaml:"key_file" json:"-"`
+	KnownHosts      string `yaml:"known_hosts" json:"-"`
+	SupportsRestart bool   `yaml:"supports_restart" json:"-"`
 }
 
 type NotificationConfig struct {

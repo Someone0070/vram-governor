@@ -283,3 +283,147 @@ func TestBurstStateAtomicPathAndCutDelay(t *testing.T) {
 		t.Fatal(c.State())
 	}
 }
+
+func TestBurstManualActionsAndModeOverride(t *testing.T) {
+	c, clock, plug, host, reach, fleet := newBurstFixture(t)
+	ctx := context.Background()
+	if err := c.ManualPower(ctx, "power_on"); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Phase != BurstBooting || !plug.on || c.State().Override != "manual" {
+		t.Fatalf("manual power on did not enter booting: %+v", c.State())
+	}
+	reach.up = true
+	if err := c.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Phase != BurstOn {
+		t.Fatalf("reachable host did not become on: %+v", c.State())
+	}
+	if err := c.ManualPower(ctx, "shutdown_soft_then_plug"); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Phase != BurstDraining || fleet.scheduling {
+		t.Fatalf("manual shutdown did not drain: %+v scheduling=%t", c.State(), fleet.scheduling)
+	}
+	if err := c.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Phase != BurstShuttingDown {
+		t.Fatalf("manual shutdown did not wait for drain: %+v", c.State())
+	}
+	if err := c.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if host.calls != 1 || c.State().Phase != BurstWaitingDown {
+		t.Fatalf("software poweroff was not issued: %+v", c.State())
+	}
+	reach.up = false
+	if err := c.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(59 * time.Second)
+	if err := c.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if plug.offCalls != 0 {
+		t.Fatal("manual software shutdown cut power before 60 seconds")
+	}
+	clock.add(time.Second)
+	if err := c.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Phase != BurstOff || plug.offCalls != 1 {
+		t.Fatalf("manual shutdown did not finish through burst state machine: %+v", c.State())
+	}
+	if err := c.SetMode(ctx, "always_on"); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Mode != "always_on" || c.State().Override != "" {
+		t.Fatalf("mode change did not clear manual override: %+v", c.State())
+	}
+}
+
+func TestBurstManualPlugOffRefusesControllerHost(t *testing.T) {
+	c, _, plug, _, _, _ := newBurstFixture(t)
+	c.cfg.PowersController = true
+	plug.on = true
+	if err := c.ManualPower(context.Background(), "plug_off"); err == nil {
+		t.Fatal("manual wall cut accepted for controller host")
+	}
+	if plug.offCalls != 0 {
+		t.Fatal("controller plug was switched off")
+	}
+}
+
+func TestBurstPlugOnlyManualPowerOnNeedsNoSSHDependency(t *testing.T) {
+	_, _, plug, _, _, fleet := newBurstFixture(t)
+	c, err := NewBurstController(BurstConfig{NodeID: "node", Mode: "always_on"}, filepath.Join(t.TempDir(), "plug-only.json"), plug, nil, nil, fleet, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ManualPower(context.Background(), "power_on"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Phase != BurstBooting || c.State().DisabledReason == "" {
+		t.Fatalf("plug-only host was not left in a safe observed booting state: %+v", c.State())
+	}
+}
+
+func TestBurstAlwaysOnControllerReconcilesConnectedHost(t *testing.T) {
+	c, _, _, _, _, fleet := newBurstFixture(t)
+	fleet.connected = true
+	if err := c.SetMode(context.Background(), "always_on"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if state := c.State(); state.Phase != BurstOn || state.LastDecision != "always-on node is connected" {
+		t.Fatalf("connected always-on node was not reconciled: %+v", state)
+	}
+}
+
+func TestBurstAlwaysOnModeCancelsPendingShutdown(t *testing.T) {
+	c, clock, _, _, _, fleet := newBurstFixture(t)
+	c.state.Phase, c.state.PhaseSince = BurstDraining, clock.Now()
+	fleet.scheduling = false
+	if err := c.persist(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetMode(context.Background(), "always_on"); err != nil {
+		t.Fatal(err)
+	}
+	if state := c.State(); state.Phase != BurstOn || fleet.scheduling != true || state.Mode != "always_on" {
+		t.Fatalf("always-on did not cancel draining: %+v scheduling=%t", state, fleet.scheduling)
+	}
+}
+
+func TestBurstAlwaysOnModeNeverCutsPowerAfterShutdown(t *testing.T) {
+	for _, phase := range []BurstPhase{BurstWaitingDown, BurstCutting} {
+		t.Run(string(phase), func(t *testing.T) {
+			c, clock, plug, _, reach, fleet := newBurstFixture(t)
+			c.state.Phase, c.state.PhaseSince, c.state.Mode = phase, clock.Now().Add(-2*time.Minute), "always_on"
+			unreachable := clock.Now().Add(-2 * time.Minute)
+			c.state.UnreachableSince = &unreachable
+			plug.on = true
+			reach.up = false
+			fleet.connected = false
+			if err := c.persist(); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Step(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if c.State().Phase != BurstOff || plug.offCalls != 0 || !plug.on {
+				t.Fatalf("always-on mode cut wall power: state=%+v off=%d plug=%t", c.State(), plug.offCalls, plug.on)
+			}
+		})
+	}
+}

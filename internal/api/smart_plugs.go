@@ -282,10 +282,16 @@ func (s *Server) handleAdminSmartPlugPower(w http.ResponseWriter, r *http.Reques
 	}
 	var body struct {
 		State                   string `json:"state"`
+		Confirm                 bool   `json:"confirm"`
+		ConfirmNodeName         string `json:"confirm_node_name"`
 		AcknowledgeHardPowerCut bool   `json:"acknowledge_hard_power_cut"`
 	}
 	if err := decodeJSONLimit(r, &body, 4<<10); err != nil || (body.State != "ON" && body.State != "OFF") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "state must be explicitly ON or OFF"})
+		return
+	}
+	if !body.Confirm {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "confirm must be true"})
 		return
 	}
 	plug, found := s.configuredPlug(r.PathValue("node_id"))
@@ -306,6 +312,14 @@ func (s *Server) handleAdminSmartPlugPower(w http.ResponseWriter, r *http.Reques
 	}
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "rig state is unavailable"})
+		return
+	}
+	if body.State == "OFF" && (node.Name == "" || body.ConfirmNodeName != node.Name) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "OFF requires confirm_node_name to exactly match the rig name"})
+		return
+	}
+	if body.State == "OFF" && isControllerHost(s.cfg, plug.NodeID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "refusing to cut power: this plug also powers the controller host (smart_plugs powers_controller)"})
 		return
 	}
 	if node.Desired.PowerControlMode != domain.PowerModeManual {

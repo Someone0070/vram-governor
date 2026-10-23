@@ -188,11 +188,11 @@ func TestRemainingAPICallersBoundBodiesWith5000History(t *testing.T) {
 	})
 	check("smart plug", 0, func() {
 		srv.cfg.SmartPlugs = []SmartPlugConfig{{NodeID: "rig", URL: "http://127.0.0.1:1", ControlEnabled: true}}
-		_, err := srv.nodes.UpsertNode(context.Background(), &domain.Node{ID: "rig", SchedulingState: domain.SchedulingDisabled, Desired: domain.Desired{PowerControlMode: domain.PowerModeManual}, Accelerators: []domain.Accelerator{{ID: "gpu"}}})
+		_, err := srv.nodes.UpsertNode(context.Background(), &domain.Node{ID: "rig", Name: "Rig", SchedulingState: domain.SchedulingDisabled, Desired: domain.Desired{PowerControlMode: domain.PowerModeManual}, Accelerators: []domain.Accelerator{{ID: "gpu"}}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		r := httptest.NewRequest("POST", "/admin/api/smart-plugs/rig/power", strings.NewReader("{\"state\":\"OFF\",\"acknowledge_hard_power_cut\":true}"))
+		r := httptest.NewRequest("POST", "/admin/api/smart-plugs/rig/power", strings.NewReader("{\"state\":\"OFF\",\"confirm\":true,\"confirm_node_name\":\"Rig\",\"acknowledge_hard_power_cut\":true}"))
 		r.Header.Set("Authorization", "Bearer admin-token")
 		r.Header.Set("Idempotency-Key", "busy")
 		r.RemoteAddr = "127.0.0.1:1234"
