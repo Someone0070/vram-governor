@@ -188,46 +188,72 @@ def whisper(samples, language, prompt, task):
     if prompt:
         generate["prompt_ids"] = pipe.tokenizer.get_prompt_ids(prompt, return_tensors="pt").to(dev)
     duration = len(samples) / RATE
-    # Word timing keeps the attention weights (eager attention), so a batch of
-    # 30 s chunks can outgrow the card: 8 took 10.8 GB on the 4070. On a CUDA
-    # out-of-memory error the batch halves and the job runs again; the batch
-    # that fitted is remembered per card so later jobs start there.
+    # Word timing keeps the attention weights (eager attention) for the whole
+    # input, so memory grows with the audio's length: a 6.4 min file needed
+    # 9.1 GB on a 2080 Ti even at batch 1 and anything else on the card made
+    # it fail. Long audio is therefore transcribed in windows of at most
+    # WINDOW_S seconds cut at pauses, one at a time; memory stays at one
+    # window whatever the length.
+    windows = whisper_windows(samples)
+    texts, words = [], []
     fitted = state.setdefault("whisper_batch", {})
-    batch = fitted.get(dev, 8)
-    while True:
-        oom = False
-        try:
-            with torch.inference_mode():
-                result = pipe(samples.copy(), chunk_length_s=30, batch_size=batch, return_timestamps="word", generate_kwargs=generate)
-            break
-        except torch.OutOfMemoryError:
-            oom = True
-        except RuntimeError as error:
-            if "out of memory" not in str(error).lower():
-                raise
-            oom = True
-        # Free only after leaving the except block: the exception's traceback
-        # keeps the failed batch's tensors alive, so collecting inside it freed
-        # nothing and every halved retry failed too (2026-10-23: ~500 jobs
-        # failed allocating 114 MiB with 9-11 GB held by this process).
-        if oom:
-            gc.collect()
-            torch.cuda.empty_cache()
-            if batch == 1:
-                raise RuntimeError("whisper: out of GPU memory even at batch 1")
-            batch //= 2
-            fitted[dev] = batch
-            log(f"whisper: out of GPU memory on {dev}, retrying with batch {batch}")
-    # give the activations back so other runtimes on the card can use them
-    torch.cuda.empty_cache()
-    words = []
-    for chunk in result.get("chunks", []):
-        start, end = chunk["timestamp"]
-        start = start if start is not None else (words[-1]["end"] if words else 0.0)
-        end = end if end is not None else min(duration, start + 1.0)
-        text = chunk["text"]
-        words.append({"word": text if text.startswith(" ") or not words else " " + text, "start": start, "end": end})
-    return result["text"].strip(), words_to_segments(words, duration), public_words(words)
+    for w_start, w_end in windows:
+        piece = samples[int(w_start * RATE):int(w_end * RATE)]
+        batch = fitted.get(dev, 8)
+        while True:
+            oom = False
+            try:
+                with torch.inference_mode():
+                    result = pipe(piece.copy(), chunk_length_s=30, batch_size=batch, return_timestamps="word", generate_kwargs=generate)
+                break
+            except torch.OutOfMemoryError:
+                oom = True
+            except RuntimeError as error:
+                if "out of memory" not in str(error).lower():
+                    raise
+                oom = True
+            # Free only after leaving the except block: the exception's
+            # traceback keeps the failed batch's tensors alive, so collecting
+            # inside it freed nothing and every halved retry failed too.
+            if oom:
+                gc.collect()
+                torch.cuda.empty_cache()
+                if batch == 1:
+                    raise RuntimeError("whisper: out of GPU memory even at batch 1")
+                batch //= 2
+                fitted[dev] = batch
+                log(f"whisper: out of GPU memory on {dev}, retrying with batch {batch}")
+        texts.append(result["text"].strip())
+        piece_duration = len(piece) / RATE
+        for chunk in result.get("chunks", []):
+            start, end = chunk["timestamp"]
+            start = (start if start is not None else ((words[-1]["end"] - w_start) if words else 0.0)) + w_start
+            end = (end if end is not None else min(piece_duration, (start - w_start) + 1.0)) + w_start
+            text = chunk["text"]
+            words.append({"word": text if text.startswith(" ") or not words else " " + text, "start": start, "end": end})
+        # give the activations back before the next window and to other
+        # runtimes on the card
+        torch.cuda.empty_cache()
+    return " ".join(t for t in texts if t), words_to_segments(words, duration), public_words(words)
+
+
+WINDOW_S = 28.0
+
+
+def whisper_windows(samples):
+    """Consecutive (start, end) seconds covering the audio, each at most
+    WINDOW_S long and cut at pauses where possible."""
+    duration = len(samples) / RATE
+    if duration <= WINDOW_S + 2:
+        return [(0.0, duration)]
+    windows, w_start, w_end = [], 0.0, 0.0
+    for p_start, p_end in speech_pieces(samples, longest=WINDOW_S - 1):
+        if p_end - w_start > WINDOW_S and w_end > w_start:
+            windows.append((w_start, w_end))
+            w_start = w_end
+        w_end = p_end
+    windows.append((w_start, duration))
+    return windows
 
 
 def speech_pieces(samples, longest=25.0):
