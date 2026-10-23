@@ -26,36 +26,39 @@ type plannerControl struct {
 	diskInvalid     map[string]bool
 	observedDigest  string
 
-	passStarted                                         time.Time
-	passCompleted                                       time.Time
-	passExpected                                        time.Duration
-	passCost                                            capability.Distribution
-	passError                                           string
-	passStop                                            string
-	decisionReadMu                                      sync.Mutex
-	decisionReadBytes                                   uint64
-	decisionReadTime                                    time.Duration
-	scoresLoaded                                        bool
-	scoreCursorAt                                       time.Time
-	scoreCursorID                                       string
-	pendingScores                                       map[string]store.PlannerDecision
-	scoreOutcomes                                       map[string]store.WorkloadOutcome
-	scoresAt                                            time.Time
-	scatterAfter                                        time.Time
-	scatterIDs                                          map[string]bool
-	scatterRatios                                       []float64
-	scatterEvidence                                     map[string]plannerRatio
-	scatterMu                                           sync.Mutex
-	snapshotKey                                         string
-	snapshotCache                                       planner.Snapshot
-	capViews                                            []planner.CapabilityView
-	historyAfter                                        time.Time
-	historyRows                                         map[string]trace.Record
-	jobMeasurements                                     map[string]domain.ExecutionPerformance
-	historyRevisions                                    map[string]uint64
-	runtimeFacts                                        map[string]runtimeSample
-	historyMu                                           sync.Mutex
-	objective                                           planner.Objective
+	passStarted       time.Time
+	passCompleted     time.Time
+	passExpected      time.Duration
+	passCost          capability.Distribution
+	passError         string
+	passStop          string
+	decisionReadMu    sync.Mutex
+	decisionReadBytes uint64
+	decisionReadTime  time.Duration
+	scoresLoaded      bool
+	scoreCursorAt     time.Time
+	scoreCursorID     string
+	pendingScores     map[string]store.PlannerDecision
+	scoreOutcomes     map[string]store.WorkloadOutcome
+	scoresAt          time.Time
+	scatterAfter      time.Time
+	scatterIDs        map[string]bool
+	scatterRatios     []float64
+	scatterEvidence   map[string]plannerRatio
+	scatterMu         sync.Mutex
+	snapshotKey       string
+	snapshotCache     planner.Snapshot
+	capViews          []planner.CapabilityView
+	historyAfter      time.Time
+	historyRows       map[string]trace.Record
+	jobMeasurements   map[string]domain.ExecutionPerformance
+	historyRevisions  map[string]uint64
+	runtimeFacts      map[string]runtimeSample
+	historyMu         sync.Mutex
+	objective         planner.Objective
+	// lastThroughput mirrors objective for readers that must not wait on mu
+	// (admission): a busy planner must not flip admission to latency mode.
+	lastThroughput                                      atomic.Bool
 	improvementCurve                                    planner.ImprovementCurve
 	exploration                                         planner.ExplorationState
 	passEvaluations, passFloorCovered, passFloorOptions int
@@ -520,7 +523,11 @@ func (m *Manager) prunePlannerScores(capacity int) {
 // throughputObjective reports the operator's planner objective. Latency mode
 // keeps the per-request route preference even for deep queues.
 func (m *Manager) throughputObjective() bool {
-	m.planner.mu.Lock()
+	if !m.planner.mu.TryLock() {
+		return m.planner.lastThroughput.Load()
+	}
 	defer m.planner.mu.Unlock()
-	return m.planner.objective.Effective() == planner.Throughput
+	throughput := m.planner.objective.Effective() == planner.Throughput
+	m.planner.lastThroughput.Store(throughput)
+	return throughput
 }

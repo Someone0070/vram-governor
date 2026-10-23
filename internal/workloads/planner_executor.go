@@ -16,6 +16,7 @@ import (
 
 func (m *Manager) setPlannerRuntimeLocked(v store.PlannerRuntime) {
 	m.planner.objective = v.Objective.Effective()
+	m.planner.lastThroughput.Store(m.planner.objective == planner.Throughput)
 	m.planner.runtimes = v.Runtimes
 	m.planner.mode = v.Mode
 	m.planner.diskMode = v.DiskMode

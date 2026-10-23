@@ -31,6 +31,25 @@ func (m *Manager) removePlacementLocked(p activePlacement) bool {
 		p.owner.placementReleased = true
 	}
 	delete(m.activePlacements, p.workloadID)
+	if pass := m.admissionEFT.Load(); pass != nil {
+		passKey := admissionRouteModelKey{p.targetID, p.model}
+		// Placement lifecycle methods hold placementMu; route scoring takes this
+		// cache mutex before reading its per-pass inventory.
+		pass.mu.Lock()
+		if pass.counts[passKey] > 0 {
+			pass.counts[passKey]--
+		}
+		for i, active := range pass.active[passKey] {
+			if active.workloadID == p.workloadID {
+				pass.active[passKey] = append(pass.active[passKey][:i], pass.active[passKey][i+1:]...)
+				if i < len(pass.remaining[passKey]) {
+					pass.remaining[passKey] = append(pass.remaining[passKey][:i], pass.remaining[passKey][i+1:]...)
+				}
+				break
+			}
+		}
+		pass.mu.Unlock()
+	}
 	m.asyncRuns.Delete(p.workloadID)
 	delete(m.poolProgress, p.workloadID)
 	delete(m.poolRuntime, p.targetID)

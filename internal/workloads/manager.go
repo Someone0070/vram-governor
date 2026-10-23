@@ -77,6 +77,7 @@ type Manager struct {
 	targetActive                   map[string]int
 	targetLeases                   map[string]*domain.AcceleratorLease
 	activePlacements               map[string]activePlacement
+	admissionEFT                   atomic.Pointer[admissionEFTSnapshot]
 	poolRuntime                    map[string]poolRuntimeUsage
 	poolProgress                   map[string]placementProgressSample
 	residencyRecoveryTargets       map[string]Target
@@ -4841,6 +4842,9 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 	m.reconcileActivePlacements(ctx, rows, "admission_cadence", "")
 	placementDuration = time.Since(phaseStarted)
 	ctx = context.WithValue(ctx, workloadSnapshotKey{}, newWorkloadSnapshot(rows, nil))
+	inputs := m.admissionEFTInputs(ctx)
+	m.admissionEFT.Store(inputs)
+	defer m.admissionEFT.Store(nil)
 	phaseStarted = time.Now()
 	for _, w := range rows {
 		m.redriveCancellation(ctx, w)
@@ -5531,6 +5535,88 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		}
 		return targets[i].ID < targets[j].ID
 	})
+	// Compare live per-job finish times for model routes. Existing filters still
+	// run in the admission loop below; this only changes their evaluation order.
+	eftCandidates := map[string]routeEFT{}
+	if req.Model != "" && boundTarget == "" && w.Request.Plane != domain.PlaneCreatorStudio {
+		outputTokens := req.OutputTokens
+		if w.Request.Bounds.MaxOutput > 0 {
+			outputTokens = min(outputTokens, w.Request.Bounds.MaxOutput)
+		}
+		promptTokens := max(0, req.ContextTokens-outputTokens)
+		eftCandidates = m.routeEFTs(ctx, targets, req.Model, float64(promptTokens), float64(outputTokens), req.ImageInput)
+		if len(eftCandidates) > 0 {
+			sortRoutesByEFT(targets, eftCandidates)
+		}
+	}
+	var eftWait *routeEFT
+	var eftNow routeEFT
+	var eftEpisodeDeadline *time.Time
+	if isEFTWaitBlocker(w.Decision.Blocker) && w.Decision.RetryAfter != nil {
+		deadline := *w.Decision.RetryAfter
+		eftEpisodeDeadline = &deadline
+	}
+	if len(eftCandidates) > 1 {
+		var earliestBusy *routeEFT
+		var bestNow *routeEFT
+		for _, estimate := range eftCandidates {
+			target := estimate.target
+			if !target.Enabled || target.Quarantined || target.Adapter != w.Request.Adapter ||
+				(target.Cloud && w.Request.Egress == domain.EgressLocalOnly) ||
+				m.runtimeUnavailable(target, req.Model) || m.routeUnavailableSoon(w, target, req.Model) ||
+				m.targetRetryCoolingDown(w, target) ||
+				(req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol) ||
+				(w.Request.PinnedTargetID != "" && target.ID != w.Request.PinnedTargetID) {
+				continue
+			}
+			slots := estimate.target.Slots
+			if pool, ok := modelPool(estimate.target, req.Model); ok {
+				slots = pool.Slots
+			}
+			active := 0
+			if snapshot := snapshotFromContext(ctx); snapshot != nil {
+				snapshot.eftMu.Lock()
+				if snapshot.eft != nil {
+					snapshot.eft.mu.Lock()
+					active = snapshot.eft.counts[admissionRouteModelKey{estimate.target.ID, req.Model}]
+					snapshot.eft.mu.Unlock()
+				}
+				snapshot.eftMu.Unlock()
+			}
+			if slots <= 0 {
+				slots = 1
+			}
+			candidate := estimate
+			if active >= slots {
+				if earliestBusy == nil || candidate.finish < earliestBusy.finish {
+					copy := candidate
+					earliestBusy = &copy
+				}
+			} else if bestNow == nil || candidate.finish < bestNow.finish {
+				copy := candidate
+				bestNow = &copy
+			}
+		}
+		if earliestBusy != nil && bestNow != nil {
+			spread := math.Hypot(earliestBusy.spread, bestNow.spread)
+			if bestNow.finish-earliestBusy.finish > spread {
+				waitCap := earliestBusy.wait + spread
+				now := time.Now()
+				withinEpisode := true
+				if isEFTWaitBlocker(w.Decision.Blocker) && w.Decision.RetryAfter != nil && now.After(*w.Decision.RetryAfter) {
+					withinEpisode = false
+				}
+				if !eftWaitFitsDeadline(now, earliestBusy.wait, eftEpisodeDeadline) {
+					withinEpisode = false
+				}
+				if withinEpisode && waitCap > 0 && eftWaitBeatsStartNow(*earliestBusy, *bestNow) {
+					copy := *earliestBusy
+					eftWait = &copy
+					eftNow = *bestNow
+				}
+			}
+		}
+	}
 
 	affinityTarget, affinityWait := "", false
 	if boundTarget == "" && !m.progressWorkloadSafe(w) {
@@ -5560,6 +5646,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	if affinityTarget != "" {
 		sort.SliceStable(targets, func(i, j int) bool { return targets[i].ID == affinityTarget && targets[j].ID != affinityTarget })
 	}
+	if eftWait != nil && affinityWait && eftWait.target.ID != affinityTarget {
+		eftWait = nil
+	}
 	modelDemand := m.modelAdmissionDemand(ctx, w, req.Model)
 	fastest := m.fastestPooledRouteForDemand(ctx, targets, w, req, speedViews, modelDemand)
 	var blockers []string
@@ -5580,6 +5669,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	stickyTargetRegistered := boundTarget == ""
 	creatorProfileMatched := false
 	for _, target := range targets {
+		if eftWait != nil && target.ID != eftWait.target.ID {
+			continue
+		}
 		if affinityWait && target.ID != affinityTarget {
 			continue
 		}
@@ -6283,7 +6375,18 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if target.CapacityVerified {
 				confidence = .9
 			}
-			w.Decision = domain.AdmissionDecision{Admitted: true, Confidence: confidence, TargetID: target.ID, AcceleratorID: target.AcceleratorID, ContextLimit: target.ContextLimit, TargetSlots: target.Slots, CapacitySource: target.CapacitySource, CapacityVerified: target.CapacityVerified}
+			w.Decision = domain.AdmissionDecision{Admitted: true, Confidence: confidence, TargetID: target.ID, AcceleratorID: target.AcceleratorID, ContextLimit: target.ContextLimit, TargetSlots: target.Slots, CapacitySource: target.CapacitySource, CapacityVerified: target.CapacityVerified, Alternatives: eftAlternatives(targets, eftCandidates)}
+			if snapshot := snapshotFromContext(ctx); snapshot != nil {
+				snapshot.eftMu.Lock()
+				if snapshot.eft != nil {
+					snapshot.eft.mu.Lock()
+					key := admissionRouteModelKey{target.ID, req.Model}
+					snapshot.eft.counts[key]++
+					snapshot.eft.active[key] = append(snapshot.eft.active[key], activePlacement{targetID: target.ID, model: req.Model, workloadID: w.Request.ID, contextTokens: req.ContextTokens, outputTokens: req.OutputTokens})
+					snapshot.eft.mu.Unlock()
+				}
+				snapshot.eftMu.Unlock()
+			}
 			if w.Request.Plane == domain.PlaneCreatorStudio {
 				w.Decision.ProfileID = selectedProfile.ProfileID
 				w.Decision.ProfileVersion = selectedProfile.Version
@@ -6498,6 +6601,21 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		}
 	}
 	w.Decision = domain.AdmissionDecision{Admitted: false, Blocker: primaryBlocker, BlockerCode: blockerCode, EstimatedStart: &estimatedStart, EstimatedEnd: &estimatedEnd, Confidence: estimateConfidence, Alternatives: blockers}
+	if eftWait != nil {
+		wait := eftWait.wait
+		spread := math.Hypot(eftWait.spread, eftNow.spread)
+		now := time.Now()
+		deadline := eftWaitDeadline(now, wait, spread, eftEpisodeDeadline)
+		start := now.Add(time.Duration(wait * float64(time.Second)))
+		w.Decision.Blocker = fmt.Sprintf("waiting %.0fs for %s (finish %.0fs) instead of %s now (finish %.0fs)", wait, eftWait.target.ID, eftWait.finish, eftNow.target.ID, eftNow.finish)
+		w.Decision.BlockerCode = domain.BlockerCapacity
+		w.Decision.TargetID = eftWait.target.ID
+		w.Decision.RetryAfter = &deadline
+		w.Decision.ETA = &deadline
+		w.Decision.EstimatedStart = &start
+		end := start.Add(time.Duration((eftWait.finish - wait) * float64(time.Second)))
+		w.Decision.EstimatedEnd = &end
+	}
 	if protectedUntil != nil {
 		// A min_residency window is a known instant, not a statistical guess:
 		// publish it even when the queue estimate is only a placeholder.
@@ -6579,7 +6697,7 @@ func (m *Manager) fastestPooledRoute(sorted []Target, w *domain.Workload, req Re
 }
 
 func (m *Manager) fastestPooledRouteForDemand(ctx context.Context, sorted []Target, w *domain.Workload, req Requirements, speedViews map[string]Target, demand int) *Target {
-	if req.Model == "" || demand <= 0 || !m.throughputObjective() {
+	if req.Model == "" || demand <= 0 || !m.throughputObjectiveForAdmission(ctx) {
 		return m.fastestPooledRoute(sorted, w, req)
 	}
 	var selected *Target
@@ -6634,7 +6752,7 @@ func (m *Manager) slowerRouteOnFastestGPUs(ctx context.Context, fastest *Target,
 	if !fastOK || !slowOK {
 		return false, ""
 	}
-	if demand <= fastPool.Slots || !m.throughputObjective() {
+	if demand <= fastPool.Slots || !m.throughputObjectiveForAdmission(ctx) {
 		return poolSpeedPreference(speedViews[fastest.ID], speedViews[target.ID], workload.Request, req) < 0, ""
 	}
 	if _, failures, _ := m.modelLoadFenced(*fastest, req.Model); failures > 0 {

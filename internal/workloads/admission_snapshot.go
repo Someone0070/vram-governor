@@ -28,6 +28,8 @@ type workloadSnapshot struct {
 	models            map[string]string
 	history           map[store.WorkloadHistoryFilter][]*domain.Workload
 	historyErrors     map[store.WorkloadHistoryFilter]error
+	eftMu             sync.Mutex
+	eft               *admissionEFTSnapshot
 }
 
 type admissionModelKey struct {
