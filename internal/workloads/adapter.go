@@ -51,6 +51,9 @@ type Requirements struct {
 	AcceleratorRequired       bool   `json:"accelerator_required"`
 	WarmModelBytesRequired    bool   `json:"warm_model_bytes_required,omitempty"`
 	SessionCheckpointRequired bool   `json:"session_checkpoint_required,omitempty"`
+	// ImageInput is set when the request carries image content; such work
+	// never goes to a runtime that serves the model text-only.
+	ImageInput bool `json:"image_input,omitempty"`
 }
 
 // RequestVRAMIncrementObservation is an identity-bound, runtime-authoritative
@@ -313,4 +316,7 @@ type ModelPool struct {
 	// the one that finishes the request soonest.
 	DecodeTPS float64 `json:"decode_tps,omitempty"`
 	PromptTPS float64 `json:"prompt_tps,omitempty"`
+	// Vision is false when the runtime serves the model without its vision
+	// projector (text only); nil means unknown and is not restricted.
+	Vision *bool `json:"vision,omitempty"`
 }

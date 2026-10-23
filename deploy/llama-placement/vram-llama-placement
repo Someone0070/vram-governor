@@ -203,10 +203,15 @@ def models():
     out = {}
     for entry in sorted(os.listdir(MODELS_DIR)):
         path = os.path.join(MODELS_DIR, entry)
+        if not os.path.exists(path):
+            # a link whose file is not there (yet): skip it, never fail the
+            # router start for one missing or still-copying model
+            print(f"skipping {entry}: model file missing", file=sys.stderr)
+            continue
         if entry.endswith(".gguf"):
             out[entry[:-5]] = path
         elif os.path.isdir(path):
-            weights = [f for f in sorted(os.listdir(path)) if f.endswith(".gguf") and "mmproj" not in f.lower()]
+            weights = [f for f in sorted(os.listdir(path)) if f.endswith(".gguf") and "mmproj" not in f.lower() and os.path.exists(os.path.join(path, f))]
             if weights:
                 out[entry] = os.path.join(path, weights[0])
     return out
@@ -217,7 +222,7 @@ def mmproj_path(path):
     folder = os.path.dirname(path)
     if os.path.realpath(folder) == os.path.realpath(MODELS_DIR):
         return None
-    found = sorted(f for f in os.listdir(folder) if f.endswith(".gguf") and "mmproj" in f.lower())
+    found = sorted(f for f in os.listdir(folder) if f.endswith(".gguf") and "mmproj" in f.lower() and os.path.exists(os.path.join(folder, f)))
     return os.path.join(folder, found[0]) if found else None
 
 
@@ -1116,7 +1121,9 @@ def main():
                 pool, slots, max_request, extra, mtp_note = with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra)
             placed.update({"ctx-size": str(pool), "parallel": str(slots), "kv-unified": "1"})
             placed.update(extra)
-            pools[model] = {"pool_tokens": pool, "slots": slots, "max_request_tokens": max_request}
+            pools[model] = {"pool_tokens": pool, "slots": slots, "max_request_tokens": max_request,
+                            # the LB never routes image input to a text-only copy
+                            "vision": bool(mmproj_path(path))}
             if swept and swept.get("tg1") and swept.get("pp"):
                 # measured speeds: the controller sends work to the copy that
                 # finishes it soonest

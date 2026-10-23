@@ -388,3 +388,36 @@ func TestFailedAdmissionDropsIdleCompanionHold(t *testing.T) {
 		t.Fatal("a route with running work lost its companion")
 	}
 }
+
+// pve5 serves gemma-4-31b-it without its vision projector (21 GB); image
+// requests must never be routed there, text requests may.
+func TestImageInputNeverRoutesToTextOnlyRuntime(t *testing.T) {
+	cases := map[string]bool{
+		`{"model":"m","messages":[{"role":"user","content":"hello image of a cat"}]}`:                                                false,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`:                                         false,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]}`: true,
+		`{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://x/y.png"}]}]}`:                   true,
+	}
+	for payload, want := range cases {
+		if got := payloadHasImageInput([]byte(payload)); got != want {
+			t.Fatalf("payloadHasImageInput(%s) = %v, want %v", payload, got, want)
+		}
+	}
+	mgr := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	defer mgr.Close()
+	textOnly, vision := false, true
+	pool := func(v *bool) map[string]ModelPool {
+		return map[string]ModelPool{"gemma": {PoolTokens: 16384, Slots: 2, MaxRequestTokens: 16384, DecodeTPS: 25, PromptTPS: 1100, Vision: v}}
+	}
+	pve5 := Target{ID: "pve5", Adapter: "llm", Enabled: true, ModelPools: pool(&textOnly)}
+	cmp := Target{ID: "cmp", Adapter: "llm", Enabled: true, ModelPools: pool(&vision)}
+	old := Target{ID: "old", Adapter: "llm", Enabled: true, ModelPools: pool(nil)}
+	image := &domain.Workload{Request: domain.WorkloadRequest{Adapter: "llm", Payload: []byte(`{"messages":[{"content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`)}}
+	text := &domain.Workload{Request: domain.WorkloadRequest{Adapter: "llm", Payload: []byte(`{"messages":[{"content":"hi"}]}`)}}
+	if !mgr.routeUnavailableSoon(image, pve5, "gemma") {
+		t.Fatal("text-only runtime must be unavailable for image input")
+	}
+	if mgr.routeUnavailableSoon(text, pve5, "gemma") || mgr.routeUnavailableSoon(image, cmp, "gemma") || mgr.routeUnavailableSoon(image, old, "gemma") {
+		t.Fatal("text input, vision runtimes and runtimes without the flag stay available")
+	}
+}

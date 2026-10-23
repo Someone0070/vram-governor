@@ -5790,6 +5790,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				continue
 			}
 		}
+		if pool, pooled := modelPool(target, req.Model); pooled && req.ImageInput && pool.Vision != nil && !*pool.Vision {
+			unlockAdmission()
+			blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, fmt.Sprintf("%s: serves %s text-only (no vision projector); the request has image input", target.ID, req.Model)))
+			continue
+		}
 		if pool, pooled := modelPool(target, req.Model); pooled {
 			if req.ContextTokens > pool.MaxRequestTokens {
 				unlockAdmission()
@@ -6743,6 +6748,11 @@ func (m *Manager) routeUnavailableSoon(w *domain.Workload, target Target, model 
 		return true
 	}
 	if !containsString(target.ResidentModels, model) && (target.ResidencyPolicy == domain.ResidencyManual || target.ResidencyPolicy == domain.ResidencyOff) {
+		return true
+	}
+	// A text-only runtime cannot take image input, so it never holds an
+	// image request back from a route that can serve it.
+	if pool, ok := modelPool(target, model); ok && pool.Vision != nil && !*pool.Vision && w != nil && payloadHasImageInput(w.Request.Payload) {
 		return true
 	}
 	if m.nodes != nil && !m.targetNodeAvailable(context.Background(), target) {

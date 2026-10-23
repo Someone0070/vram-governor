@@ -620,7 +620,63 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		OutputTokens:        maxOutput,
 		RuntimeProtocol:     runtimeProtocol,
 		AcceleratorRequired: a.kind != "openrouter",
+		ImageInput:          payloadHasImageInput(req.Payload),
 	}, nil
+}
+
+// payloadHasImageInput reports image parts in an OpenAI-style chat or
+// responses payload (image_url / input_image / image content parts).
+func payloadHasImageInput(payload []byte) bool {
+	if !bytes.Contains(payload, []byte("image")) {
+		return false
+	}
+	var body struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+		Input json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(payload, &body) != nil {
+		return false
+	}
+	parts := func(raw json.RawMessage) bool {
+		var list []struct {
+			Type     string          `json:"type"`
+			ImageURL json.RawMessage `json:"image_url"`
+			Content  json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(raw, &list) != nil {
+			return false
+		}
+		for _, part := range list {
+			switch part.Type {
+			case "image_url", "input_image", "image":
+				return true
+			}
+			if len(part.ImageURL) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, message := range body.Messages {
+		if parts(message.Content) {
+			return true
+		}
+	}
+	if len(body.Input) > 0 {
+		var items []struct {
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(body.Input, &items) == nil {
+			for _, item := range items {
+				if parts(item.Content) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 var comfyWorkflowModelInputs = map[string]struct{}{

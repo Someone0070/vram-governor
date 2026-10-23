@@ -281,7 +281,10 @@ def port_slot(role, units):
             table.setdefault(r, port - 8200)
     if role not in table:
         used = set(table.values()) | {port - 8200 for _, port, _ in units.values()}
-        free = [n for n in range(SLOTS) if n not in used]
+        # A second node behind the same LB tunnel user needs disjoint public
+        # ports: VG_ROUTE_SLOT_BASE shifts where new routes start (default 0).
+        base = int(os.environ.get("VG_ROUTE_SLOT_BASE", "0") or 0)
+        free = [n for n in range(base, SLOTS) if n not in used]
         if not free:
             return None
         table[role] = free[0]

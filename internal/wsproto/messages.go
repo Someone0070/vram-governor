@@ -1357,6 +1357,9 @@ type ModelPool struct {
 	MaxRequestTokens int     `json:"max_request_tokens"`
 	DecodeTPS        float64 `json:"decode_tps,omitempty"`
 	PromptTPS        float64 `json:"prompt_tps,omitempty"`
+	// Vision reports whether the runtime loads the model with its vision
+	// projector; nil when the node's placement does not say (older nodes).
+	Vision *bool `json:"vision,omitempty"`
 }
 
 // CommandStatus is a read-only ledger lookup carried by a signed command.
