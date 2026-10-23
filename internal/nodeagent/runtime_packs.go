@@ -477,10 +477,16 @@ func waitForRuntimeRoutesIdle(ctx context.Context, cfg *Config, progress runtime
 	}
 	controller.Path = "/node/runtime-routes-idle"
 	controller.RawQuery = ""
-	client := &http.Client{Timeout: 5 * time.Second}
+	// the controller's private CA, as for the websocket: a default client
+	// failed TLS on the self-signed controller and waited out its timeout
+	client, clientErr := controllerHTTPClient(cfg, 5*time.Second)
+	if clientErr != nil {
+		return clientErr
+	}
 	deadline := time.NewTimer(time.Duration(cfg.RuntimeTunnel.IdleWaitSeconds) * time.Second)
 	defer deadline.Stop()
 	started := false
+	failures := 0
 	for {
 		action := "check"
 		if !started {
@@ -492,6 +498,13 @@ func waitForRuntimeRoutesIdle(ctx context.Context, cfg *Config, progress runtime
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
 		resp, err := client.Do(req)
+		if err != nil {
+			// an unreachable or untrusted controller is an error, not "busy"
+			failures++
+			if failures >= 3 {
+				return fmt.Errorf("controller idle check unreachable (%T)", err)
+			}
+		}
 		if err == nil {
 			var state struct {
 				Idle bool `json:"idle"`
@@ -537,7 +550,12 @@ func finishRuntimeRouteMaintenance(ctx context.Context, cfg *Config, advertiseme
 	}
 	controller.Path = "/node/runtime-routes-idle"
 	controller.RawQuery = ""
-	client := &http.Client{Timeout: 5 * time.Second}
+	// the controller's private CA, as for the websocket: a default client
+	// failed TLS on the self-signed controller and waited out its timeout
+	client, clientErr := controllerHTTPClient(cfg, 5*time.Second)
+	if clientErr != nil {
+		return clientErr
+	}
 	deadline := time.NewTimer(15 * time.Second)
 	defer deadline.Stop()
 	for {
