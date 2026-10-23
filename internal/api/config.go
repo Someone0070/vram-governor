@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,38 @@ import (
 	"vram-governor/internal/planner"
 	"vram-governor/internal/workflowtpl"
 )
+
+// WorkloadRetentionConfig treats malformed retention scalars as disabled
+// settings so a cleanup typo cannot prevent the controller from starting.
+type WorkloadRetentionConfig struct {
+	PayloadDays         *int `yaml:"payload_days"`
+	PlannerDecisionDays *int `yaml:"planner_decision_days"`
+}
+
+func (c *WorkloadRetentionConfig) UnmarshalYAML(node *yaml.Node) error {
+	invalid := -1
+	if node.Kind != yaml.MappingNode {
+		c.PayloadDays, c.PlannerDecisionDays = &invalid, &invalid
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key, value := node.Content[i].Value, node.Content[i+1]
+		if key != "payload_days" && key != "planner_decision_days" {
+			continue
+		}
+		parsed, err := strconv.Atoi(value.Value)
+		if value.Kind != yaml.ScalarNode || err != nil {
+			parsed = -1
+		}
+		valueCopy := parsed
+		if key == "payload_days" {
+			c.PayloadDays = &valueCopy
+		} else {
+			c.PlannerDecisionDays = &valueCopy
+		}
+	}
+	return nil
+}
 
 // Config is the controller's configuration file shape (configs/controller.yaml).
 type Config struct {
@@ -78,6 +111,7 @@ type Config struct {
 		ArtifactRoot                   string                       `yaml:"artifact_root"`
 		ArtifactStore                  ArtifactStoreConfig          `yaml:"artifact_store"`
 		Checkpoint                     CheckpointConfig             `yaml:"checkpoint"`
+		Retention                      WorkloadRetentionConfig      `yaml:"retention"`
 		Residency                      ResidencyConfig              `yaml:"residency"`
 		Targets                        []WorkloadTargetConfig       `yaml:"targets"`
 		// WorkflowTemplatesDir holds parameterized Comfy workflow templates

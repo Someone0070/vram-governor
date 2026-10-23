@@ -260,6 +260,10 @@ func (s *Server) handleListWorkloads(w http.ResponseWriter, r *http.Request) {
 		if row.CancellationOwner != "" && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadRunning || row.Status == domain.WorkloadPendingApproval) {
 			continue
 		}
+		if row.PayloadRetention != nil {
+			result = append(result, row)
+			continue
+		}
 		if row.Request.Plane == domain.PlaneCreatorStudio && !hasScope(p, "admin") {
 			result = append(result, s.creatorResponse(r, row))
 		} else {
@@ -292,6 +296,10 @@ func (s *Server) handleGetWorkload(w http.ResponseWriter, r *http.Request) {
 	}
 	row, ok := s.ownedWorkload(w, r, p, r.PathValue("id"))
 	if ok {
+		if row.PayloadRetention != nil {
+			writeJSON(w, http.StatusOK, row)
+			return
+		}
 		if row.Request.Plane == domain.PlaneCreatorStudio && !hasScope(p, "admin") {
 			writeJSON(w, http.StatusOK, s.creatorResponse(r, row))
 			return
@@ -391,6 +399,10 @@ func (s *Server) handleWorkloadArtifacts(w http.ResponseWriter, r *http.Request)
 	}
 	row, ok := s.ownedWorkload(w, r, p, r.PathValue("id"))
 	if !ok {
+		return
+	}
+	if row.PayloadRetention != nil {
+		writeJSON(w, http.StatusGone, map[string]any{"error": row.PayloadRetention.Message, "payload_expired_after_days": row.PayloadRetention.PayloadDays, "payload_stripped_at": row.PayloadRetention.PayloadStrippedAt})
 		return
 	}
 	if s.artifacts == nil {

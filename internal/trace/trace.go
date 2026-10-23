@@ -123,10 +123,22 @@ func FromRow(row store.TraceRow) Record {
 	if json.Unmarshal(payload.Input, &items) == nil {
 		r.Shape.InputItems = len(items)
 	}
+	if w.PayloadRetention != nil {
+		card := w.PayloadRetention.TraceCard
+		r.Model = card.Model
+		r.Stream = r.Stream || card.Stream
+		if r.MaxOutput == 0 {
+			r.MaxOutput = card.MaxOutput
+		}
+		r.Shape = PromptShape{PromptBytes: card.PromptBytes, Messages: card.Messages, InputItems: card.InputItems}
+	}
 	if w.Plan != nil {
 		r.Model = w.Plan.Model
 		if r.Model == "" {
 			r.Model = payload.Model
+			if r.Model == "" && w.PayloadRetention != nil {
+				r.Model = w.PayloadRetention.TraceCard.Model
+			}
 		}
 		r.TargetID = w.Plan.TargetID
 		if w.Plan.AcceleratorID != "" {

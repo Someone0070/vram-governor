@@ -292,14 +292,15 @@ type ExecutionPerformance struct {
 }
 
 type Workload struct {
-	TerminalRetentionRevision  uint64          `json:"terminal_retention_revision,omitempty"`
-	TerminalRetentionInference uint64          `json:"terminal_retention_inference,omitempty"`
-	InferenceRevision          uint64          `json:"inference_revision,omitempty"`
-	HeldUntil                  *time.Time      `json:"held_until,omitempty"`
-	HeldConsumed               bool            `json:"held_consumed,omitempty"`
-	ResumeDelivered            *EdgeDelivered  `json:"resume_delivered,omitempty"`
-	StreamOutput               []byte          `json:"stream_output,omitempty"`
-	Request                    WorkloadRequest `json:"request"`
+	PayloadRetention           *WorkloadPayloadRetention `json:"payload_retention,omitempty"`
+	TerminalRetentionRevision  uint64                    `json:"terminal_retention_revision,omitempty"`
+	TerminalRetentionInference uint64                    `json:"terminal_retention_inference,omitempty"`
+	InferenceRevision          uint64                    `json:"inference_revision,omitempty"`
+	HeldUntil                  *time.Time                `json:"held_until,omitempty"`
+	HeldConsumed               bool                      `json:"held_consumed,omitempty"`
+	ResumeDelivered            *EdgeDelivered            `json:"resume_delivered,omitempty"`
+	StreamOutput               []byte                    `json:"stream_output,omitempty"`
+	Request                    WorkloadRequest           `json:"request"`
 	// Revision is the durable optimistic-concurrency version for this workload.
 	// It is initialized on creation and advanced by every persisted mutation.
 	Revision             uint64               `json:"revision"`
@@ -344,6 +345,26 @@ type Workload struct {
 	BudgetSettlementPending     bool   `json:"budget_settlement_pending,omitempty"`
 	BudgetSettlementAttempt     uint64 `json:"budget_settlement_attempt,omitempty"`
 	BudgetSettlementActualCents int64  `json:"budget_settlement_actual_cents,omitempty"`
+}
+
+// WorkloadPayloadRetention marks terminal rows whose bulky request and result
+// material was removed while compact history remained available.
+type WorkloadPayloadRetention struct {
+	PayloadStrippedAt time.Time         `json:"payload_stripped_at"`
+	PayloadDays       int               `json:"payload_days"`
+	Message           string            `json:"message"`
+	TraceCard         WorkloadTraceCard `json:"trace_card"`
+}
+
+// WorkloadTraceCard is the small set of request-derived fields used by planner
+// history after the request payload has expired.
+type WorkloadTraceCard struct {
+	Model       string `json:"model,omitempty"`
+	PromptBytes int    `json:"prompt_bytes"`
+	Messages    int    `json:"messages"`
+	InputItems  int    `json:"input_items"`
+	MaxOutput   int    `json:"max_output"`
+	Stream      bool   `json:"stream"`
 }
 
 type TransitionPlanStatus string

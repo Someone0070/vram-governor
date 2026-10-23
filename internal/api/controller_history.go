@@ -57,6 +57,45 @@ func (s *Server) pruneControllerHistory(ctx context.Context) {
 	}
 	s.log.Info("controller history retention", "node_commands_deleted", result.NodeCommands, "residency_transitions_deleted", result.ResidencyTransitions, "error", err)
 }
+
+func (s *Server) workloadRetentionDays(raw *int, defaultDays int, key string) (int, bool) {
+	if raw == nil {
+		return defaultDays, true
+	}
+	if *raw < 0 || *raw > 36500 {
+		s.log.Warn("workload retention disabled by invalid configuration", "setting", key, "days", *raw)
+		return 0, false
+	}
+	return *raw, *raw > 0
+}
+
+func (s *Server) pruneWorkloadPayloads(ctx context.Context) {
+	backing, ok := s.workloadStore.(store.WorkloadPayloadRetentionStore)
+	if !ok {
+		return
+	}
+	payloadDays, payloadEnabled := s.workloadRetentionDays(s.cfg.Workloads.Retention.PayloadDays, 30, "workloads.retention.payload_days")
+	decisionDays, decisionEnabled := s.workloadRetentionDays(s.cfg.Workloads.Retention.PlannerDecisionDays, 14, "workloads.retention.planner_decision_days")
+	if !payloadEnabled && !decisionEnabled {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	result := store.PayloadRetentionResult{}
+	var err error
+	if payloadEnabled {
+		result.Workloads, err = backing.PruneWorkloadPayloads(ctx, now.Add(-time.Duration(payloadDays)*24*time.Hour), payloadDays, store.WorkloadPayloadRetentionBatchLimit)
+	}
+	if err == nil && decisionEnabled {
+		result.PlannerDecisions, err = backing.PrunePlannerDecisions(ctx, now.Add(-time.Duration(decisionDays)*24*time.Hour), store.WorkloadPayloadRetentionBatchLimit)
+	}
+	if err != nil {
+		s.log.Warn("workload payload retention pass failed", "workloads_stripped", result.Workloads, "planner_decisions_deleted", result.PlannerDecisions, "error", err)
+		return
+	}
+	s.log.Info("workload payload retention pass", "workloads_stripped", result.Workloads, "planner_decisions_deleted", result.PlannerDecisions)
+}
 func (s *Server) controllerHistoryLoop() {
 	defer s.recoveryWG.Done()
 	// Reuse the configured controller liveness cadence. This is a maintenance
@@ -73,6 +112,7 @@ func (s *Server) controllerHistoryLoop() {
 			return
 		case <-ticker.C:
 			s.pruneControllerHistory(s.recoveryCtx)
+			s.pruneWorkloadPayloads(s.recoveryCtx)
 		}
 	}
 }

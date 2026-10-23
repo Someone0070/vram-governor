@@ -32,6 +32,9 @@ func TestSampleControllerConfigParsesResidencyPolicy(t *testing.T) {
 	if config.Workloads.DefaultMaxAcceleratorsPerModel != 1 {
 		t.Fatalf("sample config must default each model to one accelerator, got %d", config.Workloads.DefaultMaxAcceleratorsPerModel)
 	}
+	if config.Workloads.Retention.PayloadDays == nil || *config.Workloads.Retention.PayloadDays != 30 || config.Workloads.Retention.PlannerDecisionDays == nil || *config.Workloads.Retention.PlannerDecisionDays != 14 {
+		t.Fatalf("sample workload retention config is incorrect: %+v", config.Workloads.Retention)
+	}
 }
 
 func signedAPIProof(secret, nonce string, generation, fence uint64) checkpointRuntime.CheckpointCapabilityProof {

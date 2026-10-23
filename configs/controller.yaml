@@ -81,6 +81,9 @@ notifications:
 smart_plugs: []
 
 workloads:
+  retention:
+    payload_days: 30
+    planner_decision_days: 14
   lease_ttl_seconds: 30
   # OpenAI-compatible requests that set no queue policy (body, X-VRAM-* header
   # or credential default) use these. fail_fast answers busy immediately.
