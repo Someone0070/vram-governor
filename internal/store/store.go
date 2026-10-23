@@ -1,7 +1,7 @@
 // Package store defines the controller's persistence interfaces. MemoryStore
 // supports deterministic development; PostgresWorkloadStore implements the
 // aggregate production store defined by the ordered migrations/0001 through
-// 0022 (ending at 0022_llm_displacement.sql).
+// 0035 (ending at 0035_accelerator_reservations.sql).
 package store
 
 import (

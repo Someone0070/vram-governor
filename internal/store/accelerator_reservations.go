@@ -1,0 +1,187 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+// AcceleratorReservation records the workload class allowed to use a card.
+// ReservedFor is "none" when the card is unreserved.
+type AcceleratorReservation struct {
+	AcceleratorID string    `json:"accelerator_id"`
+	ReservedFor   string    `json:"reserved_for"`
+	SetBy         string    `json:"set_by"`
+	SetAt         time.Time `json:"set_at"`
+}
+
+// AcceleratorReservationStore is optional to preserve compatibility with
+// narrow embedders that provide only workload persistence.
+type AcceleratorReservationStore interface {
+	GetAcceleratorReservation(context.Context, string) (*AcceleratorReservation, error)
+	ListAcceleratorReservations(context.Context) ([]*AcceleratorReservation, error)
+	PutAcceleratorReservation(context.Context, *AcceleratorReservation, string) (*AcceleratorReservation, error)
+}
+
+func validateAcceleratorReservation(row *AcceleratorReservation) error {
+	if row == nil || strings.TrimSpace(row.AcceleratorID) == "" {
+		return errors.New("accelerator_id is required")
+	}
+	if strings.TrimSpace(row.SetBy) == "" {
+		return errors.New("set_by is required")
+	}
+	switch strings.ToLower(strings.TrimSpace(row.ReservedFor)) {
+	case "none", "comfy", "llm":
+	default:
+		return errors.New("reserved_for must be comfy, llm, or none")
+	}
+	return nil
+}
+
+func prepareAcceleratorReservation(row *AcceleratorReservation) (*AcceleratorReservation, error) {
+	prepared := cloneAcceleratorReservation(row)
+	if prepared != nil {
+		prepared.AcceleratorID = strings.TrimSpace(prepared.AcceleratorID)
+		prepared.ReservedFor = strings.ToLower(strings.TrimSpace(prepared.ReservedFor))
+		prepared.SetBy = strings.TrimSpace(prepared.SetBy)
+	}
+	if err := validateAcceleratorReservation(prepared); err != nil {
+		return nil, err
+	}
+	return prepared, nil
+}
+
+func cloneAcceleratorReservation(row *AcceleratorReservation) *AcceleratorReservation {
+	if row == nil {
+		return nil
+	}
+	copy := *row
+	return &copy
+}
+
+func (m *MemoryStore) GetAcceleratorReservation(_ context.Context, id string) (*AcceleratorReservation, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	row := m.acceleratorReservations[id]
+	if row == nil {
+		return nil, ErrNotFound
+	}
+	return cloneAcceleratorReservation(row), nil
+}
+
+func (m *MemoryStore) ListAcceleratorReservations(_ context.Context) ([]*AcceleratorReservation, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]*AcceleratorReservation, 0, len(m.acceleratorReservations))
+	for _, row := range m.acceleratorReservations {
+		out = append(out, cloneAcceleratorReservation(row))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].AcceleratorID < out[j].AcceleratorID })
+	return out, nil
+}
+
+func (m *MemoryStore) PutAcceleratorReservation(_ context.Context, row *AcceleratorReservation, key string) (*AcceleratorReservation, error) {
+	prepared, err := prepareAcceleratorReservation(row)
+	if err != nil {
+		return nil, err
+	}
+	row = prepared
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if key != "" {
+		if previous := m.acceleratorReservationKeys[key]; previous != nil {
+			if previous.AcceleratorID != row.AcceleratorID || previous.ReservedFor != row.ReservedFor || previous.SetBy != row.SetBy {
+				return nil, fmt.Errorf("idempotency key reused with different reservation")
+			}
+			return cloneAcceleratorReservation(previous), nil
+		}
+	}
+	copy := cloneAcceleratorReservation(row)
+	if copy.SetAt.IsZero() {
+		copy.SetAt = time.Now().UTC()
+	}
+	m.acceleratorReservations[copy.AcceleratorID] = copy
+	if key != "" {
+		m.acceleratorReservationKeys[key] = cloneAcceleratorReservation(copy)
+	}
+	return cloneAcceleratorReservation(copy), nil
+}
+
+func (p *PostgresWorkloadStore) GetAcceleratorReservation(ctx context.Context, id string) (*AcceleratorReservation, error) {
+	var row AcceleratorReservation
+	err := p.db.QueryRowContext(ctx, `SELECT accelerator_id,reserved_for,set_by,set_at FROM accelerator_reservations WHERE accelerator_id=$1`, id).Scan(&row.AcceleratorID, &row.ReservedFor, &row.SetBy, &row.SetAt)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+func (p *PostgresWorkloadStore) ListAcceleratorReservations(ctx context.Context) ([]*AcceleratorReservation, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT accelerator_id,reserved_for,set_by,set_at FROM accelerator_reservations ORDER BY accelerator_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*AcceleratorReservation
+	for rows.Next() {
+		var row AcceleratorReservation
+		if err := rows.Scan(&row.AcceleratorID, &row.ReservedFor, &row.SetBy, &row.SetAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &row)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresWorkloadStore) PutAcceleratorReservation(ctx context.Context, row *AcceleratorReservation, key string) (*AcceleratorReservation, error) {
+	prepared, err := prepareAcceleratorReservation(row)
+	if err != nil {
+		return nil, err
+	}
+	row = prepared
+	if row.SetAt.IsZero() {
+		row = cloneAcceleratorReservation(row)
+		row.SetAt = time.Now().UTC()
+	}
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if key != "" {
+		result, insertErr := tx.ExecContext(ctx, `INSERT INTO accelerator_reservation_idempotency(idempotency_key,accelerator_id,reserved_for,set_by,set_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(idempotency_key) DO NOTHING`, key, row.AcceleratorID, row.ReservedFor, row.SetBy, row.SetAt)
+		if insertErr != nil {
+			return nil, insertErr
+		}
+		inserted, countErr := result.RowsAffected()
+		if countErr != nil {
+			return nil, countErr
+		}
+		if inserted == 0 {
+			var old AcceleratorReservation
+			err = tx.QueryRowContext(ctx, `SELECT accelerator_id,reserved_for,set_by,set_at FROM accelerator_reservation_idempotency WHERE idempotency_key=$1`, key).Scan(&old.AcceleratorID, &old.ReservedFor, &old.SetBy, &old.SetAt)
+			if err != nil {
+				return nil, err
+			}
+			if old.AcceleratorID != row.AcceleratorID || old.ReservedFor != row.ReservedFor || old.SetBy != row.SetBy {
+				return nil, fmt.Errorf("idempotency key reused with different reservation")
+			}
+			return &old, nil
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO accelerator_reservations(accelerator_id,reserved_for,set_by,set_at,idempotency_key) VALUES($1,$2,$3,$4,$5) ON CONFLICT(accelerator_id) DO UPDATE SET reserved_for=EXCLUDED.reserved_for,set_by=EXCLUDED.set_by,set_at=EXCLUDED.set_at,idempotency_key=EXCLUDED.idempotency_key`, row.AcceleratorID, row.ReservedFor, row.SetBy, row.SetAt, key)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return cloneAcceleratorReservation(row), nil
+}

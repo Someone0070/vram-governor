@@ -190,6 +190,13 @@ func (m *Manager) filterPlannerCandidates(s planner.Snapshot) planner.Snapshot {
 	candidates := []planner.Placement{}
 	for _, p := range s.Candidates {
 		reasons := []string{}
+		if target := m.targetByID(p.ID); target.ID != "" {
+			if class := reservationClass(target.Adapter); class != "" {
+				if reason := m.reservationBlocker(target, class); reason != "" {
+					reasons = append(reasons, reason)
+				}
+			}
+		}
 		for _, old := range s.Placements {
 			if old.RuntimeClass != "" && !m.plannerPlacementLiveLocked(old) && old.NodeID == p.NodeID && cardsOverlap(old.Cards, p.Cards) && !planner.Same(old, p) {
 				reasons = append(reasons, fmt.Sprintf("runtime %s has active or queued demand and live control is unavailable", old.ID))

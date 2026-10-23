@@ -25,31 +25,33 @@ import (
 )
 
 type Manager struct {
-	progress          progressWatch
-	promptCache       promptCacheState
-	planner           plannerControl
-	ramHistory        ramHistoryCache
-	instances         instanceControlState
-	probes            probeControlState
-	inference         inferenceState
-	draining          atomic.Bool
-	drainMu           sync.RWMutex // serializes drain with terminal and retention writes
-	liveProgress      liveProgressTable
-	slowWatch         slowWatchdog
-	routeStallWatch   routeStallWatchdog
-	asyncRuns         sync.Map // workload id -> asyncRunRef of its backend run
-	commandBlocks     sync.Map // node id -> immutable command availability
-	runtimeRecoveries sync.Map // target id -> runtimeRecovery; measured successful probe history
-	runtimeFailures   sync.Map // target id -> *runtimeFailure; cleared by a successful probe
-	calibrationHolds  sync.Map // node id -> calibration token
-	streamClients     sync.Map // workload id -> *streamClient waiting for attachment
-	parkWatch         parkWatch
-	parkHolds         map[string]parkHold // target id -> last pause; guarded by placementMu
-	log               *slog.Logger
-	store             store.WorkloadStore
-	nodes             store.NodeStore
-	leaseTTL          time.Duration
-	startedAt         time.Time
+	progress                    progressWatch
+	promptCache                 promptCacheState
+	planner                     plannerControl
+	ramHistory                  ramHistoryCache
+	instances                   instanceControlState
+	probes                      probeControlState
+	inference                   inferenceState
+	draining                    atomic.Bool
+	drainMu                     sync.RWMutex // serializes drain with terminal and retention writes
+	liveProgress                liveProgressTable
+	slowWatch                   slowWatchdog
+	routeStallWatch             routeStallWatchdog
+	asyncRuns                   sync.Map // workload id -> asyncRunRef of its backend run
+	commandBlocks               sync.Map // node id -> immutable command availability
+	runtimeRecoveries           sync.Map // target id -> runtimeRecovery; measured successful probe history
+	runtimeFailures             sync.Map // target id -> *runtimeFailure; cleared by a successful probe
+	calibrationHolds            sync.Map // node id -> calibration token
+	streamClients               sync.Map // workload id -> *streamClient waiting for attachment
+	parkWatch                   parkWatch
+	parkHolds                   map[string]parkHold // target id -> last pause; guarded by placementMu
+	log                         *slog.Logger
+	store                       store.WorkloadStore
+	acceleratorReservations     map[string]store.AcceleratorReservation
+	reservationStateUnavailable bool
+	nodes                       store.NodeStore
+	leaseTTL                    time.Duration
+	startedAt                   time.Time
 
 	mu       sync.RWMutex
 	adapters map[string]Adapter
@@ -308,11 +310,97 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 		runtimeProfileNodeEpochs: make(map[string]uint64), runtimeProfileCardEpochs: make(map[string]uint64),
 		defaultMaxAcceleratorsPerModel: 1,
 		modelCapacityPolicies:          make(map[string]int),
+		acceleratorReservations:        make(map[string]store.AcceleratorReservation),
 		recoveryWake:                   make(chan struct{}, 1),
 	}
 	m.loadCapabilitySpeeds()
 	m.loadPlannerState(context.Background())
+	if reservations, ok := backing.(store.AcceleratorReservationStore); ok {
+		if rows, err := reservations.ListAcceleratorReservations(context.Background()); err == nil {
+			m.SetAcceleratorReservations(rows)
+		} else {
+			m.mu.Lock()
+			m.reservationStateUnavailable = true
+			m.mu.Unlock()
+			m.log.Warn("accelerator reservation state unavailable; reservations are ignored until it loads", "error", err)
+		}
+	}
 	return m
+}
+
+// SetAcceleratorReservations refreshes the scheduler's reservation snapshot.
+func (m *Manager) SetAcceleratorReservations(rows []*store.AcceleratorReservation) {
+	m.mu.Lock()
+	m.acceleratorReservations = make(map[string]store.AcceleratorReservation, len(rows))
+	m.reservationStateUnavailable = false
+	for _, row := range rows {
+		if row != nil && row.ReservedFor != "none" {
+			m.acceleratorReservations[row.AcceleratorID] = *row
+		}
+	}
+	m.mu.Unlock()
+	select {
+	case m.kick <- struct{}{}:
+	default:
+	}
+}
+
+// MarkAcceleratorReservationsUnavailable records a durable refresh error (reservations
+// are then ignored, fail open)
+// until a complete snapshot is loaded again.
+func (m *Manager) MarkAcceleratorReservationsUnavailable() {
+	m.mu.Lock()
+	m.reservationStateUnavailable = true
+	m.mu.Unlock()
+	select {
+	case m.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) reservationBlocker(target Target, class string) string {
+	if class == "" {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	// Unreadable reservation state fails open: blocking every GPU route
+	// because a table could not be read would be a full outage, while
+	// ignoring a reservation only lets LLM work onto a card for a while.
+	for _, id := range targetAccelerators(target) {
+		if reservation, ok := m.acceleratorReservations[id]; ok && reservation.ReservedFor != class {
+			reservedFor := "ComfyUI"
+			if reservation.ReservedFor == "llm" {
+				reservedFor = "LLM"
+			}
+			return fmt.Sprintf("card %s is reserved for %s", id, reservedFor)
+		}
+	}
+	return ""
+}
+
+func reservationClass(adapter string) string {
+	switch strings.ToLower(strings.TrimSpace(adapter)) {
+	case "comfy", "comfyui":
+		return "comfy"
+	case "llama", "llamacpp", "llm":
+		return "llm"
+	default:
+		return ""
+	}
+}
+
+func (m *Manager) filterReservedTargets(targets []Target, class string) ([]Target, []string) {
+	eligible := make([]Target, 0, len(targets))
+	var blockers []string
+	for _, target := range targets {
+		if reason := m.reservationBlocker(target, class); reason != "" {
+			blockers = append(blockers, target.ID+": "+reason)
+			continue
+		}
+		eligible = append(eligible, target)
+	}
+	return eligible, blockers
 }
 
 func (m *Manager) RegisterAdapter(adapter Adapter) {
@@ -5467,6 +5555,10 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			return
 		}
 	}
+	var reservationBlockers []string
+	if class := reservationClass(w.Request.Adapter); class != "" {
+		targets, reservationBlockers = m.filterReservedTargets(targets, class)
+	}
 	req, err := adapter.Requirements(ctx, w.Request)
 	if err != nil {
 		m.fail(ctx, w, err.Error())
@@ -5654,6 +5746,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	var blockers []string
 	comfyGraphFailure := ""
 	comfyPolicyFailure := ""
+	blockers = append(blockers, reservationBlockers...)
 	loadFailures := 0
 	loadFailureBlocker := ""
 	contextTooLarge := 0

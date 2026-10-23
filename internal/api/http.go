@@ -103,6 +103,8 @@ func (s *Server) routes(dashboardFS http.FileSystem) {
 	s.mux.HandleFunc("POST /upload/mask", s.handleUploadImage)
 	s.mux.HandleFunc("GET /view", s.handleViewArtifact)
 	s.mux.HandleFunc("GET /admin/api/overview", s.handleAdminOverview)
+	s.mux.HandleFunc("GET /admin/api/accelerators/{id}/reservation", s.handleAdminGetAcceleratorReservation)
+	s.mux.HandleFunc("PUT /admin/api/accelerators/{id}/reservation", s.handleAdminPutAcceleratorReservation)
 	s.mux.HandleFunc("GET /admin/api/smart-plugs", s.handleAdminSmartPlugs)
 	s.mux.HandleFunc("GET /admin/api/burst", s.handleAdminBurstStatus)
 	s.mux.HandleFunc("POST /admin/api/smart-plugs/{node_id}/power", s.handleAdminSmartPlugPower)

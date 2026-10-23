@@ -82,6 +82,98 @@ func (s *Server) handleAdminNodeTelemetry(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"node_id": r.PathValue("id"), "range_minutes": minutes, "samples": jsonSlice(rows)})
 }
 
+func (s *Server) handleAdminGetAcceleratorReservation(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	backend, ok := s.workloadStore.(store.AcceleratorReservationStore)
+	if !ok {
+		http.Error(w, "accelerator reservations are unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	if !s.acceleratorExists(r, id) {
+		http.NotFound(w, r)
+		return
+	}
+	row, err := backend.GetAcceleratorReservation(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		row = &store.AcceleratorReservation{AcceleratorID: id, ReservedFor: "none"}
+	} else if err != nil {
+		http.Error(w, "could not read accelerator reservation", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) handleAdminPutAcceleratorReservation(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	if s.workloads == nil {
+		http.Error(w, "accelerator reservations are unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	backend, ok := s.workloadStore.(store.AcceleratorReservationStore)
+	if !ok {
+		http.Error(w, "accelerator reservations are unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	if !s.acceleratorExists(r, id) {
+		http.NotFound(w, r)
+		return
+	}
+	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if key == "" {
+		http.Error(w, "Idempotency-Key is required", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		ReservedFor string `json:"reserved_for"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		http.Error(w, "invalid reservation body", http.StatusBadRequest)
+		return
+	}
+	body.ReservedFor = strings.ToLower(strings.TrimSpace(body.ReservedFor))
+	if body.ReservedFor == "" {
+		body.ReservedFor = "none"
+	}
+	row, err := backend.PutAcceleratorReservation(r.Context(), &store.AcceleratorReservation{AcceleratorID: id, ReservedFor: body.ReservedFor, SetBy: principal.ID, SetAt: time.Now().UTC()}, key)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rows, listErr := backend.ListAcceleratorReservations(r.Context())
+	if listErr != nil {
+		s.workloads.MarkAcceleratorReservationsUnavailable()
+		http.Error(w, "reservation saved but scheduler refresh failed", http.StatusServiceUnavailable)
+		return
+	}
+	s.workloads.SetAcceleratorReservations(rows)
+	go s.workloads.ReconcileAcceleratorReservations(s.recoveryCtx)
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) acceleratorExists(r *http.Request, id string) bool {
+	nodes, err := s.nodes.ListNodes(r.Context())
+	if err != nil {
+		return false
+	}
+	for _, node := range nodes {
+		for _, card := range node.Accelerators {
+			if card.ID == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // readiness is the console's health summary: live facts about this
 // deployment (nodes, GPUs, routes, storage, recent job outcomes). Optional
 // features that are not configured are "off", not "missing", so the overall
@@ -335,6 +427,10 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	incidents, _ := s.incidentStore.ListIncidents(r.Context(), "")
 	performanceProfiles, _ := s.profiles.ListAllProfiles(r.Context())
 	nodeCommands, _ := s.workloadStore.ListNodeCommands(r.Context(), "", 100)
+	var acceleratorReservations []*store.AcceleratorReservation
+	if reservationStore, ok := s.workloadStore.(store.AcceleratorReservationStore); ok {
+		acceleratorReservations, _ = reservationStore.ListAcceleratorReservations(r.Context())
+	}
 	targets := s.workloads.Targets()
 	readiness := s.readiness(nodes, targets, workloads)
 	// The console polls this every two seconds: send what it shows, not the
@@ -378,7 +474,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	incidents = jsonSlice(incidents)
 	performanceProfiles = jsonSlice(performanceProfiles)
 	nodeCommands = jsonSlice(nodeCommands)
-	writeJSON(w, http.StatusOK, map[string]any{"principal": p.ID, "readiness": readiness, "nodes": nodes, "targets": targets, "workloads": workloads, "events": events, "model_residencies": residencies, "residency_transitions": transitions, "notifications": notifications, "budget_reservations": budgets, "scheduler_learning_samples": learning, "interference_profiles": profiles, "performance_profiles": performanceProfiles, "transition_plans": transitionPlans, "node_commands": nodeCommands, "incidents": incidents, "incident_counts": incidentCounts})
+	writeJSON(w, http.StatusOK, map[string]any{"principal": p.ID, "readiness": readiness, "nodes": nodes, "targets": targets, "workloads": workloads, "events": events, "model_residencies": residencies, "residency_transitions": transitions, "notifications": notifications, "budget_reservations": budgets, "scheduler_learning_samples": learning, "interference_profiles": profiles, "performance_profiles": performanceProfiles, "transition_plans": transitionPlans, "node_commands": nodeCommands, "accelerator_reservations": jsonSlice(acceleratorReservations), "incidents": incidents, "incident_counts": incidentCounts})
 }
 
 const (

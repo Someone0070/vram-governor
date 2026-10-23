@@ -2489,6 +2489,7 @@ func (m *Manager) markModelUsed(ctx context.Context, workload *domain.Workload, 
 }
 
 func (m *Manager) reconcileResidency(ctx context.Context) {
+	m.ReconcileAcceleratorReservations(ctx)
 	releaseOperation, operationErr := m.beginResidencyOperation(ctx)
 	if operationErr != nil {
 		return

@@ -758,6 +758,7 @@ type WorkloadTargetConfig struct {
 	Endpoint                   string                       `yaml:"endpoint"`
 	RuntimeProtocol            string                       `yaml:"runtime_protocol"`
 	AcceleratorID              string                       `yaml:"accelerator_id"`
+	CompanionAcceleratorIDs    []string                     `yaml:"companion_accelerator_ids"`
 	Models                     []string                     `yaml:"models"`
 	Profiles                   []domain.RuntimeProfile      `yaml:"profiles"`
 	ResidentModels             []string                     `yaml:"resident_models"`

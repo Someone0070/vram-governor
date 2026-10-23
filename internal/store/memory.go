@@ -35,38 +35,40 @@ type MemoryStore struct {
 	engines            map[string]*domain.EngineInstance       // by engine ID
 	profiles           map[string][]*domain.PerformanceProfile // by node ID
 
-	jobs                  map[string]*domain.Job                            // by job ID
-	workItems             map[string]map[string]map[string]*domain.WorkItem // job -> item -> operation version
-	workloads             map[string]*domain.Workload
-	idempotency           map[string]string
-	leases                map[string]*domain.AcceleratorLease
-	leaseFences           map[string]int64
-	leaseCleanupIntents   map[string]*domain.AcceleratorLeaseCleanupIntent
-	promptMappings        map[string]*domain.PromptMapping
-	auditEvents           []*domain.AuditEvent
-	incidents             map[string]*domain.Incident
-	residencies           map[string]*domain.ModelResidency
-	transitions           map[string]*domain.ResidencyTransition
-	transitionKeys        map[string]string
-	notifications         map[string]*domain.NotificationDelivery
-	notificationKeys      map[string]string
-	nodeCommands          map[string]*domain.NodeCommand
-	nodeCommandKeys       map[string]string
-	budgets               map[string]*domain.BudgetReservation
-	transformApprovals    map[string]*domain.TransformationApproval
-	learningSamples       []*domain.SchedulerLearningSample
-	interferenceProfiles  map[string]*domain.InterferenceProfile
-	transitionPlans       map[string]*domain.TransitionPlan
-	targetPolicyOverrides map[string]*domain.TargetPolicyOverride
-	browserSessions       map[string]*domain.BrowserSession
-	nodeEnrollments       map[string]*domain.NodeEnrollment
-	runtimeProfiles       map[string]*domain.RuntimeProfile
-	workingSets           map[string]*domain.WorkingSet
-	modelCapacities       map[string]*ModelCapacity
-	llmCheckpointOps      map[string]*LLMCheckpointOperation
-	llmCheckpointKeys     map[string]string
-	llmDisplacementOps    map[string]*LLMDisplacementOperation
-	llmDisplacementKeys   map[string]string
+	jobs                       map[string]*domain.Job                            // by job ID
+	workItems                  map[string]map[string]map[string]*domain.WorkItem // job -> item -> operation version
+	workloads                  map[string]*domain.Workload
+	idempotency                map[string]string
+	leases                     map[string]*domain.AcceleratorLease
+	leaseFences                map[string]int64
+	leaseCleanupIntents        map[string]*domain.AcceleratorLeaseCleanupIntent
+	promptMappings             map[string]*domain.PromptMapping
+	auditEvents                []*domain.AuditEvent
+	incidents                  map[string]*domain.Incident
+	residencies                map[string]*domain.ModelResidency
+	transitions                map[string]*domain.ResidencyTransition
+	transitionKeys             map[string]string
+	notifications              map[string]*domain.NotificationDelivery
+	notificationKeys           map[string]string
+	nodeCommands               map[string]*domain.NodeCommand
+	nodeCommandKeys            map[string]string
+	budgets                    map[string]*domain.BudgetReservation
+	transformApprovals         map[string]*domain.TransformationApproval
+	learningSamples            []*domain.SchedulerLearningSample
+	interferenceProfiles       map[string]*domain.InterferenceProfile
+	transitionPlans            map[string]*domain.TransitionPlan
+	targetPolicyOverrides      map[string]*domain.TargetPolicyOverride
+	browserSessions            map[string]*domain.BrowserSession
+	nodeEnrollments            map[string]*domain.NodeEnrollment
+	runtimeProfiles            map[string]*domain.RuntimeProfile
+	workingSets                map[string]*domain.WorkingSet
+	modelCapacities            map[string]*ModelCapacity
+	llmCheckpointOps           map[string]*LLMCheckpointOperation
+	llmCheckpointKeys          map[string]string
+	llmDisplacementOps         map[string]*LLMDisplacementOperation
+	llmDisplacementKeys        map[string]string
+	acceleratorReservations    map[string]*AcceleratorReservation
+	acceleratorReservationKeys map[string]*AcceleratorReservation
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -88,20 +90,22 @@ func NewMemoryStore() *MemoryStore {
 		transitionKeys:      make(map[string]string),
 		notifications:       make(map[string]*domain.NotificationDelivery), notificationKeys: make(map[string]string),
 		nodeCommands: make(map[string]*domain.NodeCommand), nodeCommandKeys: make(map[string]string),
-		budgets:               make(map[string]*domain.BudgetReservation),
-		transformApprovals:    make(map[string]*domain.TransformationApproval),
-		interferenceProfiles:  make(map[string]*domain.InterferenceProfile),
-		transitionPlans:       make(map[string]*domain.TransitionPlan),
-		targetPolicyOverrides: make(map[string]*domain.TargetPolicyOverride),
-		browserSessions:       make(map[string]*domain.BrowserSession),
-		nodeEnrollments:       make(map[string]*domain.NodeEnrollment),
-		runtimeProfiles:       make(map[string]*domain.RuntimeProfile),
-		workingSets:           make(map[string]*domain.WorkingSet),
-		modelCapacities:       make(map[string]*ModelCapacity),
-		llmCheckpointOps:      make(map[string]*LLMCheckpointOperation),
-		llmCheckpointKeys:     make(map[string]string),
-		llmDisplacementOps:    make(map[string]*LLMDisplacementOperation),
-		llmDisplacementKeys:   make(map[string]string),
+		budgets:                    make(map[string]*domain.BudgetReservation),
+		transformApprovals:         make(map[string]*domain.TransformationApproval),
+		interferenceProfiles:       make(map[string]*domain.InterferenceProfile),
+		transitionPlans:            make(map[string]*domain.TransitionPlan),
+		targetPolicyOverrides:      make(map[string]*domain.TargetPolicyOverride),
+		browserSessions:            make(map[string]*domain.BrowserSession),
+		nodeEnrollments:            make(map[string]*domain.NodeEnrollment),
+		runtimeProfiles:            make(map[string]*domain.RuntimeProfile),
+		workingSets:                make(map[string]*domain.WorkingSet),
+		modelCapacities:            make(map[string]*ModelCapacity),
+		llmCheckpointOps:           make(map[string]*LLMCheckpointOperation),
+		llmCheckpointKeys:          make(map[string]string),
+		llmDisplacementOps:         make(map[string]*LLMDisplacementOperation),
+		llmDisplacementKeys:        make(map[string]string),
+		acceleratorReservations:    make(map[string]*AcceleratorReservation),
+		acceleratorReservationKeys: make(map[string]*AcceleratorReservation),
 	}
 }
 
