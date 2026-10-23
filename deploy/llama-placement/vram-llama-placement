@@ -756,10 +756,10 @@ def _test_image():
 TEST_IMAGE = _test_image()
 
 
-def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_probe=None):
+def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_probe=None, port=8098):
     """Start llama-server with these preset keys: healthy with every layer on the GPUs?"""
     # -lv 4: the "offloaded N/M layers" line is debug-level output.
-    args = [SERVER, "-m", path, "--host", "127.0.0.1", "--port", "8098", "--no-webui", "-lv", "4"]
+    args = [SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-lv", "4"]
     projector = mmproj_path(path)
     if projector:
         # The router loads the projector too; its buffers count.
