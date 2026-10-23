@@ -190,20 +190,36 @@ def whisper(samples, language, prompt, task):
     duration = len(samples) / RATE
     # Word timing keeps the attention weights (eager attention), so a batch of
     # 30 s chunks can outgrow the card: 8 took 10.8 GB on the 4070. On a CUDA
-    # out-of-memory error the batch halves and the job runs again.
-    batch = 8
+    # out-of-memory error the batch halves and the job runs again; the batch
+    # that fitted is remembered per card so later jobs start there.
+    fitted = state.setdefault("whisper_batch", {})
+    batch = fitted.get(dev, 8)
     while True:
+        oom = False
         try:
             with torch.inference_mode():
                 result = pipe(samples.copy(), chunk_length_s=30, batch_size=batch, return_timestamps="word", generate_kwargs=generate)
             break
         except torch.OutOfMemoryError:
+            oom = True
+        except RuntimeError as error:
+            if "out of memory" not in str(error).lower():
+                raise
+            oom = True
+        # Free only after leaving the except block: the exception's traceback
+        # keeps the failed batch's tensors alive, so collecting inside it freed
+        # nothing and every halved retry failed too (2026-10-23: ~500 jobs
+        # failed allocating 114 MiB with 9-11 GB held by this process).
+        if oom:
             gc.collect()
             torch.cuda.empty_cache()
             if batch == 1:
-                raise
+                raise RuntimeError("whisper: out of GPU memory even at batch 1")
             batch //= 2
-            log(f"whisper: out of GPU memory, retrying with batch {batch}")
+            fitted[dev] = batch
+            log(f"whisper: out of GPU memory on {dev}, retrying with batch {batch}")
+    # give the activations back so other runtimes on the card can use them
+    torch.cuda.empty_cache()
     words = []
     for chunk in result.get("chunks", []):
         start, end = chunk["timestamp"]
@@ -321,7 +337,7 @@ def worker(name, cuda=None):
             env = {"CUDA_VISIBLE_DEVICES": str(cuda), "LD_LIBRARY_PATH": ":".join(filter(None, [os.environ.get("VG_CUDA_LIBS", ""), os.environ.get("LD_LIBRARY_PATH", "")]))}
             state["workers"][key] = Worker(key, ASR_PYTHON, args, env if cuda is not None else None)
         elif name in ("whisper", "cohere"):
-            state["workers"][key] = Worker(key, sys.executable, [name], {"CUDA_VISIBLE_DEVICES": str(cuda)})
+            state["workers"][key] = Worker(key, sys.executable, [name], {"CUDA_VISIBLE_DEVICES": str(cuda), "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
         else:
             state["workers"][key] = Worker(key, OCR_PYTHON, ["ocr", os.path.join(OCR_DIR, "PP-OCRv5_server_det"), os.path.join(OCR_DIR, "PP-OCRv5_server_rec")])
     return state["workers"][key]
