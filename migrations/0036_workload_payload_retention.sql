@@ -2,7 +2,11 @@
 -- authoritative JSON body (RFC 3339 UTC text, which sorts as text; a
 -- timestamptz cast is not immutable and cannot be indexed) and active rows
 -- never enter this index.
-SET lock_timeout = '250ms';
+-- CREATE INDEX CONCURRENTLY does not block writers but waits for running
+-- transactions; a short lock_timeout cancelled it on a busy controller.
+SET lock_timeout = '120s';
+DROP INDEX CONCURRENTLY IF EXISTS workloads_payload_retention_order_idx;
+DROP INDEX CONCURRENTLY IF EXISTS planner_decisions_mode_latest_idx;
 CREATE OR REPLACE FUNCTION workload_payload_content_bytes(value jsonb)
 RETURNS bigint
 LANGUAGE sql
