@@ -21,6 +21,9 @@ const (
 	routeStallQuarantine   = 30 * time.Minute
 	routeStallGapFactor    = 3
 	routeStallMaxGapSample = 128
+	// A stall needs at least the lease TTL without progress; a job running
+	// for less than this is never probed, so short jobs cost no /slots call.
+	routeStallMinRunning = 30 * time.Second
 )
 
 type routeStallSlot struct {
@@ -94,6 +97,9 @@ func (m *Manager) checkRouteStalls(ctx context.Context, now time.Time) {
 	routes := map[string]routeModel{}
 	for _, row := range rows {
 		if row.Status != domain.WorkloadRunning || row.Plan == nil || row.Plan.Model == "" {
+			continue
+		}
+		if row.StartedAt == nil || now.Sub(*row.StartedAt) < max(m.leaseTTL, routeStallMinRunning) {
 			continue
 		}
 		target := m.targetByID(row.Plan.TargetID)
