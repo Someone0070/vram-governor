@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"vram-governor/internal/artifacts"
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
 )
@@ -5517,7 +5518,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		sort.SliceStable(targets, func(i, j int) bool { return targets[i].ID == affinityTarget && targets[j].ID != affinityTarget })
 	}
 	modelDemand := m.modelAdmissionDemand(ctx, w, req.Model)
-	fastest := m.fastestPooledRouteForDemand(targets, w, req, speedViews, modelDemand)
+	fastest := m.fastestPooledRouteForDemand(ctx, targets, w, req, speedViews, modelDemand)
 	var blockers []string
 	loadFailures := 0
 	loadFailureBlocker := ""
@@ -6468,12 +6469,13 @@ func (m *Manager) fastestPooledRoute(sorted []Target, w *domain.Workload, req Re
 	return nil
 }
 
-func (m *Manager) fastestPooledRouteForDemand(sorted []Target, w *domain.Workload, req Requirements, speedViews map[string]Target, demand int) *Target {
+func (m *Manager) fastestPooledRouteForDemand(ctx context.Context, sorted []Target, w *domain.Workload, req Requirements, speedViews map[string]Target, demand int) *Target {
 	if req.Model == "" || demand <= 0 || !m.throughputObjective() {
 		return m.fastestPooledRoute(sorted, w, req)
 	}
 	var selected *Target
-	var selectedRate float64
+	var selectedDrain float64
+	var selectedSpread float64
 	for i := range sorted {
 		candidate := &sorted[i]
 		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.routeUnavailableSoon(w, *candidate, req.Model) {
@@ -6493,9 +6495,9 @@ func (m *Manager) fastestPooledRouteForDemand(sorted []Target, w *domain.Workloa
 		if demand <= pool.Slots {
 			return m.fastestPooledRoute(sorted, w, req)
 		}
-		rate := m.aggregateRouteRate(candidate.ID, req.Model, modelPoolOr(speedViews[candidate.ID], req.Model, pool))
-		if rate > selectedRate {
-			selected, selectedRate = candidate, rate
+		drain, spread, ok := m.routeAdmissionDrain(ctx, candidate.ID, req.Model, modelPoolOr(speedViews[candidate.ID], req.Model, pool), w, req, demand)
+		if ok && (selected == nil || m.preferAdmissionRoute(drain, selectedDrain, spread, selectedSpread, candidate, selected)) {
+			selected, selectedDrain, selectedSpread = candidate, drain, spread
 		}
 	}
 	return selected
@@ -6529,26 +6531,169 @@ func (m *Manager) slowerRouteOnFastestGPUs(ctx context.Context, fastest *Target,
 	if _, failures, _ := m.modelLoadFenced(*fastest, req.Model); failures > 0 {
 		return false, ""
 	}
-	fastRate := m.aggregateRouteRate(fastest.ID, req.Model, fastPool)
-	slowRate := m.aggregateRouteRate(target.ID, req.Model, slowPool)
-	if fastRate <= 0 || slowRate <= 0 || fastRate <= slowRate {
+	fastDrain, fastSpread, fastOK := m.routeAdmissionDrain(ctx, fastest.ID, req.Model, fastPool, workload, req, demand)
+	slowDrain, slowSpread, slowOK := m.routeAdmissionDrain(ctx, target.ID, req.Model, slowPool, workload, req, demand)
+	if !fastOK || !slowOK {
 		return false, ""
 	}
-	output := workload.Request.Bounds.MaxOutput
-	if output <= 0 {
-		output = defaultReservedOutputTokens
+	if m.admissionDrainTie(fastDrain, slowDrain, fastSpread, slowSpread) {
+		if acceleratorCount(target) < acceleratorCount(*fastest) {
+			return false, ""
+		}
+		return true, fmt.Sprintf("equal within noise; fewer cards: %s drains %d jobs in %.0f s vs %s %.0f s", fastest.ID, demand, fastDrain, target.ID, slowDrain)
 	}
-	prompt := req.ContextTokens - output
-	if prompt < 0 {
-		prompt = 0
-	}
-	jobTokens := float64(prompt + output)
-	fastSeconds := float64(demand) * jobTokens / fastRate
-	slowSeconds := float64(demand) * jobTokens / slowRate
-	if fastSeconds >= slowSeconds {
+	if fastDrain > slowDrain {
 		return false, ""
 	}
-	return true, fmt.Sprintf("%s drains %d jobs in %.0f s vs %s %.0f s", fastest.ID, demand, fastSeconds, target.ID, slowSeconds)
+	return true, fmt.Sprintf("%s drains %d jobs in %.0f s vs %s %.0f s", fastest.ID, demand, fastDrain, target.ID, slowDrain)
+}
+
+func (m *Manager) preferAdmissionRoute(drain, selectedDrain, spread, selectedSpread float64, candidate, selected *Target) bool {
+	if m.admissionDrainTie(drain, selectedDrain, spread, selectedSpread) {
+		if acceleratorCount(*candidate) != acceleratorCount(*selected) {
+			return acceleratorCount(*candidate) < acceleratorCount(*selected)
+		}
+		return candidate.ID < selected.ID
+	}
+	return drain < selectedDrain
+}
+
+func acceleratorCount(t Target) int { return 1 + len(t.CompanionAcceleratorIDs) }
+
+func (m *Manager) admissionDrainTie(a, b, spreadA, spreadB float64) bool {
+	if a <= 0 || b <= 0 {
+		return false
+	}
+	spread := math.Max(spreadA, spreadB)
+	if spread <= 0 {
+		spread = .1 * math.Max(a, b)
+	}
+	return math.Abs(a-b) <= spread
+}
+
+// routeAdmissionDrain mirrors planner.JobDuration: separate prompt and decode
+// phases use per-stream rates at the route's slot concurrency. It estimates
+// queued plus running model work from request bounds, including this arrival.
+func (m *Manager) routeAdmissionDrain(ctx context.Context, targetID, model string, pool ModelPool, current *domain.Workload, req Requirements, demand int) (float64, float64, bool) {
+	if pool.Slots <= 0 {
+		return 0, 0, false
+	}
+	promptRate, decodeRate := pool.PromptTPS, pool.DecodeTPS
+	var measuredDurations []float64
+	if backing, ok := m.store.(store.CapabilityStore); ok {
+		var records []capability.Record
+		if err := store.WalkCapability(ctx, backing, store.CapabilityQuery{Kind: "speed"}, func(record capability.Record) { records = append(records, record) }); err == nil {
+			var observations []capability.SpeedObservation
+			for _, record := range records {
+				if record.Speed != nil && record.Speed.TargetID == targetID && record.Speed.Model == model {
+					observations = append(observations, *record.Speed)
+					if record.Speed.Concurrency == pool.Slots && record.Speed.ActualSeconds > 0 {
+						measuredDurations = append(measuredDurations, record.Speed.ActualSeconds)
+					}
+				}
+			}
+			for _, point := range capability.SpeedCurve(observations) {
+				if point.Concurrency == pool.Slots {
+					if point.PromptTPS > 0 {
+						promptRate = point.PromptTPS
+					}
+					if point.DecodeTPS > 0 {
+						decodeRate = point.DecodeTPS
+					}
+					break
+				}
+			}
+		}
+	}
+	m.parkWatch.mu.Lock()
+	if stat := m.parkWatch.curves[targetID][pool.Slots]; stat != nil && stat.model == model && stat.mean > 0 {
+		decodeRate = stat.mean / float64(pool.Slots)
+	}
+	m.parkWatch.mu.Unlock()
+	rows, _ := m.listWorkloads(ctx)
+	jobs := make([]*domain.Workload, 0, demand)
+	for _, row := range rows {
+		if row != nil && row.Request.Adapter == current.Request.Adapter && workloadModel(row) == model && (queuedWorkload(row) || row.Status == domain.WorkloadRunning && row.CancellationOwner == "") {
+			jobs = append(jobs, row)
+		}
+	}
+	if current != nil && !containsWorkload(jobs, current.Request.ID) {
+		jobs = append(jobs, current)
+	}
+	if len(jobs) == 0 {
+		jobs = append(jobs, current)
+	}
+	outputTypical := m.typicalOutputTokens(ctx, model)
+	total := 0.0
+	for _, job := range jobs {
+		output := float64(job.Request.Bounds.MaxOutput)
+		if output <= 0 {
+			output = outputTypical
+		}
+		if outputTypical > 0 && output > outputTypical {
+			output = outputTypical
+		}
+		prompt := float64(job.Request.Bounds.ContextTokens)
+		if job.Request.ID == current.Request.ID && prompt <= 0 {
+			prompt = math.Max(0, float64(req.ContextTokens)-output)
+		}
+		if job.Status == domain.WorkloadRunning && job.Request.ID != "" {
+			if live, ok := m.LiveProgress(job.Request.ID); ok {
+				if live.PromptTotal > 0 {
+					prompt = math.Max(0, float64(live.PromptTotal-live.PromptProcessed))
+				}
+				output = math.Max(0, output-float64(live.Tokens))
+			}
+		}
+		if promptRate > 0 && decodeRate > 0 {
+			total += prompt/promptRate + output/decodeRate
+		}
+	}
+	if len(jobs) == 0 {
+		return 0, 0, false
+	}
+	if len(measuredDurations) > 0 {
+		mean := 0.0
+		for _, seconds := range measuredDurations {
+			mean += seconds
+		}
+		mean /= float64(len(measuredDurations))
+		variance := 0.0
+		for _, seconds := range measuredDurations {
+			variance += (seconds - mean) * (seconds - mean)
+		}
+		spread := math.Sqrt(variance/float64(len(measuredDurations))) * float64(max(1, demand)) / float64(pool.Slots)
+		return mean * float64(max(1, demand)) / float64(pool.Slots), spread, true
+	}
+	if promptRate <= 0 || decodeRate <= 0 {
+		return 0, 0, false
+	}
+	return total * float64(max(1, demand)) / float64(len(jobs)*pool.Slots), 0, true
+}
+
+func containsWorkload(rows []*domain.Workload, id string) bool {
+	for _, row := range rows {
+		if row.Request.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) typicalOutputTokens(ctx context.Context, model string) float64 {
+	_ = ctx
+	m.parkWatch.mu.Lock()
+	defer m.parkWatch.mu.Unlock()
+	var total float64
+	var count int
+	for _, answer := range m.parkWatch.answers[model] {
+		total += float64(answer.tokens)
+		count++
+	}
+	if count == 0 {
+		return 0
+	}
+	return total / float64(count)
 }
 
 func (m *Manager) modelAdmissionDemand(ctx context.Context, w *domain.Workload, model string) int {

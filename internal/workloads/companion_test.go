@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
 )
@@ -184,6 +185,9 @@ func TestCrossGPUReclaimUsesSharedGPULease(t *testing.T) {
 // other GPUs is.
 func TestSlowerRouteOnTheFastestRoutesGPUsIsNotUsed(t *testing.T) {
 	mgr := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	mgr.planner.mu.Lock()
+	mgr.planner.objective = "throughput"
+	mgr.planner.mu.Unlock()
 	pool := func(decode float64) map[string]ModelPool {
 		return map[string]ModelPool{"27b": {PoolTokens: 100000, Slots: 8, MaxRequestTokens: 100000, DecodeTPS: decode, PromptTPS: 400}}
 	}
@@ -198,7 +202,9 @@ func TestSlowerRouteOnTheFastestRoutesGPUsIsNotUsed(t *testing.T) {
 		t.Fatalf("fastest route %v", fastest)
 	}
 	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 9); !blocked {
-		t.Fatal("the slower route on the same GPUs would take the overflow")
+		fastDrain, _, fastOK := mgr.routeAdmissionDrain(context.Background(), fastest.ID, req.Model, views[fastest.ID].ModelPools[req.Model], w, req, 9)
+		slowDrain, _, slowOK := mgr.routeAdmissionDrain(context.Background(), split.ID, req.Model, views[split.ID].ModelPools[req.Model], w, req, 9)
+		t.Fatalf("the slower route on the same GPUs would take the overflow: fast %.2f (%v), slow %.2f (%v)", fastDrain, fastOK, slowDrain, slowOK)
 	}
 	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, elsewhere, views, w, req, 9); blocked {
 		t.Fatal("a route on other GPUs was refused")
@@ -233,29 +239,75 @@ func TestGemmaQueueThroughputAdmissionAndManualResidency(t *testing.T) {
 	mgr := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
 	defer mgr.Close()
 	model := "gemma-4-31b-it"
-	pool := func(slots int, decode float64) map[string]ModelPool {
-		return map[string]ModelPool{model: {PoolTokens: 900000, Slots: slots, MaxRequestTokens: 65536, DecodeTPS: decode, PromptTPS: 1000}}
+	pool := func(slots int, decode, prompt float64) map[string]ModelPool {
+		return map[string]ModelPool{model: {PoolTokens: 900000, Slots: slots, MaxRequestTokens: 65536, DecodeTPS: decode, PromptTPS: prompt}}
 	}
-	fast := Target{ID: "gpus0-1-2", Adapter: "llm", Enabled: true, AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1", "gpu2"}, ResidencyPolicy: domain.ResidencyAuto, ResidentModels: []string{model}, ModelPools: pool(12, 5.6)}
-	split := Target{ID: "split", Adapter: "llm", Enabled: true, AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1"}, ResidencyPolicy: domain.ResidencyAuto, ResidentModels: []string{model}, ModelPools: pool(4, 22.3)}
+	fast := Target{ID: "gpus0-1-2", Adapter: "llm", Enabled: true, AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1", "gpu2"}, ResidencyPolicy: domain.ResidencyAuto, ResidentModels: []string{model}, ModelPools: pool(5, 5.6, 300)}
+	split := Target{ID: "split", Adapter: "llm", Enabled: true, AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1"}, ResidencyPolicy: domain.ResidencyAuto, ResidentModels: []string{model}, ModelPools: pool(4, 7.75, 327)}
 	views := map[string]Target{fast.ID: fast, split.ID: split}
 	mgr.parkWatch.mu.Lock()
 	mgr.parkWatch.curves = map[string]map[int]*tpsStat{
-		fast.ID:  {12: {model: model, mean: 67.3, count: curveMinSamples, last: time.Now()}},
+		fast.ID:  {5: {model: model, mean: 28, count: curveMinSamples, last: time.Now()}},
 		split.ID: {4: {model: model, mean: 31, count: curveMinSamples, last: time.Now()}},
 	}
 	mgr.parkWatch.mu.Unlock()
 	w := &domain.Workload{Request: domain.WorkloadRequest{Adapter: "llm", Bounds: domain.WorkloadBounds{MaxOutput: 120}}}
 	req := Requirements{Model: model, ContextTokens: 6120}
 	fastest := &fast
-	if selected := mgr.fastestPooledRouteForDemand([]Target{split, fast}, w, req, views, 95); selected == nil || selected.ID != fast.ID {
-		t.Fatalf("deep queue should select route with greatest aggregate rate: %+v", selected)
+	for _, tc := range []struct {
+		target      string
+		seconds     float64
+		concurrency int
+	}{{fast.ID, 60 * 5 / 5.06, 5}, {split.ID, 48, 4}} {
+		if err := mgr.store.(store.CapabilityStore).AppendCapability(context.Background(), capability.Record{ID: tc.target, At: time.Now(), Kind: "speed", Speed: &capability.SpeedObservation{Model: model, TargetID: tc.target, Concurrency: tc.concurrency, PromptTPS: 300, DecodeTPS: 5, ActualSeconds: tc.seconds}}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	blocked, comparison := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 95)
-	if !blocked || !strings.Contains(comparison, "gpus0-1-2 drains 95 jobs") {
+	if selected := mgr.fastestPooledRouteForDemand(context.Background(), []Target{split, fast}, w, req, views, 95); selected == nil || selected.ID != split.ID {
+		t.Fatalf("prompt-heavy routes with measured equal throughput should choose fewer cards: %+v", selected)
+	}
+	selected := mgr.fastestPooledRouteForDemand(context.Background(), []Target{split, fast}, w, req, views, 95)
+	blocked, comparison := mgr.slowerRouteOnFastestGPUs(context.Background(), selected, fast, views, w, req, 95)
+	if !blocked || !strings.Contains(comparison, "equal within noise; fewer cards") {
 		t.Fatalf("large queue gate: blocked=%v comparison=%q", blocked, comparison)
 	}
-	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 1); blocked {
+	// Once split is selected, the freed GPU 2 route for model B is unrelated
+	// to the selected model route and stays admissible in this same pass.
+	modelB := Target{ID: "gpu2-model-b", AcceleratorID: "gpu2", Adapter: "llm", Enabled: true}
+	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), &split, modelB, views, w, req, 95); blocked {
+		t.Fatal("model B on freed gpu2 must remain admissible")
+	}
+	modelBModel := "model-b"
+	modelB.ModelPools = map[string]ModelPool{modelBModel: {PoolTokens: 8192, Slots: 1, MaxRequestTokens: 8192, PromptTPS: 100, DecodeTPS: 20}}
+	modelB.ResidentModels = []string{modelBModel}
+	modelBRequest := Requirements{Model: modelBModel, ContextTokens: 1000}
+	modelBWorkload := &domain.Workload{Request: domain.WorkloadRequest{Adapter: "llm", Bounds: domain.WorkloadBounds{ContextTokens: 1000, MaxOutput: 100}}}
+	if selected := mgr.fastestPooledRouteForDemand(context.Background(), []Target{modelB}, modelBWorkload, modelBRequest, map[string]Target{modelB.ID: modelB}, 1); selected == nil || selected.ID != modelB.ID {
+		t.Fatalf("model B should be admitted on gpu2 in the same pass: %+v", selected)
+	}
+
+	// Decode-heavy work should still favor the three-card route: 67.3 tok/s
+	// aggregate at 12 slots versus 31 tok/s at 4 slots.
+	decodeFast, decodeSplit := fast, split
+	decodeFast.ModelPools = pool(12, 5.6, 300)
+	decodeSplit.ModelPools = pool(4, 7.75, 327)
+	decodeViews := map[string]Target{decodeFast.ID: decodeFast, decodeSplit.ID: decodeSplit}
+	decodeMgr := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	defer decodeMgr.Close()
+	decodeMgr.planner.mu.Lock()
+	decodeMgr.planner.objective = "throughput"
+	decodeMgr.planner.mu.Unlock()
+	decodeMgr.parkWatch.mu.Lock()
+	decodeMgr.parkWatch.curves = map[string]map[int]*tpsStat{}
+	decodeMgr.parkWatch.curves[decodeFast.ID] = map[int]*tpsStat{12: {model: model, mean: 67.3, count: curveMinSamples, last: time.Now()}}
+	decodeMgr.parkWatch.curves[decodeSplit.ID] = map[int]*tpsStat{4: {model: model, mean: 31, count: curveMinSamples, last: time.Now()}}
+	decodeMgr.parkWatch.mu.Unlock()
+	w.Request.Bounds.MaxOutput = 2000
+	if selected := decodeMgr.fastestPooledRouteForDemand(context.Background(), []Target{decodeSplit, decodeFast}, w, req, decodeViews, 120); selected == nil || selected.ID != decodeFast.ID {
+		t.Fatalf("decode-heavy mix should choose 3-card route: %+v", selected)
+	}
+	w.Request.Bounds.MaxOutput = 120
+	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), &fast, split, views, w, req, 1); blocked {
 		t.Fatal("single job should keep the split route's per-job preference")
 	}
 	if poolSpeedPreference(views[split.ID], views[fast.ID], w.Request, req) >= 0 {
@@ -274,7 +326,7 @@ func TestGemmaQueueThroughputAdmissionAndManualResidency(t *testing.T) {
 	// Production 22:10: the 3-card load OOMed repeatedly; while it retried, the
 	// gate held split back and nothing ran. A failing route never holds others.
 	mgr.recordModelLoadFailure(fast, model, "cudaMalloc failed: out of memory")
-	if selected := mgr.fastestPooledRouteForDemand([]Target{split, fast}, w, req, views, 95); selected != nil && selected.ID == fast.ID {
+	if selected := mgr.fastestPooledRouteForDemand(context.Background(), []Target{split, fast}, w, req, views, 95); selected != nil && selected.ID == fast.ID {
 		t.Fatal("a route with unrecovered load failures must not be selected to hold back others")
 	}
 	if blocked, _ := mgr.slowerRouteOnFastestGPUs(context.Background(), fastest, split, views, w, req, 95); blocked {
