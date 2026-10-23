@@ -645,3 +645,20 @@ func TestComfySchemaDigestIgnoresVolatileDefaults(t *testing.T) {
 		t.Fatal("digest must change when the input type changes")
 	}
 }
+
+// Real installed custom nodes use spaces and brackets in class names
+// (RES4LYF, Crystools, 2026-10-23: 164 of 1516 classes were treated as not
+// installed). They are usable; quotes, backslashes, angle brackets and
+// control characters are still refused.
+func TestComfyNodeClassNameAcceptsRealCustomNodeNames(t *testing.T) {
+	for _, name := range []string{"Sigmas Split", "Switch any [Crystools]", "TemporalSplitAttnMask (Midframe)", "KSampler", "MiniMaxH3Extender"} {
+		if !comfyNodeClassName(name) {
+			t.Fatalf("refused real node class %q", name)
+		}
+	}
+	for _, name := range []string{"", " lead", "a\"b", "a\b", "<script>", "a\nb", "tab\tname"} {
+		if comfyNodeClassName(name) {
+			t.Fatalf("accepted unsafe class name %q", name)
+		}
+	}
+}

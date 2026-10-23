@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -272,7 +273,7 @@ func (m *Manager) ComfyFleetDiscovery(ctx context.Context, egress string) (Comfy
 			if result.err == nil {
 				for name, class := range result.info {
 					sanitized, err := sanitizeComfyClassDefinition(class)
-					if !safeComfyClassName(name) || err != nil { delete(result.info, name); continue }
+					if !comfyNodeClassName(name) || err != nil { delete(result.info, name); continue }
 					result.info[name] = sanitized
 				}
 			}
@@ -357,6 +358,23 @@ func safeStatPrimitive(value any) bool {
 func safeComfyClassName(value string) bool {
 	if value == "" || len(value) > 256 { return false }
 	for _, r := range value { if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-') { return false } }
+	return true
+}
+
+// comfyNodeClassName accepts real ComfyUI node class names, which custom node
+// packs write with spaces, brackets and parentheses ("Sigmas Split",
+// "Switch any [Crystools]", "TemporalSplitAttnMask (Midframe)"): printable,
+// bounded, and free of quotes, backslashes, angle brackets and control
+// characters. Input names, types and metadata keys keep safeComfyClassName.
+func comfyNodeClassName(value string) bool {
+	if value == "" || len(value) > 256 || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' || r == '<' || r == '>' || r == '`' || !unicode.IsPrint(r) {
+			return false
+		}
+	}
 	return true
 }
 
@@ -454,7 +472,7 @@ func (m *Manager) ComfySchema(ctx context.Context, expected Target, generation u
 	// is then rejected as "not installed".
 	usable := make(map[string]json.RawMessage, len(schema))
 	for className, classDefinition := range schema {
-		if safeComfyClassName(className) && validateComfyClassDefinition(classDefinition) == nil {
+		if comfyNodeClassName(className) && validateComfyClassDefinition(classDefinition) == nil {
 			usable[className] = classDefinition
 		}
 	}
@@ -574,7 +592,7 @@ func validateComfyGraphWithUploads(graph map[string]json.RawMessage, schemas map
 	for id, raw := range graph {
 		if len(id) == 0 || len(id) > 256 || len(raw) > 1<<20 || !boundedComfyJSONDepth(raw, 16) { return comfyGraphError(1, id) }
 		var node comfyNode
-		if json.Unmarshal(raw, &node) != nil || !safeComfyClassName(node.Class) || node.Inputs == nil || len(node.Inputs) > 2048 { return comfyGraphError(2, id) }
+		if json.Unmarshal(raw, &node) != nil || !comfyNodeClassName(node.Class) || node.Inputs == nil || len(node.Inputs) > 2048 { return comfyGraphError(2, id) }
 		classRaw, ok := schemas[node.Class]
 		if !ok { return comfyGraphError(3, id) }
 		var class comfyClass
