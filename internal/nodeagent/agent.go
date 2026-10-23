@@ -151,20 +151,9 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 		header.Set("Authorization", "Bearer "+cfg.Token)
 	}
 
-	var client *http.Client
-	if cfg.ControllerCAFile != "" {
-		pem, err := os.ReadFile(cfg.ControllerCAFile)
-		if err != nil {
-			return 0, errors.New("controller CA could not be read")
-		}
-		roots, err := x509.SystemCertPool()
-		if err != nil {
-			roots = x509.NewCertPool()
-		}
-		if !roots.AppendCertsFromPEM(pem) {
-			return 0, errors.New("controller CA file has no certificates")
-		}
-		client = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
+	client, err := controllerHTTPClient(cfg, 0)
+	if err != nil {
+		return 0, err
 	}
 	conn, _, err := websocket.Dial(ctx, cfg.ControllerURL, &websocket.DialOptions{
 		HTTPHeader: header,
@@ -663,4 +652,29 @@ func sendCommandResult(ctx context.Context, conn *websocket.Conn, nodeID string,
 		return err
 	}
 	return sendEnvelope(ctx, conn, wsproto.MsgCommandResult, result)
+}
+
+// controllerHTTPClient trusts the controller's private CA when one is
+// configured, so every request to the controller (the websocket and plain
+// HTTPS such as the pack bundle fetch) verifies the same identity. A nil
+// client means the default transport.
+func controllerHTTPClient(cfg *Config, timeout time.Duration) (*http.Client, error) {
+	if cfg.ControllerCAFile == "" {
+		if timeout == 0 {
+			return nil, nil
+		}
+		return &http.Client{Timeout: timeout}, nil
+	}
+	pem, err := os.ReadFile(cfg.ControllerCAFile)
+	if err != nil {
+		return nil, errors.New("controller CA could not be read")
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		roots = x509.NewCertPool()
+	}
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, errors.New("controller CA file has no certificates")
+	}
+	return &http.Client{Timeout: timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}, nil
 }

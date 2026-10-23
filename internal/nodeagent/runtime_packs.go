@@ -662,7 +662,12 @@ func fetchAndStageRuntimePack(ctx context.Context, cfg *Config) error {
 	}
 	u.Path = "/node/packs/bundle"
 	u.RawQuery = ""
-	client := &http.Client{Timeout: 2 * time.Minute}
+	// the controller's private CA, as for the websocket: the default trust
+	// store rejected the self-signed controller and every install failed
+	client, err := controllerHTTPClient(cfg, 2*time.Minute)
+	if err != nil {
+		return err
+	}
 	get := func(manifest bool) ([]byte, error) {
 		requestURL := *u
 		if manifest {
@@ -672,7 +677,9 @@ func fetchAndStageRuntimePack(ctx context.Context, cfg *Config) error {
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, err
+			// no URL in the message: the command result sanitizer would
+			// replace it with "command failed"
+			return nil, fmt.Errorf("controller unreachable or not trusted (%T)", err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
