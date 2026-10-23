@@ -413,7 +413,7 @@ _BUFFER = re.compile(r"(\S+) (?:(?:SWA|non-SWA) )?(model|KV|RS|compute|output) b
 _CLIP = re.compile(r"CLIP using (\S+) backend")
 # the SWA / non-SWA label is on the cache header, not on its buffer lines
 _KV_HEADER = re.compile(r"creating +(non-SWA|SWA) KV cache, size = (\d+) cells")
-_N_SWA = re.compile(r"n_swa +=\s+(\d+)")
+_N_SWA = re.compile(r"\bn_swa +=\s+(\d+)")
 
 
 def _post(port, path, body, timeout=600):

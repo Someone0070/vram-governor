@@ -148,6 +148,16 @@ class SweepTests(unittest.TestCase):
         swa_mib = 5000 / 8192 * (-(-(1024 * slots + 512) // 256) * 256)
         self.assertLessEqual(9000 + 500 + swa_mib + 1000 / 8192 * pool + 1024, 16384 + 1)
 
+    def test_script_has_no_control_characters_and_parses_swa_header(self):
+        import re
+        raw = open(SCRIPT, "rb").read()
+        self.assertFalse([c for c in raw if c < 9 or 13 < c < 32], "control character in vram-llama-quickcal")
+        line = [l for l in raw.decode("utf-8").splitlines() if l.startswith("_N_SWA = ")][0]
+        pattern = re.compile(eval(line.split("re.compile(", 1)[1].rsplit(")", 1)[0]))
+        match = pattern.search("0.01.615.796 I print_info: n_swa                 = 1024")
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), "1024")
+
     def test_budget_never_blocks_the_first_run(self):
         self.assertTrue(quickcal.budget_allows(64, 676, 600, started_any=False))
         self.assertFalse(quickcal.budget_allows(64, 676, 600, started_any=True))
