@@ -60,7 +60,10 @@ func (m *Manager) repairedPlannerSpeedsLocked(records []capability.Record, histo
 	}
 	for _, r := range history {
 		p, ok := m.planner.jobMeasurements[r.ID]
-		if !ok || p.PromptTPS <= 0 || p.DecodeTPS <= 0 || r.TargetID == "" {
+		// Only finished jobs carry a completed measurement; an unfinished row
+		// (no FinishedAt) panicked here while planner.mu was held, which then
+		// deadlocked the pass cleanup and every reader of planner state.
+		if !ok || p.PromptTPS <= 0 || p.DecodeTPS <= 0 || r.TargetID == "" || r.FinishedAt == nil {
 			continue
 		}
 		n := observedConcurrency(r, history)
