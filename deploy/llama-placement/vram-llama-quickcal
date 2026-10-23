@@ -55,7 +55,7 @@ CALIBRATION_PORT_BASE = 30000
 SAFETY = 1 << 30            # bytes left free per GPU beyond the router reserve
 PREFETCH_BYTES = 32 << 30   # model bytes kept locked in RAM ahead of the runs
 GIB = 1 << 30
-POOL_VERSION = 2  # curve-less records must be measured again
+POOL_VERSION = 3  # 2: curve-less records re-measured; 3: SWA/recurrent-state pools and 256 MiB confirm headroom (skips from older formulas are stale)
 # Per-model run bound: N eligible single-card runs plus at most three runs
 # (seed, memory-derived ratio, one perturbation) for each of two card sets.
 MAX_SET_CARDS = 4  # a model needing more cards than this gets no alternatives
