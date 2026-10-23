@@ -174,6 +174,14 @@ class SweepTests(unittest.TestCase):
         self.assertFalse(quickcal.previous_is_larger(results, "s", {"pool": 100}))
         self.assertFalse(quickcal.previous_is_larger(results, "missing", {"pool": 100}))
 
+    def test_recurrent_state_scales_with_slots(self):
+        # qwen-like hybrid: 64-slot test server holds 64 slots of RS
+        memory = {"a": {"model": 9000, "compute": 400, "KV": 512, "RS": 64 * 196}}
+        lumped = quickcal.pool_from_kv(memory, 8192, ["a"], {"a": 16384}, safety_mib=256)
+        scaled = quickcal.pool_from_kv(memory, 8192, ["a"], {"a": 16384}, safety_mib=256, slots_loaded=64)
+        self.assertEqual(lumped, 0)
+        self.assertGreater(scaled, 8192)
+
     def test_budget_never_blocks_the_first_run(self):
         self.assertTrue(quickcal.budget_allows(64, 676, 600, started_any=False))
         self.assertFalse(quickcal.budget_allows(64, 676, 600, started_any=True))

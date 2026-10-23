@@ -189,17 +189,24 @@ def split_from_memory(memory, devices, capacities):
     return parts
 
 
-def pool_from_kv(memory, context, devices, capacities, safety_mib=1024, swa=None, ubatch=512):
+def pool_from_kv(memory, context, devices, capacities, safety_mib=None, swa=None, ubatch=512, slots_loaded=None):
     """Largest pool that fits. Full-attention KV grows per token; a sliding-
     window cache holds n_swa cells per slot whatever the context (gemma 4
     31B: counting it per token gave 6741 where 49408 x4 runs in production)."""
+    if safety_mib is None:
+        safety_mib = P.CONFIRM_HEADROOM_MIB
+
     def solve(slots):
         pools = []
         for device in devices:
             kinds = memory.get(device, {})
             kv = float(kinds.get("KV", 0))
             swa_kv = float(kinds.get("SWA_KV", 0))
-            fixed = sum(float(kinds.get(k, 0)) for k in ("model", "compute", "output", "RS", "projector"))
+            fixed = sum(float(kinds.get(k, 0)) for k in ("model", "compute", "output", "projector"))
+            # recurrent state (hybrid models such as Qwen3.8 27B) is held per
+            # slot: a 64-slot test server's RS is not overhead at 4 slots
+            rs = float(kinds.get("RS", 0))
+            fixed += rs / slots_loaded * slots if slots_loaded else rs
             if swa_kv and swa and swa.get("cells") and swa.get("n_swa"):
                 cells = -(-(swa["n_swa"] * slots + ubatch) // 256) * 256
                 fixed += swa_kv / swa["cells"] * cells
@@ -600,7 +607,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
     return {"tg1": curve[0]["tg"], "pp": curve[0]["pp"], "tg_parallel": aggregate, "curve": curve,
             "sweep_limit": sweep_limit, "stream_limit": max_streams, "stream_cap": stream_cap,
             "reason": "server error" if stop == "server error" else ("memory" if stop == "memory" else ""), "stop": stop,
-            "context": loaded_context, "swa": swa if "cells" in swa else None, "load_s": round(load_seconds, 1), "run_s": round(time.time() - started, 1), "memory": memory}
+            "context": loaded_context, "server_slots": max_streams, "swa": swa if "cells" in swa else None, "load_s": round(load_seconds, 1), "run_s": round(time.time() - started, 1), "memory": memory}
 
 
 # --- choosing ------------------------------------------------------------------
@@ -1244,7 +1251,7 @@ def main():
                         print(f"  {model} {config['device']} pool {pool} x{preset['parallel']}: load refused: {'; '.join(why) or 'unknown'}", flush=True)
                     return ok
 
-                pool = pool_from_kv(measured["memory"], measured.get("context", TEST_CONTEXT), config["device"].split(","), capacities, swa=measured.get("swa"))
+                pool = pool_from_kv(measured["memory"], measured.get("context", TEST_CONTEXT), config["device"].split(","), capacities, swa=measured.get("swa"), slots_loaded=measured.get("server_slots"))
                 pool = min(trained, pool)
                 # A single measured verification load validates the memory
                 # estimate. Step down only when this predicted pool fails.

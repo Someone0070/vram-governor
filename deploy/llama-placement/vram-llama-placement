@@ -756,6 +756,14 @@ def _test_image():
 TEST_IMAGE = _test_image()
 
 
+# Working room a confirmed load must leave on each card beyond the router
+# reserve. The probe has already loaded the model and served a real request
+# (image included for vision models), so this only covers driver slack:
+# production ran Gemma 4 31B at 49408 x4 for a day with 448 MiB left on the
+# 6900 XT, which the former 1 GiB rule refused.
+CONFIRM_HEADROOM_MIB = 256
+
+
 def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_probe=None, port=8098, why=None):
     """Start llama-server with these preset keys: healthy with every layer on the GPUs?"""
     # -lv 4: the "offloaded N/M layers" line is debug-level output.
@@ -891,13 +899,13 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
     if memory is not None:
         memory.update(buffers)
     reasons = [] if healthy else ["server not healthy" + (": " + log[-1].strip()[:160] if log else "")]
-    # The router reserve and 1 GiB working room must survive the real load.
+    # The router reserve and some working room must survive the real load.
     if capacities is not None:
         for d in preset["device"].split(","):
             used = sum(buffers.get(d, {}).values())
-            if used > capacities[d] - 1024:
+            if used > capacities[d] - CONFIRM_HEADROOM_MIB:
                 healthy = False
-                reasons.append(f"{d} needs {used:.0f} MiB > {capacities[d]} - 1024 MiB")
+                reasons.append(f"{d} needs {used:.0f} MiB > {capacities[d]} - {CONFIRM_HEADROOM_MIB} MiB")
     offloaded = [m.groups() for m in (re.search(r"offloaded (\d+)/(\d+) layers", line) for line in log) if m]
     if not offloaded or not all(a == b for a, b in offloaded):
         reasons.append("layers not all on GPUs: " + (", ".join("/".join(o) for o in offloaded) or "no offload line"))
