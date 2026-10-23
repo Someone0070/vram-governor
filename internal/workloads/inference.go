@@ -33,12 +33,15 @@ type inferenceState struct {
 }
 
 type inferenceHub struct {
-	mu      sync.Mutex
-	data    []byte
-	changed chan struct{}
-	done    bool
-	row     *domain.Workload
-	err     error
+	mu              sync.Mutex
+	deliveryMu      sync.Mutex
+	data            []byte
+	deliveryEpoch   uint64
+	changed         chan struct{}
+	done            bool
+	clientDelivered bool
+	row             *domain.Workload
+	err             error
 }
 
 func (m *Manager) ConfigureInferenceRetention(ttl, window time.Duration) {
@@ -358,6 +361,39 @@ func (m *Manager) ensureInferenceHub(w *domain.Workload) *inferenceHub {
 	return h
 }
 
+// inferenceStreamDelivered reports bytes that an attached edge actually
+// accepted. The hub's buffered bytes alone do not mean the client saw them.
+func (m *Manager) inferenceStreamDelivered(id string) bool {
+	m.inference.mu.Lock()
+	h := m.inference.hubs[id]
+	m.inference.mu.Unlock()
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.clientDelivered
+}
+
+func (m *Manager) resetUndeliveredInferenceStream(id string) bool {
+	m.inference.mu.Lock()
+	h := m.inference.hubs[id]
+	m.inference.mu.Unlock()
+	if h == nil {
+		return true
+	}
+	h.deliveryMu.Lock()
+	defer h.deliveryMu.Unlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.clientDelivered {
+		return false
+	}
+	h.data = nil
+	h.deliveryEpoch++
+	return true
+}
+
 func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) error) (*domain.Workload, error) {
 	row, err := m.store.GetWorkload(ctx, id)
 	if err != nil {
@@ -378,10 +414,16 @@ func (m *Manager) AttachInferenceStream(ctx context.Context, id string, delivere
 	offset, skip := 0, 0
 	if delivered != nil {
 		skip = len(delivered.Events)
+		if skip > 0 {
+			h.mu.Lock()
+			h.clientDelivered = true
+			h.mu.Unlock()
+		}
 	}
 	for {
 		h.mu.Lock()
 		data := append([]byte(nil), h.data[offset:]...)
+		epoch := h.deliveryEpoch
 		changed, done, result, runErr := h.changed, h.done, h.row, h.err
 		h.mu.Unlock()
 		// Replay whole events so reconnects cannot cut a JSON delta in two.
@@ -401,17 +443,48 @@ func (m *Manager) AttachInferenceStream(ctx context.Context, id string, delivere
 			}
 			if isData && skip > 0 {
 				skip--
-			} else if err := emit(event); err != nil {
-				return nil, err
+			} else {
+				h.deliveryMu.Lock()
+				h.mu.Lock()
+				currentEpoch := h.deliveryEpoch
+				h.mu.Unlock()
+				if currentEpoch != epoch {
+					h.deliveryMu.Unlock()
+					offset = 0
+					data = nil
+					break
+				}
+				if err := emit(event); err != nil {
+					h.deliveryMu.Unlock()
+					return nil, err
+				}
+				h.mu.Lock()
+				h.clientDelivered = true
+				h.mu.Unlock()
+				h.deliveryMu.Unlock()
 			}
 			offset += end
 			data = data[end:]
 		}
 		if done {
 			if len(data) > 0 {
+				h.deliveryMu.Lock()
+				h.mu.Lock()
+				currentEpoch := h.deliveryEpoch
+				h.mu.Unlock()
+				if currentEpoch != epoch {
+					h.deliveryMu.Unlock()
+					offset = 0
+					continue
+				}
 				if err := emit(data); err != nil {
+					h.deliveryMu.Unlock()
 					return nil, err
 				}
+				h.mu.Lock()
+				h.clientDelivered = true
+				h.mu.Unlock()
+				h.deliveryMu.Unlock()
 			}
 			return result, runErr
 		}

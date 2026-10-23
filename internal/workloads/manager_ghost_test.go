@@ -182,7 +182,7 @@ func TestHTTPStreamRetriesWithSameAttachedClient(t *testing.T) {
 	}
 	var output strings.Builder
 	row, err = mgr.RunStream(ctx, row.Request.ID, func(chunk []byte) error { _, err := output.Write(chunk); return err })
-	if err != nil || row.Status != domain.WorkloadSucceeded || requests.Load() != 2 || !strings.Contains(output.String(), "answer") {
+	if err != nil || row.Status != domain.WorkloadSucceeded || requests.Load() != 2 || strings.Count(output.String(), "answer") != 1 || !strings.Contains(output.String(), "[DONE]") {
 		t.Fatalf("attached retry: row=%+v requests=%d output=%q err=%v", row, requests.Load(), output.String(), err)
 	}
 }

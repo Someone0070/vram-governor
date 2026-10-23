@@ -8121,7 +8121,8 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 	// failure (a full GPU, a dropped connection, a 5xx) is simply run again,
 	// on another route if there is one: the client gets its answer instead of
 	// the error. Streaming clients have seen output; they need Recoverable.
-	nothingDelivered := !workload.Request.InteractiveStream
+	var preDeliveryRetry *retryBeforeDeliveryError
+	nothingDelivered := !workload.Request.InteractiveStream || errors.As(failure, &preDeliveryRetry) && !m.streamBytesForwarded(workload)
 	if !retryable || !workload.Request.Recoverable && !notLoaded && !overflow && !parked && !nothingDelivered || workload.ExecutionAttempts >= 4 && !parked {
 		return false
 	}
@@ -8173,6 +8174,27 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 	m.audit(ctx, latest.Request.OwnerID, latest.Request.ID, "workload.provider_fallback", "warn", map[string]any{"failed_target": target.ID, "retry_after": retryAt, "attempt": latest.ExecutionAttempts, "error": failure.Error()})
 	m.signal()
 	return true
+}
+
+func (m *Manager) streamBytesForwarded(workload *domain.Workload) bool {
+	if workload == nil || !workload.Request.InteractiveStream {
+		return false
+	}
+	if durableInference(workload.Request) {
+		if workload.ResumeDelivered != nil && len(workload.ResumeDelivered.Events) > 0 {
+			return true
+		}
+		return m.inferenceStreamDelivered(workload.Request.ID)
+	}
+	m.mu.RLock()
+	session := m.streamSessions[workload.Request.ID]
+	m.mu.RUnlock()
+	if session == nil {
+		return false
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.delivered || len(session.transcript) > 0
 }
 
 // backendModelNotLoaded reports llama.cpp's rejection of a request for a
@@ -8426,23 +8448,25 @@ type streamSession struct {
 	segments   chan streamSegment
 	clientDone chan struct{}
 
-	finishMu            sync.Mutex
-	mu                  sync.Mutex
-	preemptRequested    bool
-	clientDisconnected  bool
-	delivered           bool
-	segmentDelivered    bool // output from this backend attempt, excluding the resume prefix
-	lastActivity        time.Time
-	poolPaused          bool
-	responseOutput      json.RawMessage
-	transcript          []byte
-	partial             *streamAggregate
-	poolResumeSupported bool
-	poolUnsafe          bool
-	poolOutputLimit     int64
-	forwardedTokens     int64
-	resumePrefixTokens  int64
-	runtimeAttempts     []streamRuntimeAttempt
+	finishMu                 sync.Mutex
+	mu                       sync.Mutex
+	preemptRequested         bool
+	clientDisconnected       bool
+	delivered                bool
+	segmentDelivered         bool // output from this backend attempt, excluding the resume prefix
+	lastActivity             time.Time
+	poolPaused               bool
+	responseOutput           json.RawMessage
+	transcript               []byte
+	partial                  *streamAggregate
+	poolResumeSupported      bool
+	poolUnsafe               bool
+	routeStallFailure        error
+	routeStallBeforeDelivery bool
+	poolOutputLimit          int64
+	forwardedTokens          int64
+	resumePrefixTokens       int64
+	runtimeAttempts          []streamRuntimeAttempt
 }
 
 func newStreamSession(emit func([]byte) error) *streamSession {
@@ -10343,6 +10367,13 @@ func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) er
 	for {
 		row, streamErr := m.executeStreamSegment(segment.ctx, id, segment.target, segment.reservation, session)
 		if !errors.Is(streamErr, errStreamPreempted) && !errors.Is(streamErr, errStreamRetry) {
+			if errors.Is(streamErr, context.Canceled) && row != nil && row.Status == domain.WorkloadFailed && row.Error != "" {
+				if row.Error == ErrUnsafeToolResume.Error() {
+					streamErr = ErrUnsafeToolResume
+				} else {
+					streamErr = errors.New(row.Error)
+				}
+			}
 			if streamErr != nil {
 				status := ""
 				if row != nil {
@@ -10398,6 +10429,10 @@ func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) er
 					}
 					return row, context.Canceled
 				}
+				session.mu.Lock()
+				session.routeStallFailure = nil
+				session.routeStallBeforeDelivery = false
+				session.mu.Unlock()
 				session.clearPreempting()
 				keepalive.Stop()
 				break waitSegment
@@ -10903,8 +10938,17 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 		}
 		return current, failure
 	}
+	session.mu.Lock()
+	routeStallFailure := session.routeStallFailure
+	routeStallBeforeDelivery := session.routeStallBeforeDelivery
+	session.mu.Unlock()
+	if routeStallFailure != nil {
+		failure = routeStallFailure
+	}
 	// A dead client/segment must not revoke the authority to settle its row.
-	clientGone := ctx.Err() != nil || session.isDisconnected()
+	// The watchdog deliberately cancels only the backend segment; keep the
+	// attached client alive for its retry continuation.
+	clientGone := session.isDisconnected() || ctx.Err() != nil && routeStallFailure == nil
 	ctx = context.WithoutCancel(ctx)
 	if m.isCancelling(w.Request.ID) {
 		latest, _ := m.store.GetWorkload(ctx, w.Request.ID)
@@ -10963,6 +11007,25 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 	if err := m.persistStreamPrefix(ctx, w.Request.ID, session); err != nil {
 		return current, errors.Join(failure, err)
 	}
+	if routeStallFailure != nil {
+		retried := false
+		if reservation != nil {
+			retried = m.retryProviderFailureAfterReservation(ctx, current, target, reservation, routeStallFailure)
+		} else {
+			retried = m.retryProviderFailure(ctx, current, target, routeStallFailure)
+		}
+		if retried {
+			latest, getErr := m.store.GetWorkload(ctx, w.Request.ID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			if latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || latest.Status == domain.WorkloadRunning && latest.Plan != nil && w.Plan != nil && latest.Plan.ID != w.Plan.ID {
+				return latest, errStreamRetry
+			}
+			return latest, errors.New(latest.Error)
+		}
+		return current, failure
+	}
 	if !clientGone && leaseErr == nil && backendParked(failure) {
 		if releaseErr := m.releaseTarget(ctx, reservation); releaseErr != nil {
 			return current, errors.Join(failure, releaseErr)
@@ -10994,7 +11057,7 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 		message = failure.Error()
 	}
 	canResume := session.poolResumeSupported && !session.poolUnsafe
-	canRetry := nodeReplay || runtimeReplay || nodeLost && current.Request.Recoverable && !delivered ||
+	canRetry := routeStallBeforeDelivery || nodeReplay || runtimeReplay || nodeLost && current.Request.Recoverable && !delivered ||
 		(!runtimeFailed || !nodeLossReplayable(adapter)) && !nodeLost && !clientGone && !session.segmentDelivered && (!session.delivered || canResume) && leaseErr == nil && (w.ExecutionAttempts < 4 || localRuntimeFailure(target, failure))
 	if canRetry && session.delivered {
 		session.poolPaused = true // rebuild the same assistant prefill on the next attempt

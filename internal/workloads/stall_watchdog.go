@@ -47,12 +47,18 @@ type routeStallCount struct {
 }
 
 type routeStallWatchdog struct {
-	mu       sync.Mutex
-	slots    map[string]*routeStallSlot
-	counts   map[string]routeStallCount
-	inflight map[string]bool
-	running  atomic.Bool // one background sweep at a time
+	mu          sync.Mutex
+	slots       map[string]*routeStallSlot
+	counts      map[string]routeStallCount
+	inflight    map[string]bool
+	unreachable map[string]bool
+	running     atomic.Bool // one background sweep at a time
 }
+
+type retryBeforeDeliveryError struct{ cause error }
+
+func (e *retryBeforeDeliveryError) Error() string { return e.cause.Error() }
+func (e *retryBeforeDeliveryError) Unwrap() error { return e.cause }
 
 // startRouteStallCheck runs the sweep off the manager loop: router probes go
 // through node tunnels and a hung router must not delay admission.
@@ -293,7 +299,7 @@ func (m *Manager) handleRouteStall(ctx context.Context, stall routeStall, now ti
 	w.mu.Unlock()
 	defer func() { w.mu.Lock(); delete(w.inflight, key); w.mu.Unlock() }()
 
-	failure := &BackendError{TargetID: stall.target.ID, Retryable: true, Message: reason}
+	var failure error = &BackendError{TargetID: stall.target.ID, Retryable: true, Message: reason}
 	rows, err := m.listWorkloads(m.withWorkloadSnapshot(ctx))
 	if err == nil {
 		for _, row := range rows {
@@ -304,6 +310,7 @@ func (m *Manager) handleRouteStall(ctx context.Context, stall routeStall, now ti
 			reservation := m.reservations[row.Request.ID]
 			adapter := m.adapters[row.Request.Adapter]
 			handle := row.Execution
+			session, cancel := m.streamSessions[row.Request.ID], m.cancels[row.Request.ID]
 			m.mu.RUnlock()
 			if reservation != nil {
 				if handle == nil {
@@ -311,23 +318,140 @@ func (m *Manager) handleRouteStall(ctx context.Context, stall routeStall, now ti
 					handle = reservation.backendHandle
 					m.placementMu.Unlock()
 				}
+			}
+			if row.Request.InteractiveStream && session != nil {
+				workloadFailure := m.routeStallWorkloadFailure(row, stall, failure)
+				var preDelivery *retryBeforeDeliveryError
+				session.mu.Lock()
+				session.routeStallFailure = workloadFailure
+				session.routeStallBeforeDelivery = errors.As(workloadFailure, &preDelivery)
+				beforeDelivery := session.routeStallBeforeDelivery
+				session.mu.Unlock()
 				if err := m.cancelReservationBackend(ctx, reservation, adapter, handle, stall.target); err != nil {
 					m.log.Warn("route stall stop failed", "workload_id", row.Request.ID, "error", err)
 					continue
 				}
 				m.confirmReservationBackendStopped(reservation)
-				m.retryProviderFailureAfterReservation(ctx, row, stall.target, reservation, failure)
+				if cancel != nil {
+					cancel()
+				}
+				if beforeDelivery {
+					reset := !m.streamBytesForwarded(row)
+					if reset && durableInference(row.Request) {
+						reset = m.resetUndeliveredInferenceStream(row.Request.ID)
+					}
+					if reset {
+						session.mu.Lock()
+						session.delivered = false
+						session.transcript = nil
+						session.partial = newStreamAggregate(row.Request.WorkloadType == WorkloadTypeCompletion)
+						session.mu.Unlock()
+					} else {
+						workloadFailure = fmt.Errorf("route stalled after stream output was forwarded; retry would duplicate content: %s", failure)
+						session.mu.Lock()
+						session.routeStallFailure = workloadFailure
+						session.routeStallBeforeDelivery = false
+						session.mu.Unlock()
+					}
+				}
+				if reservation != nil {
+					m.retryProviderFailureAfterReservation(context.WithoutCancel(ctx), row, stall.target, reservation, workloadFailure)
+				} else if !m.retryProviderFailure(context.WithoutCancel(ctx), row, stall.target, workloadFailure) {
+					m.fail(context.WithoutCancel(ctx), row, workloadFailure.Error())
+				}
+				continue
+			}
+			if reservation != nil {
+				if err := m.cancelReservationBackend(ctx, reservation, adapter, handle, stall.target); err != nil {
+					m.log.Warn("route stall stop failed", "workload_id", row.Request.ID, "error", err)
+					continue
+				}
+				m.confirmReservationBackendStopped(reservation)
+				workloadFailure := m.routeStallWorkloadFailure(row, stall, failure)
+				m.retryProviderFailureAfterReservation(ctx, row, stall.target, reservation, workloadFailure)
 			} else {
-				m.retryProviderFailure(ctx, row, stall.target, failure)
+				workloadFailure := m.routeStallWorkloadFailure(row, stall, failure)
+				if !m.retryProviderFailure(ctx, row, stall.target, workloadFailure) {
+					m.fail(ctx, row, workloadFailure.Error())
+				}
 			}
 		}
 	}
+	w.mu.Lock()
+	if w.unreachable == nil {
+		w.unreachable = map[string]bool{}
+	}
+	w.mu.Unlock()
+	if err := m.waitRouteModelDrained(ctx, stall.target.ID, stall.model); err != nil {
+		m.log.Warn("route stall unload skipped because route did not drain", "target_id", stall.target.ID, "model", stall.model, "error", err)
+		if quarantine {
+			m.log.Error("route model quarantined after repeated stalls", "target_id", stall.target.ID, "model", stall.model, "until", count.quarantineUntil)
+		}
+		return
+	}
+	if _, err := m.readRouteSlots(ctx, stall.target, stall.model); err != nil {
+		w.mu.Lock()
+		logOnce := !w.unreachable[key]
+		w.unreachable[key] = true
+		w.mu.Unlock()
+		if logOnce {
+			m.log.Warn("route stall unload skipped because router is unreachable; relying on node-loss handling", "target_id", stall.target.ID, "model", stall.model, "error", err)
+		}
+		if quarantine {
+			m.log.Error("route model quarantined after repeated stalls", "target_id", stall.target.ID, "model", stall.model, "until", count.quarantineUntil)
+		}
+		return
+	}
+	w.mu.Lock()
+	delete(w.unreachable, key)
+	w.mu.Unlock()
 	keyID := fmt.Sprintf("route-stall:%s:%s:%d", stall.target.ID, stall.model, now.UnixNano())
 	if _, _, err := m.ConfigureResidency(ctx, stall.target.ID, stall.model, domain.ResidencyColdDisk, domain.ResidencyAuto, "route-stall-watchdog", keyID); err != nil {
 		m.log.Error("route stall model unload failed", "target_id", stall.target.ID, "model", stall.model, "error", err)
 	}
 	if quarantine {
 		m.log.Error("route model quarantined after repeated stalls", "target_id", stall.target.ID, "model", stall.model, "until", count.quarantineUntil)
+	}
+}
+
+func (m *Manager) routeStallWorkloadFailure(row *domain.Workload, stall routeStall, failure error) error {
+	if row.Request.InteractiveStream {
+		if stall.position == 0 && !m.streamBytesForwarded(row) {
+			return &retryBeforeDeliveryError{cause: failure}
+		}
+		return fmt.Errorf("route stalled after stream output was forwarded; retry would duplicate content: %s", failure)
+	}
+	return failure
+}
+
+func (m *Manager) waitRouteModelDrained(ctx context.Context, targetID, model string) error {
+	deadline := time.NewTimer(max(m.leaseTTL, leaseCleanupTimeout))
+	defer deadline.Stop()
+	// each check lists workloads; drain takes seconds, so poll gently
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		rows, err := m.listWorkloads(m.withWorkloadSnapshot(ctx))
+		if err != nil {
+			return err
+		}
+		busy := false
+		for _, row := range rows {
+			if row.Status == domain.WorkloadRunning && row.Plan != nil && row.Plan.TargetID == targetID && row.Plan.Model == model {
+				busy = true
+				break
+			}
+		}
+		if !busy {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return errors.New("route still has running work after the bounded drain window")
+		case <-ticker.C:
+		}
 	}
 }
 

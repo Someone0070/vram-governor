@@ -3,6 +3,7 @@ package workloads
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 )
 
 func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
+	backing := store.NewMemoryStore()
 	var loaded atomic.Bool
 	loaded.Store(true)
 	var unloads atomic.Int32
@@ -26,6 +28,10 @@ func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`[ {"id":0,"is_processing":true,"n_prompt_tokens":458,"n_prompt_tokens_processed":458,"next_token":[{"n_decoded":0}]} ]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/models/unload":
+			row, err := backing.GetWorkload(context.Background(), "stuck")
+			if err == nil && row.Status == domain.WorkloadRunning {
+				t.Errorf("unload issued while stalled route still held running work: %+v", row)
+			}
 			unloads.Add(1)
 			loaded.Store(false)
 			w.WriteHeader(http.StatusOK)
@@ -44,7 +50,6 @@ func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
 	}))
 	defer router.Close()
 
-	backing := store.NewMemoryStore()
 	m := NewManager(quietLogger(), backing, time.Second)
 	m.RegisterAdapter(NewHTTPAdapter("llamacpp", "llama", router.Client()))
 	target := Target{ID: "router", Adapter: "llamacpp", Endpoint: router.URL, AcceleratorID: "gpu0", Models: []string{"gemma"}, SupportsModelLifecycle: true, Enabled: true, Slots: 2, ModelPools: map[string]ModelPool{"gemma": {PromptTPS: 100, DecodeTPS: 10}}}
@@ -53,7 +58,7 @@ func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now().UTC()
-	work := &domain.Workload{Request: domain.WorkloadRequest{ID: "stuck", OwnerID: "owner", Adapter: "llamacpp", Payload: []byte(`{"model":"gemma"}`), QueuePolicy: domain.QueueWait}, Status: domain.WorkloadRunning, CreatedAt: start, UpdatedAt: start, StartedAt: &start, Plan: &domain.ExecutionPlan{ID: "plan", WorkloadID: "stuck", TargetID: target.ID, Adapter: "llamacpp", Model: "gemma"}, Decision: domain.AdmissionDecision{Admitted: true, TargetID: target.ID}}
+	work := &domain.Workload{Request: domain.WorkloadRequest{ID: "stuck", OwnerID: "owner", Adapter: "llamacpp", InteractiveStream: true, Payload: []byte(`{"model":"gemma"}`), QueuePolicy: domain.QueueWait}, Status: domain.WorkloadRunning, CreatedAt: start, UpdatedAt: start, StartedAt: &start, Plan: &domain.ExecutionPlan{ID: "plan", WorkloadID: "stuck", TargetID: target.ID, Adapter: "llamacpp", Model: "gemma"}, Decision: domain.AdmissionDecision{Admitted: true, TargetID: target.ID}}
 	if _, _, err := backing.CreateWorkload(context.Background(), work); err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +84,9 @@ func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
 	if row.Status != domain.WorkloadQueued || !strings.Contains(row.Error, "stalled: no tokens for") || !strings.Contains(row.Error, "at position 0") {
 		t.Fatalf("stalled attempt was not retried: status=%s error=%q", row.Status, row.Error)
 	}
+	if row.TargetRetryAfter[target.ID].IsZero() {
+		t.Fatalf("stalled route was not excluded for retry cooldown: %+v", row.TargetRetryAfter)
+	}
 	if unloads.Load() != 1 || loaded.Load() {
 		t.Fatalf("unload calls=%d loaded=%t", unloads.Load(), loaded.Load())
 	}
@@ -102,6 +110,147 @@ func TestRouteStallWatchdogIgnoresPromptProgressAndIdleSlots(t *testing.T) {
 	}
 	if stall := m.observeRouteSlots(target, "gemma", []llamaSlotTelemetry{idle}, base.Add(time.Hour)); stall != nil {
 		t.Fatal("idle slot triggered watchdog")
+	}
+}
+
+func TestRouteStallAfterForwardedBytesFailsWithoutRetry(t *testing.T) {
+	backing := store.NewMemoryStore()
+	m := NewManager(quietLogger(), backing, time.Second)
+	target := Target{ID: "router", Adapter: "llamacpp"}
+	start := time.Now().UTC()
+	work := &domain.Workload{Request: domain.WorkloadRequest{ID: "forwarded", Adapter: "llamacpp", InteractiveStream: true}, Status: domain.WorkloadRunning, CreatedAt: start, UpdatedAt: start, StartedAt: &start, Plan: &domain.ExecutionPlan{ID: "plan", WorkloadID: "forwarded", TargetID: target.ID, Model: "gemma"}}
+	if _, _, err := backing.CreateWorkload(context.Background(), work); err != nil {
+		t.Fatal(err)
+	}
+	session := newStreamSession(func([]byte) error { return nil })
+	session.delivered = true
+	session.transcript = []byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+	m.streamSessions[work.Request.ID] = session
+	failure := m.routeStallWorkloadFailure(work, routeStall{target: target, model: "gemma", position: 0}, &BackendError{TargetID: target.ID, Retryable: true, Message: "stalled at position 0"})
+	if !strings.Contains(failure.Error(), "retry would duplicate content") {
+		t.Fatalf("post-delivery stall error is unclear: %v", failure)
+	}
+	if m.retryProviderFailure(context.Background(), work, target, failure) {
+		t.Fatal("stream with forwarded bytes was retried")
+	}
+	m.fail(context.Background(), work, failure.Error())
+	latest, err := backing.GetWorkload(context.Background(), work.Request.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.Status != domain.WorkloadFailed || !strings.Contains(latest.Error, "retry would duplicate content") {
+		t.Fatalf("post-delivery stall did not fail clearly: status=%s error=%q", latest.Status, latest.Error)
+	}
+}
+
+func TestRouteStallPositionZeroRequeuesToAnotherTargetAndStreamsOnce(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/slots" {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"model"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer first.Close()
+	var fallbackCalls atomic.Int32
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"model"}]}`))
+			return
+		}
+		fallbackCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"complete answer\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer fallback.Close()
+
+	backing := store.NewMemoryStore()
+	m := newStreamAttachmentManager(t, backing)
+	firstTarget := m.targetByID("llm")
+	firstTarget.Endpoint = first.URL
+	m.RegisterTarget(firstTarget)
+	if _, err := m.SetModelCapacity(context.Background(), measuredCapacityWithProfile(m.targetByID(firstTarget.ID), "model", 2<<30, 1<<30)); err != nil {
+		t.Fatal(err)
+	}
+	secondTarget := firstTarget
+	secondTarget.ID = "fallback"
+	secondTarget.Endpoint = fallback.URL
+	secondTarget.AcceleratorID = "gpu-fallback"
+	m.RegisterTarget(secondTarget)
+	if _, err := m.SetModelCapacity(context.Background(), measuredCapacityWithProfile(m.targetByID(secondTarget.ID), "model", 2<<30, 1<<30)); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC()
+	row := &domain.Workload{Request: domain.WorkloadRequest{ID: "stall-fallback", OwnerID: "owner", Adapter: "llamacpp", InteractiveStream: true, QueuePolicy: domain.QueueWait, Payload: json.RawMessage(`{"model":"model","messages":[{"role":"user","content":"question"}],"stream":true}`)}, Status: domain.WorkloadRunning, CreatedAt: start, UpdatedAt: start, StartedAt: &start, Plan: &domain.ExecutionPlan{ID: "plan", WorkloadID: "stall-fallback", TargetID: firstTarget.ID, Adapter: "llamacpp", Model: "model"}, Decision: domain.AdmissionDecision{Admitted: true, TargetID: firstTarget.ID}}
+	if _, _, err := backing.CreateWorkload(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	m.handleRouteStall(context.Background(), routeStall{target: firstTarget, model: "model", forFor: 7 * time.Minute, position: 0}, time.Now())
+	queued, err := backing.GetWorkload(context.Background(), row.Request.ID)
+	if err != nil || queued.Status != domain.WorkloadQueued || queued.TargetRetryAfter[firstTarget.ID].IsZero() {
+		t.Fatalf("zero-output stall was not queued with a failed-route cooldown: row=%+v err=%v", queued, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	m.Start(ctx)
+	var output strings.Builder
+	done := make(chan error, 1)
+	go func() {
+		result, streamErr := m.RunStream(ctx, row.Request.ID, func(chunk []byte) error { _, writeErr := output.Write(chunk); return writeErr })
+		if streamErr == nil && (result == nil || result.Status != domain.WorkloadSucceeded) {
+			streamErr = fmt.Errorf("unexpected stream result: %+v", result)
+		}
+		done <- streamErr
+	}()
+	select {
+	case streamErr := <-done:
+		if streamErr != nil {
+			t.Fatalf("fallback stream failed: %v; output=%q", streamErr, output.String())
+		}
+	case <-ctx.Done():
+		t.Fatalf("fallback stream did not finish: %v", ctx.Err())
+	}
+	result, err := backing.GetWorkload(context.Background(), row.Request.ID)
+	if err != nil || result.Plan == nil || result.Plan.TargetID != secondTarget.ID || fallbackCalls.Load() != 1 || strings.Count(output.String(), "complete answer") != 1 {
+		t.Fatalf("fallback did not serve the complete answer once: target=%+v calls=%d output=%q err=%v", result.Plan, fallbackCalls.Load(), output.String(), err)
+	}
+}
+
+func TestRouteStallWatchdogSkipsUnloadWhenRouterIsUnreachable(t *testing.T) {
+	var unloads atomic.Int32
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/models/unload" {
+			unloads.Add(1)
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"gemma","status":"loaded"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	backing := store.NewMemoryStore()
+	m := NewManager(quietLogger(), backing, time.Second)
+	adapter := NewHTTPAdapter("llamacpp", "llama", router.Client())
+	m.RegisterAdapter(adapter)
+	target := Target{ID: "router", Adapter: "llamacpp", Endpoint: router.URL, AcceleratorID: "gpu0", Models: []string{"gemma"}, SupportsModelLifecycle: true, Enabled: true, Slots: 1}
+	m.RegisterTarget(target)
+	if _, _, err := m.ConfigureResidency(context.Background(), target.ID, "gemma", domain.ResidencyHotVRAM, domain.ResidencyAuto, "test", "load-gemma"); err != nil {
+		t.Fatal(err)
+	}
+	router.Close()
+	for i := 0; i < 2; i++ {
+		m.handleRouteStall(context.Background(), routeStall{target: target, model: "gemma", forFor: time.Minute, position: 0}, time.Now().Add(time.Duration(i)*time.Second))
+	}
+	residency, err := backing.GetModelResidency(context.Background(), target.ID, "gemma")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if residency.ObservedTier != domain.ResidencyHotVRAM || unloads.Load() != 0 {
+		t.Fatalf("unreachable route unload was not skipped: residency=%+v unloads=%d", residency, unloads.Load())
 	}
 }
 
