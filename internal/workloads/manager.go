@@ -36,6 +36,7 @@ type Manager struct {
 	drainMu           sync.RWMutex // serializes drain with terminal and retention writes
 	liveProgress      liveProgressTable
 	slowWatch         slowWatchdog
+	routeStallWatch   routeStallWatchdog
 	asyncRuns         sync.Map // workload id -> asyncRunRef of its backend run
 	commandBlocks     sync.Map // node id -> immutable command availability
 	runtimeRecoveries sync.Map // target id -> runtimeRecovery; measured successful probe history
@@ -2917,6 +2918,9 @@ func (m *Manager) Targets() []Target {
 			}
 		}
 		m.providerMu.Unlock()
+		if quarantines := m.routeStallQuarantines(target.ID, time.Now()); len(quarantines) > 0 {
+			target.ModelQuarantines = quarantines
+		}
 		out = append(out, target)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -4175,6 +4179,7 @@ func (m *Manager) loop(ctx context.Context) {
 			m.recoverCheckpointCleanupIntents(ctx)
 			m.reconcile(ctx)
 			m.reconcileResidency(ctx)
+			m.startRouteStallCheck(ctx, time.Now())
 		case <-m.kick:
 			m.reconcile(ctx)
 		}
@@ -5597,6 +5602,10 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		}
 		if target.Quarantined {
 			blockers = append(blockers, coded(domain.BlockerNodeOffline, target.ID+": provider/model route is quarantined"))
+			continue
+		}
+		if quarantine := target.ModelQuarantines[req.Model]; quarantine != "" {
+			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": "+quarantine))
 			continue
 		}
 		if retryAt := w.TargetRetryAfter[target.ID]; m.targetRetryCoolingDown(w, target) {

@@ -143,6 +143,7 @@ type Target struct {
 	SupportsRuntimeProfileSwitch bool                                        `json:"supports_runtime_profile_switch" yaml:"supports_runtime_profile_switch"`
 	Provider                     string                                      `json:"provider,omitempty" yaml:"provider"`
 	Quarantined                  bool                                        `json:"quarantined" yaml:"quarantined"`
+	ModelQuarantines             map[string]string                           `json:"model_quarantines,omitempty" yaml:"-"`
 	CheckpointProof              checkpointRuntime.CheckpointCapabilityProof `json:"checkpoint_proof,omitempty" yaml:"-"`
 
 	// ComfyUI marks a native ComfyUI that serves the LB-hosted web UI. Only
