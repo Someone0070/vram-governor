@@ -162,33 +162,41 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 	}
 	sort.Slice(fresh, func(i, j int) bool { return fresh[i].Sequence < fresh[j].Sequence })
-	m.planner.mu.Lock()
-	for _, r := range fresh {
-		if r.Sequence > m.planner.capAfter {
-			m.planner.capRecords = append(m.planner.capRecords, r)
-			m.planner.capAfter = r.Sequence
-		}
-	}
-	if len(m.planner.capRecords) > capacity {
-		m.planner.capViews = nil
-		sort.Slice(m.planner.capRecords, func(i, j int) bool {
-			a, b := m.planner.capRecords[i], m.planner.capRecords[j]
-			if a.At.Equal(b.At) {
-				return a.Sequence < b.Sequence
+	// Deferred unlock: a panic in speed repair once left planner.mu held and
+	// stalled every later planning pass.
+	var views []planner.CapabilityView
+	var records []capability.Record
+	var residencies []*domain.ModelResidency
+	var transitions []*domain.ResidencyTransition
+	func() {
+		m.planner.mu.Lock()
+		defer m.planner.mu.Unlock()
+		for _, r := range fresh {
+			if r.Sequence > m.planner.capAfter {
+				m.planner.capRecords = append(m.planner.capRecords, r)
+				m.planner.capAfter = r.Sequence
 			}
-			return a.At.Before(b.At)
-		})
-		m.planner.capRecords = retainPlannerEvidence(m.planner.capRecords, capacity)
-	}
-	records := m.repairedPlannerSpeedsLocked(m.planner.capRecords, history)
-	views := m.planner.capViews
-	if len(fresh) > 0 || views == nil {
-		views = planner.Views(records)
-		m.planner.capViews = views
-	}
+		}
+		if len(m.planner.capRecords) > capacity {
+			m.planner.capViews = nil
+			sort.Slice(m.planner.capRecords, func(i, j int) bool {
+				a, b := m.planner.capRecords[i], m.planner.capRecords[j]
+				if a.At.Equal(b.At) {
+					return a.Sequence < b.Sequence
+				}
+				return a.At.Before(b.At)
+			})
+			m.planner.capRecords = retainPlannerEvidence(m.planner.capRecords, capacity)
+		}
+		records = m.repairedPlannerSpeedsLocked(m.planner.capRecords, history)
+		views = m.planner.capViews
+		if len(fresh) > 0 || views == nil {
+			views = planner.Views(records)
+			m.planner.capViews = views
+		}
+		residencies, transitions = m.planner.residencies, m.planner.transitions
+	}()
 	stale := true
-	residencies, transitions := m.planner.residencies, m.planner.transitions
-	m.planner.mu.Unlock()
 	if stale {
 		var err error
 		if residencies, err = m.store.ListModelResidencies(ctx); err != nil {
@@ -227,46 +235,51 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	sort.Slice(instances, func(i, j int) bool { return instances[i].ID < instances[j].ID })
 	sort.Slice(residencies, func(i, j int) bool { return residencies[i].ID < residencies[j].ID })
 	sort.Slice(transitions, func(i, j int) bool { return transitions[i].ID < transitions[j].ID })
-	m.planner.mu.Lock()
-	revisions := make(map[string]uint64, len(rows))
-	for _, w := range rows {
-		revisions[w.Request.ID] = w.Revision
-	}
-	key := plannerFactDigest(struct {
-		WorkloadRevisions map[string]uint64
-		Processes         map[string]map[string]float64
-		Unavailable       map[string]bool
-		Nodes             []planner.Node
-		Jobs              []planner.Job
-		Targets           []Target
-		Instances         []*domain.ModelInstance
-		Residencies       []*domain.ModelResidency
-		Transitions       []*domain.ResidencyTransition
-		Capability        int64
-		Disks             map[string]planner.DiskInventory
-		Invalid           map[string]bool
-		Runtimes          map[string]runtimePlacementState
-		Objective         planner.Objective
-		DiskMode          string
-		Scatter           capability.Distribution
-	}{revisions, m.plannerProcessMemory(), diskUnavailable, s.Nodes, plannerAdmissionJobs(s.Jobs), targets, instances, residencies, transitions, m.planner.capAfter, m.planner.disks, m.planner.diskInvalid, m.planner.runtimes, s.Objective, m.planner.diskMode, scatter})
-	cached := m.planner.snapshotCache
-	hit := key == m.planner.snapshotKey
-	for _, tr := range transitions {
-		if tr.FinishedAt == nil {
-			hit = false
+	var key string
+	var cached planner.Snapshot
+	var hit bool
+	func() {
+		m.planner.mu.Lock()
+		defer m.planner.mu.Unlock()
+		revisions := make(map[string]uint64, len(rows))
+		for _, w := range rows {
+			revisions[w.Request.ID] = w.Revision
 		}
-	}
-	for _, v := range instances {
-		if v.State != "ready" && v.State != "stopped" && v.State != "failed" {
-			hit = false
+		key = plannerFactDigest(struct {
+			WorkloadRevisions map[string]uint64
+			Processes         map[string]map[string]float64
+			Unavailable       map[string]bool
+			Nodes             []planner.Node
+			Jobs              []planner.Job
+			Targets           []Target
+			Instances         []*domain.ModelInstance
+			Residencies       []*domain.ModelResidency
+			Transitions       []*domain.ResidencyTransition
+			Capability        int64
+			Disks             map[string]planner.DiskInventory
+			Invalid           map[string]bool
+			Runtimes          map[string]runtimePlacementState
+			Objective         planner.Objective
+			DiskMode          string
+			Scatter           capability.Distribution
+		}{revisions, m.plannerProcessMemory(), diskUnavailable, s.Nodes, plannerAdmissionJobs(s.Jobs), targets, instances, residencies, transitions, m.planner.capAfter, m.planner.disks, m.planner.diskInvalid, m.planner.runtimes, s.Objective, m.planner.diskMode, scatter})
+		cached = m.planner.snapshotCache
+		hit = key == m.planner.snapshotKey
+		for _, tr := range transitions {
+			if tr.FinishedAt == nil {
+				hit = false
+			}
 		}
-	}
-	if hit {
-		cached.EvaluationCost = m.planner.evaluationSamples
-		cached.QueueChange = m.planner.queueIntervals
-	}
-	m.planner.mu.Unlock()
+		for _, v := range instances {
+			if v.State != "ready" && v.State != "stopped" && v.State != "failed" {
+				hit = false
+			}
+		}
+		if hit {
+			cached.EvaluationCost = m.planner.evaluationSamples
+			cached.QueueChange = m.planner.queueIntervals
+		}
+	}()
 	if hit {
 		// Candidate generation is independent of streaming counters. Return fresh
 		// remaining token work while reusing the placement/capability snapshot.
