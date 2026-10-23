@@ -199,7 +199,8 @@ def stage(request):
             for name in files:
                 path = os.path.join(root, name)
                 os.chown(path, 0, 0)
-                os.chmod(path, 0o755 if os.access(path, os.X_OK) else 0o644)
+                # installers must run even if the archive lost the executable bit
+                os.chmod(path, 0o755 if name == "install" or os.access(path, os.X_OK) else 0o644)
         print(json.dumps({"ok": True, "staged": True, "sha256": expected}))
     except SystemExit:
         raise
