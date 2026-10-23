@@ -4806,6 +4806,12 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 // reconcilePass admits queued work in priority order. It reports whether it
 // stopped early because capacity was released during the pass.
 func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool {
+	passStarted := time.Now()
+	listDuration, placementDuration, recoveryDuration, rankingDuration, admissionDuration := time.Duration(0), time.Duration(0), time.Duration(0), time.Duration(0), time.Duration(0)
+	waiting, attempted, admitted := 0, 0, 0
+	defer func() {
+		m.log.Debug("workload admission pass timing", "duration", time.Since(passStarted), "list", listDuration, "placement_reconcile", placementDuration, "recovery", recoveryDuration, "ranking", rankingDuration, "candidate_admission", admissionDuration, "waiting", waiting, "attempted", attempted, "admitted", admitted, "restart_on_release", restartOnRelease)
+	}()
 	if m.draining.Load() {
 		return false
 	}
@@ -4815,18 +4821,25 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 	m.passWaitersMu.Lock()
 	m.passWaiters = make(map[string]int)
 	m.passWaitersMu.Unlock()
+	phaseStarted := time.Now()
 	rows, err := m.store.ListControllerWorkloads(ctx)
+	listDuration = time.Since(phaseStarted)
 	if err != nil {
 		m.log.Error("list workloads", "err", err)
 		return false
 	}
+	phaseStarted = time.Now()
 	m.reconcileActivePlacements(ctx, rows, "admission_cadence", "")
+	placementDuration = time.Since(phaseStarted)
 	ctx = context.WithValue(ctx, workloadSnapshotKey{}, newWorkloadSnapshot(rows, nil))
+	phaseStarted = time.Now()
 	for _, w := range rows {
 		m.redriveCancellation(ctx, w)
 	}
 	m.reconcileRunningNodeLoss(ctx, rows)
 	m.reconcileRunningGhosts(ctx, rows, time.Now())
+	recoveryDuration = time.Since(phaseStarted)
+	phaseStarted = time.Now()
 	agedForFairShare := make(map[string]bool)
 	for _, row := range rows {
 		if row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadQueued {
@@ -4851,7 +4864,9 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		return rows[i].CreatedAt.Before(rows[j].CreatedAt)
 	})
 	rows = groupByModelAffinity(rows, m.residentModelSet(), modelAffinityWindow)
+	rankingDuration = time.Since(phaseStarted)
 	evaluated := false
+	phaseStarted = time.Now()
 	for _, w := range rows {
 		if w.CancellationOwner != "" {
 			continue
@@ -4859,10 +4874,12 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		if w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting {
 			continue
 		}
+		waiting++
 		if w.Status == domain.WorkloadWaiting && w.Decision.Blocker == restartReconciliationBlocker {
 			continue
 		}
 		if restartOnRelease && evaluated && m.capacityReleases.Load() != releases {
+			admissionDuration = time.Since(phaseStarted)
 			return true
 		}
 		if m.cancelOrphanedOpenAI(ctx, w) {
@@ -4882,9 +4899,26 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 				continue
 			}
 		}
+		attempted++
 		m.tryAdmit(ctx, w)
+		if w.Decision.Admitted {
+			admitted++
+			targetID := w.Decision.TargetID
+			m.placementMu.Lock()
+			releasedAt := m.targetReleasedAt[targetID]
+			m.placementMu.Unlock()
+			if !releasedAt.IsZero() {
+				m.log.Debug("target capacity release to admission", "target_id", targetID, "workload_id", w.Request.ID, "latency", time.Since(releasedAt))
+				m.placementMu.Lock()
+				if m.targetReleasedAt[targetID] == releasedAt {
+					delete(m.targetReleasedAt, targetID)
+				}
+				m.placementMu.Unlock()
+			}
+		}
 		evaluated = true
 	}
+	admissionDuration = time.Since(phaseStarted)
 	return false
 }
 
@@ -6580,6 +6614,24 @@ func (m *Manager) admissionDrainTie(a, b, spreadA, spreadB float64) bool {
 // phases use per-stream rates at the route's slot concurrency. It estimates
 // queued plus running model work from request bounds, including this arrival.
 func (m *Manager) routeAdmissionDrain(ctx context.Context, targetID, model string, pool ModelPool, current *domain.Workload, req Requirements, demand int) (float64, float64, bool) {
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		key := admissionRouteKey{target: targetID, model: model, slots: pool.Slots}
+		if estimate, ok := snapshot.admissionRouteDrain(key); ok {
+			return estimate.drain, estimate.spread, estimate.ok
+		}
+		drain, spread, ok := m.computeRouteAdmissionDrain(ctx, targetID, model, pool, current, req, demand)
+		snapshot.cacheAdmissionRouteDrain(key, admissionDrainEstimate{drain: drain, spread: spread, ok: ok})
+		return drain, spread, ok
+	}
+	return m.computeRouteAdmissionDrain(ctx, targetID, model, pool, current, req, demand)
+}
+
+// computeRouteAdmissionDrain evaluates a route/model cohort once per admission
+// pass. The estimate is intentionally cohort-wide: queued work sharing a route
+// competes for the same pool, so per-waiter request substitutions only add
+// repeated store copies and capability-history scans without improving the
+// ordering decision.
+func (m *Manager) computeRouteAdmissionDrain(ctx context.Context, targetID, model string, pool ModelPool, current *domain.Workload, req Requirements, demand int) (float64, float64, bool) {
 	if pool.Slots <= 0 {
 		return 0, 0, false
 	}
@@ -6704,6 +6756,11 @@ func (m *Manager) typicalOutputTokens(ctx context.Context, model string) float64
 func (m *Manager) modelAdmissionDemand(ctx context.Context, w *domain.Workload, model string) int {
 	if model == "" {
 		return 1
+	}
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		if demand, ok := snapshot.admissionModelDemand(w.Request.Adapter, model); ok {
+			return max(1, demand)
+		}
 	}
 	rows, err := m.listWorkloads(ctx)
 	if err != nil {

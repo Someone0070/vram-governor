@@ -22,10 +22,28 @@ type workloadSnapshot struct {
 	queuedTargets     map[string]int
 	runningPrincipals map[string]int
 	queuedModels      map[string]int
+	modelDemand       map[admissionModelKey]int
+	routeDrains       map[admissionRouteKey]admissionDrainEstimate
 	unresolvedModels  map[string]*domain.Workload
 	models            map[string]string
 	history           map[store.WorkloadHistoryFilter][]*domain.Workload
 	historyErrors     map[store.WorkloadHistoryFilter]error
+}
+
+type admissionModelKey struct {
+	adapter string
+	model   string
+}
+
+type admissionRouteKey struct {
+	target string
+	model  string
+	slots  int
+}
+
+type admissionDrainEstimate struct {
+	drain, spread float64
+	ok            bool
 }
 
 func snapshotFromContext(ctx context.Context) *workloadSnapshot {
@@ -38,12 +56,36 @@ func newWorkloadSnapshot(rows []*domain.Workload, err error) *workloadSnapshot {
 		positions: make(map[string]int, len(rows)), err: err,
 		queuedTargets: make(map[string]int), runningPrincipals: make(map[string]int),
 		queuedModels: make(map[string]int), unresolvedModels: make(map[string]*domain.Workload),
-		models: make(map[string]string), history: make(map[store.WorkloadHistoryFilter][]*domain.Workload), historyErrors: make(map[store.WorkloadHistoryFilter]error),
+		modelDemand: make(map[admissionModelKey]int),
+		routeDrains: make(map[admissionRouteKey]admissionDrainEstimate),
+		models:      make(map[string]string), history: make(map[store.WorkloadHistoryFilter][]*domain.Workload), historyErrors: make(map[store.WorkloadHistoryFilter]error),
 	}
 	for _, row := range rows {
 		snapshot.update(row)
 	}
 	return snapshot
+}
+
+func (snapshot *workloadSnapshot) admissionRouteDrain(key admissionRouteKey) (admissionDrainEstimate, bool) {
+	snapshot.mu.Lock()
+	defer snapshot.mu.Unlock()
+	estimate, ok := snapshot.routeDrains[key]
+	return estimate, ok
+}
+
+func (snapshot *workloadSnapshot) cacheAdmissionRouteDrain(key admissionRouteKey, estimate admissionDrainEstimate) {
+	snapshot.mu.Lock()
+	snapshot.routeDrains[key] = estimate
+	snapshot.mu.Unlock()
+}
+
+func (snapshot *workloadSnapshot) admissionModelDemand(adapter, model string) (int, bool) {
+	snapshot.mu.Lock()
+	defer snapshot.mu.Unlock()
+	if snapshot.err != nil {
+		return 0, false
+	}
+	return snapshot.modelDemand[admissionModelKey{adapter: adapter, model: model}], true
 }
 
 // withWorkloadSnapshot also bounds listings in standalone admission, eviction
@@ -130,6 +172,7 @@ func (snapshot *workloadSnapshot) update(row *domain.Workload) {
 	if exists {
 		old := snapshot.rows[position]
 		snapshot.index(old, -1)
+		snapshot.adjustModelDemand(old, -1)
 		if !reflect.DeepEqual(old.Request, row.Request) {
 			delete(snapshot.models, row.Request.ID)
 		}
@@ -141,6 +184,22 @@ func (snapshot *workloadSnapshot) update(row *domain.Workload) {
 	copy := copySnapshotWorkload(row)
 	snapshot.rows[position] = copy
 	snapshot.index(copy, 1)
+	snapshot.adjustModelDemand(copy, 1)
+}
+
+func (snapshot *workloadSnapshot) adjustModelDemand(row *domain.Workload, delta int) {
+	if row == nil || !(queuedWorkload(row) || row.Status == domain.WorkloadRunning && row.CancellationOwner == "") {
+		return
+	}
+	model := workloadModel(row)
+	if model == "" {
+		return
+	}
+	key := admissionModelKey{adapter: row.Request.Adapter, model: model}
+	snapshot.modelDemand[key] += delta
+	if snapshot.modelDemand[key] <= 0 {
+		delete(snapshot.modelDemand, key)
+	}
 }
 
 func (snapshot *workloadSnapshot) principalActiveCount(principalID, excludeWorkloadID string) int {
