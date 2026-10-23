@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Root-owned helper the node agent calls through `sudo -n` for runtime packs.
+"""Root-owned helper for runtime packs, run per connection by the
+vram-governor-pack-helper.socket unit (the agent connects to
+/run/vram-governor/pack-helper.sock; it never escalates itself).
 
 Input: one JSON object on stdin, {"action": "install"|"remove", "pack": name,
 "models": [ids], "idempotency_key": key}, sent by the agent from a signed
@@ -35,7 +37,7 @@ def main():
         tunnel(request)
         return
     if action not in ("install", "remove"):
-        fail("action must be install, remove, tunnel_add, or tunnel_remove")
+        fail("action must be install, remove, stage, tunnel_add or tunnel_remove")
     if pack not in ALLOWED:
         fail("pack is not allowlisted")
     models = request.get("models") or []
@@ -44,11 +46,20 @@ def main():
     installer = os.path.join(PACKS, pack, "install")
     if not os.path.isfile(installer) or os.stat(installer).st_uid != 0 or os.stat(installer).st_mode & 0o022:
         fail(f"installer for {pack} is missing or not root-owned")
-    proc = subprocess.run([installer], input=json.dumps({"action": action, "models": models}), capture_output=True, text=True)
-    sys.stderr.write(proc.stderr)
-    last = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+    # stream the installer's log as it runs, so the agent reports live progress
+    proc = subprocess.Popen([installer], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc.stdin.write(json.dumps({"action": action, "models": models}))
+    proc.stdin.close()
+    log_lines = []
+    for line in proc.stderr:
+        log_lines.append(line.rstrip(chr(10)))
+        sys.stderr.write(line)
+        sys.stderr.flush()
+    out = proc.stdout.read()
+    proc.wait()
+    last = out.strip().splitlines()[-1] if out.strip() else ""
     if proc.returncode != 0:
-        fail(f"{pack} {action} failed: {last or (proc.stderr.strip().splitlines() or ['no output'])[-1]}")
+        fail(f"{pack} {action} failed: {last or (log_lines or ['no output'])[-1]}")
     try:
         result = json.loads(last)
     except ValueError:

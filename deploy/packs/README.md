@@ -13,16 +13,22 @@ addresses, or model names.
 
 ## Node prerequisites
 
-Install the root-owned helper at `/usr/local/libexec/vram-governor-pack-helper`
-and the pack tree at `/usr/local/lib/vram-governor/packs`. The node agent must
-be able to run only that helper without a password. Install this exact sudoers
-rule in `/etc/sudoers.d/vram-governor-packs` and validate it with `visudo -cf`:
+The node agent runs hardened (NoNewPrivileges, no capabilities, PrivateTmp),
+so it cannot and does not escalate. Privileged work is done by a root-owned
+helper that systemd starts once per connection on a Unix socket only the
+agent's group can open:
 
-```sudoers
-vram-governor ALL=(root) NOPASSWD: /usr/local/libexec/vram-governor-pack-helper
-```
+- `/usr/local/libexec/vram-governor-pack-helper` (root, 0755)
+- `systemd/vram-governor-pack-helper.socket` and
+  `systemd/vram-governor-pack-helper@.service` from this directory, installed
+  in `/etc/systemd/system`; then `systemctl enable --now
+  vram-governor-pack-helper.socket`. The socket is
+  `/run/vram-governor/pack-helper.sock`, root:vram-governor 0660.
 
-The helper accepts one JSON request on stdin. Pack installers run as root and
+No sudo rule is needed. Bundles are staged under the agent's state directory
+(`/var/lib/vram-governor/pack-staging`), which the root helper can read.
+
+The helper reads one JSON request from the socket (until EOF) and writes log lines and one final JSON result line back. Pack installers run as root and
 must be shipped with root ownership and no group or world write permission.
 Build a versioned archive and matching `.sha256` manifest with
 `scripts/build-pack-bundle.sh`; the agent verifies the archive before asking

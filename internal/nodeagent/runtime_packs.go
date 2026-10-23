@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,7 +18,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"vram-governor/internal/wsproto"
@@ -96,78 +96,27 @@ func executeRuntimePack(ctx context.Context, command wsproto.CommandPayload, con
 	}
 	deadline, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(deadline, "/usr/bin/sudo", "-n", "/usr/local/libexec/vram-governor-pack-helper")
-	cmd.Stdin = strings.NewReader(string(request))
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return map[string]any{"runtime_targets_changed": routeMaintenanceStarted}, "pack helper stdout is unavailable"
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return map[string]any{"runtime_targets_changed": routeMaintenanceStarted}, "pack helper stderr is unavailable"
-	}
-	if err := cmd.Start(); err != nil {
-		return map[string]any{"runtime_targets_changed": routeMaintenanceStarted}, fmt.Sprintf("pack helper could not start: %v", err)
-	}
-	var stdoutLines []string
-	var stderrLines []string
-	var mu sync.Mutex
 	progress, _ := ctx.Value(runtimePackProgressKey{}).(runtimePackProgressFunc)
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		s := bufio.NewScanner(io.LimitReader(stdout, 1<<20))
-		s.Buffer(make([]byte, 4096), 64<<10)
-		for s.Scan() {
-			mu.Lock()
-			stdoutLines = append(stdoutLines, s.Text())
-			mu.Unlock()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		s := bufio.NewScanner(io.LimitReader(stderr, 1<<20))
-		s.Buffer(make([]byte, 4096), 64<<10)
-		phase, percent := "", 0
-		for s.Scan() {
-			line := strings.TrimSpace(s.Text())
-			if len(line) > 1024 {
-				line = line[:1024]
+	var logLines []string
+	phase, percent := "", 0
+	result, _, err := packHelperExchange(deadline, request, func(line string) {
+		logLines = append(logLines, line)
+		if next, value, ok := parsePackProgressLine(line); ok {
+			phase = next
+			if value > 0 {
+				percent = value
 			}
-			mu.Lock()
-			stderrLines = append(stderrLines, line)
-			mu.Unlock()
-			if next, value, ok := parsePackProgressLine(line); ok {
-				phase = next
-				if value > 0 {
-					percent = value
-				}
-				if progress != nil {
-					progress(phase, percent)
-				}
+			if progress != nil {
+				progress(phase, percent)
 			}
 		}
-	}()
-	waitErr := cmd.Wait()
-	wg.Wait()
-	mu.Lock()
-	stdoutText := strings.Join(stdoutLines, "\n")
-	stderrText := strings.Join(stderrLines, "\n")
-	mu.Unlock()
-	if waitErr != nil {
+	})
+	stderrText := strings.Join(logLines, string(rune(10)))
+	if err != nil {
 		if deadline.Err() != nil {
 			return map[string]any{"phase": "failed", "last_log_line": "pack helper timed out", "runtime_targets_changed": routeMaintenanceStarted}, "pack helper failed or timed out"
 		}
-		return map[string]any{"phase": "failed", "last_log_line": lastPackLogLine(stderrText), "runtime_targets_changed": routeMaintenanceStarted}, fmt.Sprintf("pack helper failed: %s", lastPackLogLine(stderrText))
-	}
-	lines := strings.Split(strings.TrimSpace(stdoutText), "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[len(lines)-1]) == "" {
-		return map[string]any{"runtime_targets_changed": routeMaintenanceStarted}, "pack helper returned no result"
-	}
-	var result map[string]any
-	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &result); err != nil {
-		return map[string]any{"phase": "failed", "last_log_line": lastPackLogLine(stderrText), "runtime_targets_changed": routeMaintenanceStarted}, "pack helper returned invalid JSON result"
+		return map[string]any{"phase": "failed", "last_log_line": lastPackLogLine(stderrText), "runtime_targets_changed": routeMaintenanceStarted}, err.Error()
 	}
 	if ok, _ := result["ok"].(bool); !ok {
 		message, _ := result["error"].(string)
@@ -631,15 +580,9 @@ func executeRuntimeTunnelHelper(ctx context.Context, request map[string]any) err
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "/usr/local/libexec/vram-governor-pack-helper")
-	cmd.Stdin = strings.NewReader(string(encoded))
-	output, err := cmd.Output()
+	result, _, err := packHelperExchange(ctx, encoded, nil)
 	if err != nil {
-		return fmt.Errorf("runtime tunnel update failed")
-	}
-	var result map[string]any
-	if err := json.Unmarshal(output, &result); err != nil {
-		return fmt.Errorf("runtime tunnel helper returned invalid JSON")
+		return fmt.Errorf("runtime tunnel update failed: %v", err)
 	}
 	if ok, _ := result["ok"].(bool); !ok {
 		return fmt.Errorf("runtime tunnel helper rejected route update")
@@ -707,7 +650,16 @@ func fetchAndStageRuntimePack(ctx context.Context, cfg *Config) error {
 	if err := verifyPackBundleDigest(actual[:], expected); err != nil {
 		return fmt.Errorf("pack bundle sha256 mismatch")
 	}
-	dir, err := os.MkdirTemp("", "vram-packs-")
+	// not /tmp: the agent runs with PrivateTmp, so the root helper could not
+	// see files there; /var/lib/vram-governor is the agent's writable state dir
+	staging := filepath.Join(filepath.Dir(cfg.CommandStatePath), "pack-staging")
+	if !filepath.IsAbs(staging) {
+		staging = "/var/lib/vram-governor/pack-staging"
+	}
+	if err := os.MkdirAll(staging, 0750); err != nil {
+		return fmt.Errorf("create pack staging directory")
+	}
+	dir, err := os.MkdirTemp(staging, "bundle-")
 	if err != nil {
 		return fmt.Errorf("create pack staging directory: %w", err)
 	}
@@ -739,17 +691,14 @@ func verifyPackBundleDigest(actual, expected []byte) error {
 }
 
 func runPackStageHelper(ctx context.Context, request []byte) error {
-	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "/usr/local/libexec/vram-governor-pack-helper")
-	cmd.Stdin = strings.NewReader(string(request))
-	output, err := cmd.Output()
+	result, last, err := packHelperExchange(ctx, request, nil)
 	if err != nil {
-		return fmt.Errorf("stage pack helper failed")
-	}
-	var result map[string]any
-	if err := json.Unmarshal(output, &result); err != nil {
-		return fmt.Errorf("stage pack helper returned invalid JSON")
+		return fmt.Errorf("stage pack helper failed: %v", err)
 	}
 	if ok, _ := result["ok"].(bool); !ok {
+		if last != "" && !strings.ContainsAny(last, "/\\") {
+			return fmt.Errorf("stage pack helper rejected bundle: %s", last)
+		}
 		return fmt.Errorf("stage pack helper rejected bundle")
 	}
 	return nil
@@ -765,4 +714,69 @@ func lastPackLogLine(output string) string {
 		line = line[len(line)-512:]
 	}
 	return line
+}
+
+// packHelperSocket is served by vram-governor-pack-helper.socket: each
+// connection runs the root-owned helper for one request. The agent itself
+// keeps NoNewPrivileges and never uses sudo.
+const packHelperSocket = "/run/vram-governor/pack-helper.sock"
+
+// packHelperExchange sends one JSON request to the pack helper, passes every
+// log line it prints to onLine, and returns the helper's JSON result (the
+// line carrying "ok") and its last log line.
+func packHelperExchange(ctx context.Context, request []byte, onLine func(string)) (map[string]any, string, error) {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "unix", packHelperSocket)
+	if err != nil {
+		return nil, "", fmt.Errorf("pack helper socket is unavailable")
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stop:
+		}
+	}()
+	if _, err := conn.Write(request); err != nil {
+		return nil, "", fmt.Errorf("pack helper request could not be sent")
+	}
+	if unix, ok := conn.(*net.UnixConn); ok {
+		_ = unix.CloseWrite() // the helper reads the request until EOF
+	}
+	var result map[string]any
+	last := ""
+	scanner := bufio.NewScanner(io.LimitReader(conn, 4<<20))
+	scanner.Buffer(make([]byte, 4096), 64<<10)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "{") {
+			var candidate map[string]any
+			if json.Unmarshal([]byte(line), &candidate) == nil {
+				if _, has := candidate["ok"]; has {
+					result = candidate
+					continue
+				}
+			}
+		}
+		if len(line) > 1024 {
+			line = line[:1024]
+		}
+		last = line
+		if onLine != nil {
+			onLine(line)
+		}
+	}
+	if result == nil {
+		return nil, last, fmt.Errorf("pack helper returned no result")
+	}
+	return result, last, nil
 }
