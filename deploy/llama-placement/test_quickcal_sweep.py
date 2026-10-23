@@ -158,6 +158,15 @@ class SweepTests(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), "1024")
 
+    def test_load_probe_talks_to_the_port_it_started_on(self):
+        # confirm loads run on their own ports; a hardcoded 8098 health URL
+        # made every parallel confirm wait out its timeout and fail
+        src = open(os.path.join(os.path.dirname(__file__), "vram-llama-placement"), encoding="utf-8").read()
+        start = src.index("def loads_on_gpus(")
+        body = src[start:src.index(chr(10) + "def ", start + 10)]
+        self.assertNotIn("127.0.0.1:8098", body)
+        self.assertIn('"--port", str(port)', body)
+
     def test_budget_never_blocks_the_first_run(self):
         self.assertTrue(quickcal.budget_allows(64, 676, 600, started_any=False))
         self.assertFalse(quickcal.budget_allows(64, 676, 600, started_any=True))

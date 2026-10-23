@@ -800,7 +800,7 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
             if proc.poll() is not None:
                 break
             try:
-                healthy = urllib.request.urlopen("http://127.0.0.1:8098/health", timeout=2).status == 200
+                healthy = urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2).status == 200
             except Exception:
                 healthy = False
             if healthy:
@@ -817,7 +817,7 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
                 body = json.dumps({"messages": [{"role": "user", "content": [{"type": "text", "text": "Describe this image."}, {"type": "image_url", "image_url": {"url": TEST_IMAGE}}]}], "max_tokens": 48}).encode()
                 endpoint = "/v1/chat/completions"
             try:
-                request = urllib.request.Request("http://127.0.0.1:8098" + endpoint, data=body, headers={"Content-Type": "application/json"})
+                request = urllib.request.Request(f"http://127.0.0.1:{port}" + endpoint, data=body, headers={"Content-Type": "application/json"})
                 healthy = urllib.request.urlopen(request, timeout=300).status == 200 and proc.poll() is None
             except Exception:
                 healthy = False
@@ -834,7 +834,7 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
                     if projector:
                         content = [{"type": "text", "text": suffix}, {"type": "image_url", "image_url": {"url": TEST_IMAGE}}]
                     body = json.dumps({"messages": [{"role": "system", "content": instruction}, {"role": "user", "content": content}], "max_tokens": reuse_probe["warm_tokens"] if index == 0 else 1, "ignore_eos": True, "temperature": 0, "cache_prompt": True, "id_slot": 0}).encode()
-                    request = urllib.request.Request("http://127.0.0.1:8098/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
+                    request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
                     remaining = reuse_probe["budget"]["deadline"] - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("prefix probe budget exhausted")
