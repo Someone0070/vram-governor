@@ -1,0 +1,272 @@
+import ast
+import os
+import types
+import unittest
+
+
+SCRIPT = os.path.join(os.path.dirname(__file__), "vram-llama-quickcal")
+tree = ast.parse(open(SCRIPT, encoding="utf-8").read())
+names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_cards",
+         "_job_priority", "schedule_lanes", "context_for_streams", "sweep_stop",
+         "yield_requested", "budget_allows", "save_incrementally", "slot_file_identity",
+         "slot_cost_cached", "import_slot_cost_records", "split_from_memory",
+         "pool_from_kv", "keep_previous", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
+         "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
+         "split_perturbation", "available_calibration_port", "route_for"}
+module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names], type_ignores=[])
+quickcal = types.ModuleType("quickcal")
+quickcal.TEST_CONTEXT = 8192
+quickcal.SERVER_SLOTS = 8
+quickcal.CALIBRATION_PORT_BASE = 8191
+quickcal.RUN_CAP_FORMULA = "N + 3 * (MAX_SET_CARDS + 2)"
+quickcal.MAX_SET_CARDS = 4
+quickcal.os = os
+exec(compile(ast.fix_missing_locations(module), SCRIPT, "exec"), quickcal.__dict__)
+
+ONBOARD = os.path.join(os.path.dirname(__file__), "vram-gpu-onboard")
+onboard_tree = ast.parse(open(ONBOARD, encoding="utf-8").read())
+onboard_module = ast.Module(body=[node for node in onboard_tree.body
+                                  if isinstance(node, ast.FunctionDef) and node.name == "route_slot_limit"],
+                            type_ignores=[])
+onboard = types.ModuleType("onboard")
+onboard.BASE_SLOTS = 60
+exec(compile(ast.fix_missing_locations(onboard_module), ONBOARD, "exec"), onboard.__dict__)
+
+
+class SweepTests(unittest.TestCase):
+    def test_slot_cost_cache_identity_and_import(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile() as model:
+            identity = quickcal.slot_file_identity(model.name)
+            record = {"slot_tokens": 123, "file_identity": identity}
+            self.assertTrue(quickcal.slot_cost_cached({"slot": record}, "slot", identity))
+            self.assertFalse(quickcal.slot_cost_cached({"slot": record}, "slot", {**identity, "size": 99}))
+            destination = {}
+            quickcal.import_slot_cost_records(destination, {"slot": record, "noise": {"pool": 1}})
+            self.assertEqual(destination, {"slot": record})
+
+    def test_split_uses_per_device_memory_and_capacity(self):
+        parts = quickcal.split_from_memory(
+            {"3080": {"model": 8800, "compute": 700}, "2080ti": {"model": 9200, "compute": 300}},
+            ["3080", "2080ti"], {"3080": 10240, "2080ti": 11264})
+        self.assertEqual(sum(parts), 100)
+        self.assertGreaterEqual(parts[0], 46)
+        self.assertLessEqual(parts[0], 47)
+
+    def test_n_way_split_and_single_perturbation_sum_to_one_hundred(self):
+        devices = ["a", "b", "c", "d"]
+        memory = {d: {"compute": 1000 + i * 100, "KV": 500} for i, d in enumerate(devices)}
+        parts = quickcal.split_from_memory(memory, devices, {d: 24000 - i * 1000 for i, d in enumerate(devices)})
+        changed = quickcal.split_perturbation(parts, devices, ["d", "c", "b", "a"])
+        self.assertEqual(sum(parts), 100)
+        self.assertEqual(sum(changed), 100)
+        self.assertEqual(sum(a != b for a, b in zip(parts, changed)), 2)
+
+    def test_candidate_sets_are_greedy_prefixes_and_bounded(self):
+        capacities = {str(i): 24000 for i in range(8)}
+        for count in (4, 8, 32):
+            devices = [str(i) for i in range(count)]
+            sets = quickcal.candidate_sets_weight(50000, devices, capacities, False, allow_larger=True)
+            self.assertLessEqual(len(sets), 3 + 3)
+            self.assertEqual(sets[0], devices[:3])
+            self.assertIn(devices[:4], sets)
+            self.assertIn(devices[1:4], sets)
+        self.assertEqual(quickcal.candidate_sets_weight(10000, ["a", "b", "c"],
+                         {"a": 24000, "b": 12000, "c": 11000}, True, allow_larger=True),
+                         [["a", "b"]])
+
+    def test_memory_limited_curve_gate_requires_stream_cap_and_growth(self):
+        self.assertTrue(quickcal.memory_limited_curve({"stream_limit": 4, "stream_cap": 8, "curve": [
+            {"tg": 20}, {"tg": 24}]}))
+        self.assertFalse(quickcal.memory_limited_curve({"stream_limit": 8, "stream_cap": 8, "curve": [
+            {"tg": 20}, {"tg": 24}]}))
+        self.assertFalse(quickcal.memory_limited_curve({"stream_limit": 4, "stream_cap": 8, "curve": [
+            {"tg": 20}, {"tg": 20}]}))
+
+    def test_routes_are_named_stably_for_any_card_index(self):
+        role, ordered = quickcal.route_for(["c", "a", "b"], {}, {"a": 0, "b": 4, "c": 7})
+        self.assertEqual(role, "gpus0-4-7")
+        self.assertEqual(ordered, ["a", "b", "c"])
+
+    def test_onboard_port_capacity_grows_with_route_count(self):
+        self.assertEqual(onboard.route_slot_limit(8, 20), 60)
+        self.assertGreater(onboard.route_slot_limit(80, 100), 60)
+
+    def test_calibration_ports_are_unique_and_recycled_with_node_width(self):
+        base = quickcal.CALIBRATION_PORT_BASE
+        occupied = list(range(base, base + 7))
+        self.assertEqual(quickcal.available_calibration_port(occupied, 8), base + 7)
+        occupied.remove(base + 3)
+        self.assertEqual(quickcal.available_calibration_port(occupied, 8), base + 3)
+
+    def test_mixed_4_and_8_card_simulations_obey_linear_run_cap_and_schedule(self):
+        sizes = {"small": 9000, "medium": 30000, "large": 51000, "huge": 90000}
+        totals = {}
+        for count in (4, 8):
+            cards = quickcal.mixed_gpu_cards(count)
+            per_model, jobs = quickcal.simulated_jobs(sizes, cards)
+            timeline = quickcal.schedule_lanes(jobs)
+            self.assertTrue(all(runs <= quickcal.route_run_cap(count) for runs in per_model.values()))
+            self.assertLessEqual(sum(per_model.values()), len(sizes) * (count + 6))
+            totals[count] = sum(per_model.values())
+            for index, left in enumerate(timeline):
+                for right in timeline[index + 1:]:
+                    if quickcal.job_cards(left["job"]) & quickcal.job_cards(right["job"]):
+                        self.assertTrue(left["finish"] <= right["start"] or right["finish"] <= left["start"])
+        self.assertLessEqual(totals[8], len(sizes) * (8 + 6))
+        self.assertLessEqual(totals[8] - totals[4], len(sizes) * (8 - 4))
+
+    def test_simulation_prints_per_model_totals_and_timeline_for_both_nodes(self):
+        import contextlib
+        import io
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            quickcal.print_simulated_timeline({"small": 9000, "large": 51000})
+        report = output.getvalue()
+        self.assertIn("simulated 4-card node", report)
+        self.assertIn("simulated 8-card node", report)
+        self.assertIn("small: 8.8 GiB;", report)
+        self.assertIn("total:", report)
+        self.assertIn("start small:gpu:", report)
+
+    def test_pool_computed_from_kv_bytes_per_token(self):
+        memory = {"a": {"KV": 8192, "model": 2048, "compute": 1024},
+                  "b": {"KV": 4096, "model": 1024, "compute": 1024}}
+        pool = quickcal.pool_from_kv(memory, 8192, ["a", "b"], {"a": 12288, "b": 12288}, safety_mib=1024)
+        self.assertEqual(pool, 8192)
+
+    def test_pool_counts_sliding_window_cache_as_fixed(self):
+        # loaded at 8192 cells for both caches; SWA is 5x the global KV
+        memory = {"a": {"KV": 1000, "SWA_KV": 5000, "model": 9000, "compute": 500}}
+        swa = {"cells": 8192, "n_swa": 1024}
+        lumped = quickcal.pool_from_kv({"a": {"KV": 6000, "model": 9000, "compute": 500}}, 8192, ["a"], {"a": 16384}, safety_mib=1024)
+        pool = quickcal.pool_from_kv(memory, 8192, ["a"], {"a": 16384}, safety_mib=1024, swa=swa)
+        self.assertLess(lumped, 8192)
+        self.assertGreater(pool, 3 * lumped)
+        slots = min(8, pool // 8192)
+        swa_mib = 5000 / 8192 * (-(-(1024 * slots + 512) // 256) * 256)
+        self.assertLessEqual(9000 + 500 + swa_mib + 1000 / 8192 * pool + 1024, 16384 + 1)
+
+    def test_failed_confirm_keeps_production_record(self):
+        results = {"k": {"pool": 49408, "slots": 4}, "s": {"skip": True}, "small": {"pool": 4096}}
+        self.assertTrue(quickcal.keep_previous(results, "k", 8192))
+        self.assertFalse(quickcal.keep_previous(results, "s", 8192))
+        self.assertFalse(quickcal.keep_previous(results, "small", 8192))
+        self.assertFalse(quickcal.keep_previous(results, "missing", 8192))
+
+    def test_confirmation_batches_parallelize_disjoint_cards(self):
+        batches = quickcal.confirmation_batches([
+            {"device": "a", "id": 1}, {"device": "b", "id": 2}, {"device": "a,b", "id": 3},
+            {"device": "c", "id": 4}])
+        self.assertEqual({job["id"] for job in batches[0]}, {1, 2, 4})
+        self.assertEqual([job["id"] for job in batches[1]], [3])
+
+    def test_sweep_progression_and_noise_stop_rule(self):
+        self.assertEqual(quickcal.sweep_concurrencies(64), [1, 2, 4, 8, 12, 16, 24, 32, 64])
+        self.assertTrue(quickcal.should_continue_sweep(100, 96))
+        self.assertFalse(quickcal.should_continue_sweep(100, 94))
+
+    def test_slots_choose_highest_aggregate_within_pool(self):
+        curve = [{"concurrency": 1, "tg": 10}, {"concurrency": 2, "tg": 22},
+                 {"concurrency": 4, "tg": 38}, {"concurrency": 8, "tg": 35}]
+        self.assertEqual(quickcal.choose_slots(curve, 4 * 8192), 4)
+        self.assertEqual(quickcal.choose_slots(curve, 2 * 8192), 2)
+
+    def test_context_covers_32_full_streams(self):
+        self.assertEqual(quickcal.context_for_streams(32, 768, 256), 32768)
+
+    def test_sweep_stop_reasons(self):
+        self.assertEqual(quickcal.sweep_stop(100, 94), "aggregate fell")
+        self.assertEqual(quickcal.sweep_stop(None, 0, error=True), "server error")
+        self.assertEqual(quickcal.sweep_stop(None, 0, memory_limit=True), "memory")
+
+    def test_continuous_preview_releases_cards_immediately(self):
+        jobs = [
+            {"name": "slow-a", "device": "a", "duration": 10},
+            {"name": "short-b", "device": "b", "duration": 2},
+            {"name": "follow-b", "device": "b", "duration": 1},
+        ]
+        timeline = quickcal.schedule_lanes(jobs)
+        follow = next(item for item in timeline if item["job"]["name"] == "follow-b")
+        self.assertEqual(follow["start"], 2)
+        for index, left in enumerate(timeline):
+            for right in timeline[index + 1:]:
+                if quickcal.job_cards(left["job"]) & quickcal.job_cards(right["job"]):
+                    self.assertTrue(left["finish"] <= right["start"] or right["finish"] <= left["start"])
+
+    def test_multicard_job_never_overlaps_a_shared_card(self):
+        timeline = quickcal.schedule_lanes([
+            {"name": "a", "device": "a", "duration": 10},
+            {"name": "b", "device": "b", "duration": 2},
+            {"name": "ab", "device": "a,b", "duration": 3},
+        ])
+        for index, left in enumerate(timeline):
+            for right in timeline[index + 1:]:
+                if quickcal.job_cards(left["job"]) & quickcal.job_cards(right["job"]):
+                    self.assertTrue(left["finish"] <= right["start"] or right["finish"] <= left["start"])
+
+    def test_pairs_and_disjoint_single_lanes_start_together(self):
+        jobs = [
+            {"name": "pair", "device": "a,b", "duration": 10},
+            {"name": "single-c", "device": "c", "duration": 8},
+            {"name": "single-d", "device": "d", "duration": 8},
+        ]
+        timeline = quickcal.schedule_lanes(jobs)
+        self.assertEqual({item["job"]["name"] for item in timeline if item["start"] == 0},
+                         {"pair", "single-c", "single-d"})
+
+    def test_budget_does_not_start_run_that_would_cross_limit(self):
+        self.assertTrue(quickcal.budget_allows(20, 30, 50))
+        self.assertFalse(quickcal.budget_allows(20, 31, 50))
+
+    def test_incremental_save_runs_after_each_record(self):
+        records = {"one": 1}
+        snapshots = []
+        quickcal.save_incrementally(records, lambda value: snapshots.append(dict(value)))
+        records["two"] = 2
+        quickcal.save_incrementally(records, lambda value: snapshots.append(dict(value)))
+        self.assertEqual(snapshots, [{"one": 1}, {"one": 1, "two": 2}])
+
+    def test_yield_when_ack_is_withdrawn(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            ack = os.path.join(directory, "ack")
+            with open(ack, "w", encoding="utf-8") as stream:
+                stream.write("withdrawn")
+            old = {key: os.environ.get(key) for key in ("QUICKCAL_MAINTENANCE_ACK", "QUICKCAL_MAINTENANCE_TOKEN")}
+            try:
+                os.environ["QUICKCAL_MAINTENANCE_ACK"] = ack
+                os.environ["QUICKCAL_MAINTENANCE_TOKEN"] = "owned"
+                self.assertTrue(quickcal.yield_requested())
+            finally:
+                for key, value in old.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class RealJobShapeTest(unittest.TestCase):
+    def test_real_run_jobs_on_different_cards_run_together(self):
+        jobs = [{"model": "a", "config": {"device": "CUDA0"}, "duration": 10},
+                {"model": "a", "config": {"device": "CUDA1"}, "duration": 10}]
+        self.assertEqual(quickcal.job_cards(jobs[0]), {"CUDA0"})
+        timeline = quickcal.schedule_lanes(jobs)
+        self.assertEqual([item["start"] for item in timeline], [0.0, 0.0])
+
+    def test_jobs_without_a_device_never_share_a_fake_card(self):
+        self.assertEqual(quickcal.job_cards({"model": "a"}), set())
+
+
+class AlternativeSetTest(unittest.TestCase):
+    def test_model_needing_two_cards_also_gets_a_set_without_the_lead_card(self):
+        caps = {"CUDA0": 12000, "Vulkan1": 16000, "CUDA1": 11000}
+        sets = quickcal.candidate_sets_weight(17600, ["Vulkan1", "CUDA0", "CUDA1"], caps, False)
+        self.assertIn(["Vulkan1", "CUDA1"], sets)  # without the 4070
+        self.assertTrue(any("CUDA0" not in s for s in sets))
+        self.assertTrue(any("Vulkan1" not in s for s in sets))
+

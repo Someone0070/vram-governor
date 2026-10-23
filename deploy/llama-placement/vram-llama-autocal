@@ -19,6 +19,7 @@ if [ -z "${ROUTERS:-}" ]; then
 fi
 MAINTENANCE=${VRAM_LLAMA_MAINTENANCE_FILE:-/run/vram-llama-maintenance}
 ACK_WAIT=${MAINTENANCE_ACK_SECONDS:-15}
+BUDGET_SECONDS=${QUICKCAL_BUDGET_SECONDS:-900}
 # Match the installed timer rather than treating a gap between jobs as idle.
 IDLE_SECONDS=${CALIBRATION_IDLE_SECONDS:-$(systemctl cat vram-llama-autocal.timer | python3 -c '
 import re, sys
@@ -211,7 +212,8 @@ for unit in $units; do
     systemctl stop "$unit" || exit 1
 done
 if [ "$quick_pending" = 1 ]; then
-    setsid "$QUICKCAL" --missing &
+    QUICKCAL_MAINTENANCE_ACK="$MAINTENANCE.ack" QUICKCAL_MAINTENANCE_TOKEN="$token" \
+        setsid "$QUICKCAL" --missing --budget-seconds "$BUDGET_SECONDS" &
     child=$!
     wait "$child"
     status=$?

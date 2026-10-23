@@ -72,12 +72,23 @@ see the decisions and the estimates behind them.
 
 ## Quick calibration (minutes, automatic)
 
-`vram-llama-quickcal` measures each model in three placements (each GPU
-alone, one split; a 5-point split scan for a model that needs both GPUs):
-one ~5-20 s run each (load from RAM, an untimed warm-up, one 768-token job,
-four parallel jobs, and the per-device buffer sizes llama.cpp logs). Runs on
-different GPUs go in parallel and the next model is locked in RAM while the
-current one runs. A per-model fit predicts every ratio:
+`vram-llama-quickcal` measures each model on every card it fits alone and on
+the smallest greedy card set that fits models too large for one card. Cards
+are ranked by that model's recorded single-card speed (VRAM breaks ties and
+fills in when there is no record). A measured concurrency curve can permit
+one larger set when the smallest set reaches its stream-memory limit. Each
+set starts with a capacity-weighted split, then uses measured per-card
+buffers to derive an N-way split and tests at most one perturbation toward
+the fastest member. The run ceiling is `N + 3 * (MAX_SET_CARDS + 2)` (smallest set, one set without each of its cards, one larger): N single-card runs plus
+three split ratios for each of at most two sets. The candidate picker never
+enumerates subsets. Runs on disjoint cards start continuously, so singles and
+small sets keep the available cards busy. A dry-run summary reports per-model
+runs and the estimated timeline; `--simulate-timeline` prints estimates for
+synthetic 4- and 8-card mixed-GPU nodes using the configured model files,
+without querying GPUs.
+
+Each run loads from RAM, warms up, tests concurrent jobs, and records the
+per-device buffer sizes llama.cpp logs. A per-model fit predicts every ratio:
 
 | Quantity | Model (share s on the primary GPU) |
 |---|---|
@@ -91,8 +102,8 @@ boundaries no formula predicts (Gemma 4 26B: prompt 2180 tok/s at 56:44,
 134 at 52:48): a split far below the best measured one is excluded from the
 fit and its neighbourhood skipped. KV is sampled at two contexts to separate
 fixed sliding-window (SWA/iSWA) buffers from per-token growth. These estimates
-only rank candidates and seed the search: every eligible single-card or split
-placement gets a pool measured by real server loads, with MTP and its projector
+only rank candidates and seed the search: each selected eligible single-card
+or split placement gets a pool measured by real server loads, with MTP and its projector
 (including an image request) when present. The search doubles upward to the
 trained context or a failed load, then bisects to 256 tokens; load count grows
 logarithmically with context. It retains the router reserve, 1 GiB working room,
@@ -103,9 +114,8 @@ several times, and compute buffers can grow non-linearly. Old skip records
 without a measured pool are re-judged on the next `--missing` run; measured
 records are retained.
 
-Results per role go to the calibration cache: `gpu0` and `gpu1` (each GPU
-alone) and `split` (models that need both GPUs, or a split with 30% more
-context than either GPU). `vram-llama-autocal` (path unit on the models
+Results per role go to the calibration cache: `gpuN` (each GPU alone) and
+stable `gpusA-B-C` roles for accepted multi-card sets. `vram-llama-autocal` (path unit on the models
 directory and base presets, an hourly timer, at boot) calibrates whatever
 has no result for the current files, GPUs and llama.cpp build. Calibration,
 slot-cost measurement and automatic router resizing require a full timer

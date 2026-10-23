@@ -20,7 +20,7 @@ VG_LLAMA_ROLE, so the hand-made ones count):
   3. a router unit llama-<role>.service on port 8200+n, n from a stable
      table (/var/lib/vram-governor/route-ports.json),
   4. a node-agent llamacpp server entry, public port 9470+n through the
-     runtime tunnel (the LB's tunnel key allows 9470-9529); a multi-GPU
+     runtime tunnel, allocated from a stable table that grows with routes; a multi-GPU
      route runs on its lowest GPU with the others as companions, so the LB
      holds every card it uses,
   5. a tunnel forward.
@@ -47,7 +47,7 @@ TUNNEL = "/etc/systemd/system/vram-governor-runtime-tunnel.service"
 SERVER = os.environ.get("VG_LLAMA_SERVER", "/root/llama.cpp-mixed/build/bin/llama-server")
 UNIT_DIR = "/etc/systemd/system"
 MARK = "created by vram-gpu-onboard"
-SLOTS = 60  # route ports 8200-8259, public 9470-9529
+BASE_SLOTS = 60  # legacy minimum; allocation grows with discovered routes
 DRY = "--dry-run" in sys.argv
 
 UNIT = """[Unit]
@@ -269,7 +269,12 @@ def units_by_role():
     return found
 
 
-def port_slot(role, units):
+def route_slot_limit(card_count, route_count):
+    """Keep one stable port per route as the node grows beyond legacy range."""
+    return max(BASE_SLOTS, card_count + route_count + 1)
+
+
+def port_slot(role, units, card_count=0, route_count=0):
     """A stable slot n for a new route (port 8200+n, public 9470+n)."""
     try:
         table = json.load(open(PORTS))
@@ -277,14 +282,16 @@ def port_slot(role, units):
         table = {}
     # routes made before the table keep their ports
     for r, (_, port, _) in units.items():
-        if 8200 <= port < 8200 + SLOTS:
+        if port >= 8200:
             table.setdefault(r, port - 8200)
     if role not in table:
         used = set(table.values()) | {port - 8200 for _, port, _ in units.values()}
         # A second node behind the same LB tunnel user needs disjoint public
         # ports: VG_ROUTE_SLOT_BASE shifts where new routes start (default 0).
         base = int(os.environ.get("VG_ROUTE_SLOT_BASE", "0") or 0)
-        free = [n for n in range(base, SLOTS) if n not in used]
+        mine = [n - base for n in used if n >= base]
+        limit = max(route_slot_limit(card_count, route_count), max(mine, default=-1) + route_count + 1)
+        free = [n for n in range(base, base + limit) if n not in used]
         if not free:
             return None
         table[role] = free[0]
@@ -383,7 +390,7 @@ def main():
             unit, port, _ = units[role]
             public = None
         else:
-            slot = port_slot(role, units)
+            slot = port_slot(role, units, len(index_of), len(roles))
             if slot is None:
                 log(f"{role}: no free route port")
                 continue
