@@ -5,7 +5,8 @@ import { IncidentDesk, ResidencyRow, TargetPolicyCard, TransitionRow } from "./c
 import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTargets, routeName, sum, targetGPUs, tps, waitingStatuses, when } from "./helpers";
 import { describeJob, interrupted, JobTable, typicalByModel } from "./jobs";
 import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
-import type { FleetNode, Integrations, NodeEnrollment, NodePower, Overview, SmartPlug, Target } from "./types";
+import type { FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target } from "./types";
+import { PowerChip } from "./power";
 import { FleetPage } from "./fleet";
 import "./residency.css";
 import "./console.css";
@@ -31,39 +32,12 @@ function RigBox({node,data,plug,live,onOpen}:{node:FleetNode;data:Overview;plug?
   const used=sum(node.accelerators.map(g=>g.vram_used_mb)),total=sum(node.accelerators.map(g=>g.vram_total_mb));
   const loaded=[...new Set(nodeTargets(node,data.targets).flatMap(t=>t.resident_models||[]))];
   return <button className={`c-rig ${off?"off":""}`} onClick={onOpen}>
-    <div className="c-rig-h"><div><b>{node.name}</b><span className="c-sub">{node.observed.system?.cpu_model?.replace(/\(R\)|\(TM\)|CPU|@.*$/g,"").replace(/\s+/g," ").trim()||node.location_class}{node.observed.system?.ram_total_mb?` · ${gb(node.observed.system.ram_total_mb)} RAM`:""}</span></div><span className={`c-pill ${state.tone}`}>{state.label}</span></div>
+    <div className="c-rig-h"><div><b>{node.name}</b><span className="c-sub">{node.observed.system?.cpu_model?.replace(/\(R\)|\(TM\)|CPU|@.*$/g,"").replace(/\s+/g," ").trim()||node.location_class}{node.observed.system?.ram_total_mb?` · ${gb(node.observed.system.ram_total_mb)} RAM`:""}</span></div><div className="c-rig-pills"><span className={`c-pill ${state.tone}`}>{state.label}</span><PowerChip node={node}/></div></div>
     <div className="c-rig-gpus">{node.accelerators.map((g,i)=><div className="c-rg" key={g.id}><span><i style={{background:gpuColors[i%gpuColors.length]}}/>{gpuName(g.model)}</span><em>{Math.round(g.utilization_pct)}% · {g.power_draw_w!==undefined?`${Math.round(g.power_draw_w)} W`:"– W"} · {Math.round(g.temperature_c)}°C</em><div className="c-bar"><i style={{width:`${g.utilization_pct}%`}}/></div></div>)}
       {!node.accelerators.length&&<span className="c-sub">No GPUs reported.</span>}
       <span className="c-loaded">{loaded.length?`Loaded: ${loaded.slice(0,3).join(", ")}${loaded.length>3?` +${loaded.length-3}`:""}`:"Nothing loaded"}</span></div>
     <div className="c-rig-f"><div><span className="c-lbl">VRAM GB</span><b>{(used/1024).toFixed(used>=10240?0:1)}/{Math.round(total/1024)}</b></div><div><span className="c-lbl">tok/s</span><b>{live?tps(live):"–"}</b></div><div><span className="c-lbl">Wall</span><b>{plug?.reachable&&plug.active_power_w!==undefined?`${Math.round(plug.active_power_w)} W`:"–"}</b></div><div><span className="c-lbl">GPUs</span><b>{node.accelerators.length}</b></div></div>
   </button>;
-}
-
-const emptyPower=(node:FleetNode):NodePower=>({node_id:node.id,node_name:node.name,plug_configured:false,plug_control_enabled:false,poweroff_ssh_configured:false,poweroff_ssh_restart:false,plug_cut_delay_seconds:60,idle_off_seconds:0,burst_mode:"always_on",running_jobs:0,hang_recovery:{enabled:false,phase:"disabled",attempts_in_window:0},state:{phase:"unknown",phase_since:""}});
-function PowerPanel({node}:{node:FleetNode}){
-  const {data,refresh}=usePoll<NodePower>(`/admin/api/nodes/${encodeURIComponent(node.id)}/power`,emptyPower(node),2000);
-  const [action,setAction]=useState("");
-  const [typed,setTyped]=useState("");
-  const [busy,setBusy]=useState(false);
-  const [error,setError]=useState("");
-  const plugBlocked=data.plug_configured&&!data.plug_control_enabled;
-  const available=!plugBlocked;
-  const label=(value:string)=>value==="waiting_down"?"waiting for power-down":value==="cutting"?"cutting power":value.replaceAll("_"," ");
-  const cutDelay=data.plug_cut_delay_seconds||60;
-  const delayLabel=cutDelay%60===0?`${cutDelay/60} min`:`${cutDelay} sec`;
-  const actionText=(a:string)=>a==="mode_burst"?`Enable burst mode for ${node.name}. The controller may power it on when queued demand justifies startup and power it down after idle.`:a==="mode_always_on"?`Set ${node.name} to always on. Automatic startup and idle shutdown will stop.`:a==="power_on"?`Power on ${node.name} using its smart plug.`:a==="shutdown_soft_then_plug"?data.plug_control_enabled?`Stop new jobs on ${node.name}, let its running jobs drain, issue host poweroff through the configured restricted SSH key, wait until SSH and ICMP stop responding, then cut wall power after ${cutDelay} seconds.`:`Issue host poweroff to ${node.name} through the configured restricted SSH key after draining running jobs. No smart plug is configured, so power will remain connected.`:a==="restart"?`Restart ${node.name} through the configured restricted SSH key. Wall power will remain connected.`:`Immediately switch off the smart plug for ${node.name}. Unsaved work and running jobs may be lost.`;
-  async function confirmAction(){setBusy(true);setError("");try{if(action.startsWith("mode_")){await api(`/admin/api/nodes/${encodeURIComponent(node.id)}/power-mode`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:action==="mode_burst"?"burst":"always_on"})})}else{await api(`/admin/api/nodes/${encodeURIComponent(node.id)}/power`,{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({action,confirm:true,confirm_node_name:typed})})}setAction("");setTyped("");refresh()}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
-  function toggleMode(){setAction(data.burst_mode==="burst"?"mode_always_on":"mode_burst");setTyped("");setError("")}
-  const phaseTone=["on","booting"].includes(data.state.phase)?"p-run":["draining","shutting_down","waiting_down","cutting","powering_on"].includes(data.state.phase)?"p-wait":data.state.phase==="off"?"p-idle":"p-fail";
-  return <div className="vg-power-panel">
-    <div className="vg-power-top"><span className={`c-pill ${phaseTone}`}>{label(data.state.phase||"unknown")}</span><span className="c-sub">since {data.state.phase_since?when(data.state.phase_since):"unknown"}{data.state.last_decision?` · ${data.state.last_decision}`:""}</span></div>
-    <div className="vg-power-controls"><label className="vg-burst-toggle"><input type="checkbox" checked={data.burst_mode==="burst"} disabled={busy||!data.plug_control_enabled||(data.burst_mode!=="burst"&&!data.poweroff_ssh_configured)} onChange={()=>void toggleMode()}/> Burst mode</label><span className="c-sub">{data.burst_mode==="burst"&&data.disabled_reason?data.disabled_reason:data.plug_control_enabled?data.burst_mode==="burst"?"Automatic startup for queued demand; powers down after idle.":data.poweroff_ssh_configured?"Always on; automatic startup and idle shutdown are off.":"Burst mode needs valid poweroff_ssh configuration.":data.disabled_reason||"Burst mode needs an enabled smart plug."}</span>
-      {available&&(data.plug_control_enabled||data.poweroff_ssh_configured)&&<select className="c-select" aria-label={`Power actions for ${node.name}`} value="" disabled={busy} onChange={e=>{setAction(e.target.value);setError("")}}><option value="" disabled>Power…</option>{data.plug_control_enabled&&<><option value="power_on">Power on</option><option value="plug_off">Cut power at the wall now</option></>}{data.poweroff_ssh_configured&&<option value="shutdown_soft_then_plug">{data.plug_control_enabled?`Shut down: software, cut power ${delayLabel} after SSH / ICMP stop`:"Shut down (software only)"}</option>}{data.poweroff_ssh_restart&&<option value="restart">Restart (software)</option>}</select>}
-      {plugBlocked&&<span className="c-bad">Power controls unavailable: smart plug control_enabled is false.</span>}
-    </div>
-    {error&&<p role="alert" className="c-bad">{error}</p>}
-    {action&&<div className="vg-power-backdrop"><section className="vg-power-dialog" role="alertdialog" aria-modal="true" aria-labelledby={`power-title-${node.id}`}><h2 id={`power-title-${node.id}`}>Confirm power action</h2><p><b>{actionText(action)}</b></p><p><b>{data.running_jobs} running {data.running_jobs===1?"job":"jobs"}</b> on {node.name} {action==="shutdown_soft_then_plug"?"will drain first.":action==="plug_off"?"will be interrupted.":action==="restart"?"may be interrupted by the restart.":"will not be interrupted."}</p>{action!=="plug_off"&&<p>{action.startsWith("mode_")?"This power mode change is manual and overrides any current automatic choice.":"This manual action overrides burst automation until you change the power mode again."}</p>}{action==="plug_off"&&<label className="vg-type-confirm">Type <b>{node.name}</b> to confirm<input autoFocus value={typed} onChange={e=>setTyped(e.target.value)} /></label>}{error&&<p role="alert" className="c-bad">{error}</p>}<div className="c-actions"><button className="c-btn ghost" disabled={busy} onClick={()=>{setAction("");setTyped("")}}>Cancel</button><button className={`c-btn ${action==="plug_off"?"danger":"primary"}`} disabled={busy||(action==="plug_off"&&typed!==node.name)} onClick={()=>void confirmAction()}>{busy?"Working…":"Confirm"}</button></div></section></div>}
-  </div>;
 }
 
 type Attention={tone:string;label:string;text:React.ReactNode;action?:[string,string]};
@@ -95,7 +69,7 @@ function FarmPage({data,plugs,typical,now,go}:{data:Overview;plugs:SmartPlug[];t
     <Strip items={[["GPUs online",<>{online} <small>/ {gpus.length}</small></>],["VRAM in use",<>{gb(sum(gpus.map(g=>g.vram_used_mb)))} <small>/ {gb(sum(gpus.map(g=>g.vram_total_mb)))}</small></>],["Generating now",<>{tps(sum([...live.values()]))} <small>tok/s</small></>],["Running",`${data.workloads.filter(j=>j.status==="running").length}`],["Waiting",`${data.workloads.filter(j=>waitingStatuses.has(j.status)).length}`,data.workloads.some(j=>waitingStatuses.has(j.status))?"var(--amber)":undefined],["Wall power",wall?<>{Math.round(wall)} <small>W</small></>:"–"]]}/>
     {attention.length>0&&<section className="c-card"><div className="c-card-h"><h2>Needs attention</h2><span className="c-sub">{attention.length} item{attention.length>1?"s":""}</span></div>
       {attention.map((a,i)=><div className="c-attn" key={i}><span className={`c-pill ${a.tone}`}>{a.label}</span><span>{a.text}</span>{a.action&&<button className="c-btn ghost" onClick={()=>go(a.action![1])}>{a.action[0]}</button>}</div>)}</section>}
-    <div className="c-farm">{data.nodes.map(node=><div className="vg-node-card" key={node.id}><RigBox node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} live={live.get(node.id)||0} onOpen={()=>go(`#rig/${node.id}/stats`)}/><PowerPanel node={node}/></div>)}
+    <div className="c-farm">{data.nodes.map(node=><RigBox node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} live={live.get(node.id)||0} onOpen={()=>go(`#rig/${node.id}/stats`)} key={node.id}/>)}
       <div className="c-add"><b>Add a rig</b><span className="c-sub">Install the node agent on a machine; it joins with the enrollment token, shows up here, and gets calibrated automatically.</span></div></div>
     <section className="c-card"><div className="c-card-h"><h2>Running now</h2><span className="c-sub">across the whole farm · tok/s measured live</span></div>
       <JobTable views={active.slice(0,40).map(j=>describeJob(j,data,typical,now))} now={now} empty="The farm is idle. New work shows up here as it is placed."/></section>
@@ -206,7 +180,7 @@ function Admin(){
       <div className={`c-live ${error?"bad":""}`}><i/>{error?"TELEMETRY DEGRADED":"CONTROL ONLINE"}</div></header>
     <main className="c-main">{error&&<p className="c-bad banner">{error}</p>}
       {route.view==="farm"&&<FarmPage data={data} plugs={plugs} typical={typical} now={now} go={go}/>}
-      {route.view==="rig"&&(node?<><PowerPanel node={node}/><RigPage node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} tab={route.tab} typical={typical} now={now} refresh={both} go={go}/></>:<div className="c-empty">{data.nodes.length?"That rig is not registered.":"Loading…"} <button className="c-btn ghost" onClick={()=>go("#farm")}>Back to the farm</button></div>)}
+      {route.view==="rig"&&(node?<RigPage node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} tab={route.tab} typical={typical} now={now} refresh={both} go={go}/>:<div className="c-empty">{data.nodes.length?"That rig is not registered.":"Loading…"} <button className="c-btn ghost" onClick={()=>go("#farm")}>Back to the farm</button></div>)}
       {route.view==="fleet"&&<FleetPage/>}
       {route.view==="jobs"&&<JobsPage data={data} typical={typical} now={now} filter={jobFilter} go={go}/>}
       {route.view==="models"&&<ModelsPage data={data} go={go} refresh={refresh}/>}

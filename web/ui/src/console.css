@@ -62,7 +62,7 @@
 .c-bar i.v{background:var(--violet)}.c-bar i.c{background:var(--cyan)}.c-bar i.a{background:var(--amber)}
 @media(prefers-reduced-motion:no-preference){.c-bar i{transition:width .4s}}
 
-.c-btn{background:var(--indigo);color:#fff!important;padding:7px 14px;border-radius:8px;font-weight:600;font-size:13px;border:0;white-space:nowrap}
+.c-root .c-btn{background:var(--indigo);color:#fff!important;padding:7px 14px;border-radius:8px;font-weight:600;font-size:13px;border:0;white-space:nowrap}
 .c-btn.ghost{background:transparent;border:1px solid var(--line);color:var(--quiet)!important;font-weight:500}
 .c-btn.ghost:hover:not(:disabled){border-color:#3f3f46;color:#fff!important}
 .c-btn.danger{background:transparent;border:1px solid #7f1d1d;color:var(--red)!important}
@@ -83,26 +83,13 @@
 
 /* farm */
 .c-farm{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr));gap:16px}
-.vg-node-card{display:grid;align-content:start;gap:8px;min-width:0}
-.vg-power-panel{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:11px 13px;display:grid;gap:10px}
-.vg-power-top{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
-.vg-power-top .c-sub{font-size:11px}
-.vg-power-controls{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px 12px;font-size:12px}
-.vg-power-controls>.c-select{grid-column:1/-1;justify-self:start}
-.vg-burst-toggle{display:flex;align-items:center;gap:7px;font-weight:600;white-space:nowrap}
-.vg-burst-toggle input{accent-color:var(--green,#45957a)}
-.vg-power-backdrop{position:fixed;inset:0;background:#10182099;z-index:1000;display:grid;place-items:center;padding:20px}
-.vg-power-dialog{width:min(100%,520px);background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:22px;box-shadow:0 18px 60px #0005;display:grid;gap:10px}
-.vg-power-dialog h2{margin:0;font-size:18px}
-.vg-power-dialog p{margin:0;line-height:1.5}
-.vg-type-confirm{display:grid;gap:6px;font-size:13px}
-.vg-type-confirm input{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:9px;font:inherit}
 .c-rig{text-align:left;display:grid;grid-template-rows:auto 1fr auto;background:var(--panel);border:1px solid var(--line)!important;border-radius:10px;padding:0;transition:border-color .15s,transform .15s}
 .c-rig:hover{border-color:#3730a3!important}
 @media(prefers-reduced-motion:no-preference){.c-rig:hover{transform:translateY(-2px)}}
 .c-rig.off{opacity:.6}
 .c-rig-h{display:flex;justify-content:space-between;align-items:start;gap:10px;padding:14px 16px 10px}
 .c-rig-h b{font-size:15px;display:block}
+.c-rig-pills{display:grid;gap:4px;justify-items:end}
 .c-rig-gpus{display:grid;gap:10px;padding:4px 16px 14px;align-content:start}
 .c-rg{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:center}
 .c-rg span{font-size:12px;color:var(--quiet);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
@@ -182,6 +169,14 @@
 .c-ctl-row:last-of-type{border-bottom:0}
 .c-ctl-row p{margin:2px 0 0;color:var(--muted);font-size:12px;max-width:60ch}
 .c-ctl-row b{font-size:14px}
+/* confirmation dialog (ConfirmDialog in common.tsx) */
+.c-dialog-bg{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:16px;background:rgba(11,13,16,.8);backdrop-filter:blur(4px)}
+.c-dialog{width:min(100%,520px);display:grid;gap:12px;padding:18px 20px;background:var(--panel);border:1px solid var(--line);border-radius:10px;color:var(--quiet);font-size:13px}
+.c-dialog h2{color:var(--text)}
+.c-dialog p{margin:0;line-height:1.5}
+.c-dialog b{color:var(--text);font-weight:600}
+.c-dialog-type{display:grid;gap:6px;font-size:12px;color:var(--muted)}
+.c-dialog .c-actions{justify-content:flex-end;margin-top:4px}
 .c-root .vg-residency-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px}
 
 @media(max-width:1000px){.c-gpu-row{grid-template-columns:repeat(3,minmax(0,1fr))}.c-gname{grid-column:1/-1}}

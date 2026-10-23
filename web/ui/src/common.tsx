@@ -1,4 +1,4 @@
-import React, { FormEvent, ReactNode, useEffect, useRef, useState } from "react";
+import React, { FormEvent, ReactNode, useEffect, useId, useRef, useState } from "react";
 import "./style.css";
 
 export type Workload = {
@@ -43,3 +43,16 @@ export function Shell({title,section,children}:{title:string;section:string;chil
 export function Status({value}:{value:string}) { return <span className={`status ${value}`}>{value.replaceAll("_"," ")}</span> }
 
 export function usePoll<T>(path:string|null, initial:T, interval=2000) { const [data,setData]=useState(initial); const [error,setError]=useState(""); const refresh=()=>{if(!path)return;api<T>(path).then(v=>{setData(v);setError("")}).catch(e=>setError(e.message))}; useEffect(()=>{if(!path)return;refresh();const id=setInterval(refresh,interval);return()=>clearInterval(id)},[path]); return {data,error,refresh}; }
+
+/** The one confirmation dialog for actions that change hardware or interrupt work. Pass typeToConfirm only for irreversible cuts. */
+export function ConfirmDialog({title,children,confirmLabel="Confirm",danger=false,typeToConfirm,busy=false,error="",onConfirm,onCancel}:{title:string;children:ReactNode;confirmLabel?:string;danger?:boolean;typeToConfirm?:string;busy?:boolean;error?:string;onConfirm:(typed:string)=>void;onCancel:()=>void}) {
+  const [typed,setTyped]=useState(""); const id=useId();
+  useEffect(()=>{const onKey=(e:KeyboardEvent)=>{if(e.key==="Escape"&&!busy)onCancel()};addEventListener("keydown",onKey);return()=>removeEventListener("keydown",onKey)},[busy,onCancel]);
+  const blocked=busy||(typeToConfirm!==undefined&&typed!==typeToConfirm);
+  return <div className="c-dialog-bg" onClick={e=>{if(e.target===e.currentTarget&&!busy)onCancel()}}><section className="c-dialog" role="alertdialog" aria-modal="true" aria-labelledby={id}>
+    <h2 id={id}>{title}</h2>{children}
+    {typeToConfirm!==undefined&&<label className="c-dialog-type">Type <b>{typeToConfirm}</b> to confirm<input autoFocus value={typed} onChange={e=>setTyped(e.target.value)}/></label>}
+    {error&&<p role="alert" className="c-bad">{error}</p>}
+    <div className="c-actions"><button className="c-btn ghost" disabled={busy} onClick={onCancel} autoFocus={typeToConfirm===undefined}>Cancel</button><button className={`c-btn ${danger?"danger":""}`} disabled={blocked} onClick={()=>onConfirm(typed)}>{busy?"Working…":confirmLabel}</button></div>
+  </section></div>;
+}
