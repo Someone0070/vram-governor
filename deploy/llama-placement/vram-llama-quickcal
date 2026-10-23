@@ -223,6 +223,14 @@ def keep_previous(results, key, needed):
     return not previous.get("skip") and previous.get("pool", 0) >= needed
 
 
+def previous_is_larger(results, key, record):
+    """A smaller confirm does not replace a larger record that served
+    production: the probe can be refused for reasons that do not affect the
+    router (gemma split was confirmed at 23886 x2 while 49408 x4 ran fine)."""
+    previous = results.get(key) or {}
+    return bool(record) and not previous.get("skip") and previous.get("pool", 0) > record.get("pool", 0)
+
+
 def confirmation_batches(jobs):
     """Greedily group routes whose card sets do not overlap."""
     batches = []
@@ -1230,7 +1238,11 @@ def main():
 
                 def fits(pool):
                     preset.update({"ctx-size": str(pool), "parallel": str(max(1, min(8, pool // 8192))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
-                    return P.loads_on_gpus(path, preset, options, capacities=capacities, port=port)
+                    why = []
+                    ok = P.loads_on_gpus(path, preset, options, capacities=capacities, port=port, why=why)
+                    if not ok:
+                        print(f"  {model} {config['device']} pool {pool} x{preset['parallel']}: load refused: {'; '.join(why) or 'unknown'}", flush=True)
+                    return ok
 
                 pool = pool_from_kv(measured["memory"], measured.get("context", TEST_CONTEXT), config["device"].split(","), capacities, swa=measured.get("swa"))
                 pool = min(trained, pool)
@@ -1266,6 +1278,9 @@ def main():
                     single_confirmations[futures[future]] = future.result()
         for device, role in single_roles.items():
             record = single_confirmations.get(role)
+            if previous_is_larger(results, P.role_key(role, model, path, cards), record):
+                print(f"  {model} {role}: confirmed {record['pool']} < previous {results[P.role_key(role, model, path, cards)]['pool']}, kept the previous record", flush=True)
+                record = results[P.role_key(role, model, path, cards)]
             if record:
                 singles[role] = record
                 results[P.role_key(role, model, path, cards)] = record
@@ -1306,7 +1321,9 @@ def main():
             loaded = [route_confirmations[role]] if route_confirmations.get(role) else []
             record = max(loaded, key=lambda r: (r["jobs"], r["pool"]), default=None)
             key = P.role_key(role, model, path, cards, routes[role])
-            if record and (not singles or record["pool"] >= largest_pool(record) * 1.3 or record.get("tgN", record["tg1"]) >= fastest * 1.15):
+            if previous_is_larger(results, key, record):
+                print(f"  {model} {role}: confirmed {record['pool']} < previous {results[key]['pool']}, kept the previous record", flush=True)
+            elif record and (not singles or record["pool"] >= largest_pool(record) * 1.3 or record.get("tgN", record["tg1"]) >= fastest * 1.15):
                 results[key] = record
             elif not record and keep_previous(results, key, needed):
                 print(f"  {model} {role}: confirm failed, kept the previous record", flush=True)

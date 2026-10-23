@@ -756,7 +756,7 @@ def _test_image():
 TEST_IMAGE = _test_image()
 
 
-def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_probe=None, port=8098):
+def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_probe=None, port=8098, why=None):
     """Start llama-server with these preset keys: healthy with every layer on the GPUs?"""
     # -lv 4: the "offloaded N/M layers" line is debug-level output.
     args = [SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-lv", "4"]
@@ -890,10 +890,19 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
             kinds["projector"] = os.path.getsize(projector) / (1 << 20)
     if memory is not None:
         memory.update(buffers)
+    reasons = [] if healthy else ["server not healthy" + (": " + log[-1].strip()[:160] if log else "")]
     # The router reserve and 1 GiB working room must survive the real load.
-    if capacities is not None and any(sum(buffers.get(d, {}).values()) > capacities[d] - 1024 for d in preset["device"].split(",")):
-        healthy = False
+    if capacities is not None:
+        for d in preset["device"].split(","):
+            used = sum(buffers.get(d, {}).values())
+            if used > capacities[d] - 1024:
+                healthy = False
+                reasons.append(f"{d} needs {used:.0f} MiB > {capacities[d]} - 1024 MiB")
     offloaded = [m.groups() for m in (re.search(r"offloaded (\d+)/(\d+) layers", line) for line in log) if m]
+    if not offloaded or not all(a == b for a, b in offloaded):
+        reasons.append("layers not all on GPUs: " + (", ".join("/".join(o) for o in offloaded) or "no offload line"))
+    if why is not None:
+        why.extend(reasons)
     return healthy and bool(offloaded) and all(a == b for a, b in offloaded)
 
 

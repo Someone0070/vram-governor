@@ -10,7 +10,7 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "_job_priority", "schedule_lanes", "context_for_streams", "sweep_stop",
          "yield_requested", "budget_allows", "measured_run_seconds", "save_incrementally", "slot_file_identity",
          "slot_cost_cached", "import_slot_cost_records", "split_from_memory",
-         "pool_from_kv", "keep_previous", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
+         "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
          "split_perturbation", "available_calibration_port", "route_for"}
 module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names], type_ignores=[])
@@ -166,6 +166,13 @@ class SweepTests(unittest.TestCase):
         body = src[start:src.index(chr(10) + "def ", start + 10)]
         self.assertNotIn("127.0.0.1:8098", body)
         self.assertIn('"--port", str(port)', body)
+
+    def test_smaller_confirm_keeps_larger_production_record(self):
+        results = {"k": {"pool": 49408, "slots": 4}, "s": {"skip": True}}
+        self.assertTrue(quickcal.previous_is_larger(results, "k", {"pool": 23886}))
+        self.assertFalse(quickcal.previous_is_larger(results, "k", {"pool": 60000}))
+        self.assertFalse(quickcal.previous_is_larger(results, "s", {"pool": 100}))
+        self.assertFalse(quickcal.previous_is_larger(results, "missing", {"pool": 100}))
 
     def test_budget_never_blocks_the_first_run(self):
         self.assertTrue(quickcal.budget_allows(64, 676, 600, started_any=False))
