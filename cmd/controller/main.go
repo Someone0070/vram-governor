@@ -411,6 +411,7 @@ func main() {
 	if burstStateDir == "" {
 		burstStateDir = filepath.Join("/var/lib/vram-governor", "burst")
 	}
+	burstEngines := map[string]*workloads.BurstController{}
 	for _, node := range cfg.BurstNodes {
 		ip := net.ParseIP(node.PoweroffSSH.Host)
 		sshValid := ip != nil && ip.IsPrivate() && node.PoweroffSSH.User != "" && node.PoweroffSSH.KeyFile != "" && node.PoweroffSSH.KnownHosts != ""
@@ -447,6 +448,47 @@ func main() {
 			continue
 		}
 		srv.SetBurstController(node.NodeID, engine)
+		burstEngines[node.NodeID] = engine
+		go engine.Run(serviceCtx)
+	}
+	for _, plugConfig := range cfg.SmartPlugs {
+		rc := plugConfig.HangRecovery
+		if !rc.Enabled {
+			continue
+		}
+		var nodeID string
+		for _, node := range cfg.BurstNodes {
+			if node.Plug == plugConfig.NodeID {
+				nodeID = node.NodeID
+				break
+			}
+		}
+		if nodeID == "" {
+			nodeID = plugConfig.NodeID
+		}
+		var disabled string
+		disabled = rc.DisabledReason
+		if !plugConfig.ControlEnabled {
+			disabled = "hang recovery requires control_enabled: true"
+		}
+		if plugConfig.PowersController {
+			disabled = "hang recovery is forbidden because this plug powers the controller"
+		}
+		if rc.Host == "" {
+			disabled = "hang recovery requires a host address"
+		}
+		fleet := controllerHangFleet{nodes: controllerStore, nodeID: nodeID, burst: burstEngines[nodeID], plugURL: plugConfig.URL}
+		engine, err := workloads.NewHangRecoveryController(workloads.HangRecoveryConfig{NodeID: nodeID, Host: rc.Host, ProbePorts: rc.ProbePorts, SuspectAfter: time.Duration(rc.SuspectAfterSeconds) * time.Second, OffDuration: time.Duration(rc.OffSeconds) * time.Second, BootGrace: time.Duration(rc.BootGraceSeconds) * time.Second, MaxCycles: rc.MaxCyclesPerWindow, Window: time.Duration(rc.WindowSeconds) * time.Second, DisabledReason: disabled}, filepath.Join(burstStateDir, nodeID+".hang.json"), api.TasmotaPower{Plug: plugConfig}, fleet, nil, nil, log,
+			func(ctx context.Context, id, action string) error {
+				payload, _ := json.Marshal(map[string]string{"node_id": id, "action": action, "source": "hang_recovery"})
+				return controllerStore.AppendAuditEvent(ctx, &domain.AuditEvent{ID: fmt.Sprintf("evt-hang-%d", time.Now().UnixNano()), Timestamp: time.Now().UTC(), ActorID: "system", Type: "node.power.action", Severity: "critical", Payload: payload})
+			},
+			func(id, reason string) { log.Error("automatic hang recovery alert", "node_id", id, "reason", reason) })
+		if err != nil {
+			log.Error("hang recovery initialization failed", "node_id", nodeID, "error", err)
+			continue
+		}
+		srv.SetHangRecovery(nodeID, engine)
 		go engine.Run(serviceCtx)
 	}
 	jobsMgr.Start(serviceCtx)
@@ -472,6 +514,44 @@ type controllerBurstFleet struct {
 	nodes      store.NodeStore
 	workloads  *workloads.Manager
 	plugNodeID string
+}
+
+type controllerHangFleet struct {
+	nodes   store.NodeStore
+	nodeID  string
+	burst   *workloads.BurstController
+	plugURL string
+}
+
+func (f controllerHangFleet) Connected(ctx context.Context, id string) (bool, error) {
+	n, e := f.nodes.GetNode(ctx, id)
+	if e != nil {
+		return false, e
+	}
+	return n.Observed.Connectivity == domain.ConnectivityConnected, nil
+}
+func (f controllerHangFleet) IntentionalOff(ctx context.Context, id string) (bool, string, error) {
+	if api.PlugActionCoolingDown(f.plugURL, 2*time.Minute) {
+		return true, "power action is in progress or within its cooldown", nil
+	}
+	if f.burst != nil {
+		s := f.burst.State()
+		switch s.Phase {
+		case workloads.BurstOff, workloads.BurstPoweringOn, workloads.BurstBooting, workloads.BurstShuttingDown, workloads.BurstWaitingDown, workloads.BurstCutting:
+			return true, "burst controller phase " + string(s.Phase), nil
+		}
+		if s.Override == "manual" && time.Since(s.PhaseSince) < 2*time.Minute {
+			return true, "manual power action is in cooldown", nil
+		}
+	}
+	n, e := f.nodes.GetNode(ctx, id)
+	if e != nil {
+		return false, "", e
+	}
+	if n.Observed.Connectivity == domain.ConnectivityOffline {
+		return true, "node is intentionally offline", nil
+	}
+	return false, "", nil
 }
 
 func (f controllerBurstFleet) PlugMatchesNode(id string) bool { return f.plugNodeID == id }

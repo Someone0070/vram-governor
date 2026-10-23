@@ -102,6 +102,9 @@ type Server struct {
 		ManualPower(context.Context, string) error
 		SetMode(context.Context, string) error
 	}
+	hangRecoveryControllers map[string]interface {
+		State() workloads.HangRecoveryState
+	}
 	nodeConnections  map[string]*nodeConnection
 	telemetryMu      sync.RWMutex
 	telemetryHistory map[string][]telemetrySnapshot
@@ -113,6 +116,26 @@ type Server struct {
 	mux              *http.ServeMux
 
 	modelReconnectDeadlines map[string]time.Time
+}
+
+func (s *Server) SetHangRecovery(nodeID string, controller interface {
+	State() workloads.HangRecoveryState
+}) {
+	s.burstMu.Lock()
+	defer s.burstMu.Unlock()
+	if s.hangRecoveryControllers == nil {
+		s.hangRecoveryControllers = make(map[string]interface {
+			State() workloads.HangRecoveryState
+		})
+	}
+	s.hangRecoveryControllers[nodeID] = controller
+}
+func (s *Server) hangRecovery(nodeID string) interface {
+	State() workloads.HangRecoveryState
+} {
+	s.burstMu.RLock()
+	defer s.burstMu.RUnlock()
+	return s.hangRecoveryControllers[nodeID]
 }
 
 type powerActionRecord struct{ NodeID, Action string }

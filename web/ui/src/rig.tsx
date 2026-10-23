@@ -3,7 +3,7 @@ import { api, Status, usePoll } from "./common";
 import { RuntimeControlCard } from "./controls";
 import { clock, duration, gb, gpuChip, gpuIndex, gpuName, kTokens, median, nodeJobs, nodeTargets, rate, routeName, sum, targetGPUs, timeOf, tps, waitingStatuses, when } from "./helpers";
 import { describeJob, JobTable, type Typical } from "./jobs";
-import type { Accelerator, FleetNode, Overview, SmartPlug, TelemetryHistory, TelemetrySnapshot } from "./types";
+import type { Accelerator, FleetNode, NodePower, Overview, SmartPlug, TelemetryHistory, TelemetrySnapshot } from "./types";
 
 export const rigTabs=[["stats","Stats"],["models","Models"],["jobs","Jobs"],["logs","Logs"],["hardware","Hardware"],["power","Power & control"]] as const;
 export type RigTab=typeof rigTabs[number][0];
@@ -162,6 +162,7 @@ function HardwareTab({node}:{node:FleetNode}){
 }
 
 function PowerTab({node,data,plug,refresh}:{node:FleetNode;data:Overview;plug?:SmartPlug;refresh:()=>void}){
+  const {data:power}=usePoll<NodePower>(`/admin/api/nodes/${encodeURIComponent(node.id)}/power`,{node_id:node.id,node_name:node.name,plug_configured:false,plug_control_enabled:false,poweroff_ssh_configured:false,poweroff_ssh_restart:false,plug_cut_delay_seconds:0,idle_off_seconds:0,burst_mode:"always_on",running_jobs:0,hang_recovery:{enabled:false,phase:"disabled",attempts_in_window:0},state:{phase:"unknown",phase_since:""}},5000);
   const [busy,setBusy]=useState(""),[message,setMessage]=useState<{ok:boolean;text:string}|null>(null);
   const running=nodeJobs(node,data.workloads).filter(j=>j.status==="running").length;
   const accepts=node.scheduling_state==="enabled";
@@ -170,6 +171,7 @@ function PowerTab({node,data,plug,refresh}:{node:FleetNode;data:Overview;plug?:S
   const kv=(label:string,value?:number,unit="")=><><span>{label}</span><b>{value===undefined?"not reported":`${value}${unit}`}</b></>;
   return <div className="c-two">
     <section className="c-card"><div className="c-card-h"><h2>Wall plug</h2>{plug?<span className={`c-pill ${plug.reachable?(plug.power==="ON"?"p-run":"p-idle"):"p-fail"}`}>{plug.reachable?plug.power:"Unreachable"}</span>:<span className="c-sub">none mapped</span>}</div>
+      <div className="c-kv"><span>Hang recovery</span><b>{power.hang_recovery.enabled?`${power.hang_recovery.phase} · ${power.hang_recovery.attempts_in_window} cycles${power.hang_recovery.last_cycle?` · last ${timeOf(power.hang_recovery.last_cycle)}`:""}${power.hang_recovery.reason?` · ${power.hang_recovery.reason}`:""}`:power.hang_recovery.reason||"Disabled"}</b></div>
       {plug?<div className="c-kv">{kv("Power now",plug.active_power_w," W")}{kv("Voltage",plug.voltage_v," V")}{kv("Current",plug.current_a," A")}{kv("Power factor",plug.power_factor)}{kv("Today",plug.energy_today_kwh," kWh")}{kv("Yesterday",plug.energy_yesterday_kwh," kWh")}{kv("Total",plug.energy_total_kwh," kWh")}</div>:<div className="c-empty">Map a Tasmota plug to this rig in the controller config to see wall power and switch it.</div>}
       {plug?.error&&<p className="c-bad c-pad">{plug.error}</p>}</section>
     <section className="c-card"><div className="c-card-h"><h2>Control</h2></div>

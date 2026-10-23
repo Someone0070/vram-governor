@@ -113,6 +113,45 @@ func TestSmartPlugConfigRejectsUntrustedEndpoints(t *testing.T) {
 	}
 }
 
+func TestHangRecoveryConfigDefaultsAndPerPlugDisableReasons(t *testing.T) {
+	base := "auth:\n  credentials: []\nsmart_plugs:\n  - node_id: worker\n    url: http://10.0.0.43\n    control_enabled: true\n    hang_recovery:\n      enabled: true\n      host: worker-host\n"
+	cfg, err := LoadConfig(writeConfig(t, base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := cfg.SmartPlugs[0].HangRecovery
+	if r.DisabledReason != "" || len(r.ProbePorts) != 1 || r.ProbePorts[0] != 22 || r.SuspectAfterSeconds != 300 || r.OffSeconds != 15 || r.BootGraceSeconds != 600 || r.MaxCyclesPerWindow != 2 || r.WindowSeconds != 21600 {
+		t.Fatalf("defaults=%+v", r)
+	}
+	for _, tc := range []struct{ name, field, reason string }{{"controller plug", "powers_controller: true", "hang recovery is forbidden"}, {"control disabled", "control_enabled: false", "requires control_enabled"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := base
+			if tc.name == "controller plug" {
+				body = strings.Replace(base, "    control_enabled: true", "    control_enabled: true\n    "+tc.field, 1)
+			} else {
+				body = strings.Replace(base, "    control_enabled: true", "    "+tc.field, 1)
+			}
+			c, e := LoadConfig(writeConfig(t, body))
+			if e != nil {
+				t.Fatal(e)
+			}
+			if !strings.Contains(c.SmartPlugs[0].HangRecovery.DisabledReason, tc.reason) {
+				t.Fatalf("recovery reason=%q", c.SmartPlugs[0].HangRecovery.DisabledReason)
+			}
+		})
+	}
+	t.Run("invalid host disables only recovery", func(t *testing.T) {
+		body := strings.Replace(base, "host: worker-host", "host: http://worker", 1)
+		c, e := LoadConfig(writeConfig(t, body))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if c.SmartPlugs[0].HangRecovery.DisabledReason != "hang recovery host must be an IP address or hostname" {
+			t.Fatalf("reason=%q", c.SmartPlugs[0].HangRecovery.DisabledReason)
+		}
+	})
+}
+
 func TestAdminSmartPlugRequiresAdminAndSafeExplicitPower(t *testing.T) {
 	state, commands := "ON", 0
 	device := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

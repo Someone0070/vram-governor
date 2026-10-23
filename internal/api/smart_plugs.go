@@ -43,6 +43,42 @@ type SmartPlugStatus struct {
 var plugValue = regexp.MustCompile(`(?is)<td[^>]*>\s*([-+]?[0-9]+(?:\.[0-9]+)?)\s*</td>`)
 var plugPower = regexp.MustCompile(`(?is)font-weight:bold;font-size:62px[^>]*>\s*(ON|OFF)\s*</td>`)
 
+type plugOperation struct {
+	mu      sync.Mutex
+	stateMu sync.Mutex
+	active  bool
+	last    time.Time
+}
+
+var plugOperations sync.Map
+
+func operationFor(key string) *plugOperation {
+	v, _ := plugOperations.LoadOrStore(key, &plugOperation{})
+	return v.(*plugOperation)
+}
+func lockPlugOperation(key string) func() {
+	op := operationFor(key)
+	op.mu.Lock()
+	op.stateMu.Lock()
+	op.active = true
+	op.stateMu.Unlock()
+	return func() {
+		op.stateMu.Lock()
+		op.active = false
+		op.last = time.Now()
+		op.stateMu.Unlock()
+		op.mu.Unlock()
+	}
+}
+
+// PlugActionCoolingDown reports an in-flight action or a recent relay action.
+func PlugActionCoolingDown(key string, cooldown time.Duration) bool {
+	op := operationFor(key)
+	op.stateMu.Lock()
+	defer op.stateMu.Unlock()
+	return op.active || (!op.last.IsZero() && time.Since(op.last) < cooldown)
+}
+
 func parseTasmotaWebStatus(body []byte) (SmartPlugStatus, error) {
 	text := html.UnescapeString(string(body))
 	status := SmartPlugStatus{}
@@ -203,6 +239,14 @@ func readSmartPlug(ctx context.Context, plug SmartPlugConfig) SmartPlugStatus {
 // matching smart_plugs entry explicitly enables it.
 type TasmotaPower struct{ Plug SmartPlugConfig }
 
+func (p TasmotaPower) PowerWatts(ctx context.Context) (float64, error) {
+	s := readSmartPlug(ctx, p.Plug)
+	if !s.Reachable || s.ActivePower == nil {
+		return 0, fmt.Errorf("smart plug power unavailable: %s", s.Error)
+	}
+	return *s.ActivePower, nil
+}
+
 func (p TasmotaPower) Status(ctx context.Context) (bool, error) {
 	if !p.Plug.ControlEnabled {
 		return false, errors.New("smart plug control is disabled")
@@ -251,8 +295,16 @@ func (p TasmotaPower) set(ctx context.Context, state string) error {
 	}
 	return nil
 }
-func (p TasmotaPower) On(ctx context.Context) error  { return p.set(ctx, "ON") }
-func (p TasmotaPower) Off(ctx context.Context) error { return p.set(ctx, "OFF") }
+func (p TasmotaPower) On(ctx context.Context) error {
+	unlock := lockPlugOperation(p.Plug.URL)
+	defer unlock()
+	return p.set(ctx, "ON")
+}
+func (p TasmotaPower) Off(ctx context.Context) error {
+	unlock := lockPlugOperation(p.Plug.URL)
+	defer unlock()
+	return p.set(ctx, "OFF")
+}
 
 func (s *Server) handleAdminSmartPlugs(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
@@ -360,6 +412,8 @@ func (s *Server) handleAdminSmartPlugPower(w http.ResponseWriter, r *http.Reques
 			}
 		}
 	}
+	unlockPlug := lockPlugOperation(plug.URL)
+	defer unlockPlug()
 	before := readSmartPlug(r.Context(), plug)
 	if !before.Reachable {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": before.Error})

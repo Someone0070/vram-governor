@@ -292,7 +292,8 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	seenPlugNodes := map[string]bool{}
 	seenPlugHosts := map[string]bool{}
-	for _, plug := range c.SmartPlugs {
+	for i := range c.SmartPlugs {
+		plug := &c.SmartPlugs[i]
 		parsed, err := url.Parse(plug.URL)
 		if plug.NodeID == "" || err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.User != nil || parsed.Fragment != "" {
 			return nil, fmt.Errorf("smart_plugs require node_id and a bare http URL")
@@ -305,6 +306,45 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("smart plug node IDs and addresses must be unique")
 		}
 		seenPlugNodes[plug.NodeID], seenPlugHosts[parsed.Host] = true, true
+		r := &plug.HangRecovery
+		if r.Enabled {
+			switch {
+			case !plug.ControlEnabled:
+				r.DisabledReason = "hang recovery requires control_enabled: true"
+			case plug.PowersController:
+				r.DisabledReason = "hang recovery is forbidden because this plug powers the controller"
+			case strings.TrimSpace(r.Host) == "":
+				r.DisabledReason = "hang recovery requires a host address"
+			case !validHangRecoveryHost(r.Host):
+				r.DisabledReason = "hang recovery host must be an IP address or hostname"
+			}
+			if len(r.ProbePorts) == 0 {
+				r.ProbePorts = []int{22}
+			}
+			if r.SuspectAfterSeconds == 0 {
+				r.SuspectAfterSeconds = 300
+			}
+			if r.OffSeconds == 0 {
+				r.OffSeconds = 15
+			}
+			if r.BootGraceSeconds == 0 {
+				r.BootGraceSeconds = 600
+			}
+			if r.MaxCyclesPerWindow == 0 {
+				r.MaxCyclesPerWindow = 2
+			}
+			if r.WindowSeconds == 0 {
+				r.WindowSeconds = 21600
+			}
+			for _, port := range r.ProbePorts {
+				if (port < 1 || port > 65535) && r.DisabledReason == "" {
+					r.DisabledReason = "hang recovery probe_ports must be between 1 and 65535"
+				}
+			}
+			if (r.SuspectAfterSeconds < 1 || r.OffSeconds < 1 || r.BootGraceSeconds < 1 || r.MaxCyclesPerWindow < 1 || r.WindowSeconds < 1) && r.DisabledReason == "" {
+				r.DisabledReason = "hang recovery timing and cycle limits must be positive"
+			}
+		}
 	}
 	seenBurstNodes := map[string]bool{}
 	for i := range c.BurstNodes {
@@ -612,6 +652,26 @@ func LoadConfig(path string) (*Config, error) {
 	return &c, nil
 }
 
+func validHangRecoveryHost(host string) bool {
+	if host == "" || strings.TrimSpace(host) != host || len(host) > 253 || strings.ContainsAny(host, "/\\:@") {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // validateWorkflowTemplates requires every template to run under a configured
 // profile that offers its operation, so a typo fails -check-config instead of
 // every request.
@@ -673,7 +733,21 @@ type SmartPlugConfig struct {
 	ControlEnabled bool   `yaml:"control_enabled"`
 	// PowersController marks a plug that also feeds the controller's own
 	// host: the LB never switches it off, manually or automatically.
-	PowersController bool `yaml:"powers_controller"`
+	PowersController bool               `yaml:"powers_controller"`
+	HangRecovery     HangRecoveryConfig `yaml:"hang_recovery"`
+}
+
+// HangRecoveryConfig opts a worker into controller-side host recovery.
+type HangRecoveryConfig struct {
+	Enabled             bool   `yaml:"enabled" json:"enabled"`
+	Host                string `yaml:"host" json:"host"`
+	ProbePorts          []int  `yaml:"probe_ports" json:"probe_ports"`
+	SuspectAfterSeconds int    `yaml:"suspect_after_seconds" json:"suspect_after_seconds"`
+	OffSeconds          int    `yaml:"off_seconds" json:"off_seconds"`
+	BootGraceSeconds    int    `yaml:"boot_grace_seconds" json:"boot_grace_seconds"`
+	MaxCyclesPerWindow  int    `yaml:"max_cycles_per_window" json:"max_cycles_per_window"`
+	WindowSeconds       int    `yaml:"window_seconds" json:"window_seconds"`
+	DisabledReason      string `yaml:"-" json:"disabled_reason,omitempty"`
 }
 
 // BurstNodeConfig defines a powered-off worker that can be started when

@@ -39,7 +39,7 @@ function RigBox({node,data,plug,live,onOpen}:{node:FleetNode;data:Overview;plug?
   </button>;
 }
 
-const emptyPower=(node:FleetNode):NodePower=>({node_id:node.id,node_name:node.name,plug_configured:false,plug_control_enabled:false,poweroff_ssh_configured:false,poweroff_ssh_restart:false,plug_cut_delay_seconds:60,idle_off_seconds:0,burst_mode:"always_on",running_jobs:0,state:{phase:"unknown",phase_since:""}});
+const emptyPower=(node:FleetNode):NodePower=>({node_id:node.id,node_name:node.name,plug_configured:false,plug_control_enabled:false,poweroff_ssh_configured:false,poweroff_ssh_restart:false,plug_cut_delay_seconds:60,idle_off_seconds:0,burst_mode:"always_on",running_jobs:0,hang_recovery:{enabled:false,phase:"disabled",attempts_in_window:0},state:{phase:"unknown",phase_since:""}});
 function PowerPanel({node}:{node:FleetNode}){
   const {data,refresh}=usePoll<NodePower>(`/admin/api/nodes/${encodeURIComponent(node.id)}/power`,emptyPower(node),2000);
   const [action,setAction]=useState("");

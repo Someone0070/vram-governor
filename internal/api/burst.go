@@ -80,19 +80,45 @@ func (s *Server) handleAdminBurstStatus(w http.ResponseWriter, r *http.Request) 
 }
 
 type nodePowerCapabilities struct {
-	NodeID                string     `json:"node_id"`
-	NodeName              string     `json:"node_name"`
-	PlugConfigured        bool       `json:"plug_configured"`
-	PlugControlEnabled    bool       `json:"plug_control_enabled"`
-	PoweroffSSHConfigured bool       `json:"poweroff_ssh_configured"`
-	PoweroffSSHRestart    bool       `json:"poweroff_ssh_restart"`
-	PlugCutDelaySeconds   int        `json:"plug_cut_delay_seconds"`
-	IdleOffSeconds        int        `json:"idle_off_seconds"`
-	BurstMode             string     `json:"burst_mode"`
-	DisabledReason        string     `json:"disabled_reason,omitempty"`
-	RunningJobs           int        `json:"running_jobs"`
-	State                 BurstState `json:"state"`
-	ControllerHost        bool       `json:"-"`
+	NodeID                string             `json:"node_id"`
+	NodeName              string             `json:"node_name"`
+	PlugConfigured        bool               `json:"plug_configured"`
+	PlugControlEnabled    bool               `json:"plug_control_enabled"`
+	PoweroffSSHConfigured bool               `json:"poweroff_ssh_configured"`
+	PoweroffSSHRestart    bool               `json:"poweroff_ssh_restart"`
+	PlugCutDelaySeconds   int                `json:"plug_cut_delay_seconds"`
+	IdleOffSeconds        int                `json:"idle_off_seconds"`
+	BurstMode             string             `json:"burst_mode"`
+	DisabledReason        string             `json:"disabled_reason,omitempty"`
+	RunningJobs           int                `json:"running_jobs"`
+	State                 BurstState         `json:"state"`
+	HangRecovery          HangRecoveryStatus `json:"hang_recovery"`
+	ControllerHost        bool               `json:"-"`
+}
+
+type HangRecoveryStatus struct {
+	Enabled          bool       `json:"enabled"`
+	Phase            string     `json:"phase"`
+	LastCycle        *time.Time `json:"last_cycle,omitempty"`
+	AttemptsInWindow int        `json:"attempts_in_window"`
+	Reason           string     `json:"reason,omitempty"`
+}
+
+func hangRecoveryStatus(plug SmartPlugConfig) HangRecoveryStatus {
+	r := plug.HangRecovery
+	reason := r.DisabledReason
+	if r.Enabled && !plug.ControlEnabled {
+		reason = "hang recovery requires control_enabled: true"
+	}
+	if r.Enabled && plug.PowersController {
+		reason = "hang recovery is forbidden because this plug powers the controller"
+	}
+	enabled := r.Enabled && reason == ""
+	phase := "disabled"
+	if enabled {
+		phase = "monitoring"
+	}
+	return HangRecoveryStatus{Enabled: enabled, Phase: phase, Reason: reason}
 }
 
 func isControllerHost(cfg *Config, nodeID string) bool {
@@ -126,6 +152,14 @@ func (s *Server) nodePowerInfo(r *http.Request) (nodePowerCapabilities, error) {
 	info := nodePowerCapabilities{NodeID: id, NodeName: node.Name, BurstMode: "always_on"}
 	if nodeCfg == nil {
 		info.DisabledReason = "no power configuration for this node"
+		for _, plug := range s.cfg.SmartPlugs {
+			if plug.NodeID == id {
+				info.PlugConfigured = true
+				info.PlugControlEnabled = plug.ControlEnabled
+				info.HangRecovery = hangRecoveryStatus(plug)
+				break
+			}
+		}
 		phase := BurstOff
 		if node.Observed.Connectivity == domain.ConnectivityConnected {
 			phase = BurstOn
@@ -133,6 +167,10 @@ func (s *Server) nodePowerInfo(r *http.Request) (nodePowerCapabilities, error) {
 			phase = BurstBooting
 		}
 		info.State = BurstState{NodeID: id, Phase: phase, PhaseSince: node.Observed.LastHeartbeat, DisabledReason: info.DisabledReason}
+		if recovery := s.hangRecovery(id); recovery != nil {
+			state := recovery.State()
+			info.HangRecovery = HangRecoveryStatus{Enabled: state.Enabled, Phase: state.Phase, LastCycle: state.LastCycle, AttemptsInWindow: len(state.Attempts), Reason: state.Reason}
+		}
 		return info, nil
 	}
 	if nodeCfg.Mode == "burst" {
@@ -149,6 +187,7 @@ func (s *Server) nodePowerInfo(r *http.Request) (nodePowerCapabilities, error) {
 			if !plug.ControlEnabled {
 				info.DisabledReason = "smart plug control_enabled is false"
 			}
+			info.HangRecovery = hangRecoveryStatus(plug)
 			break
 		}
 	}
@@ -157,6 +196,10 @@ func (s *Server) nodePowerInfo(r *http.Request) (nodePowerCapabilities, error) {
 	info.PoweroffSSHRestart = info.PoweroffSSHConfigured && nodeCfg.PoweroffSSH.SupportsRestart
 	info.ControllerHost = isControllerHost(s.cfg, id)
 	controller := s.burstController(id)
+	if recovery := s.hangRecovery(id); recovery != nil {
+		state := recovery.State()
+		info.HangRecovery = HangRecoveryStatus{Enabled: state.Enabled, Phase: state.Phase, LastCycle: state.LastCycle, AttemptsInWindow: len(state.Attempts), Reason: state.Reason}
+	}
 	info.State = BurstState{NodeID: id, Phase: BurstOff}
 	if controller != nil {
 		state := controller.State()

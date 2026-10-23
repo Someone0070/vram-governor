@@ -196,6 +196,7 @@ func (c *BurstController) ManualPower(ctx context.Context, action string) error 
 			return err
 		}
 		c.state.Override, c.state.LastDecision = "manual", "manual software restart requested"
+		c.state.ManualAction, c.state.PhaseSince = "restart", now
 		return c.persist()
 	default:
 		return errors.New("unsupported power action")
