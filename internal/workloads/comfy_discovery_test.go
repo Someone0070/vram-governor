@@ -630,3 +630,18 @@ func TestComfyFleetGraphNoLocksAcrossFetch(t *testing.T) {
 	close(release)
 	waitComfyAdmission(t,m,row.Request.ID)
 }
+
+// MiniMaxH3Extender (2026-10-23) returns a fresh random seed inside a default
+// on every /object_info call; the schema digest must not change with it, but
+// must change when an input's type or options change.
+func TestComfySchemaDigestIgnoresVolatileDefaults(t *testing.T) {
+	a := map[string]json.RawMessage{"MiniMaxH3Extender": json.RawMessage(`{"input":{"required":{"clips_json":["STRING",{"default":"{\"seed\":2209671803382982}"}]}}}`)}
+	b := map[string]json.RawMessage{"MiniMaxH3Extender": json.RawMessage(`{"input":{"required":{"clips_json":["STRING",{"default":"{\"seed\":1193856658101686}"}]}}}`)}
+	if comfySchemaDigest(a) != comfySchemaDigest(b) {
+		t.Fatal("digest changed with a volatile default")
+	}
+	c := map[string]json.RawMessage{"MiniMaxH3Extender": json.RawMessage(`{"input":{"required":{"clips_json":["INT",{"default":"x"}]}}}`)}
+	if comfySchemaDigest(a) == comfySchemaDigest(c) {
+		t.Fatal("digest must change when the input type changes")
+	}
+}

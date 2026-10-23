@@ -464,12 +464,53 @@ func (m *Manager) ComfySchema(ctx context.Context, expected Target, generation u
 	currentGeneration := m.targetGenerations[expected.ID]
 	m.mu.RUnlock()
 	if !ok || !targetIdentityMatches(expected, current) || currentGeneration != generation { return comfySchemaProof{}, errComfyDiscoveryUnavailable }
-	schemaDigest := sha256.Sum256(body)
+	schemaDigest := comfySchemaDigest(usable)
 	graphDigest := sha256.Sum256(request.Payload)
 	return comfySchemaProof{
 		targetID: expected.ID, targetIdentity: targetExecutionFingerprint(expected), targetGeneration: generation,
-		graphDigest: hex.EncodeToString(graphDigest[:]), schemaDigest: hex.EncodeToString(schemaDigest[:]),
+		graphDigest: hex.EncodeToString(graphDigest[:]), schemaDigest: schemaDigest,
 	}, nil
+}
+
+// comfySchemaDigest hashes the usable node catalog without "default" values.
+// Defaults do not affect whether a graph validates, and some custom nodes
+// generate them per request (MiniMaxH3Extender embeds a random seed in its
+// default clips_json), which made the raw /object_info digest differ on every
+// fetch and blocked admission with "workflow schema changed during admission".
+func comfySchemaDigest(usable map[string]json.RawMessage) string {
+	normalized := make(map[string]any, len(usable))
+	for className, raw := range usable {
+		var value any
+		if json.Unmarshal(raw, &value) != nil {
+			normalized[className] = string(raw)
+			continue
+		}
+		normalized[className] = stripComfyDefaults(value)
+	}
+	encoded, _ := json.Marshal(normalized) // map keys are sorted by encoding/json
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+func stripComfyDefaults(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			if key == "default" {
+				continue
+			}
+			out[key] = stripComfyDefaults(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = stripComfyDefaults(item)
+		}
+		return out
+	}
+	return value
 }
 
 func builtInComfyHTTPAdapter(adapter Adapter) bool {
