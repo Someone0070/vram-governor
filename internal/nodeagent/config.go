@@ -11,10 +11,13 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"vram-governor/internal/domain"
+	"vram-governor/internal/wsproto"
 )
 
 // Config is the node agent's configuration file shape (configs/node-agent.yaml).
 type Config struct {
+	RuntimePackTargets []wsproto.AdapterAdvertisement `yaml:"-"`
+	RuntimeTunnel      RuntimeTunnelConfig            `yaml:"runtime_tunnel"`
 	// RuntimeTargets binds speech, managed/native ComfyUI, and other runtime units
 	// to controller target IDs. Router journal_unit mappings are added automatically.
 	RuntimeTargets []RuntimeTargetConfig `yaml:"runtime_targets"`
@@ -61,10 +64,10 @@ type Config struct {
 	// WarmHintPath receives the controller's list of models with queued work
 	// (vram-warm-keeper pins them in RAM first). Default: next to the
 	// command state, warm-hint.json.
-	WarmStatusPath string           `yaml:"warm_status_path"`
+	WarmStatusPath string `yaml:"warm_status_path"`
 	// HostPIDMapPath is a JSON file written by a host-side exporter mapping host
 	// PIDs (what nvidia-smi reports inside a container) to this namespace's PIDs.
-	HostPIDMapPath string `yaml:"host_pid_map_path"`
+	HostPIDMapPath string           `yaml:"host_pid_map_path"`
 	WarmHintPath   string           `yaml:"warm_hint_path"`
 	WarmRAM        WarmRAMConfig    `yaml:"warm_ram"`
 	Checkpoint     CheckpointConfig `yaml:"checkpoint"`
@@ -88,6 +91,13 @@ type Config struct {
 		PublicEndpoint   string `yaml:"public_endpoint"`
 		AcceleratorIndex int    `yaml:"accelerator_index"`
 	} `yaml:"comfyui"`
+}
+
+type RuntimeTunnelConfig struct {
+	Unit            string `yaml:"unit"`
+	PortRangeStart  int    `yaml:"port_range_start"`
+	PortRangeEnd    int    `yaml:"port_range_end"`
+	IdleWaitSeconds int    `yaml:"idle_wait_seconds"`
 }
 
 // RuntimeTargetConfig uses the full controller target_id and systemd unit name.
@@ -419,6 +429,22 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.CommandStatePath == "" {
 		c.CommandStatePath = "data/node-command-state.json"
+	}
+	if c.RuntimeTunnel.Unit == "" {
+		c.RuntimeTunnel.Unit = "/etc/systemd/system/vram-governor-runtime-tunnel.service"
+	}
+	if c.RuntimeTunnel.Unit != "/etc/systemd/system/vram-governor-runtime-tunnel.service" {
+		return nil, fmt.Errorf("runtime_tunnel unit must be the node runtime tunnel service")
+	}
+	if c.RuntimeTunnel.IdleWaitSeconds == 0 {
+		c.RuntimeTunnel.IdleWaitSeconds = 300
+	}
+	portRangeConfigured := c.RuntimeTunnel.PortRangeStart != 0 || c.RuntimeTunnel.PortRangeEnd != 0
+	if portRangeConfigured && (c.RuntimeTunnel.PortRangeStart < 1024 || c.RuntimeTunnel.PortRangeEnd < c.RuntimeTunnel.PortRangeStart || c.RuntimeTunnel.PortRangeEnd > 65535 || c.RuntimeTunnel.PortRangeEnd-c.RuntimeTunnel.PortRangeStart > 1024) || c.RuntimeTunnel.IdleWaitSeconds < 1 || c.RuntimeTunnel.IdleWaitSeconds > 1800 {
+		return nil, fmt.Errorf("runtime_tunnel port range or idle wait is invalid")
+	}
+	if err := loadRuntimePackTargets(&c); err != nil {
+		return nil, fmt.Errorf("load runtime pack targets: %w", err)
 	}
 	if c.CommandRecoveryGeneration == 0 && strings.TrimSpace(c.CommandRecoveryEpoch) != "" {
 		return nil, fmt.Errorf("command_recovery_epoch requires a positive command_recovery_generation")

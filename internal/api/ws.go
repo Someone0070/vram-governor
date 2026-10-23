@@ -691,6 +691,14 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = s.sendAck(ctx, connection, true, "")
 
+		case wsproto.MsgCommandProgress:
+			var progress wsproto.CommandProgressPayload
+			if json.Unmarshal(env.Payload, &progress) != nil || progress.NodeID != reg.NodeID || progress.ID == "" || strings.TrimSpace(progress.Phase) == "" || progress.Percent < 0 || progress.Percent > 100 {
+				continue
+			}
+			if !s.withCurrentNodeSession(reg.NodeID, connection, func() { s.handleNodeCommandProgress(ctx, progress) }) {
+				return
+			}
 		case wsproto.MsgCommandResult:
 			var result wsproto.CommandResultPayload
 			if err := json.Unmarshal(env.Payload, &result); err != nil || result.NodeID != reg.NodeID {
@@ -982,6 +990,9 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 				}
 			}
 		}
+		if advertised.AcceleratorVRAMMB > 0 {
+			acceleratorVRAMMB = advertised.AcceleratorVRAMMB
+		}
 		target := workloads.Target{
 			ID: targetID, NodeID: nodeID, Adapter: advertised.Adapter, Endpoint: advertised.Endpoint,
 			AcceleratorID: acceleratorID, CompanionAcceleratorIDs: companions, AcceleratorVRAMMB: acceleratorVRAMMB,
@@ -990,6 +1001,7 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 			ContextLimit: advertised.ContextLimit, Slots: advertised.Slots, CapabilityGeneration: advertised.CapabilityGeneration,
 			CapabilityVersion: plan.runtimeIdentity, RuntimeIdentity: plan.runtimeIdentity, CapabilityRevision: plan.capabilityRevision, Capabilities: plan.capabilities, Capacity: advertised.Capacity, MaxAcceleratorsPerWorkload: plan.maxAccelerators, ModelFingerprint: advertised.ModelFingerprint,
 			CapacitySource: advertised.CapacitySource, CapacityVerified: advertised.CapabilitiesVerified,
+			WorkloadClass: advertised.WorkloadClass, VRAMReserveMB: advertised.VRAMReserveMB,
 			RuntimeArgs: advertised.RuntimeArgs, SupportsModelLifecycle: plan.capabilities.SupportsModelLifecycle, SupportsAcceleratorReclaim: plan.capabilities.SupportsAcceleratorReclaim,
 			MaxResidentModels: plan.capabilities.MaxResidentModels, WarmRAMSupported: plan.capabilities.SupportsWarmRAM,
 			QueueRunning: advertised.QueueRunning, QueuePending: advertised.QueuePending,

@@ -72,6 +72,59 @@ func TestManagerCloseCancelsExecutionAndRejectsRestart(t *testing.T) {
 	}
 }
 
+func TestNodePrefixedPackTargetsSurviveAdvertisementRetirement(t *testing.T) {
+	manager := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	target := Target{ID: "node-b-speech-gpu1", NodeID: "node-b", Adapter: "speech", Endpoint: "http://127.0.0.1:9503/gpu1", AcceleratorID: "node-b-gpu1", Slots: 2, Models: []string{"model"}, WorkloadClass: "speech", VRAMReserveMB: 1024, AcceleratorVRAMMB: 24576, Enabled: true}
+	manager.RegisterTarget(target)
+	manager.ReconcileNodeTargets("node-b", map[string]struct{}{target.ID: {}})
+	if got := manager.Targets(); len(got) != 1 || got[0].ID != target.ID {
+		t.Fatalf("advertised pack route did not survive retirement: %+v", got)
+	}
+	manager.ReconcileNodeTargets("node-b", map[string]struct{}{})
+	if got := manager.Targets(); len(got) != 0 {
+		t.Fatalf("unadvertised pack route was not retired with its node: %+v", got)
+	}
+}
+
+func TestNodeRuntimeRoutesIdleIncludesActiveAndQueuedWork(t *testing.T) {
+	manager := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	manager.RegisterTarget(Target{ID: "node-b-speech-gpu0", NodeID: "node-b", Adapter: "speech", Endpoint: "http://127.0.0.1:9500/gpu0", Slots: 2, QueueRunning: 1, Enabled: true})
+	if manager.NodeRuntimeRoutesIdle("node-b") {
+		t.Fatal("controller reported tunnelled route idle while runtime work was queued")
+	}
+	manager.mu.Lock()
+	target := manager.targets["node-b-speech-gpu0"]
+	target.QueueRunning = 0
+	manager.targets[target.ID] = target
+	manager.mu.Unlock()
+	if !manager.NodeRuntimeRoutesIdle("node-b") {
+		t.Fatal("controller did not report idle after the queue drained")
+	}
+	manager.placementMu.Lock()
+	manager.targetActive["node-b-speech-gpu0"] = 1
+	manager.placementMu.Unlock()
+	if manager.NodeRuntimeRoutesIdle("node-b") {
+		t.Fatal("controller reported idle with an active reservation")
+	}
+}
+
+func TestNodeRuntimeRouteMaintenanceBlocksNewRoutesUntilAdvertisementMatches(t *testing.T) {
+	manager := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	target := Target{ID: "node-b-speech-gpu0", NodeID: "node-b", Adapter: "speech", Endpoint: "http://127.0.0.1:9500/gpu0", Slots: 2, Enabled: true}
+	manager.RegisterTarget(target)
+	if !manager.BeginNodeRuntimeRouteMaintenance("node-b") || manager.Targets()[0].Enabled {
+		t.Fatal("maintenance did not block an idle route")
+	}
+	target.Endpoint = "http://127.0.0.1:9501/gpu0"
+	manager.RegisterTarget(target)
+	if manager.Targets()[0].Enabled {
+		t.Fatal("advertisement re-enabled a route before tunnel maintenance completed")
+	}
+	if !manager.EndNodeRuntimeRouteMaintenance("node-b", map[string]string{target.ID: target.Endpoint}) || !manager.Targets()[0].Enabled {
+		t.Fatal("matching route advertisement did not release maintenance")
+	}
+}
+
 func TestComfyCatalogIsNotClaimedAsResidentVRAM(t *testing.T) {
 	mgr := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
 	mgr.RegisterTarget(Target{

@@ -2930,6 +2930,8 @@ func (p *commandProcessor) normalizeCommandTarget(command wsproto.CommandPayload
 // ambiguous or partial mutation.
 func commandHasExternalSideEffect(command wsproto.CommandPayload) bool {
 	switch command.Command {
+	case "install_pack", "remove_pack":
+		return true
 	case "llm_displacement_stop", checkpointPlanRelaunchUrgentCommand, checkpointPlanRelaunchVictimCommand:
 		return true
 	case "llm_displacement_stop_query", checkpointPlanRelaunchQueryCommand:
@@ -4264,6 +4266,8 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 		return p.executeCheckpoint(ctx, command, markSideEffect)
 	}
 	switch command.Command {
+	case "install_pack", "remove_pack":
+		return executeRuntimePack(ctx, command, p.cfg)
 	case "resolve_instance", "start_instance", "stop_instance", "query_instances":
 		return p.executeInstance(ctx, command)
 	case "refresh_capabilities":

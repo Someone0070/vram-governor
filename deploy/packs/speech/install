@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Speech pack: Whisper (transformers on CUDA), Parakeet (onnx-asr on CUDA) and
+# Cohere Transcribe behind vg_speech_server.py, on NVIDIA nodes.
+# Input on stdin: {"action": "install"|"remove", "models": [ids]}.
+# Output: log lines on stderr, one JSON result line on stdout.
+# Idempotent: re-running converges; files outside this pack are never touched.
+set -euo pipefail
+log() { echo "speech-pack: $*" >&2; }
+progress() { log "progress $1 $2"; }
+
+REQ=$(cat)
+ACTION=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["action"])' "$REQ")
+PACK_DIR=$(cd "$(dirname "$0")" && pwd)
+APP=/opt/vram-governor/speech-server
+VENV=/opt/vram-governor/speech-venv          # server + Whisper/Cohere workers
+ASR_VENV=/opt/vram-governor/speech-asr-venv  # Parakeet (onnx-asr)
+MODELS=${VG_SPEECH_MODELS:-/var/lib/vram-governor/model-cache/asr}
+UNIT=/etc/systemd/system/vram-governor-speech.service
+PORT=${VG_SPEECH_PORT:-8091}
+MARK=/var/lib/vram-governor/packs/speech.json
+
+if [ "$ACTION" = remove ]; then
+  systemctl disable --now vram-governor-speech.service 2>/dev/null || true
+  rm -f "$UNIT"; systemctl daemon-reload
+  rm -rf "$APP" "$VENV" "$ASR_VENV" "$MARK"
+  log "removed (models in $MODELS kept)"
+  echo '{"ok": true, "installed": false}'
+  exit 0
+fi
+
+command -v nvidia-smi >/dev/null || { log "no NVIDIA GPU visible"; echo '{"ok": false, "error": "speech pack needs an NVIDIA GPU"}'; exit 1; }
+mapfile -t GPUS < <(nvidia-smi --query-gpu=index --format=csv,noheader)
+# agent accelerator ids are gpu<N> in nvidia-smi order on NVIDIA-only nodes
+CUDA_MAP=$(for i in "${GPUS[@]}"; do printf 'gpu%s=%s,' "$i" "$i"; done); CUDA_MAP=${CUDA_MAP%,}
+log "CUDA devices: $CUDA_MAP"
+progress 5 "GPU check complete"
+
+apt_need=(); command -v python3 >/dev/null || apt_need+=(python3)
+# venv needs ensurepip, which Ubuntu ships in python3.X-venv (import venv alone passes)
+python3 -m ensurepip --version >/dev/null 2>&1 || apt_need+=("python3.$(python3 -c 'import sys; print(sys.version_info.minor)')-venv")
+dpkg -s libsndfile1 >/dev/null 2>&1 || apt_need+=(libsndfile1)
+dpkg -s ffmpeg >/dev/null 2>&1 || apt_need+=(ffmpeg)
+if [ ${#apt_need[@]} -gt 0 ]; then log "apt: ${apt_need[*]}"; DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${apt_need[@]}" >&2; fi
+progress 10 "system dependencies ready"
+
+install -d -m 755 "$APP" "$MODELS" "$(dirname "$MARK")"
+install -m 644 "$PACK_DIR/server/vg_speech_server.py" "$PACK_DIR/server/speech_worker.py" "$APP/"
+
+if [ ! -x "$VENV/bin/pip" ]; then log "creating $VENV"; rm -rf "$VENV"; python3 -m venv "$VENV"; fi
+"$VENV/bin/pip" -q install --upgrade pip >&2
+log "server venv: torch (CUDA) + transformers"
+"$VENV/bin/pip" -q install --index-url https://download.pytorch.org/whl/cu126 "torch==2.8.0" >&2
+"$VENV/bin/pip" -q install -r "$PACK_DIR/requirements-server.txt" >&2
+progress 50 "server dependencies ready"
+
+if [ ! -x "$ASR_VENV/bin/pip" ]; then log "creating $ASR_VENV"; rm -rf "$ASR_VENV"; python3 -m venv "$ASR_VENV"; fi
+"$ASR_VENV/bin/pip" -q install --upgrade pip >&2
+log "asr venv: onnx-asr + onnxruntime-gpu + cuDNN"
+"$ASR_VENV/bin/pip" -q install -r "$PACK_DIR/requirements.txt" "nvidia-cudnn-cu12==9.*" "nvidia-cublas-cu12" >&2
+progress 75 "ASR dependencies ready"
+CUDNN_LIB=$("$ASR_VENV/bin/python" -c 'import nvidia.cudnn,os; print(os.path.join(list(nvidia.cudnn.__path__)[0],"lib"))')
+CUBLAS_LIB=$("$ASR_VENV/bin/python" -c 'import nvidia.cublas,os; print(os.path.join(list(nvidia.cublas.__path__)[0],"lib"))')
+
+WARM=$(python3 -c 'import json,sys; m=json.loads(sys.argv[1]).get("models") or []; print(",".join(m))' "$REQ")
+missing=()
+for m in whisper-large-v3:whisper-large-v3 parakeet-tdt-0.6b-v3:parakeet-tdt-0.6b-v3-onnx cohere-transcribe:cohere-transcribe-03-2026; do
+  id=${m%%:*}; dir=${m#*:}
+  case ",$WARM," in *",$id,"*) [ -d "$MODELS/$dir" ] || missing+=("$id($MODELS/$dir)");; esac
+done
+if [ ${#missing[@]} -gt 0 ]; then log "models not on disk yet: ${missing[*]}"; fi
+
+cat > "$UNIT" <<EOF
+[Unit]
+Description=VRAM Governor speech-to-text server (speech pack)
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=$VENV/bin/python $APP/vg_speech_server.py --host 127.0.0.1 --port $PORT --warm $WARM
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=4
+Environment=VG_ASR_MODELS=$MODELS
+Environment=VG_ASR_PYTHON=$ASR_VENV/bin/python
+Environment=VG_CUDA_DEVICES=$CUDA_MAP
+Environment=VG_VULKAN_DEVICES=
+Environment=VG_CUDA_LIBS=$CUDNN_LIB:$CUBLAS_LIB
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable vram-governor-speech.service >/dev/null 2>&1
+systemctl restart vram-governor-speech.service
+progress 90 "service started; waiting for health"
+for _ in $(seq 60); do curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 2; done
+curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null || { log "server did not become healthy"; journalctl -u vram-governor-speech -n 5 --no-pager >&2; echo '{"ok": false, "error": "speech server not healthy"}'; exit 1; }
+printf '{"pack":"speech","port":%s,"cuda":"%s","models":"%s"}\n' "$PORT" "$CUDA_MAP" "$WARM" > "$MARK"
+log "healthy on 127.0.0.1:$PORT"
+progress 100 "health check passed"
+printf '{"ok": true, "installed": true, "port": %s, "cuda_devices": "%s", "models_missing": %s}\n' "$PORT" "$CUDA_MAP" "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${missing[@]}")"

@@ -132,9 +132,10 @@ type Config struct {
 		OpenAIDefaultQueuePolicy    string `yaml:"openai_default_queue_policy"`
 		OpenAIDefaultMaxWaitSeconds int    `yaml:"openai_default_max_wait_seconds"`
 	} `yaml:"workloads"`
-	SmartPlugs    []SmartPlugConfig `yaml:"smart_plugs"`
-	BurstNodes    []BurstNodeConfig `yaml:"burst_nodes"`
-	BurstStateDir string            `yaml:"burst_state_dir"`
+	SmartPlugs            []SmartPlugConfig `yaml:"smart_plugs"`
+	BurstNodes            []BurstNodeConfig `yaml:"burst_nodes"`
+	BurstStateDir         string            `yaml:"burst_state_dir"`
+	RuntimePackBundlePath string            `yaml:"runtime_pack_bundle_path"`
 
 	// WorkflowTemplates is loaded from Workloads.WorkflowTemplatesDir.
 	WorkflowTemplates *workflowtpl.Registry `yaml:"-"`

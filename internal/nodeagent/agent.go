@@ -237,6 +237,7 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 	errCh := make(chan error, 2)
 	capabilitiesCh := make(chan []wsproto.AdapterAdvertisement, 1)
 	commandResultsCh := make(chan wsproto.CommandResultPayload, 8)
+	commandProgressCh := make(chan wsproto.CommandProgressPayload, 32)
 	commandQueue := make(chan wsproto.CommandPayload, cap(commandResultsCh))
 	go func() {
 		for {
@@ -244,7 +245,13 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 			case <-sessionCtx.Done():
 				return
 			case command := <-commandQueue:
-				result := commands.Handle(sessionCtx, command)
+				progressCtx := withRuntimePackProgress(sessionCtx, func(phase string, percent int) {
+					select {
+					case commandProgressCh <- wsproto.CommandProgressPayload{ID: command.ID, NodeID: cfg.NodeID, Phase: phase, Percent: percent, At: time.Now().UTC()}:
+					case <-sessionCtx.Done():
+					}
+				})
+				result := commands.Handle(progressCtx, command)
 				select {
 				case commandResultsCh <- result:
 				case <-sessionCtx.Done():
@@ -399,15 +406,34 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 					errCh <- err
 					return
 				}
-				if _, replaced := result.Result["original_runtime_identity"]; replaced && !refreshedRuntimeResults[result.ID] {
+				_, replaced := result.Result["original_runtime_identity"]
+				_, routesChanged := result.Result["runtime_targets_changed"]
+				if (replaced || routesChanged) && !refreshedRuntimeResults[result.ID] {
 					refreshedRuntimeResults[result.ID] = true
-					go func() {
+					if routesChanged {
 						advertisements := discoverAdapters(sessionCtx, cfg, log, commands)
-						select {
-						case capabilitiesCh <- advertisements:
-						case <-sessionCtx.Done():
+						if err := sendEnvelope(sessionCtx, conn, wsproto.MsgCapabilities, capabilitiesPayloadForConfig(cfg, advertisements)); err != nil {
+							log.Warn("runtime pack routes could not be re-advertised")
+							errCh <- err
+							return
 						}
-					}()
+						if err := finishRuntimeRouteMaintenance(sessionCtx, cfg, advertisements); err != nil {
+							log.Warn("runtime route maintenance could not be released", "error", boundedLogText(err.Error(), 160))
+						}
+					} else {
+						go func() {
+							advertisements := discoverAdapters(sessionCtx, cfg, log, commands)
+							select {
+							case capabilitiesCh <- advertisements:
+							case <-sessionCtx.Done():
+							}
+						}()
+					}
+				}
+			case progress := <-commandProgressCh:
+				if err := sendEnvelope(sessionCtx, conn, wsproto.MsgCommandProgress, progress); err != nil {
+					errCh <- err
+					return
 				}
 			}
 		}
@@ -449,7 +475,8 @@ func discoverAdapters(ctx context.Context, cfg *Config, log *slog.Logger, comman
 }
 
 func discoverAdaptersForSession(ctx context.Context, cfg *Config, log *slog.Logger, commandHandler CommandHandler, reconnect bool) []wsproto.AdapterAdvertisement {
-	advertisements := make([]wsproto.AdapterAdvertisement, 0, len(cfg.LlamaCPP.Servers)+1)
+	advertisements := make([]wsproto.AdapterAdvertisement, 0, len(cfg.LlamaCPP.Servers)+1+len(cfg.RuntimePackTargets))
+	advertisements = append(advertisements, cfg.RuntimePackTargets...)
 	for serverIndex, server := range cfg.LlamaCPP.Servers {
 		discoveryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		advertisement, err := DiscoverLlamaCPP(discoveryCtx, cfg.NodeID, server)

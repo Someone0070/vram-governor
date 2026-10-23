@@ -450,9 +450,10 @@ const (
 	MsgEvent           MsgType = "event"
 
 	// Controller -> Node
-	MsgAck           MsgType = "ack"
-	MsgCommand       MsgType = "command"
-	MsgCommandResult MsgType = "command_result"
+	MsgAck             MsgType = "ack"
+	MsgCommand         MsgType = "command"
+	MsgCommandResult   MsgType = "command_result"
+	MsgCommandProgress MsgType = "command_progress"
 	// MsgWarmHint is advisory and unsigned: it only orders which model files
 	// the node keeps in RAM, never loads or runs anything.
 	MsgWarmHint MsgType = "warm_hint"
@@ -605,7 +606,7 @@ func validateAdapterAdvertisementJSON(raw []byte) error {
 	fields, err := strictObjectFields(raw, "adapter advertisement", map[string]struct{}{
 		"id": {}, "adapter": {}, "endpoint": {}, "accelerator_index": {}, "models": {},
 		"resident_models": {}, "custom_nodes": {}, "version": {}, "model_fingerprint": {},
-		"context_limit": {}, "slots": {}, "capacity_source": {}, "capabilities_verified": {},
+		"context_limit": {}, "slots": {}, "workload_class": {}, "vram_reserve_mb": {}, "accelerator_vram_mb": {}, "capacity_source": {}, "capabilities_verified": {},
 		"runtime_args": {}, "supports_model_lifecycle": {}, "supports_accelerator_reclaim": {},
 		"max_resident_models": {}, "warm_ram_supported": {}, "queue_running": {}, "queue_pending": {},
 		"standalone_vram_mb": {}, "standalone_vram_source": {}, "standalone_vram_verified": {},
@@ -887,6 +888,9 @@ type AdapterAdvertisement struct {
 	ModelFingerprint             string                                  `json:"model_fingerprint,omitempty"`
 	ContextLimit                 int                                     `json:"context_limit,omitempty"`
 	Slots                        int                                     `json:"slots,omitempty"`
+	WorkloadClass                string                                  `json:"workload_class,omitempty"`
+	VRAMReserveMB                int64                                   `json:"vram_reserve_mb,omitempty"`
+	AcceleratorVRAMMB            int64                                   `json:"accelerator_vram_mb,omitempty"`
 	CapacitySource               string                                  `json:"capacity_source,omitempty"`
 	CapabilitiesVerified         bool                                    `json:"capabilities_verified,omitempty"`
 	RuntimeArgs                  []string                                `json:"runtime_args,omitempty"`
@@ -1279,6 +1283,14 @@ type CommandResultPayload struct {
 	Result      map[string]any `json:"result,omitempty"`
 	Error       string         `json:"error,omitempty"`
 	CompletedAt time.Time      `json:"completed_at"`
+}
+
+type CommandProgressPayload struct {
+	ID      string    `json:"id"`
+	NodeID  string    `json:"node_id"`
+	Phase   string    `json:"phase"`
+	Percent int       `json:"percent,omitempty"`
+	At      time.Time `json:"at"`
 }
 
 func (p *CommandResultPayload) UnmarshalJSON(data []byte) error {

@@ -190,6 +190,32 @@ func (s *Server) handleListNodeCommands(w http.ResponseWriter, r *http.Request) 
 
 func validateNodeCommand(command string, args map[string]any) error {
 	switch command {
+	case "install_pack", "remove_pack":
+		pack, _ := args["pack"].(string)
+		if pack != "speech" && pack != "llm" && pack != "comfy" {
+			return fmt.Errorf("pack is not allowlisted")
+		}
+		models, ok := args["models"].([]any)
+		if !ok {
+			if typed, yes := args["models"].([]string); !yes || len(typed) > 256 {
+				return fmt.Errorf("models must be a bounded list")
+			} else {
+				models = make([]any, len(typed))
+				for i, v := range typed {
+					models[i] = v
+				}
+			}
+		}
+		if len(models) > 256 {
+			return fmt.Errorf("models must be a bounded list")
+		}
+		for _, item := range models {
+			model, ok := item.(string)
+			if !ok || strings.TrimSpace(model) == "" || len(model) > 256 {
+				return fmt.Errorf("model identifier is invalid")
+			}
+		}
+		return nil
 	case wsproto.CommandStatus:
 		if id, _ := args["original_command_id"].(string); id == "" {
 			return fmt.Errorf("original_command_id is required")

@@ -59,11 +59,12 @@ type Manager struct {
 	// retiredTargets retains immutable cleanup metadata after an authoritative
 	// node refresh removes a route. Retired targets are never returned by
 	// selection or targetByID, even while their old reservation is unwinding.
-	retiredTargets    map[string]Target
-	targetGenerations map[string]uint64
-	cancels           map[string]context.CancelFunc
-	cancelling        map[string]struct{}
-	pendingStreams    map[string]*pendingStream
+	retiredTargets          map[string]Target
+	runtimeRouteMaintenance map[string]map[string]bool
+	targetGenerations       map[string]uint64
+	cancels                 map[string]context.CancelFunc
+	cancelling              map[string]struct{}
+	pendingStreams          map[string]*pendingStream
 	// streamSessions outlive one backend segment.  An interactive HTTP/SSE
 	// request owns the session until the client disconnects or the workload
 	// reaches a terminal state; checkpoint preemption only replaces the
@@ -287,7 +288,7 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 	m := &Manager{
 		planner: plannerControl{kick: make(chan struct{}, 1)},
 		log:     log, store: backing, leaseTTL: leaseTTL, startedAt: time.Now().UTC(),
-		adapters: make(map[string]Adapter), targets: make(map[string]Target), retiredTargets: make(map[string]Target), targetGenerations: make(map[string]uint64),
+		adapters: make(map[string]Adapter), targets: make(map[string]Target), retiredTargets: make(map[string]Target), runtimeRouteMaintenance: make(map[string]map[string]bool), targetGenerations: make(map[string]uint64),
 		cancels: make(map[string]context.CancelFunc), cancelling: make(map[string]struct{}), pendingStreams: make(map[string]*pendingStream), streamSessions: make(map[string]*streamSession), subscribers: make(map[chan domain.AuditEvent]struct{}),
 		kick: make(chan struct{}, 1), targetActive: make(map[string]int), targetLeases: make(map[string]*domain.AcceleratorLease), activePlacements: make(map[string]activePlacement), targetReleasedAt: make(map[string]time.Time), targetAdvertisedAt: make(map[string]time.Time), reservations: make(map[string]*targetReservation),
 		powerProfileInFlight:     make(map[string]chan struct{}),
@@ -1624,6 +1625,12 @@ func (m *Manager) RegisterTarget(target Target) {
 	// backend command is in flight; otherwise an ordinary node heartbeat would
 	// make a valid reservation fail at the final execution fence. Changes to
 	// those facts advance the generation and fence the in-flight operation.
+	if desired, draining := m.runtimeRouteMaintenance[target.NodeID]; draining {
+		if _, recorded := desired[target.ID]; !recorded {
+			desired[target.ID] = target.Enabled
+		}
+		target.Enabled = false
+	}
 	if err := m.replaceTargetLocked(target); err != nil {
 		m.mu.Unlock()
 		observationLock.Unlock()
@@ -3018,6 +3025,109 @@ func (m *Manager) Targets() []Target {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// NodeRuntimeRoutesIdle is the controller's authoritative gate for a node
+// tunnel restart. It includes active reservations and runtime queue counters.
+func (m *Manager) NodeRuntimeRoutesIdle(nodeID string) bool {
+	if strings.TrimSpace(nodeID) == "" {
+		return false
+	}
+	for _, target := range m.Targets() {
+		if target.NodeID == nodeID && (target.Active > 0 || target.QueueRunning > 0 || target.QueuePending > 0) {
+			return false
+		}
+	}
+	prefix := nodeID + "-"
+	m.placementMu.Lock()
+	for targetID, active := range m.targetActive {
+		if active > 0 && strings.HasPrefix(targetID, prefix) {
+			m.placementMu.Unlock()
+			return false
+		}
+	}
+	m.placementMu.Unlock()
+	return true
+}
+
+// BeginNodeRuntimeRouteMaintenance disables admission on every registered
+// route before checking whether existing work has drained.
+func (m *Manager) BeginNodeRuntimeRouteMaintenance(nodeID string) bool {
+	if strings.TrimSpace(nodeID) == "" {
+		return false
+	}
+	m.mu.Lock()
+	desired, exists := m.runtimeRouteMaintenance[nodeID]
+	if !exists {
+		desired = make(map[string]bool)
+		m.runtimeRouteMaintenance[nodeID] = desired
+	}
+	for id, target := range m.targets {
+		if target.NodeID != nodeID {
+			continue
+		}
+		if _, recorded := desired[id]; !recorded {
+			desired[id] = target.Enabled
+		}
+		target.Enabled = false
+		m.targets[id] = target
+	}
+	m.mu.Unlock()
+	m.signal()
+	return m.NodeRuntimeRoutesIdle(nodeID)
+}
+
+// EndNodeRuntimeRouteMaintenance reopens routes only after the node's new
+// speech advertisements match the endpoints installed in its tunnel unit.
+func (m *Manager) EndNodeRuntimeRouteMaintenance(nodeID string, expected map[string]string) bool {
+	m.mu.Lock()
+	desired, exists := m.runtimeRouteMaintenance[nodeID]
+	if !exists {
+		m.mu.Unlock()
+		return len(expected) == 0
+	}
+	remaining := make(map[string]string, len(expected))
+	for id, endpoint := range expected {
+		remaining[id] = endpoint
+	}
+	for id, target := range m.targets {
+		if target.NodeID == nodeID && strings.HasPrefix(id, nodeID+"-speech-") {
+			if endpoint, ok := remaining[id]; !ok || endpoint != target.Endpoint {
+				m.mu.Unlock()
+				return false
+			}
+			delete(remaining, id)
+		}
+	}
+	if len(remaining) != 0 {
+		m.mu.Unlock()
+		return false
+	}
+	for id, enabled := range desired {
+		if target, ok := m.targets[id]; ok {
+			target.Enabled = enabled
+			m.targets[id] = target
+		}
+	}
+	delete(m.runtimeRouteMaintenance, nodeID)
+	m.mu.Unlock()
+	m.signal()
+	return true
+}
+
+// AbortNodeRuntimeRouteMaintenance restores the routes' admission states when
+// the pack action fails before its advertisements can be confirmed.
+func (m *Manager) AbortNodeRuntimeRouteMaintenance(nodeID string) {
+	m.mu.Lock()
+	for id, enabled := range m.runtimeRouteMaintenance[nodeID] {
+		if target, ok := m.targets[id]; ok {
+			target.Enabled = enabled
+			m.targets[id] = target
+		}
+	}
+	delete(m.runtimeRouteMaintenance, nodeID)
+	m.mu.Unlock()
+	m.signal()
 }
 
 // UpdateTargetPolicy changes only the scheduler safety controls that operators

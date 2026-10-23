@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Root-owned helper the node agent calls through `sudo -n` for runtime packs.
+
+Input: one JSON object on stdin, {"action": "install"|"remove", "pack": name,
+"models": [ids], "idempotency_key": key}, sent by the agent from a signed
+controller command. The helper runs only the installer shipped for that pack
+(/usr/local/lib/vram-governor/packs/<pack>/install), passes the request on
+stdin (never through a shell), streams the installer's log to stderr and
+prints the installer's final JSON result on stdout.
+"""
+import hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile, stat
+from pathlib import PurePosixPath
+
+PACKS = "/usr/local/lib/vram-governor/packs"
+ALLOWED = {"speech", "llm", "comfy"}
+TUNNEL_UNIT = "/etc/systemd/system/vram-governor-runtime-tunnel.service"
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    print(json.dumps({"ok": False, "error": message}))
+    sys.exit(1)
+
+
+def main():
+    try:
+        request = json.load(sys.stdin)
+    except ValueError:
+        fail("request is not JSON")
+    action, pack = request.get("action"), request.get("pack")
+    if action == "stage":
+        stage(request)
+        return
+    if action in ("tunnel_add", "tunnel_remove"):
+        tunnel(request)
+        return
+    if action not in ("install", "remove"):
+        fail("action must be install, remove, tunnel_add, or tunnel_remove")
+    if pack not in ALLOWED:
+        fail("pack is not allowlisted")
+    models = request.get("models") or []
+    if not isinstance(models, list) or any(not isinstance(m, str) or not re.fullmatch(r"[A-Za-z0-9._:+-]{1,128}", m) for m in models):
+        fail("model identifiers are invalid")
+    installer = os.path.join(PACKS, pack, "install")
+    if not os.path.isfile(installer) or os.stat(installer).st_uid != 0 or os.stat(installer).st_mode & 0o022:
+        fail(f"installer for {pack} is missing or not root-owned")
+    proc = subprocess.run([installer], input=json.dumps({"action": action, "models": models}), capture_output=True, text=True)
+    sys.stderr.write(proc.stderr)
+    last = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+    if proc.returncode != 0:
+        fail(f"{pack} {action} failed: {last or (proc.stderr.strip().splitlines() or ['no output'])[-1]}")
+    try:
+        result = json.loads(last)
+    except ValueError:
+        fail(f"{pack} installer printed no JSON result")
+    if action == "install":
+        try:
+            with open(os.path.join(PACKS, pack, "pack.yaml"), "r", encoding="utf-8") as f:
+                metadata = f.read()
+            match = re.search(r"(?m)^default_slots:\s*([0-9]+)\s*(?:#.*)?$", metadata)
+            if match:
+                result["default_slots"] = int(match.group(1))
+        except OSError:
+            pass
+    print(json.dumps(result))
+
+
+def tunnel(request):
+    action = request.get("action")
+    remote = request.get("remote_port")
+    local = request.get("local_port")
+    start, end = request.get("port_range_start"), request.get("port_range_end")
+    if not isinstance(remote, int):
+        fail("runtime tunnel port is invalid")
+    if action == "tunnel_add" and (not isinstance(start, int) or not isinstance(end, int) or not (1024 <= start <= remote <= end <= 65535) or end-start > 1024):
+        fail("runtime tunnel port is outside the configured range")
+    if action == "tunnel_remove" and not (1024 <= remote <= 65535):
+        fail("runtime tunnel removal port is invalid")
+    if action == "tunnel_add" and (not isinstance(local, int) or not (1 <= local <= 65535)):
+        fail("runtime tunnel local port is invalid")
+    changed = False
+    try:
+        with open(TUNNEL_UNIT, "r", encoding="utf-8") as f:
+            original = f.read()
+        lines = original.splitlines(keepends=True)
+        exec_index = next((i for i, line in enumerate(lines) if line.startswith("ExecStart=")), None)
+        if exec_index is None:
+            fail("runtime tunnel unit has no ExecStart")
+        line = lines[exec_index]
+        forwards = [(int(a), int(b)) for a, b in re.findall(r"-R\s+127\.0\.0\.1:([0-9]+):127\.0\.0\.1:([0-9]+)", line)]
+        if action == "tunnel_add":
+            existing = next(((port, destination) for port, destination in forwards if port == remote), None)
+            if existing == (remote, local):
+                print(json.dumps({"ok": True, "changed": False, "remote_port": remote}))
+                return
+            if existing is not None:
+                fail("runtime tunnel port is already in use")
+            for endpoint in request.get("advertised_endpoints", []):
+                if isinstance(endpoint, str):
+                    match = re.match(r"^https?://[^/:]+:([0-9]+)(?:/|$)", endpoint)
+                    if match and int(match.group(1)) == remote and not request.get("owned_remote_port", False):
+                        fail("runtime tunnel port is already advertised")
+            updated = line.rstrip("\r\n") + f" -R 127.0.0.1:{remote}:127.0.0.1:{local}" + ("\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else "")
+        elif action == "tunnel_remove":
+            updated = re.sub(rf"\s+-R\s+127\.0\.0\.1:{remote}:127\.0\.0\.1:[0-9]+", "", line)
+            if updated == line:
+                print(json.dumps({"ok": True, "changed": False}))
+                return
+        else:
+            fail("unknown runtime tunnel action")
+        lines[exec_index] = updated
+        info = os.stat(TUNNEL_UNIT)
+        fd, temp = tempfile.mkstemp(prefix=".runtime-tunnel-", dir=os.path.dirname(TUNNEL_UNIT))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chown(temp, info.st_uid, info.st_gid)
+            os.chmod(temp, stat.S_IMODE(info.st_mode))
+            os.replace(temp, TUNNEL_UNIT)
+            changed = True
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        subprocess.run(["systemctl", "daemon-reload"], check=True, capture_output=True)
+        subprocess.run(["systemctl", "restart", "vram-governor-runtime-tunnel.service"], check=True, capture_output=True)
+        print(json.dumps({"ok": True, "changed": True, "remote_port": remote}))
+    except SystemExit:
+        raise
+    except Exception:
+        if changed:
+            try:
+                with open(TUNNEL_UNIT, "w", encoding="utf-8") as f:
+                    f.write(original)
+                    f.flush()
+                    os.fsync(f.fileno())
+                subprocess.run(["systemctl", "daemon-reload"], check=True, capture_output=True)
+                subprocess.run(["systemctl", "restart", "vram-governor-runtime-tunnel.service"], check=True, capture_output=True)
+            except Exception:
+                pass
+        fail("runtime tunnel update failed")
+
+
+def stage(request):
+    archive = request.get("tarball_path")
+    manifest = request.get("manifest_path")
+    if not isinstance(archive, str) or not isinstance(manifest, str):
+        fail("stage requires tarball_path and manifest_path")
+    if not os.path.isabs(archive) or not os.path.isabs(manifest):
+        fail("bundle paths must be absolute")
+    try:
+        with open(manifest, "r", encoding="ascii") as f:
+            expected, name = f.read().strip().split(None, 1)
+        name = name.lstrip("* ")
+        if name != os.path.basename(archive) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            fail("bundle manifest does not match tarball")
+        h = hashlib.sha256()
+        with open(archive, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest() != expected:
+            fail("bundle sha256 mismatch")
+        parent = os.path.dirname(PACKS)
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".packs-stage-", dir=parent) as temp:
+            with tarfile.open(archive, "r:gz") as tar:
+                for member in tar.getmembers():
+                    path = PurePosixPath(member.name)
+                    if path.is_absolute() or ".." in path.parts or member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                        fail("bundle contains an unsafe archive member")
+                tar.extractall(temp, filter="data")
+            source = os.path.join(temp, "packs")
+            if not os.path.isdir(source):
+                fail("bundle has no packs directory")
+            os.makedirs(PACKS, mode=0o755, exist_ok=True)
+            for item in os.listdir(source):
+                src = os.path.join(source, item)
+                dest = os.path.join(PACKS, item)
+                if os.path.isdir(dest):
+                    shutil.rmtree(dest)
+                elif os.path.exists(dest):
+                    os.unlink(dest)
+                shutil.move(src, dest)
+        for root, dirs, files in os.walk(PACKS):
+            os.chown(root, 0, 0)
+            os.chmod(root, 0o755)
+            for name in files:
+                path = os.path.join(root, name)
+                os.chown(path, 0, 0)
+                os.chmod(path, 0o755 if os.access(path, os.X_OK) else 0o644)
+        print(json.dumps({"ok": True, "staged": True, "sha256": expected}))
+    except SystemExit:
+        raise
+    except Exception as exc:
+        fail("bundle stage failed: " + str(exc))
+
+
+if __name__ == "__main__":
+    main()
