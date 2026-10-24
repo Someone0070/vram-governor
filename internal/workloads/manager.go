@@ -11097,7 +11097,23 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	} else {
 		m.log.Info("target facts changed while a stream ran; recording its finished answer", "workload_id", id, "target_id", target.ID, "change", validationErr.Error())
 	}
-	if err := m.store.RenewAcceleratorLease(ctx, reservation.lease.AcceleratorID, reservation.lease.WorkloadID, reservation.lease.FencingToken, m.leaseTTL); err != nil {
+	leaseErr := m.store.RenewAcceleratorLease(ctx, reservation.lease.AcceleratorID, reservation.lease.WorkloadID, reservation.lease.FencingToken, m.leaseTTL)
+	if errors.Is(leaseErr, store.ErrNotFound) {
+		// A shared lease may have been released while this stream was finishing.
+		// The backend has completed and the answer has reached the client, so an
+		// absent row alone cannot invalidate that result. A replacement row is
+		// different: it proves another holder acquired the accelerator.
+		current, getErr := m.store.GetAcceleratorLease(ctx, reservation.lease.AcceleratorID)
+		if errors.Is(getErr, store.ErrNotFound) {
+			m.log.Info("accelerator lease disappeared after stream completion; preserving finished answer", "workload_id", id, "accelerator_id", reservation.lease.AcceleratorID)
+			leaseErr = nil
+		} else if getErr != nil {
+			leaseErr = errors.Join(leaseErr, getErr)
+		} else if current != nil && (current.WorkloadID != reservation.lease.WorkloadID || current.FencingToken != reservation.lease.FencingToken) {
+			leaseErr = fmt.Errorf("accelerator lease is held by another owner")
+		}
+	}
+	if leaseErr != nil {
 		if m.isCancelling(id) {
 			return m.store.GetWorkload(context.WithoutCancel(ctx), id)
 		}
@@ -11106,7 +11122,7 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 			cleanupMessage = "accelerator lease renewal failed before stream completion; backend stop is unconfirmed: " + stopErr.Error()
 			m.retainReservationForBackendCleanup(context.WithoutCancel(ctx), id, reservation, adapter, target, handle, cleanupDisposition, cleanupMessage)
 			latest, _ := m.store.GetWorkload(context.WithoutCancel(ctx), id)
-			return latest, err
+			return latest, leaseErr
 		}
 		backendStopConfirmed = true
 		m.confirmReservationBackendStopped(reservation)
