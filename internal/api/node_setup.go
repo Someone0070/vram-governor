@@ -48,10 +48,12 @@ type setupPackDefinition struct {
 	Status             string   `yaml:"status"`
 }
 type setupModel struct {
-	Name               string `json:"name"`
-	SizeBytes          int64  `json:"size_bytes"`
-	EstimatedVRAMBytes int64  `json:"estimated_vram_bytes"`
-	FitMethod          string `json:"fit_method"`
+	Name               string   `json:"name"`
+	SizeBytes          int64    `json:"size_bytes"`
+	EstimatedVRAMBytes int64    `json:"estimated_vram_bytes"`
+	FitMethod          string   `json:"fit_method"`
+	AcceleratorIDs     []string `json:"accelerator_ids"`
+	Present            bool     `json:"present"`
 }
 
 func readSetupPackDefinitions() []setupPackDefinition {
@@ -76,8 +78,13 @@ func readSetupPackDefinitions() []setupPackDefinition {
 
 func (s *Server) setupModelCatalog(ctx context.Context, inventories []planner.DiskInventory) map[string]setupModel {
 	fileSizes := map[string]int64{}
+	projectors := []planner.DiskFile{}
 	for _, inv := range inventories {
 		for _, file := range inv.Files {
+			if isSetupProjector(file) {
+				projectors = append(projectors, file)
+				continue
+			}
 			if file.Model != "" && file.Identity.Size > fileSizes[file.Model] {
 				fileSizes[file.Model] = file.Identity.Size
 			}
@@ -87,10 +94,19 @@ func (s *Server) setupModelCatalog(ctx context.Context, inventories []planner.Di
 				continue
 			}
 			for _, file := range source.Files {
+				if isSetupProjector(file) {
+					projectors = append(projectors, file)
+					continue
+				}
 				if file.Model != "" && file.Identity.Size > fileSizes[file.Model] {
 					fileSizes[file.Model] = file.Identity.Size
 				}
 			}
+		}
+	}
+	for _, projector := range projectors {
+		if parent := setupProjectorParent(projector, fileSizes); parent != "" {
+			fileSizes[parent] += projector.Identity.Size
 		}
 	}
 	measured := map[string]int64{}
@@ -122,27 +138,100 @@ func (s *Server) setupModelCatalog(ctx context.Context, inventories []planner.Di
 	return out
 }
 
-func modelFitsNode(node *domain.Node, size int64) bool {
+const setupPerCardReserveBytes int64 = 512 << 20
+const setupMinimumKVComputeBytes int64 = 1 << 30
+
+func modelCardSet(node *domain.Node, size int64) ([]string, bool) {
 	if size <= 0 || len(node.Accelerators) == 0 {
-		return false
+		return nil, false
 	}
-	weights := size // catalog entries already contain measured weights or the file-size estimate
 	cards := append([]domain.Accelerator(nil), node.Accelerators...)
 	sort.Slice(cards, func(i, j int) bool { return cards[i].VRAMTotalMB > cards[j].VRAMTotalMB })
 	count := node.MaxAcceleratorsPerWorkload
 	if count <= 0 {
-		count = 1
+		count = len(cards)
 	}
 	if count > len(cards) {
 		count = len(cards)
 	}
-	var capacity int64
-	for _, card := range cards[:count] {
-		if card.VRAMTotalMB > 0 {
-			capacity += card.VRAMTotalMB * 1024 * 1024
+	for n := 1; n <= count; n++ {
+		var capacity int64
+		ids := make([]string, 0, n)
+		for _, card := range cards[:n] {
+			if card.VRAMTotalMB > 0 {
+				capacity += card.VRAMTotalMB*1024*1024 - setupPerCardReserveBytes
+				ids = append(ids, card.ID)
+			}
+		}
+		if len(ids) == n && capacity >= size+setupMinimumKVComputeBytes {
+			sort.Strings(ids)
+			return ids, true
 		}
 	}
-	return capacity >= weights
+	return nil, false
+}
+
+func isSetupProjector(file planner.DiskFile) bool {
+	name := strings.ToLower(file.Model + " " + filepath.Base(file.Path))
+	return strings.Contains(name, "mmproj")
+}
+
+func setupProjectorParent(projector planner.DiskFile, models map[string]int64) string {
+	name := strings.ToLower(projector.Model)
+	if name == "" {
+		name = strings.ToLower(strings.TrimSuffix(filepath.Base(projector.Path), filepath.Ext(projector.Path)))
+	}
+	name = strings.Trim(name, "-_ .")
+	name = strings.ReplaceAll(name, "mmproj", "")
+	name = strings.Trim(name, "-_ .")
+	best := ""
+	for model := range models {
+		candidate := strings.ToLower(model)
+		if candidate != "" && strings.Contains(name, candidate) && len(candidate) > len(best) {
+			best = candidate
+		}
+	}
+	return best
+}
+
+func (s *Server) setupServedModels() map[string]map[string]bool {
+	served := map[string]map[string]bool{"llm": {}, "speech": {}}
+	if s.workloads == nil {
+		return served
+	}
+	for _, target := range s.workloads.Targets() {
+		pack := ""
+		adapter := strings.ToLower(target.Adapter)
+		switch {
+		case adapter == "speech":
+			pack = "speech"
+		case adapter == "llm" || strings.Contains(adapter, "llama"):
+			pack = "llm"
+		}
+		for _, model := range target.Models {
+			if model != "" && model != "*" && pack != "" {
+				served[pack][model] = true
+			}
+		}
+		for model := range target.ModelPools {
+			if pack != "" && model != "" {
+				served[pack][model] = true
+			}
+		}
+	}
+	return served
+}
+
+func setupPresentModels(inventories []planner.DiskInventory, nodeID string) map[string]bool {
+	present := map[string]bool{}
+	if inv, ok := inventoryFor(inventories, nodeID); ok {
+		for _, file := range inv.Files {
+			if file.Model != "" && !isSetupProjector(file) {
+				present[file.Model] = true
+			}
+		}
+	}
+	return present
 }
 
 func setupFetches(nodeID string, packs []setupPackChoice, inventories []planner.DiskInventory) ([]planner.DiskFetch, error) {
@@ -265,6 +354,9 @@ func (s *Server) handleNodeSetup(w http.ResponseWriter, r *http.Request) {
 	for _, card := range node.Accelerators {
 		vendors[strings.ToLower(card.Vendor)] = true
 	}
+	catalog := s.setupModelCatalog(r.Context(), inventories)
+	served := s.setupServedModels()
+	present := setupPresentModels(inventories, nodeID)
 	packs := []map[string]any{}
 	for _, def := range readSetupPackDefinitions() {
 		matches := len(def.RequiredGPUVendors) == 0
@@ -277,8 +369,13 @@ func (s *Server) handleNodeSetup(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		models := []setupModel{}
-		for _, model := range s.setupModelCatalog(r.Context(), inventories) {
-			if modelFitsNode(node, model.EstimatedVRAMBytes) {
+		for name, model := range catalog {
+			if !served[def.Name][name] {
+				continue
+			}
+			if ids, fits := modelCardSet(node, model.EstimatedVRAMBytes); fits {
+				model.AcceleratorIDs = ids
+				model.Present = present[name]
 				models = append(models, model)
 			}
 		}
@@ -392,6 +489,7 @@ func (s *Server) handleSubmitNodeSetup(w http.ResponseWriter, r *http.Request) {
 		inventories = s.workloads.DiskInventories()
 	}
 	catalog := s.setupModelCatalog(r.Context(), inventories)
+	served := s.setupServedModels()
 	valid := map[string]setupPackDefinition{}
 	vendors := map[string]bool{}
 	for _, card := range node.Accelerators {
@@ -419,7 +517,11 @@ func (s *Server) handleSubmitNodeSetup(w http.ResponseWriter, r *http.Request) {
 		seenPack[choice.Name] = true
 		modelSeen := map[string]bool{}
 		for _, model := range choice.Models {
-			if strings.TrimSpace(model) == "" || modelSeen[model] || catalog[model].SizeBytes <= 0 || !modelFitsNode(node, catalog[model].EstimatedVRAMBytes) {
+			if strings.TrimSpace(model) == "" || modelSeen[model] || catalog[model].SizeBytes <= 0 || !served[choice.Name][model] {
+				writeJSON(w, 400, map[string]string{"error": "selected model is unavailable or does not fit"})
+				return
+			}
+			if _, fits := modelCardSet(node, catalog[model].EstimatedVRAMBytes); !fits {
 				writeJSON(w, 400, map[string]string{"error": "selected model is unavailable or does not fit"})
 				return
 			}

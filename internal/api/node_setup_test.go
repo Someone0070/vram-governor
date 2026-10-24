@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/planner"
+	"vram-governor/internal/workloads"
 )
 
 func TestEmbeddedNodeSetupPackDefinitionsMatchDeploymentManifests(t *testing.T) {
@@ -72,6 +73,7 @@ func TestNodeSetupListsOnlyGPUCompatiblePacksAndModelsThatFit(t *testing.T) {
 	srv, _, cancel := testServer(t)
 	defer cancel()
 	setupNodeForSetup(t, srv, "setup-node", "amd", 16000)
+	srv.workloads.RegisterTarget(workloads.Target{ID: "llama", Adapter: "llama", Models: []string{"small", "large"}})
 	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "model-source", Sources: []planner.DiskSource{{ID: "source", Reachable: true, Files: []planner.DiskFile{{Model: "small", Path: "/models/small.gguf", Identity: planner.DiskIdentity{Size: 8 << 30}}, {Model: "large", Path: "/models/large.gguf", Identity: planner.DiskIdentity{Size: 20 << 30}}}}}})
 	response := adminSetupRequest(srv, http.MethodGet, "/admin/api/nodes/setup-node/setup", nil, "")
 	if response.Code != 200 {
@@ -106,6 +108,7 @@ func TestNodeSetupQueuesDiskSyncBeforeInstallAndIsIdempotent(t *testing.T) {
 	defer cancel()
 	srv.commandSecret = bytes.Repeat([]byte("s"), 32)
 	setupNodeForSetup(t, srv, "setup-node", "nvidia", 16000)
+	srv.workloads.RegisterTarget(workloads.Target{ID: "llama", Adapter: "llama", Models: []string{"small"}})
 	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "setup-node", Directories: []planner.DiskDirectory{{Path: "/models", FreeBytes: 100 << 30}}})
 	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "source-node", Sources: []planner.DiskSource{{ID: "configured-source", Reachable: true, Files: []planner.DiskFile{{Model: "small", Path: "/source/small.gguf", Identity: planner.DiskIdentity{Size: 8 << 30, SHA256: "sample"}}}}}})
 	body, _ := json.Marshal(map[string]any{"packs": []any{map[string]any{"name": "llm", "models": []string{"small"}}}})
@@ -148,5 +151,79 @@ func TestNodeSetupQueuesDiskSyncBeforeInstallAndIsIdempotent(t *testing.T) {
 	commands, _ = srv.workloadStore.ListNodeCommands(context.Background(), "setup-node", 20)
 	if len(commands) != 2 {
 		t.Fatalf("replay duplicated commands: %d", len(commands))
+	}
+}
+
+func TestNodeSetupUsesMultiCardCapacityPackTargetsProjectorsAndPresence(t *testing.T) {
+	srv, _, cancel := testServer(t)
+	defer cancel()
+	node := &domain.Node{ID: "two-card", Name: "two-card", SetupStatus: "needs_setup", MaxAcceleratorsPerWorkload: 2, Accelerators: []domain.Accelerator{
+		{ID: "gpu10", NodeID: "two-card", Vendor: "nvidia", VRAMTotalMB: 10 * 1024},
+		{ID: "gpu11", NodeID: "two-card", Vendor: "nvidia", VRAMTotalMB: 11 * 1024},
+	}}
+	if _, err := srv.nodes.UpsertNode(context.Background(), node); err != nil {
+		t.Fatal(err)
+	}
+	srv.workloads.RegisterTarget(workloads.Target{ID: "llama-router", Adapter: "llama", Models: []string{"split-fit", "too-large", "already"}})
+	srv.workloads.RegisterTarget(workloads.Target{ID: "speech-target", Adapter: "speech", Models: []string{"whisper-large-v3", "parakeet-tdt-0.6b-v3", "cohere-transcribe"}})
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "two-card", Files: []planner.DiskFile{{Model: "already", Path: "/models/already.gguf", Identity: planner.DiskIdentity{Size: 1 << 30}}}})
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "source", Sources: []planner.DiskSource{{ID: "nas", Reachable: true, Files: []planner.DiskFile{
+		{Model: "split-fit", Path: "/models/split-fit.gguf", Identity: planner.DiskIdentity{Size: 14 << 30}},
+		{Model: "split-fit-mmproj", Path: "/models/mmproj-split-fit.gguf", Identity: planner.DiskIdentity{Size: 2 * (1 << 30) / 3}},
+		{Model: "too-large", Path: "/models/too-large.gguf", Identity: planner.DiskIdentity{Size: int64(17.25 * float64(1<<30))}},
+		{Model: "mmproj-orphan", Path: "/models/orphan.mmproj", Identity: planner.DiskIdentity{Size: 3 << 30}},
+		{Model: "already", Path: "/models/already.gguf", Identity: planner.DiskIdentity{Size: 1 << 30}},
+		{Model: "whisper-large-v3", Path: "/models/whisper.gguf", Identity: planner.DiskIdentity{Size: 1 << 30}},
+		{Model: "parakeet-tdt-0.6b-v3", Path: "/models/parakeet.gguf", Identity: planner.DiskIdentity{Size: 1 << 30}},
+		{Model: "cohere-transcribe", Path: "/models/cohere.gguf", Identity: planner.DiskIdentity{Size: 1 << 30}},
+	}}}})
+	response := adminSetupRequest(srv, http.MethodGet, "/admin/api/nodes/two-card/setup", nil, "")
+	if response.Code != 200 {
+		t.Fatalf("GET setup: %d %s", response.Code, response.Body.String())
+	}
+	var got struct {
+		Packs []struct {
+			Name   string       `json:"name"`
+			Models []setupModel `json:"models"`
+		} `json:"available_packs"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	packs := map[string]map[string]setupModel{}
+	for _, pack := range got.Packs {
+		packs[pack.Name] = map[string]setupModel{}
+		for _, model := range pack.Models {
+			packs[pack.Name][model.Name] = model
+		}
+	}
+	fit, ok := packs["llm"]["split-fit"]
+	expectedEstimate := float64(1<<30) * 17.6
+	if !ok || fit.FitMethod != "file_size_estimate" || float64(fit.EstimatedVRAMBytes) < expectedEstimate-2 || float64(fit.EstimatedVRAMBytes) > expectedEstimate+2 || strings.Join(fit.AcceleratorIDs, ",") != "gpu10,gpu11" {
+		t.Fatalf("multi-card model fit missing or incorrect: %+v", fit)
+	}
+	if _, ok := packs["llm"]["too-large"]; ok {
+		t.Fatalf("model with no context margin was offered: %+v", packs["llm"])
+	}
+	if _, ok := packs["llm"]["split-fit-mmproj"]; ok {
+		t.Fatal("projector listed as a model")
+	}
+	if _, ok := packs["llm"]["mmproj-orphan"]; ok {
+		t.Fatal("orphan projector listed as a model")
+	}
+	if !packs["llm"]["already"].Present {
+		t.Fatalf("present model not marked: %+v", packs["llm"]["already"])
+	}
+	fetches, err := setupFetches("two-card", []setupPackChoice{{Name: "llm", Models: []string{"already"}}}, srv.workloads.DiskInventories())
+	if err != nil || len(fetches) != 0 {
+		t.Fatalf("present model should be excluded from POST copy step: fetches=%+v err=%v", fetches, err)
+	}
+	if len(packs["speech"]) != 3 || len(packs["llm"]) != 2 {
+		t.Fatalf("pack-specific target models incorrect: llm=%v speech=%v", packs["llm"], packs["speech"])
+	}
+	for _, model := range []string{"whisper-large-v3", "parakeet-tdt-0.6b-v3", "cohere-transcribe"} {
+		if _, ok := packs["speech"][model]; !ok {
+			t.Errorf("speech target model %q missing", model)
+		}
 	}
 }
