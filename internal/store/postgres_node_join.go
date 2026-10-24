@@ -10,7 +10,11 @@ import (
 )
 
 func (p *PostgresWorkloadStore) CreateNodeJoinCode(ctx context.Context, v *NodeJoinCode) error {
-	_, e := p.db.ExecContext(ctx, `INSERT INTO node_join_codes(code_hash,cert_sha256,expires_at) VALUES($1,$2,$3)`, v.Hash, v.CertSHA256, v.ExpiresAt)
+	created := v.CreatedAt
+	if created.IsZero() {
+		created = time.Now().UTC()
+	}
+	_, e := p.db.ExecContext(ctx, `INSERT INTO node_join_codes(code_hash,cert_sha256,code_prefix,expires_at,created_at) VALUES($1,$2,$3,$4,$5)`, v.Hash, v.CertSHA256, v.CodePrefix, v.ExpiresAt, created)
 	var pgError *pgconn.PgError
 	if errors.As(e, &pgError) && pgError.Code == "23505" {
 		return ErrAlreadyExists
@@ -18,7 +22,7 @@ func (p *PostgresWorkloadStore) CreateNodeJoinCode(ctx context.Context, v *NodeJ
 	return e
 }
 func (p *PostgresWorkloadStore) ListNodeJoinCodes(ctx context.Context) ([]NodeJoinCode, error) {
-	rows, e := p.db.QueryContext(ctx, `SELECT code_hash,cert_sha256,expires_at,used_at,revoked_at,failure_count FROM node_join_codes ORDER BY created_at DESC`)
+	rows, e := p.db.QueryContext(ctx, `SELECT code_hash,cert_sha256,COALESCE(code_prefix,''),expires_at,used_at,revoked_at,failure_count,created_at,COALESCE(used_node_id,'') FROM node_join_codes ORDER BY created_at DESC`)
 	if e != nil {
 		return nil, e
 	}
@@ -27,7 +31,7 @@ func (p *PostgresWorkloadStore) ListNodeJoinCodes(ctx context.Context) ([]NodeJo
 	for rows.Next() {
 		var v NodeJoinCode
 		var u, r sql.NullTime
-		if e = rows.Scan(&v.Hash, &v.CertSHA256, &v.ExpiresAt, &u, &r, &v.Failures); e != nil {
+		if e = rows.Scan(&v.Hash, &v.CertSHA256, &v.CodePrefix, &v.ExpiresAt, &u, &r, &v.Failures, &v.CreatedAt, &v.UsedNodeID); e != nil {
 			return nil, e
 		}
 		if u.Valid {
@@ -51,9 +55,9 @@ func (p *PostgresWorkloadStore) RevokeNodeJoinCode(ctx context.Context, h string
 	}
 	return nil
 }
-func (p *PostgresWorkloadStore) ConsumeNodeJoinCode(ctx context.Context, h string, now time.Time) (*NodeJoinCode, error) {
+func (p *PostgresWorkloadStore) ConsumeNodeJoinCode(ctx context.Context, h string, nodeID string, now time.Time) (*NodeJoinCode, error) {
 	var v NodeJoinCode
-	e := p.db.QueryRowContext(ctx, `UPDATE node_join_codes SET used_at=$2 WHERE code_hash=$1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > $2 RETURNING code_hash,cert_sha256,expires_at,used_at,revoked_at,failure_count`, h, now).Scan(&v.Hash, &v.CertSHA256, &v.ExpiresAt, &v.UsedAt, &v.RevokedAt, &v.Failures)
+	e := p.db.QueryRowContext(ctx, `UPDATE node_join_codes SET used_at=$2,used_node_id=$3 WHERE code_hash=$1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > $2 RETURNING code_hash,cert_sha256,COALESCE(code_prefix,''),expires_at,used_at,revoked_at,failure_count,created_at,COALESCE(used_node_id,'')`, h, now, nodeID).Scan(&v.Hash, &v.CertSHA256, &v.CodePrefix, &v.ExpiresAt, &v.UsedAt, &v.RevokedAt, &v.Failures, &v.CreatedAt, &v.UsedNodeID)
 	if e == sql.ErrNoRows {
 		return nil, ErrNotFound
 	}

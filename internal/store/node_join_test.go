@@ -16,11 +16,11 @@ func TestMemoryNodeJoinCodeSingleUseExpiryRevokeAndLockout(t *testing.T) {
 	if err := s.CreateNodeJoinCode(ctx, v); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.ConsumeNodeJoinCode(ctx, v.Hash, now)
+	got, err := s.ConsumeNodeJoinCode(ctx, v.Hash, "node-a", now)
 	if err != nil || got.UsedAt == nil {
 		t.Fatalf("consume = %#v, %v", got, err)
 	}
-	if _, err = s.ConsumeNodeJoinCode(ctx, v.Hash, now); err != ErrNotFound {
+	if _, err = s.ConsumeNodeJoinCode(ctx, v.Hash, "node-b", now); err != ErrNotFound {
 		t.Fatalf("replay err=%v", err)
 	}
 	if _, err = s.RecordNodeJoinFailure(ctx, "remote", 2, now, now.Add(time.Minute)); err != nil {
@@ -38,7 +38,7 @@ func TestMemoryNodeJoinCodeSingleUseExpiryRevokeAndLockout(t *testing.T) {
 	if err = s.CreateNodeJoinCode(ctx, &NodeJoinCode{Hash: "expired", ExpiresAt: now.Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ConsumeNodeJoinCode(ctx, "expired", now); err != ErrNotFound {
+	if _, err = s.ConsumeNodeJoinCode(ctx, "expired", "node", now); err != ErrNotFound {
 		t.Fatalf("expired code err=%v", err)
 	}
 	if err = s.CreateNodeJoinCode(ctx, &NodeJoinCode{Hash: "revoked", ExpiresAt: now.Add(time.Minute)}); err != nil {
@@ -47,7 +47,7 @@ func TestMemoryNodeJoinCodeSingleUseExpiryRevokeAndLockout(t *testing.T) {
 	if err = s.RevokeNodeJoinCode(ctx, "revoked", now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ConsumeNodeJoinCode(ctx, "revoked", now); err != ErrNotFound {
+	if _, err = s.ConsumeNodeJoinCode(ctx, "revoked", "node", now); err != ErrNotFound {
 		t.Fatalf("revoked code err=%v", err)
 	}
 }
@@ -65,7 +65,7 @@ func TestMemoryNodeJoinConsumeIsAtomic(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := s.ConsumeNodeJoinCode(ctx, "concurrent", now); err == nil {
+			if _, err := s.ConsumeNodeJoinCode(ctx, "concurrent", "node", now); err == nil {
 				consumed.Add(1)
 			}
 		}()

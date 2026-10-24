@@ -4,6 +4,10 @@ log_level: "info"
 production: false
 tls_cert_file: ""
 tls_key_file: ""
+# Public HTTPS URL reachable from new nodes. Join commands never infer this
+# from the admin browser or request Host header.
+node_join:
+  public_base_url: "" # set to the public HTTPS URL reachable from nodes
 # Set after applying ordered migrations/0001..0021 (ending at 0021_llm_checkpoints.sql). Empty uses the in-memory dev store.
 database_url: ""
 

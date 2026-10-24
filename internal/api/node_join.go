@@ -3,12 +3,15 @@ package api
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -60,7 +63,7 @@ func (s *Server) handleJoinAsset(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "runtime tunnel range unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		b = []byte(fmt.Sprintf("controller_url: %q\ncontroller_ca_file: %q\ntoken_env: %q\ncommand_signing_secret_env: %q\nnode_id: %q\nnode_name: %q\nruntime_tunnel:\n  unit: %q\n  port_range_start: %d\n  port_range_end: %d\n", controllerWebSocketURL(r), "/etc/vram-governor/controller-ca.pem", "VRAM_NODE_TOKEN", "VRAM_NODE_COMMAND_SECRET", enrollment.NodeID, enrollment.NodeName, "/etc/systemd/system/vram-governor-runtime-tunnel.service", portRange.Start, portRange.End))
+		b = []byte(fmt.Sprintf("controller_url: %q\ncontroller_ca_file: %q\ntoken_env: %q\ncommand_signing_secret_env: %q\nnode_id: %q\nnode_name: %q\nruntime_tunnel:\n  unit: %q\n  port_range_start: %d\n  port_range_end: %d\n", controllerWebSocketURL(s.cfg.NodeJoin.PublicBaseURL), "/etc/vram-governor/controller-ca.pem", "VRAM_NODE_TOKEN", "VRAM_NODE_COMMAND_SECRET", enrollment.NodeID, enrollment.NodeName, "/etc/systemd/system/vram-governor-runtime-tunnel.service", portRange.Start, portRange.End))
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if strings.HasSuffix(name, ".sh") {
@@ -74,11 +77,14 @@ func (s *Server) handleJoinAsset(w http.ResponseWriter, r *http.Request) {
 func formatJoinCode(randomPart, certDigest string) string {
 	// The tail is a checksum derived from the controller certificate. It lets
 	// the installer reject a TLS-intercepting endpoint before sending the code.
-	return randomPart[:5] + "-" + strings.ToUpper(certDigest[:5])
+	return randomPart + "-" + strings.ToUpper(certDigest[:5])
 }
 
 func joinCodeMatchesCertificate(code string, certSHA256 string) bool {
-	return len(code) == 10 && len(certSHA256) >= 5 && strings.EqualFold(code[5:], certSHA256[:5])
+	if len(certSHA256) < 5 || len(code) != 10 && len(code) != 18 {
+		return false
+	}
+	return strings.EqualFold(code[len(code)-5:], certSHA256[:5])
 }
 
 func (s *Server) controllerCertificate() ([]byte, string, error) {
@@ -93,6 +99,44 @@ func (s *Server) controllerCertificate() ([]byte, string, error) {
 	return b, hex.EncodeToString(h[:]), nil
 }
 
+func (s *Server) controllerCAPin() (string, error) {
+	certPEM, _, err := s.controllerCertificate()
+	if err != nil {
+		return "", err
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return "", fmt.Errorf("controller certificate is not PEM encoded")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "", err
+	}
+	spki := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	return "sha256//" + base64.StdEncoding.EncodeToString(spki[:]), nil
+}
+
+func (s *Server) nodeJoinInstallerDetails() (string, string, error) {
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.NodeJoin.PublicBaseURL), "/")
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", fmt.Errorf("node_join.public_base_url is not configured as an HTTPS URL")
+	}
+	pin, err := s.controllerCAPin()
+	if err != nil {
+		return "", "", err
+	}
+	return base + "/node/join.sh", pin, nil
+}
+
+func joinCommand(installerURL, pin, code string) string {
+	return "curl -fsSL --pinnedpubkey " + shellQuote(pin) + " -k " + shellQuote(installerURL) + " | sudo bash -s -- " + shellQuote(code) + " " + shellQuote(pin)
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
 func (s *Server) handleCreateNodeJoinCode(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -100,6 +144,11 @@ func (s *Server) handleCreateNodeJoinCode(w http.ResponseWriter, r *http.Request
 	_, digest, err := s.controllerCertificate()
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "controller certificate unavailable"})
+		return
+	}
+	installerURL, pin, err := s.nodeJoinInstallerDetails()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "node join public URL or TLS pin unavailable"})
 		return
 	}
 	var body struct {
@@ -119,24 +168,24 @@ func (s *Server) handleCreateNodeJoinCode(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expires_in_seconds must be 60..86400"})
 		return
 	}
-	var raw [5]byte
+	var raw [13]byte
 	if _, err = rand.Read(raw[:]); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "secure randomness unavailable"})
 		return
 	}
 	randomPart := ""
-	for i := 0; i < 5; i++ {
+	for i := 0; i < len(raw); i++ {
 		randomPart += string(joinAlphabet[int(raw[i])%len(joinAlphabet)])
 	}
 	code := formatJoinCode(randomPart, digest)
 	h := sha256.Sum256([]byte(strings.ReplaceAll(code, "-", "")))
 	key := hex.EncodeToString(h[:])
 	expires := time.Now().UTC().Add(time.Duration(seconds) * time.Second)
-	if err := s.joinStore.CreateNodeJoinCode(r.Context(), &store.NodeJoinCode{Hash: key, CertSHA256: digest, ExpiresAt: expires}); err != nil {
+	if err := s.joinStore.CreateNodeJoinCode(r.Context(), &store.NodeJoinCode{Hash: key, CertSHA256: digest, CodePrefix: randomPart[:3], CreatedAt: time.Now().UTC(), ExpiresAt: expires}); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "join code store unavailable"})
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"code": code, "code_hash": key, "expires_at": expires, "cert_sha256": digest})
+	writeJSON(w, http.StatusCreated, map[string]any{"code": code, "code_hash": key, "expires_at": expires, "cert_sha256": digest, "installer_url": installerURL, "ca_pin": pin, "join_command": joinCommand(installerURL, pin, code)})
 }
 
 func (s *Server) handleListNodeJoinCodes(w http.ResponseWriter, r *http.Request) {
@@ -148,9 +197,19 @@ func (s *Server) handleListNodeJoinCodes(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "join code store unavailable"})
 		return
 	}
+	installerURL, pin, detailErr := s.nodeJoinInstallerDetails()
+	if detailErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "node join public URL or TLS pin unavailable"})
+		return
+	}
 	items := []map[string]any{}
 	for _, v := range codes {
-		items = append(items, map[string]any{"code_hash": v.Hash, "expires_at": v.ExpiresAt, "cert_sha256": v.CertSHA256, "revoked": v.RevokedAt != nil, "used": v.UsedAt != nil, "expired": !v.ExpiresAt.After(time.Now())})
+		item := map[string]any{"code_hash": v.Hash, "code_prefix": v.CodePrefix, "created_at": v.CreatedAt, "expires_at": v.ExpiresAt, "installer_url": installerURL, "ca_pin": pin, "join_command": joinCommand(installerURL, pin, "<code>"), "revoked": v.RevokedAt != nil, "used": v.UsedAt != nil, "expired": !v.ExpiresAt.After(time.Now())}
+		if v.UsedAt != nil {
+			item["used_at"] = v.UsedAt
+			item["node_id"] = v.UsedNodeID
+		}
+		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"codes": items})
 }
@@ -180,6 +239,16 @@ func (s *Server) handleJoinNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(body.Code), "-", ""))
+	name := strings.TrimSpace(body.NodeName)
+	if len(name) < 2 || len(name) > 128 || strings.ContainsAny(name, "\r\n\x00") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid node_name"})
+		return
+	}
+	id := nodeIDFromName(name)
+	if !validEnrollmentNodeID(id) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "node name cannot form a valid node ID"})
+		return
+	}
 	if err := s.validateRuntimeTunnelSettings(); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "runtime tunnel SSH authorization is not configured"})
 		return
@@ -212,7 +281,7 @@ func (s *Server) handleJoinNode(w http.ResponseWriter, r *http.Request) {
 	}
 	h := sha256.Sum256([]byte(code))
 	key := hex.EncodeToString(h[:])
-	rec, codeErr := s.joinStore.ConsumeNodeJoinCode(r.Context(), key, now.UTC())
+	rec, codeErr := s.joinStore.ConsumeNodeJoinCode(r.Context(), key, id, now.UTC())
 	if codeErr != nil && codeErr != store.ErrNotFound {
 		s.joinCodeMu.Unlock()
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "join code store unavailable"})
@@ -231,16 +300,6 @@ func (s *Server) handleJoinNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.joinCodeMu.Unlock()
-	name := strings.TrimSpace(body.NodeName)
-	if len(name) < 2 || len(name) > 128 || strings.ContainsAny(name, "\r\n\x00") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid node_name"})
-		return
-	}
-	id := nodeIDFromName(name)
-	if !validEnrollmentNodeID(id) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "node name cannot form a valid node ID"})
-		return
-	}
 	if err := validateRuntimeTunnelPublicKey(body.RuntimeTunnelPublicKey); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid runtime_tunnel_public_key is required"})
 		return
@@ -296,7 +355,7 @@ func (s *Server) handleJoinNode(w http.ResponseWriter, r *http.Request) {
 	}
 	sshHostKey := strings.TrimSpace(s.cfg.RuntimeTunnelSSHHostKey)
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusCreated, map[string]any{"node_id": id, "node_name": name, "status": "active", "node_token": secret, "node_command_secret": string(s.commandSecret), "controller_url": controllerWebSocketURL(r), "api_url": controllerAPIURL(r), "controller_cert": string(cert), "cert_sha256": digest, "runtime_tunnel": map[string]any{"port_range_start": portRange.Start, "port_range_end": portRange.End, "ssh_user": sshUser, "ssh_host": s.cfg.RuntimeTunnelSSHHost, "ssh_port": sshPort, "ssh_host_key": sshHostKey}, "hardware": body.Hardware})
+	writeJSON(w, http.StatusCreated, map[string]any{"node_id": id, "node_name": name, "status": "active", "node_token": secret, "node_command_secret": string(s.commandSecret), "controller_url": controllerWebSocketURL(s.cfg.NodeJoin.PublicBaseURL), "api_url": controllerAPIURL(s.cfg.NodeJoin.PublicBaseURL), "controller_cert": string(cert), "cert_sha256": digest, "runtime_tunnel": map[string]any{"port_range_start": portRange.Start, "port_range_end": portRange.End, "ssh_user": sshUser, "ssh_host": s.cfg.RuntimeTunnelSSHHost, "ssh_port": sshPort, "ssh_host_key": sshHostKey}, "hardware": body.Hardware})
 }
 
 func (s *Server) validateRuntimeTunnelSettings() error {
@@ -388,27 +447,23 @@ func (s *Server) handleServeJoinInstaller(w http.ResponseWriter, r *http.Request
 		http.Error(w, "join installer unavailable", http.StatusNotFound)
 		return
 	}
-	base := controllerAPIURL(r)
-	b = []byte(strings.ReplaceAll(string(b), "@@CONTROLLER_BASE_URL@@", base))
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.NodeJoin.PublicBaseURL), "/")
+	if base == "" {
+		http.Error(w, "node join public URL unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	b = []byte(strings.ReplaceAll(string(b), "@@CONTROLLER_BASE_URL@@", strings.ReplaceAll(base, "'", "'\"'\"'")))
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Write(b)
 }
 
-func controllerAPIURL(r *http.Request) string {
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "https"
-	}
-	return scheme + "://" + r.Host
+func controllerAPIURL(base string) string {
+	return strings.TrimRight(strings.TrimSpace(base), "/")
 }
 
-func controllerWebSocketURL(r *http.Request) string {
-	scheme := "ws"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "wss"
-	}
-	return scheme + "://" + r.Host + "/ws/node"
+func controllerWebSocketURL(base string) string {
+	return strings.TrimRight(strings.Replace(strings.TrimSpace(base), "https://", "wss://", 1), "/") + "/ws/node"
 }
 
 func (s *Server) handleJoinCertificate(w http.ResponseWriter, r *http.Request) {

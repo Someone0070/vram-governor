@@ -2,9 +2,11 @@
 set -euo pipefail
 BASE='@@CONTROLLER_BASE_URL@@'
 CODE=${1:-}
+PIN=${2:-}
 [[ -n "$CODE" ]] || { echo 'join code required' >&2; exit 2; }
+[[ "$PIN" =~ ^sha256//[A-Za-z0-9+/]{43}=$ ]] || { echo 'valid controller public-key pin required' >&2; exit 2; }
 CODE=${CODE^^}; CODE=${CODE//-/}
-[[ "$CODE" =~ ^[A-HJ-NP-Z2-9]{5}[A-F0-9]{5}$ ]] || { echo 'invalid join code format' >&2; exit 2; }
+[[ "$CODE" =~ ^([A-HJ-NP-Z2-9]{5}|[A-HJ-NP-Z2-9]{13})[A-F0-9]{5}$ ]] || { echo 'invalid join code format' >&2; exit 2; }
 [[ $EUID -eq 0 ]] || { echo 'run this command as root' >&2; exit 1; }
 command -v curl >/dev/null && command -v jq >/dev/null || { echo 'curl and jq are required' >&2; exit 1; }
 [[ -r /etc/os-release ]] || { echo 'cannot identify operating system' >&2; exit 1; }
@@ -43,9 +45,11 @@ command -v ssh-keygen >/dev/null || { echo 'openssh-client is required' >&2; exi
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 CERT="$TMP/controller.crt"
-curl -fsSk "$BASE/api/v1/nodes/join/cert" -o "$CERT"
+# -k skips CA-chain validation for self-signed controller certificates. The
+# pinned public key still must match before curl accepts any response bytes.
+curl -fsSk --pinnedpubkey "$PIN" "$BASE/api/v1/nodes/join/cert" -o "$CERT"
 ACTUAL=$(sha256sum "$CERT" | cut -c1-5 | tr '[:lower:]' '[:upper:]')
-EXPECTED=${CODE:5:5}
+EXPECTED=${CODE: -5}
 [[ "$ACTUAL" == "$EXPECTED" ]] || { echo 'controller certificate does not match join code' >&2; exit 1; }
 NODE=$(hostname -s)
 KEY=/etc/vram-governor/runtime-tunnel-ed25519

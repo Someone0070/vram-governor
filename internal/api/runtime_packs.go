@@ -102,7 +102,7 @@ type runtimePackView struct {
 	Reason    string                 `json:"reason,omitempty"`
 	Installed bool                   `json:"installed"`
 	Progress  map[string]interface{} `json:"progress,omitempty"`
-	UpdatedAt time.Time              `json:"updated_at,omitempty"`
+	UpdatedAt *time.Time             `json:"updated_at,omitempty"`
 }
 
 // handleNodePacks projects current availability and the durable command ledger.
@@ -156,7 +156,10 @@ func (s *Server) handleNodePacks(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if c := byPack[name]; c != nil {
-			v.UpdatedAt = c.UpdatedAt
+			if !c.UpdatedAt.IsZero() {
+				updatedAt := c.UpdatedAt
+				v.UpdatedAt = &updatedAt
+			}
 			v.Installed = c.Command == "install_pack" && c.Status == domain.NodeCommandSucceeded
 			v.Progress = map[string]interface{}{"action": strings.TrimSuffix(c.Command, "_pack"), "status": c.Status, "error": c.Error}
 			var result map[string]interface{}
