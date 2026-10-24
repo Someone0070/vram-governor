@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -43,10 +44,19 @@ func TestEmbeddedNodeSetupPackDefinitionsMatchDeploymentManifests(t *testing.T) 
 			}
 			continue
 		}
-		if embedded.Name != source.Name || embedded.Status != source.Status || strings.Join(embedded.RequiredGPUVendors, ",") != strings.Join(source.RequiredGPUVendors, ",") {
+		if embedded.Name != source.Name || embedded.Status != source.Status || strings.Join(embedded.RequiredGPUVendors, ",") != strings.Join(source.RequiredGPUVendors, ",") || strings.Join(sortedMapPairs(embedded.ModelDirs), ",") != strings.Join(sortedMapPairs(source.ModelDirs), ",") {
 			t.Fatalf("embedded pack %q differs from deploy/packs manifest: source=%+v embedded=%+v", name, source, embedded)
 		}
 	}
+}
+
+func sortedMapPairs(values map[string]string) []string {
+	pairs := make([]string, 0, len(values))
+	for key, value := range values {
+		pairs = append(pairs, key+"="+value)
+	}
+	sort.Strings(pairs)
+	return pairs
 }
 
 func setupNodeForSetup(t *testing.T, srv *Server, nodeID, vendor string, vram int64) {
@@ -224,6 +234,73 @@ func TestNodeSetupUsesMultiCardCapacityPackTargetsProjectorsAndPresence(t *testi
 	for _, model := range []string{"whisper-large-v3", "parakeet-tdt-0.6b-v3", "cohere-transcribe"} {
 		if _, ok := packs["speech"][model]; !ok {
 			t.Errorf("speech target model %q missing", model)
+		}
+	}
+}
+
+func TestNodeSetupDirectoryModelsAndSpeechModelDirs(t *testing.T) {
+	srv, _, cancel := testServer(t)
+	defer cancel()
+	node := &domain.Node{ID: "cache-node", Name: "cache-node", SetupStatus: "needs_setup", MaxAcceleratorsPerWorkload: 2, Accelerators: []domain.Accelerator{
+		{ID: "gpu10", NodeID: "cache-node", Vendor: "nvidia", VRAMTotalMB: 10 * 1024},
+		{ID: "gpu11", NodeID: "cache-node", Vendor: "nvidia", VRAMTotalMB: 11 * 1024},
+	}}
+	if _, err := srv.nodes.UpsertNode(context.Background(), node); err != nil {
+		t.Fatal(err)
+	}
+	srv.workloads.RegisterTarget(workloads.Target{ID: "llama-router", Adapter: "llama", Models: []string{"gemma-4-31b-it", "qwen3.8-27b-q5_k_m"}})
+	srv.workloads.RegisterTarget(workloads.Target{ID: "speech", Adapter: "speech", Models: []string{"whisper-large-v3", "parakeet-tdt-0.6b-v3", "cohere-transcribe"}})
+	file := func(model, modelPath, name string, size int64) planner.DiskFile {
+		return planner.DiskFile{Model: model, ModelPath: modelPath, Path: filepath.Join(modelPath, name), Directory: "/var/lib/vram-governor/model-cache", Identity: planner.DiskIdentity{Size: size, SHA256: strings.Repeat("a", 64)}}
+	}
+	local := []planner.DiskFile{
+		file("gemma-4-31b-it", "/var/lib/vram-governor/model-cache/gemma-4-31b-it", "gemma-4-31b-it-q4_0.gguf", 17_000_000_000),
+		file("gemma-4-31b-it", "/var/lib/vram-governor/model-cache/gemma-4-31b-it", "mmproj-gemma-4-31b-it.gguf", 600_000_000),
+		file("whisper-large-v3", "/var/lib/vram-governor/model-cache/asr/whisper-large-v3", "model.bin", 4_000_000_000),
+		file("parakeet-tdt-0.6b-v3-onnx", "/var/lib/vram-governor/model-cache/asr/parakeet-tdt-0.6b-v3-onnx", "encoder.onnx", 2_000_000_000),
+		file("cohere-transcribe-03-2026", "/var/lib/vram-governor/model-cache/asr/cohere-transcribe-03-2026", "model.safetensors", 3_000_000_000),
+	}
+	qwen := planner.DiskFile{Model: "qwen3.8-27b-q5_k_m", Path: "/nas/qwen3.8-27b-q5_k_m.gguf", Identity: planner.DiskIdentity{Size: 20_700_000_000, SHA256: strings.Repeat("b", 64)}}
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "cache-node", Files: local})
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "source", Sources: []planner.DiskSource{{ID: "nas", Reachable: true, Files: append(append([]planner.DiskFile{}, local[:2]...), qwen)}}})
+	response := adminSetupRequest(srv, http.MethodGet, "/admin/api/nodes/cache-node/setup", nil, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET setup: %d %s", response.Code, response.Body.String())
+	}
+	var got struct {
+		Packs []struct {
+			Name   string       `json:"name"`
+			Models []setupModel `json:"models"`
+		} `json:"available_packs"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	packs := map[string]map[string]setupModel{}
+	for _, pack := range got.Packs {
+		packs[pack.Name] = map[string]setupModel{}
+		for _, model := range pack.Models {
+			packs[pack.Name][model.Name] = model
+		}
+	}
+	gemma, ok := packs["llm"]["gemma-4-31b-it"]
+	if !ok || !gemma.Present || strings.Join(gemma.AcceleratorIDs, ",") != "gpu10,gpu11" {
+		t.Fatalf("directory model missing or not multi-card fit: %+v", gemma)
+	}
+	if gemma.SizeBytes != 17_600_000_000 {
+		t.Fatalf("projector not counted in directory size: %d", gemma.SizeBytes)
+	}
+	if _, ok := packs["llm"]["qwen3.8-27b-q5_k_m"]; ok {
+		t.Fatal("20.7 GB single-file model incorrectly fits the node")
+	}
+	wantSpeech := map[string]int64{"whisper-large-v3": 4_000_000_000, "parakeet-tdt-0.6b-v3": 2_000_000_000, "cohere-transcribe": 3_000_000_000}
+	if len(packs["speech"]) != len(wantSpeech) {
+		t.Fatalf("speech models: %+v", packs["speech"])
+	}
+	for name, size := range wantSpeech {
+		model, ok := packs["speech"][name]
+		if !ok || model.SizeBytes != size || !model.Present {
+			t.Errorf("speech model %s: %+v present=%v size=%d", name, ok, model.Present, model.SizeBytes)
 		}
 	}
 }

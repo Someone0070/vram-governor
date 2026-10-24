@@ -3,6 +3,10 @@ version: 1
 required_gpu_vendors: [nvidia]
 disk_needs_bytes: 0
 models: []
+model_dirs:
+  whisper-large-v3: whisper-large-v3
+  parakeet-tdt-0.6b-v3: parakeet-tdt-0.6b-v3-onnx
+  cohere-transcribe: cohere-transcribe-03-2026
 runtime_target_template: speech
 default_slots: 2
 health_check: GET /health
