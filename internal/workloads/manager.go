@@ -6911,6 +6911,14 @@ func (m *Manager) fastestPooledRouteForDemand(ctx context.Context, sorted []Targ
 		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.routeUnavailableSoon(w, *candidate, req.Model) {
 			continue
 		}
+		// A route whose cards are held by another route's running work
+		// cannot start, so it must not be the route that other routes on
+		// those cards wait for (2026-10-24: 64 glm-ocr jobs waited for
+		// 4070+2080 Ti while gemma held the 4070; the free 2080 Ti route
+		// was deferred behind it).
+		if m.routeCardsHeldElsewhere(*candidate) {
+			continue
+		}
 		pool, pooled := modelPool(*candidate, req.Model)
 		if !pooled || req.ContextTokens > pool.MaxRequestTokens || m.targetRetryCoolingDown(w, *candidate) {
 			continue
@@ -6931,6 +6939,39 @@ func (m *Manager) fastestPooledRouteForDemand(ctx context.Context, sorted []Targ
 		}
 	}
 	return selected
+}
+
+// routeCardsHeldElsewhere reports whether running work on a different route
+// holds one of this route's cards.
+func (m *Manager) routeCardsHeldElsewhere(candidate Target) bool {
+	cards := map[string]bool{}
+	for _, id := range targetAccelerators(candidate) {
+		cards[id] = true
+	}
+	if len(cards) == 0 {
+		return false
+	}
+	others := map[string]bool{}
+	m.placementMu.Lock()
+	for _, placement := range m.activePlacements {
+		if placement.targetID == candidate.ID {
+			continue
+		}
+		if cards[placement.acceleratorID] {
+			m.placementMu.Unlock()
+			return true
+		}
+		others[placement.targetID] = true
+	}
+	m.placementMu.Unlock()
+	for id := range others {
+		for _, card := range targetAccelerators(m.targetByID(id)) {
+			if cards[card] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func modelPoolOr(target Target, model string, fallback ModelPool) ModelPool {
