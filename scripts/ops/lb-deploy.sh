@@ -1,7 +1,9 @@
 #!/bin/bash
 # Unattended controller deploy: lb-deploy.sh <bundle dir>
 # Bundle: optional NNNN_*.sql migrations (applied in order), vgc.new
-# (controller), optional vge.new (edge) and optional pre.sh / post.sh hooks.
+# (controller), optional vge.new (edge), optional node-assets/ (what the
+# one-line node join installs; built by scripts/build-node-join-assets.sh)
+# and optional pre.sh / post.sh hooks.
 # Waits for an empty queue (seen twice, 30 s apart, rechecked right before the
 # swap) unless the bundle has a file named no-queue-gate (only once the edge
 # holds client connections across restarts). Rolls back the binaries if the
@@ -30,6 +32,9 @@ for sql in $(ls "$D"/[0-9][0-9][0-9][0-9]_*.sql 2>/dev/null | sort); do
   log "applied $(basename "$sql")"
 done
 stamp=$(date -u +%Y%m%d%H%M%S)
+# keep the disk from filling: newest 5 binary backups, newest 3 bundles
+for b in /usr/local/bin/vram-governor-controller /usr/local/bin/vram-governor-edge; do ls -t "$b".before-* 2>/dev/null | tail -n +6 | xargs -r rm -f; done
+ls -td /root/deploy-* 2>/dev/null | grep -vx "$D" | tail -n +3 | xargs -r rm -rf
 swap() { # new installed
   [ -f "$1" ] || return 0
   cmp -s "$1" "$2" && return 0
@@ -56,6 +61,15 @@ for i in $(seq 1 30); do
 done
 if [ $healthy = 1 ] && [ -x "$D/post.sh" ]; then
   "$D/post.sh" >> "$D/deploy.log" 2>&1 || healthy=0
+fi
+if [ $healthy = 1 ] && [ -d "$D/node-assets" ]; then
+  # New nodes must install the agent that matches this controller. Swap the
+  # whole directory; regenerate the manifest here (Linux sha256sum format).
+  A=/var/lib/vram-governor/node-assets
+  rm -rf "$A.new" && cp -r "$D/node-assets" "$A.new" && rm -f "$A.new/SHA256SUMS" &&
+    (cd "$A.new" && chmod 755 node-agent vram-governor-pack-helper node-join.sh && find . -type f ! -name SHA256SUMS -printf '%P\0' | sort -z | xargs -0 sha256sum > SHA256SUMS) &&
+    chown -R vram-governor: "$A.new" && rm -rf "$A.old" && { [ ! -d "$A" ] || mv "$A" "$A.old"; } && mv "$A.new" "$A" &&
+    log "node assets updated ($(sha256sum "$A/node-agent" | cut -c1-12))" || log "node assets update FAILED; previous assets kept"
 fi
 if [ $healthy = 1 ]; then
   log "deployed and healthy ($(cat "$D/swapped" 2>/dev/null | xargs))"
