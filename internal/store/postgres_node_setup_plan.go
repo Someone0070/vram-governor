@@ -30,3 +30,23 @@ func (p *PostgresWorkloadStore) CreateNodeSetupPlan(ctx context.Context, value *
 func (p *PostgresWorkloadStore) GetLatestNodeSetupPlan(ctx context.Context, nodeID string) (*NodeSetupPlan, error) {
 	return scanNodeSetupPlan(p.db.QueryRowContext(ctx, `SELECT node_id,idempotency_key,request_digest,issuer,body,created_at FROM node_setup_plans WHERE node_id=$1 ORDER BY created_at DESC,idempotency_key DESC LIMIT 1`, nodeID))
 }
+
+func (p *PostgresWorkloadStore) ListNodeSetupPlans(ctx context.Context, nodeID string, limit int) ([]*NodeSetupPlan, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := p.db.QueryContext(ctx, `SELECT node_id,idempotency_key,request_digest,issuer,body,created_at FROM node_setup_plans WHERE node_id=$1 ORDER BY created_at DESC,idempotency_key DESC LIMIT $2`, nodeID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*NodeSetupPlan
+	for rows.Next() {
+		value, scanErr := scanNodeSetupPlan(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, value)
+	}
+	return out, rows.Err()
+}

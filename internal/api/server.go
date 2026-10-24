@@ -119,6 +119,7 @@ type Server struct {
 	modelReconnectDeadlines map[string]time.Time
 	joinCodeMu              sync.Mutex
 	nodeSetupMu             sync.Mutex
+	nodeSetupSubmitMu       sync.Mutex
 	nodeSetupPlans          map[string]*nodeSetupPlan
 }
 

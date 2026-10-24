@@ -27,6 +27,17 @@ func (m *MemoryStore) CreateNodeSetupPlan(_ context.Context, value *NodeSetupPla
 }
 
 func (m *MemoryStore) GetLatestNodeSetupPlan(_ context.Context, nodeID string) (*NodeSetupPlan, error) {
+	values, err := m.ListNodeSetupPlans(context.Background(), nodeID, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(values) == 0 {
+		return nil, ErrNotFound
+	}
+	return values[0], nil
+}
+
+func (m *MemoryStore) ListNodeSetupPlans(_ context.Context, nodeID string, limit int) ([]*NodeSetupPlan, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	values := []*NodeSetupPlan{}
@@ -35,9 +46,18 @@ func (m *MemoryStore) GetLatestNodeSetupPlan(_ context.Context, nodeID string) (
 			values = append(values, value)
 		}
 	}
-	if len(values) == 0 {
-		return nil, ErrNotFound
+	sort.Slice(values, func(i, j int) bool {
+		if values[i].CreatedAt.Equal(values[j].CreatedAt) {
+			return values[i].IdempotencyKey > values[j].IdempotencyKey
+		}
+		return values[i].CreatedAt.After(values[j].CreatedAt)
+	})
+	if limit > 0 && len(values) > limit {
+		values = values[:limit]
 	}
-	sort.Slice(values, func(i, j int) bool { return values[i].CreatedAt.After(values[j].CreatedAt) })
-	return cloneNodeSetupPlan(values[0]), nil
+	out := make([]*NodeSetupPlan, len(values))
+	for i := range values {
+		out[i] = cloneNodeSetupPlan(values[i])
+	}
+	return out, nil
 }

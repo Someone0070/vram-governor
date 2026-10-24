@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 	"vram-governor/internal/domain"
@@ -161,6 +162,116 @@ func TestNodeSetupQueuesDiskSyncBeforeInstallAndIsIdempotent(t *testing.T) {
 	commands, _ = srv.workloadStore.ListNodeCommands(context.Background(), "setup-node", 20)
 	if len(commands) != 2 {
 		t.Fatalf("replay duplicated commands: %d", len(commands))
+	}
+}
+
+func TestNodeSetupCanRerunForModelAdditionsAndReportsCopyProgress(t *testing.T) {
+	srv, _, cancel := testServer(t)
+	defer cancel()
+	srv.commandSecret = bytes.Repeat([]byte("s"), 32)
+	setupNodeForSetup(t, srv, "setup-rerun", "nvidia", 16000)
+	srv.workloads.RegisterTarget(workloads.Target{ID: "llama", Adapter: "llama", Models: []string{"small", "large"}})
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "setup-rerun", Directories: []planner.DiskDirectory{{Path: "/models", FreeBytes: 100 << 30}}, Files: []planner.DiskFile{{Model: "small", Path: "/models/small.gguf", Identity: planner.DiskIdentity{Size: 2 << 30}}}})
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "source", Sources: []planner.DiskSource{{ID: "nas", Reachable: true, Files: []planner.DiskFile{{Model: "small", Path: "/source/small.gguf", Identity: planner.DiskIdentity{Size: 2 << 30}}, {Model: "large", Path: "/source/large.gguf", Identity: planner.DiskIdentity{Size: 8 << 30}}}}}})
+	post := func(model, key string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{"packs": []any{map[string]any{"name": "llm", "models": []string{model}}}})
+		return adminSetupRequest(srv, http.MethodPost, "/admin/api/nodes/setup-rerun/setup", body, key)
+	}
+	first := post("small", "run-one")
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first POST: %d %s", first.Code, first.Body.String())
+	}
+	var accepted map[string]any
+	_ = json.Unmarshal(first.Body.Bytes(), &accepted)
+	if accepted["setup_id"] != "run-one" {
+		t.Fatalf("missing setup id: %v", accepted)
+	}
+	replay := post("small", "run-one")
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("idempotent replay: %d %s", replay.Code, replay.Body.String())
+	}
+	conflict := post("small", "run-two")
+	var conflictBody map[string]any
+	_ = json.Unmarshal(conflict.Body.Bytes(), &conflictBody)
+	if conflict.Code != http.StatusConflict || conflictBody["setup_id"] != "run-one" {
+		t.Fatalf("running conflict: %d %s", conflict.Code, conflict.Body.String())
+	}
+	commands, err := srv.workloadStore.ListNodeCommands(context.Background(), "setup-rerun", 20)
+	if err != nil || len(commands) != 1 || commands[0].Command != "install_pack" {
+		t.Fatalf("first run should install one pack: %+v, %v", commands, err)
+	}
+	now := time.Now().UTC()
+	commands[0].Status, commands[0].CompletedAt, commands[0].UpdatedAt = domain.NodeCommandSucceeded, &now, now
+	if _, err := srv.workloadStore.UpdateNodeCommand(context.Background(), commands[0]); err != nil {
+		t.Fatal(err)
+	}
+	second := post("large", "run-two")
+	if second.Code != http.StatusAccepted {
+		t.Fatalf("second setup: %d %s", second.Code, second.Body.String())
+	}
+	commands, err = srv.workloadStore.ListNodeCommands(context.Background(), "setup-rerun", 20)
+	if err != nil || len(commands) != 2 {
+		t.Fatalf("second run should first sync the model: %+v, %v", commands, err)
+	}
+	fetch := planner.DiskFetch{NodeID: "setup-rerun", Model: "large", Identity: planner.DiskIdentity{Size: 8 << 30}}
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "setup-rerun", Directories: []planner.DiskDirectory{{Path: "/models", FreeBytes: 90 << 30}}, Copies: []planner.DiskCopy{{Fetch: fetch, Bytes: 2 << 30, State: "copying"}}})
+	progress := adminSetupRequest(srv, http.MethodGet, "/admin/api/nodes/setup-rerun/setup", nil, "")
+	var got struct {
+		Progress struct {
+			ChosenPacks  []setupPackChoice `json:"chosen_packs"`
+			ChosenModels []string          `json:"chosen_models"`
+			Copies       []struct {
+				Model      string  `json:"model"`
+				State      string  `json:"state"`
+				BytesDone  int64   `json:"bytes_done"`
+				BytesTotal int64   `json:"bytes_total"`
+				Percent    float64 `json:"percent"`
+			} `json:"model_copies"`
+		} `json:"progress"`
+		History []map[string]any `json:"history"`
+	}
+	if progress.Code != http.StatusOK || json.Unmarshal(progress.Body.Bytes(), &got) != nil {
+		t.Fatalf("GET progress: %d %s", progress.Code, progress.Body.String())
+	}
+	if len(got.Progress.ChosenPacks) != 1 || strings.Join(got.Progress.ChosenModels, ",") != "large" || len(got.History) != 1 {
+		t.Fatalf("latest plan/history missing: %+v", got)
+	}
+	if len(got.Progress.Copies) != 1 {
+		t.Fatalf("per-model copy states missing: %+v", got.Progress.Copies)
+	}
+	var large struct {
+		State       string
+		Done, Total int64
+		Percent     float64
+	}
+	for _, cp := range got.Progress.Copies {
+		if cp.Model == "large" {
+			large.State, large.Done, large.Total, large.Percent = cp.State, cp.BytesDone, cp.BytesTotal, cp.Percent
+		}
+	}
+	if large.State != "copying" || large.Done != 2<<30 || large.Total != 8<<30 || large.Percent != 25 {
+		t.Fatalf("copy progress incorrect: %+v", large)
+	}
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "setup-rerun", Directories: []planner.DiskDirectory{{Path: "/models", FreeBytes: 90 << 30}}, Files: []planner.DiskFile{{Model: "small", Path: "/models/small.gguf", Identity: planner.DiskIdentity{Size: 2 << 30}}, {Model: "large", Path: "/models/large.gguf", Identity: planner.DiskIdentity{Size: 8 << 30}}}})
+	_ = adminSetupRequest(srv, http.MethodGet, "/admin/api/nodes/setup-rerun/setup", nil, "")
+	commands, err = srv.workloadStore.ListNodeCommands(context.Background(), "setup-rerun", 20)
+	if err != nil || len(commands) != 3 {
+		t.Fatalf("completed copy should reconfigure the installed pack: %+v, %v", commands, err)
+	}
+	var reconfigure *domain.NodeCommand
+	for _, command := range commands {
+		if command.IdempotencyKey == "run-two:install:llm" {
+			reconfigure = command
+		}
+	}
+	if reconfigure == nil {
+		t.Fatalf("models-only run did not reconfigure installed pack: %+v", commands)
+	}
+	modelsRaw, _ := json.Marshal(reconfigure.Args["models"])
+	var configured []string
+	_ = json.Unmarshal(modelsRaw, &configured)
+	if strings.Join(configured, ",") != "large,small" {
+		t.Fatalf("new pack config must retain existing model and add selected one: %v", configured)
 	}
 }
 

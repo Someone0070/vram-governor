@@ -35,13 +35,34 @@ type nodeSetupPlan struct {
 	Digest        string            `json:"-"`
 	Issuer        string            `json:"-"`
 	Packs         []setupPackChoice `json:"packs"`
+	InstallPacks  []setupPackChoice `json:"-"`
 	SyncCommandID string            `json:"sync_command_id,omitempty"`
 	CreatedAt     time.Time         `json:"created_at"`
+	StartedAt     time.Time         `json:"started_at"`
+	FinishedAt    *time.Time        `json:"finished_at,omitempty"`
+	Error         string            `json:"error,omitempty"`
 }
 type setupPackChoice struct {
 	Name   string   `json:"name"`
 	Models []string `json:"models"`
 }
+type setupPlanBody struct {
+	Packs        []setupPackChoice `json:"packs"`
+	InstallPacks []setupPackChoice `json:"install_packs,omitempty"`
+}
+
+func decodeSetupPlanBody(raw []byte) (setupPlanBody, error) {
+	var body setupPlanBody
+	if err := json.Unmarshal(raw, &body); err == nil && body.Packs != nil {
+		return body, nil
+	}
+	if err := json.Unmarshal(raw, &body.Packs); err != nil {
+		return setupPlanBody{}, err
+	}
+	body.InstallPacks = append([]setupPackChoice(nil), body.Packs...)
+	return body, nil
+}
+
 type setupPackDefinition struct {
 	Name               string            `yaml:"name"`
 	RequiredGPUVendors []string          `yaml:"required_gpu_vendors"`
@@ -455,35 +476,44 @@ func (s *Server) handleNodeSetup(w http.ResponseWriter, r *http.Request) {
 		sort.Slice(models, func(i, j int) bool { return models[i].Name < models[j].Name })
 		packs = append(packs, map[string]any{"name": def.Name, "models": models})
 	}
-	s.nodeSetupMu.Lock()
-	plan := s.nodeSetupPlans[nodeID]
-	s.nodeSetupMu.Unlock()
-	if plan == nil {
-		if backing, ok := s.workloadStore.(store.NodeSetupPlanStore); ok {
-			if saved, loadErr := backing.GetLatestNodeSetupPlan(r.Context(), nodeID); loadErr == nil {
-				var choices []setupPackChoice
-				if json.Unmarshal(saved.Body, &choices) == nil {
-					plan = &nodeSetupPlan{NodeID: saved.NodeID, Key: saved.IdempotencyKey, Digest: saved.RequestDigest, Issuer: saved.Issuer, Packs: choices, CreatedAt: saved.CreatedAt}
-					s.nodeSetupMu.Lock()
-					if s.nodeSetupPlans[nodeID] == nil {
-						s.nodeSetupPlans[nodeID] = plan
-					} else {
-						plan = s.nodeSetupPlans[nodeID]
-					}
-					s.nodeSetupMu.Unlock()
-				}
-			}
+	var savedPlans []*store.NodeSetupPlan
+	if backing, ok := s.workloadStore.(store.NodeSetupPlanStore); ok {
+		var listErr error
+		savedPlans, listErr = backing.ListNodeSetupPlans(r.Context(), nodeID, 6)
+		if listErr != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "setup plan store unavailable"})
+			return
+		}
+	}
+	var plan *nodeSetupPlan
+	if len(savedPlans) > 0 {
+		saved := savedPlans[0]
+		body, decodeErr := decodeSetupPlanBody(saved.Body)
+		if decodeErr == nil {
+			plan = &nodeSetupPlan{NodeID: saved.NodeID, Key: saved.IdempotencyKey, Digest: saved.RequestDigest, Issuer: saved.Issuer, Packs: body.Packs, InstallPacks: body.InstallPacks, CreatedAt: saved.CreatedAt, StartedAt: saved.CreatedAt}
+			s.nodeSetupMu.Lock()
+			s.nodeSetupPlans[nodeID] = plan
+			s.nodeSetupMu.Unlock()
 		}
 	}
 	progress := map[string]any{"status": node.SetupStatus, "packs": []any{}}
 	if plan != nil {
-		progress = s.nodeSetupProgress(r.Context(), node, plan, byNode[nodeID])
+		progress = s.nodeSetupProgress(r.Context(), node, plan, byNode[nodeID], true)
 	}
 	needsSetup := node.SetupStatus == "needs_setup" || plan != nil
 	if progress["status"] == "complete" {
 		needsSetup = false
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"node_id": nodeID, "needs_setup": needsSetup, "available_packs": packs, "progress": progress})
+	history := make([]map[string]any, 0, max(0, len(savedPlans)-1))
+	if len(savedPlans) > 1 {
+		for _, saved := range savedPlans[1:] {
+			body, _ := decodeSetupPlanBody(saved.Body)
+			prior := &nodeSetupPlan{NodeID: saved.NodeID, Key: saved.IdempotencyKey, Issuer: saved.Issuer, Packs: body.Packs, InstallPacks: body.InstallPacks, CreatedAt: saved.CreatedAt, StartedAt: saved.CreatedAt}
+			p := s.nodeSetupProgress(r.Context(), node, prior, byNode[nodeID], false)
+			history = append(history, map[string]any{"id": saved.IdempotencyKey, "status": p["status"], "chosen_packs": body.Packs, "chosen_models": p["chosen_models"], "started_at": saved.CreatedAt, "finished_at": p["finished_at"], "error": p["error"]})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"node_id": nodeID, "needs_setup": needsSetup, "available_packs": packs, "progress": progress, "history": history})
 }
 
 func (s *Server) handleSubmitNodeSetup(w http.ResponseWriter, r *http.Request) {
@@ -528,32 +558,34 @@ func (s *Server) handleSubmitNodeSetup(w http.ResponseWriter, r *http.Request) {
 	canonical, _ := json.Marshal(body.Packs)
 	sum := sha256.Sum256(canonical)
 	digest := hex.EncodeToString(sum[:])
-	s.nodeSetupMu.Lock()
-	if prior := s.nodeSetupPlans[nodeID]; prior != nil && prior.Key == key {
-		s.nodeSetupMu.Unlock()
-		if prior.Digest != digest {
-			writeJSON(w, 409, map[string]string{"error": "idempotency key conflicts with a different setup"})
+	s.nodeSetupSubmitMu.Lock()
+	defer s.nodeSetupSubmitMu.Unlock()
+	backing, durable := s.workloadStore.(store.NodeSetupPlanStore)
+	var priorPlans []*store.NodeSetupPlan
+	if durable {
+		priorPlans, err = backing.ListNodeSetupPlans(r.Context(), nodeID, 500)
+		if err != nil {
+			writeJSON(w, 503, map[string]string{"error": "setup plan store unavailable"})
 			return
 		}
-	} else if prior != nil {
-		s.nodeSetupMu.Unlock()
-		writeJSON(w, 409, map[string]string{"error": "a setup plan already exists for this node"})
-		return
-	} else {
-		s.nodeSetupMu.Unlock()
 	}
-	if backing, ok := s.workloadStore.(store.NodeSetupPlanStore); ok {
-		if prior, loadErr := backing.GetLatestNodeSetupPlan(r.Context(), nodeID); loadErr == nil {
-			if prior.IdempotencyKey != key {
-				writeJSON(w, 409, map[string]string{"error": "a setup plan already exists for this node"})
-				return
-			}
+	for _, prior := range priorPlans {
+		if prior.IdempotencyKey == key {
 			if prior.RequestDigest != digest {
 				writeJSON(w, 409, map[string]string{"error": "idempotency key conflicts with a different setup"})
 				return
 			}
-		} else if loadErr != store.ErrNotFound {
-			writeJSON(w, 503, map[string]string{"error": "setup plan store unavailable"})
+			writeJSON(w, http.StatusAccepted, map[string]any{"status": "accepted", "node_id": nodeID, "setup_id": key})
+			return
+		}
+	}
+	if len(priorPlans) > 0 {
+		latest := priorPlans[0]
+		body, _ := decodeSetupPlanBody(latest.Body)
+		active := &nodeSetupPlan{NodeID: latest.NodeID, Key: latest.IdempotencyKey, Issuer: latest.Issuer, Packs: body.Packs, InstallPacks: body.InstallPacks, CreatedAt: latest.CreatedAt, StartedAt: latest.CreatedAt}
+		state := s.nodeSetupProgress(r.Context(), node, active, inventoryFrom(s.workloads, nodeID), false)
+		if setupRunActive(state["status"]) {
+			writeJSON(w, 409, map[string]any{"error": "a setup run is already running", "setup_id": latest.IdempotencyKey})
 			return
 		}
 	}
@@ -607,8 +639,52 @@ func (s *Server) handleSubmitNodeSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": fetchErr.Error()})
 		return
 	}
-	plan := &nodeSetupPlan{NodeID: nodeID, Key: key, Digest: digest, Issuer: principal.ID, Packs: body.Packs, CreatedAt: time.Now().UTC()}
-	if backing, ok := s.workloadStore.(store.NodeSetupPlanStore); ok {
+	installPacks := append([]setupPackChoice(nil), body.Packs...)
+	for i := range installPacks {
+		installPacks[i].Models = append([]string(nil), body.Packs[i].Models...)
+	}
+	// A later setup can only reconfigure packs that are already installed. Keep
+	// their existing model selections in the install command while preserving
+	// the requested models as the durable run's chosen models.
+	if len(priorPlans) > 0 {
+		commands, _ := s.workloadStore.ListNodeCommands(r.Context(), nodeID, 500)
+		installed := map[string]*domain.NodeCommand{}
+		for _, command := range commands {
+			if command.Command == "install_pack" {
+				pack, _ := command.Args["pack"].(string)
+				if pack != "" && installed[pack] == nil {
+					installed[pack] = command
+				}
+			}
+		}
+		for i := range installPacks {
+			old := installed[installPacks[i].Name]
+			if old == nil || old.Status != domain.NodeCommandSucceeded {
+				writeJSON(w, 400, map[string]string{"error": "setup runs may only add models to installed packs"})
+				return
+			}
+			var existing []string
+			if raw, ok := old.Args["models"]; ok {
+				b, _ := json.Marshal(raw)
+				_ = json.Unmarshal(b, &existing)
+			}
+			set := map[string]bool{}
+			for _, model := range existing {
+				set[model] = true
+			}
+			for _, model := range installPacks[i].Models {
+				set[model] = true
+			}
+			installPacks[i].Models = installPacks[i].Models[:0]
+			for model := range set {
+				installPacks[i].Models = append(installPacks[i].Models, model)
+			}
+			sort.Strings(installPacks[i].Models)
+		}
+	}
+	canonical, _ = json.Marshal(setupPlanBody{Packs: body.Packs, InstallPacks: installPacks})
+	plan := &nodeSetupPlan{NodeID: nodeID, Key: key, Digest: digest, Issuer: principal.ID, Packs: body.Packs, InstallPacks: installPacks, CreatedAt: time.Now().UTC(), StartedAt: time.Now().UTC()}
+	if durable {
 		saved, created, saveErr := backing.CreateNodeSetupPlan(r.Context(), &store.NodeSetupPlan{NodeID: nodeID, IdempotencyKey: key, RequestDigest: digest, Issuer: principal.ID, Body: canonical, CreatedAt: plan.CreatedAt})
 		if saveErr != nil {
 			writeJSON(w, 503, map[string]string{"error": "setup plan could not be stored"})
@@ -624,16 +700,7 @@ func (s *Server) handleSubmitNodeSetup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.nodeSetupMu.Lock()
-	if prior := s.nodeSetupPlans[nodeID]; prior != nil {
-		if prior.Key != key || prior.Digest != digest {
-			s.nodeSetupMu.Unlock()
-			writeJSON(w, 409, map[string]string{"error": "a setup plan already exists for this node"})
-			return
-		}
-		plan = prior
-	} else {
-		s.nodeSetupPlans[nodeID] = plan
-	}
+	s.nodeSetupPlans[nodeID] = plan
 	s.nodeSetupMu.Unlock()
 	if len(fetches) > 0 {
 		if err := s.queueSetupSync(r.Context(), plan, node, fetches); err != nil {
@@ -647,7 +714,22 @@ func (s *Server) handleSubmitNodeSetup(w http.ResponseWriter, r *http.Request) {
 	fresh, _ := s.nodes.GetNode(r.Context(), nodeID)
 	fresh.SetupStatus = "setting_up"
 	_, _ = s.nodes.UpsertNode(r.Context(), fresh)
-	writeJSON(w, 202, map[string]any{"status": "accepted", "node_id": nodeID, "sync_command_id": plan.SyncCommandID})
+	writeJSON(w, 202, map[string]any{"status": "accepted", "node_id": nodeID, "setup_id": key, "sync_command_id": plan.SyncCommandID})
+}
+
+func setupRunActive(status any) bool {
+	return status == "syncing_models" || status == "installing_packs" || status == "setting_up"
+}
+
+func inventoryFrom(manager interface {
+	DiskInventories() []planner.DiskInventory
+}, nodeID string) planner.DiskInventory {
+	if manager != nil {
+		if inv, ok := inventoryFor(manager.DiskInventories(), nodeID); ok {
+			return inv
+		}
+	}
+	return planner.DiskInventory{}
 }
 
 func inventoryFor(inventories []planner.DiskInventory, node string) (planner.DiskInventory, bool) {
@@ -660,7 +742,11 @@ func inventoryFor(inventories []planner.DiskInventory, node string) (planner.Dis
 }
 
 func (s *Server) queueSetupInstalls(ctx context.Context, issuer string, node *domain.Node, plan *nodeSetupPlan) {
-	for _, choice := range plan.Packs {
+	packs := plan.InstallPacks
+	if packs == nil {
+		packs = plan.Packs
+	}
+	for _, choice := range packs {
 		args := map[string]any{"pack": choice.Name, "models": choice.Models}
 		cmd := &domain.NodeCommand{ID: newCommandID(), IdempotencyKey: plan.Key + ":install:" + choice.Name, NodeID: node.ID, Command: "install_pack", Args: args, IssuedBy: issuer, Status: domain.NodeCommandQueued, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
 		wire := nodeCommandPayload(cmd)
@@ -673,7 +759,7 @@ func (s *Server) queueSetupInstalls(ctx context.Context, issuer string, node *do
 	}
 }
 
-func (s *Server) nodeSetupProgress(ctx context.Context, node *domain.Node, plan *nodeSetupPlan, inventory planner.DiskInventory) map[string]any {
+func (s *Server) nodeSetupProgress(ctx context.Context, node *domain.Node, plan *nodeSetupPlan, inventory planner.DiskInventory, reconcile bool) map[string]any {
 	missing := []string{}
 	present := map[string]bool{}
 	dirs := setupDirectoryModelIDs()
@@ -699,7 +785,7 @@ func (s *Server) nodeSetupProgress(ctx context.Context, node *domain.Node, plan 
 		}
 	}
 	var syncError string
-	if len(missing) > 0 && syncProgress == nil && s.workloads != nil {
+	if reconcile && len(missing) > 0 && syncProgress == nil && s.workloads != nil {
 		fetches, err := setupFetches(node.ID, plan.Packs, s.workloads.DiskInventories())
 		if err != nil {
 			syncError = err.Error()
@@ -709,7 +795,7 @@ func (s *Server) nodeSetupProgress(ctx context.Context, node *domain.Node, plan 
 			}
 		}
 	}
-	if len(missing) == 0 {
+	if reconcile && len(missing) == 0 {
 		commands, _ = s.workloadStore.ListNodeCommands(ctx, node.ID, 500)
 		hasInstall := false
 		for _, c := range commands {
@@ -736,6 +822,50 @@ func (s *Server) nodeSetupProgress(ctx context.Context, node *domain.Node, plan 
 	if len(missing) == 0 {
 		status = "installing_packs"
 	}
+	failed := false
+	var finished *time.Time
+	started := plan.CreatedAt
+	for _, command := range installs {
+		if command.CreatedAt.Before(started) || started.IsZero() {
+			started = command.CreatedAt
+		}
+		if command.Status == domain.NodeCommandFailed || command.Status == domain.NodeCommandExpired {
+			failed = true
+		}
+		if command.CompletedAt != nil && (finished == nil || command.CompletedAt.After(*finished)) {
+			value := *command.CompletedAt
+			finished = &value
+		}
+	}
+	if value, ok := syncProgress.(*domain.NodeCommand); ok {
+		if value.CompletedAt != nil && (finished == nil || value.CompletedAt.After(*finished)) {
+			done := *value.CompletedAt
+			finished = &done
+		}
+		if value.Status == domain.NodeCommandFailed || value.Status == domain.NodeCommandExpired {
+			failed = true
+			if value.Error != "" {
+				syncError = value.Error
+			}
+		}
+		if value.CreatedAt.Before(started) || started.IsZero() {
+			started = value.CreatedAt
+		}
+	}
+	selectedForCopy := map[string]bool{}
+	for _, choice := range plan.Packs {
+		for _, model := range choice.Models {
+			selectedForCopy[model] = true
+		}
+	}
+	for _, copy := range inventory.Copies {
+		if selectedForCopy[copy.Fetch.Model] && copy.State == "failed" {
+			failed = true
+			if syncError == "" {
+				syncError = copy.Error
+			}
+		}
+	}
 	if len(installs) > 0 {
 		allDone := true
 		for _, c := range installs {
@@ -747,8 +877,90 @@ func (s *Server) nodeSetupProgress(ctx context.Context, node *domain.Node, plan 
 			status = "complete"
 		}
 	}
+	if failed {
+		status = "sync_error"
+	}
 	if syncError != "" {
 		status = "sync_error"
 	}
-	return map[string]any{"status": status, "missing_models": missing, "disk_sync": syncProgress, "install_commands": installs, "error": syncError}
+	if status != "complete" && status != "sync_error" {
+		finished = nil
+	}
+	if status == "complete" && finished == nil {
+		now := time.Now().UTC()
+		finished = &now
+	}
+	if status == "sync_error" && syncError == "" {
+		for _, command := range installs {
+			if command.Error != "" {
+				syncError = command.Error
+				break
+			}
+		}
+	}
+	copyStates := []map[string]any{}
+	packStates := []map[string]any{}
+	installByPack := map[string]domain.NodeCommand{}
+	for _, command := range installs {
+		pack, _ := command.Args["pack"].(string)
+		if pack != "" {
+			installByPack[pack] = command
+			packStates = append(packStates, map[string]any{"pack": pack, "state": command.Status, "command_id": command.ID, "error": command.Error})
+		}
+	}
+	for _, choice := range plan.Packs {
+		if _, ok := installByPack[choice.Name]; !ok {
+			packStates = append(packStates, map[string]any{"pack": choice.Name, "state": "pending"})
+		}
+	}
+	sort.Slice(packStates, func(i, j int) bool { return packStates[i]["pack"].(string) < packStates[j]["pack"].(string) })
+	copyByModel := map[string]planner.DiskCopy{}
+	for _, copy := range inventory.Copies {
+		copyByModel[copy.Fetch.Model] = copy
+	}
+	copyCatalog := s.setupModelCatalog(ctx, []planner.DiskInventory{inventory})
+	chosenModels := map[string]bool{}
+	for _, choice := range plan.Packs {
+		for _, model := range choice.Models {
+			chosenModels[model] = true
+		}
+	}
+	for model := range chosenModels {
+		copy, copying := copyByModel[model]
+		state, done, total := "pending", int64(0), int64(0)
+		if catalogModel := copyCatalog[model]; catalogModel.SizeBytes > 0 {
+			total = catalogModel.SizeBytes
+		}
+		if copying {
+			state, done = copy.State, copy.Bytes
+			total = copy.Fetch.Identity.Size
+			for _, file := range copy.Fetch.Files {
+				total += file.Identity.Size
+			}
+		}
+		if present[model] {
+			state = "complete"
+			done = total
+		}
+		percent := 0.0
+		if total > 0 {
+			percent = math.Min(100, float64(done)*100/float64(total))
+		}
+		if state == "complete" {
+			percent = 100
+		}
+		copyStates = append(copyStates, map[string]any{"model": model, "state": state, "bytes_done": done, "bytes_total": total, "percent": percent})
+	}
+	sort.Slice(copyStates, func(i, j int) bool { return copyStates[i]["model"].(string) < copyStates[j]["model"].(string) })
+	chosenPacks := append([]setupPackChoice(nil), plan.Packs...)
+	return map[string]any{"status": status, "missing_models": missing, "disk_sync": syncProgress, "install_commands": installs, "pack_installs": packStates, "error": syncError, "id": plan.Key, "setup_id": plan.Key, "chosen_packs": chosenPacks, "chosen_models": sortedModelSet(chosenModels), "model_copies": copyStates, "started_at": started, "finished_at": finished}
+}
+
+func sortedModelSet(values map[string]bool) []string {
+	out := make([]string, 0, len(values))
+	for value := range values {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
 }

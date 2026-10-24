@@ -909,6 +909,7 @@ type NodeSetupPlan struct {
 type NodeSetupPlanStore interface {
 	CreateNodeSetupPlan(context.Context, *NodeSetupPlan) (*NodeSetupPlan, bool, error)
 	GetLatestNodeSetupPlan(context.Context, string) (*NodeSetupPlan, error)
+	ListNodeSetupPlans(context.Context, string, int) ([]*NodeSetupPlan, error)
 }
 
 // CreatorStudioStore persists immutable logical profiles and advisory working
