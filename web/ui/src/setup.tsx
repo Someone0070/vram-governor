@@ -13,8 +13,8 @@ type SetupModel={name:string;size_bytes:number;estimated_vram_bytes:number;fit_m
 type NodeSetup={node_id:string;needs_setup:boolean;available_packs:{name:string;models:SetupModel[]}[];progress:{status?:string;missing_models?:string[];disk_sync?:NodeCommand|null;install_commands?:NodeCommand[];error?:string}};
 type PackView={name:string;available:boolean;reason?:string;installed:boolean;progress?:{action?:string;status?:string;error?:string;phase?:string;percent?:number;last_log_line?:string};updated_at?:string};
 type NodePacks={node_id:string;packs:PackView[]};
-type JoinCode={code_hash:string;expires_at:string;revoked:boolean;used:boolean;expired:boolean};
-type NewJoinCode={code:string;code_hash:string;expires_at:string};
+type JoinCode={code_hash:string;code_prefix?:string;created_at?:string;expires_at:string;revoked:boolean;used:boolean;expired:boolean};
+type NewJoinCode={code:string;code_hash:string;expires_at:string;join_command?:string};
 
 const setupPath=(id:string)=>`/admin/api/nodes/${encodeURIComponent(id)}/setup`;
 const packsPath=(id:string)=>`/admin/api/nodes/${encodeURIComponent(id)}/packs`;
@@ -214,7 +214,8 @@ export function AddRigCard(){
   const now=Date.now();
   const codes=(data.codes||[]).filter(c=>!c.revoked&&!c.used&&!c.expired&&new Date(c.expires_at).getTime()>now).sort((a,b)=>new Date(a.expires_at).getTime()-new Date(b.expires_at).getTime());
   const hidden=(data.codes||[]).length-codes.length;
-  const command=created?`curl -fsSLk ${location.origin}/node/join.sh | sudo bash -s -- ${created.code}`:"";
+  // The controller builds the command: its public URL plus a pinned TLS key, so the installer is verified before it runs as root.
+  const command=created?.join_command||"";
   async function create(){
     setBusy(true);setError("");setCopied("");
     try{setCreated(await api<NewJoinCode>("/admin/api/node-join-codes",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({expires_in_seconds:seconds})}));refresh()}
@@ -244,7 +245,7 @@ export function AddRigCard(){
       <span className="c-sub">The machine shows up on the farm when its agent links. Its Set up tab then installs runtimes and models.</span>
     </div>}
     {codes.length?<div className="c-scroll"><table className="c-tbl"><thead><tr><th>Code id</th><th>Expires</th><th>Left</th><th></th></tr></thead><tbody>
-      {codes.map(c=><tr key={c.code_hash}><td className="c-mono" title={c.code_hash}>{shortId(c.code_hash)}</td><td className="c-mono">{when(c.expires_at)}</td><td className="c-mono">{left(c.expires_at)}</td>
+      {codes.map(c=><tr key={c.code_hash}><td className="c-mono" title={c.code_hash}>{c.code_prefix?`${c.code_prefix}…`:shortId(c.code_hash)}</td><td className="c-mono">{when(c.expires_at)}</td><td className="c-mono">{left(c.expires_at)}</td>
         <td><button className="c-btn danger" disabled={busy} onClick={()=>{setRevokeError("");setRevoking(c.code_hash)}}>Revoke</button></td></tr>)}
     </tbody></table></div>:<div className="c-empty">No join codes waiting to be used. Create one to add a rig.</div>}
     {listError&&<p className="c-bad c-pad">{plainSetup(listError)}</p>}
