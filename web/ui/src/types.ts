@@ -11,7 +11,7 @@ export type FleetNode = {
   id:string; name:string; location_class:"local"|"remote"; priority_tier:string; scheduling_state:string;
   desired:{scheduling_enabled:boolean;power:string;desired_pool?:string;auto_reconcile:boolean;power_control_mode:string};
   observed:{connectivity:string;lifecycle:string;power:string;ready?:boolean;last_heartbeat?:string;last_seen_at?:string;agent_version?:string;system?:SystemTelemetry;agent_logs?:LogEntry[]};
-  accelerators:Accelerator[]; registered_at:string; updated_at:string;
+  accelerators:Accelerator[]; registered_at:string; updated_at:string; setup_status?:string;
 };
 export type Target = {
   id:string;adapter:string;endpoint?:string;accelerator_id?:string;models?:string[];resident_models?:string[];cloud:boolean;

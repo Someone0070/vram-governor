@@ -8,6 +8,7 @@ import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "
 import type { FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target } from "./types";
 import { PowerChip } from "./power";
 import { FleetPage } from "./fleet";
+import { AddRigCard } from "./setup";
 import "./residency.css";
 import "./console.css";
 
@@ -70,7 +71,7 @@ function FarmPage({data,plugs,typical,now,go}:{data:Overview;plugs:SmartPlug[];t
     {attention.length>0&&<section className="c-card"><div className="c-card-h"><h2>Needs attention</h2><span className="c-sub">{attention.length} item{attention.length>1?"s":""}</span></div>
       {attention.map((a,i)=><div className="c-attn" key={i}><span className={`c-pill ${a.tone}`}>{a.label}</span><span>{a.text}</span>{a.action&&<button className="c-btn ghost" onClick={()=>go(a.action![1])}>{a.action[0]}</button>}</div>)}</section>}
     <div className="c-farm">{data.nodes.map(node=><RigBox node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} live={live.get(node.id)||0} onOpen={()=>go(`#rig/${node.id}/stats`)} key={node.id}/>)}
-      <div className="c-add"><b>Add a rig</b><span className="c-sub">Install the node agent on a machine; it joins with the enrollment token, shows up here, and gets calibrated automatically.</span></div></div>
+      <div className="c-add"><b>Add a rig</b><span className="c-sub">Create a join code in Settings and run its one-line command on the new machine. It shows up here, then its Set up tab installs runtimes and models.</span><a className="c-chip link" href="#settings">Settings · Add a rig</a></div></div>
     <section className="c-card"><div className="c-card-h"><h2>Running now</h2><span className="c-sub">across the whole farm · tok/s measured live</span></div>
       <JobTable views={active.slice(0,40).map(j=>describeJob(j,data,typical,now))} now={now} empty="The farm is idle. New work shows up here as it is placed."/></section>
   </>;
@@ -150,6 +151,7 @@ function SettingsPage({data,integrations,enrollments,refreshEnrollments,refresh}
       <section className="c-card"><div className="c-card-h"><h2>Integrations</h2></div>
         {integrations.integrations.map(item=><div className="c-attn" key={item.id}><span className={`c-pill ${item.ready?"p-run":item.enabled?"p-wait":"p-idle"}`}>{item.ready?"Ready":item.enabled?"Partial":"Off"}</span><span><b>{item.label}</b> · {item.detail}</span></div>)}</section>
     </div>
+    <AddRigCard/>
     <section className="c-card"><div className="c-card-h"><h2>Rigs with their own credential</h2><button className="c-btn ghost" onClick={refreshEnrollments}>Refresh</button></div>
       {error&&<p className="c-bad c-pad">{error}</p>}
       {enrollments.length?enrollments.map(e=><div className="c-attn" key={e.node_id}><span className={`c-pill ${e.status==="active"?"p-run":"p-idle"}`}>{e.status}</span><span><b>{e.node_name}</b> · {e.node_id} · joined {when(e.created_at)}</span>{e.status==="active"&&<button className="c-btn danger" onClick={()=>revoke(e.node_id)}>Revoke</button>}</div>):<div className="c-empty">No self-enrolled rigs yet. Rigs set up by hand use tokens from controller.yaml.</div>}</section>

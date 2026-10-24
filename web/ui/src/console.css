@@ -169,6 +169,11 @@
 .c-ctl-row:last-of-type{border-bottom:0}
 .c-ctl-row p{margin:2px 0 0;color:var(--muted);font-size:12px;max-width:60ch}
 .c-ctl-row b{font-size:14px}
+/* set up tab (setup.tsx): progress under a card header, model picker, join command */
+.c-prog{display:grid;gap:6px;padding:14px 16px;border-bottom:1px solid var(--line)}
+.c-pick{display:flex;align-items:center;gap:8px;cursor:pointer}
+.c-root .c-pick input{width:15px;height:15px;margin:0;padding:0;accent-color:var(--indigo)}
+.c-cmd{display:block;font:12px var(--mono);color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
 /* confirmation dialog (ConfirmDialog in common.tsx) */
 .c-dialog-bg{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:16px;background:rgba(11,13,16,.8);backdrop-filter:blur(4px)}
 .c-dialog{width:min(100%,520px);display:grid;gap:12px;padding:18px 20px;background:var(--panel);border:1px solid var(--line);border-radius:10px;color:var(--quiet);font-size:13px}

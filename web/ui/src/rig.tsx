@@ -4,9 +4,10 @@ import { RuntimeControlCard } from "./controls";
 import { clock, duration, gb, gpuChip, gpuIndex, gpuName, kTokens, median, nodeJobs, nodeTargets, rate, routeName, sum, targetGPUs, timeOf, tps, waitingStatuses, when } from "./helpers";
 import { describeJob, JobTable, type Typical } from "./jobs";
 import { emptyPower, PowerCard, powerPath, RecoveryCard, ReservationsCard } from "./power";
+import { SetupTab } from "./setup";
 import type { Accelerator, FleetNode, NodePower, Overview, SmartPlug, TelemetryHistory, TelemetrySnapshot } from "./types";
 
-export const rigTabs=[["stats","Stats"],["models","Models"],["jobs","Jobs"],["logs","Logs"],["hardware","Hardware"],["power","Power & control"]] as const;
+export const rigTabs=[["stats","Stats"],["models","Models"],["jobs","Jobs"],["logs","Logs"],["hardware","Hardware"],["power","Power & control"],["setup","Set up"]] as const;
 export type RigTab=typeof rigTabs[number][0];
 export const gpuColors=["var(--indigo)","var(--violet)","var(--cyan)","var(--amber)","var(--green)","#f472b6"];
 
@@ -25,7 +26,7 @@ export function rigState(node:FleetNode,data:Overview):RigState{
 /** Live tok/s summed over the rig's running LLM jobs. */
 export function rigLiveTPS(node:FleetNode,data:Overview,typical:Typical,now:number){return sum(nodeJobs(node,data.workloads).filter(j=>j.status==="running").map(j=>describeJob(j,data,typical,now).liveTPS))}
 
-function Bar({value,tone=""}:{value:number;tone?:string}){return <div className="c-bar"><i className={tone} style={{width:`${Math.max(0,Math.min(100,value))}%`}}/></div>}
+export function Bar({value,tone=""}:{value:number;tone?:string}){return <div className="c-bar"><i className={tone} style={{width:`${Math.max(0,Math.min(100,value))}%`}}/></div>}
 const pctOf=(a?:number,b?:number)=>a!==undefined&&b?a/b*100:0;
 
 export function GPURow({gpu,color}:{gpu:Accelerator;color:string}){
@@ -192,7 +193,7 @@ export function RigPage({node,data,plug,tab,typical,now,refresh,go}:{node:FleetN
   const waitingHere=data.workloads.filter(j=>waitingStatuses.has(j.status)&&j.decision?.blocker&&(j.decision.blocker.includes(node.id)||node.accelerators.some(g=>j.decision!.blocker!.includes(g.id))||nodeTargets(node,data.targets).some(t=>j.decision!.blocker!.startsWith(t.id))));
   const rigJobs=[...jobs.filter(j=>j.status==="running"),...waitingHere,...jobs.filter(j=>j.status!=="running")].filter((j,i,all)=>all.findIndex(x=>x.request.id===j.request.id)===i).slice(0,60);
   const problems=(node.observed.agent_logs||[]).filter(l=>!["INFO","DEBUG"].includes(l.level.toUpperCase())).length;
-  const counts:Partial<Record<RigTab,[number,boolean]>>={jobs:[jobs.filter(j=>j.status==="running").length+waitingHere.length,waitingHere.length>0],logs:[problems,true]};
+  const counts:Partial<Record<RigTab,[number,boolean]>>={jobs:[jobs.filter(j=>j.status==="running").length+waitingHere.length,waitingHere.length>0],logs:[problems,true],setup:[node.setup_status==="needs_setup"?1:0,true]};
   const accepts=node.scheduling_state==="enabled";
   return <>
     <div className="c-head"><div><button className="c-back" onClick={()=>go("#farm")}>← Farm</button><h1>{node.name}</h1><div className="c-sub">{node.observed.system?.hostname||node.id} · {node.location_class} · up {duration(node.observed.system?.uptime_seconds)}</div></div>
@@ -204,5 +205,6 @@ export function RigPage({node,data,plug,tab,typical,now,refresh,go}:{node:FleetN
     {tab==="logs"&&<LogsTab node={node} data={data}/>}
     {tab==="hardware"&&<HardwareTab node={node}/>}
     {tab==="power"&&<PowerTab node={node} data={data} plug={plug} refresh={refresh}/>}
+    {tab==="setup"&&<SetupTab node={node} data={data} key={node.id}/>}
   </>;
 }
