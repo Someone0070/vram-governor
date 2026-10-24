@@ -23,7 +23,11 @@ func (m *MemoryStore) CreateNodeJoinCode(_ context.Context, v *NodeJoinCode) err
 	if _, ok := m.nodeJoinCodes[v.Hash]; ok {
 		return ErrAlreadyExists
 	}
-	m.nodeJoinCodes[v.Hash] = cloneJoinCode(v)
+	copy := cloneJoinCode(v)
+	if copy.CreatedAt.IsZero() {
+		copy.CreatedAt = time.Now().UTC()
+	}
+	m.nodeJoinCodes[v.Hash] = copy
 	return nil
 }
 func (m *MemoryStore) ListNodeJoinCodes(_ context.Context) ([]NodeJoinCode, error) {
@@ -45,7 +49,7 @@ func (m *MemoryStore) RevokeNodeJoinCode(_ context.Context, h string, now time.T
 	v.RevokedAt = &now
 	return nil
 }
-func (m *MemoryStore) ConsumeNodeJoinCode(_ context.Context, h string, now time.Time) (*NodeJoinCode, error) {
+func (m *MemoryStore) ConsumeNodeJoinCode(_ context.Context, h string, nodeID string, now time.Time) (*NodeJoinCode, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	v := m.nodeJoinCodes[h]
@@ -53,6 +57,7 @@ func (m *MemoryStore) ConsumeNodeJoinCode(_ context.Context, h string, now time.
 		return nil, ErrNotFound
 	}
 	v.UsedAt = &now
+	v.UsedNodeID = nodeID
 	return cloneJoinCode(v), nil
 }
 func (m *MemoryStore) RecordNodeJoinFailure(_ context.Context, key string, threshold int, now, lockUntil time.Time) (int, error) {

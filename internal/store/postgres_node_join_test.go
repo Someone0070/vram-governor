@@ -58,7 +58,7 @@ func (c *nodeJoinPGConn) ExecContext(ctx context.Context, query string, args []d
 		if _, exists := c.state.codes[hash]; exists {
 			return nil, errors.New("duplicate key")
 		}
-		c.state.codes[hash] = NodeJoinCode{Hash: hash, CertSHA256: fmt.Sprint(v[1]), ExpiresAt: v[2].(time.Time)}
+		c.state.codes[hash] = NodeJoinCode{Hash: hash, CertSHA256: fmt.Sprint(v[1]), CodePrefix: fmt.Sprint(v[2]), ExpiresAt: v[3].(time.Time), CreatedAt: v[4].(time.Time)}
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(query, "update node_join_codes set revoked"):
 		hash := fmt.Sprint(v[0])
@@ -84,12 +84,13 @@ func (c *nodeJoinPGConn) QueryContext(ctx context.Context, query string, args []
 	query = strings.ToLower(query)
 	switch {
 	case strings.HasPrefix(query, "update node_join_codes set used_at"):
-		hash, now := fmt.Sprint(v[0]), v[1].(time.Time)
+		hash, now, nodeID := fmt.Sprint(v[0]), v[1].(time.Time), fmt.Sprint(v[2])
 		code, ok := c.state.codes[hash]
 		if !ok || code.UsedAt != nil || code.RevokedAt != nil || !code.ExpiresAt.After(now) {
-			return &nodeJoinPGRows{cols: []string{"code_hash", "cert_sha256", "expires_at", "used_at", "revoked_at", "failure_count"}}, nil
+			return &nodeJoinPGRows{cols: []string{"code_hash", "cert_sha256", "code_prefix", "expires_at", "used_at", "revoked_at", "failure_count", "created_at", "used_node_id"}}, nil
 		}
 		code.UsedAt = &now
+		code.UsedNodeID = nodeID
 		c.state.codes[hash] = code
 		return nodeJoinCodeRows(code), nil
 	case strings.HasPrefix(query, "select code_hash,cert_sha256"):
@@ -102,9 +103,9 @@ func (c *nodeJoinPGConn) QueryContext(ctx context.Context, query string, args []
 			if code.RevokedAt != nil {
 				revoked = *code.RevokedAt
 			}
-			out = append(out, []driver.Value{code.Hash, code.CertSHA256, code.ExpiresAt, used, revoked, int64(code.Failures)})
+			out = append(out, []driver.Value{code.Hash, code.CertSHA256, code.CodePrefix, code.ExpiresAt, used, revoked, int64(code.Failures), code.CreatedAt, code.UsedNodeID})
 		}
-		return &nodeJoinPGRows{cols: []string{"code_hash", "cert_sha256", "expires_at", "used_at", "revoked_at", "failure_count"}, rows: out}, nil
+		return &nodeJoinPGRows{cols: []string{"code_hash", "cert_sha256", "code_prefix", "expires_at", "used_at", "revoked_at", "failure_count", "created_at", "used_node_id"}, rows: out}, nil
 	case strings.HasPrefix(query, "insert into node_join_failures"):
 		key, threshold, until := fmt.Sprint(v[0]), int(v[1].(int64)), v[2].(time.Time)
 		c.state.failures[key]++
@@ -128,7 +129,7 @@ func nodeJoinCodeRows(code NodeJoinCode) *nodeJoinPGRows {
 	if code.RevokedAt != nil {
 		revoked = *code.RevokedAt
 	}
-	return &nodeJoinPGRows{cols: []string{"code_hash", "cert_sha256", "expires_at", "used_at", "revoked_at", "failure_count"}, rows: [][]driver.Value{{code.Hash, code.CertSHA256, code.ExpiresAt, used, revoked, int64(code.Failures)}}}
+	return &nodeJoinPGRows{cols: []string{"code_hash", "cert_sha256", "code_prefix", "expires_at", "used_at", "revoked_at", "failure_count", "created_at", "used_node_id"}, rows: [][]driver.Value{{code.Hash, code.CertSHA256, code.CodePrefix, code.ExpiresAt, used, revoked, int64(code.Failures), code.CreatedAt, code.UsedNodeID}}}
 }
 func (r *nodeJoinPGRows) Columns() []string { return r.cols }
 func (*nodeJoinPGRows) Close() error        { return nil }
@@ -164,7 +165,7 @@ func TestPostgresNodeJoinCodeContract(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := s.ConsumeNodeJoinCode(ctx, "one-use", now); err == nil {
+			if _, err := s.ConsumeNodeJoinCode(ctx, "one-use", "node", now); err == nil {
 				successes.Add(1)
 			}
 		}()
@@ -176,7 +177,7 @@ func TestPostgresNodeJoinCodeContract(t *testing.T) {
 	if err := s.CreateNodeJoinCode(ctx, &NodeJoinCode{Hash: "expired", ExpiresAt: now.Add(-time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ConsumeNodeJoinCode(ctx, "expired", now); err != ErrNotFound {
+	if _, err := s.ConsumeNodeJoinCode(ctx, "expired", "node", now); err != ErrNotFound {
 		t.Fatalf("expired consume error=%v", err)
 	}
 	if err := s.CreateNodeJoinCode(ctx, &NodeJoinCode{Hash: "revoke", ExpiresAt: now.Add(time.Minute)}); err != nil {
@@ -185,7 +186,7 @@ func TestPostgresNodeJoinCodeContract(t *testing.T) {
 	if err := s.RevokeNodeJoinCode(ctx, "revoke", now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ConsumeNodeJoinCode(ctx, "revoke", now); err != ErrNotFound {
+	if _, err := s.ConsumeNodeJoinCode(ctx, "revoke", "node", now); err != ErrNotFound {
 		t.Fatalf("revoked consume error=%v", err)
 	}
 	for i := 0; i < 3; i++ {

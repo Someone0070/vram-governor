@@ -874,6 +874,9 @@ type NodeEnrollmentStore interface {
 
 type NodeJoinCode struct {
 	Hash, CertSHA256  string
+	CodePrefix        string
+	UsedNodeID        string
+	CreatedAt         time.Time
 	ExpiresAt         time.Time
 	UsedAt, RevokedAt *time.Time
 	Failures          int
@@ -883,7 +886,7 @@ type NodeJoinCodeStore interface {
 	CreateNodeJoinCode(context.Context, *NodeJoinCode) error
 	ListNodeJoinCodes(context.Context) ([]NodeJoinCode, error)
 	RevokeNodeJoinCode(context.Context, string, time.Time) error
-	ConsumeNodeJoinCode(context.Context, string, time.Time) (*NodeJoinCode, error)
+	ConsumeNodeJoinCode(context.Context, string, string, time.Time) (*NodeJoinCode, error)
 	RecordNodeJoinFailure(context.Context, string, int, time.Time, time.Time) (int, error)
 	NodeJoinLocked(context.Context, string, time.Time) (bool, error)
 	AllocateNodeRuntimeTunnelRange(context.Context, string) (NodeRuntimeTunnelRange, error)

@@ -53,6 +53,9 @@ func (c *WorkloadRetentionConfig) UnmarshalYAML(node *yaml.Node) error {
 
 // Config is the controller's configuration file shape (configs/controller.yaml).
 type Config struct {
+	NodeJoin struct {
+		PublicBaseURL string `yaml:"public_base_url"`
+	} `yaml:"node_join"`
 	Alerts struct {
 		WebhookURL string `yaml:"webhook_url"`
 	} `yaml:"alerts"`
@@ -324,6 +327,13 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if d, err := time.ParseDuration(c.HeldAnswerTTL); err != nil || d <= 0 {
 		return nil, fmt.Errorf("held_answer_ttl must be a positive duration")
+	}
+	if base := strings.TrimSpace(c.NodeJoin.PublicBaseURL); base != "" {
+		u, err := url.Parse(base)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(base, "\r\n\x00") {
+			return nil, fmt.Errorf("node_join.public_base_url must be an absolute HTTPS URL without credentials, query, or fragment")
+		}
+		c.NodeJoin.PublicBaseURL = strings.TrimRight(base, "/")
 	}
 	if err := c.validateOpenAIQueueDefaults(); err != nil {
 		return nil, err

@@ -3,8 +3,11 @@ package api
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,11 +24,15 @@ import (
 func setupJoinServer(t *testing.T) (*Server, func()) {
 	t.Helper()
 	srv, _, cancel := testServer(t)
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsServer.TLS.Certificates[0].Certificate[0]})
+	tlsServer.Close()
 	cert := filepath.Join(t.TempDir(), "controller.pem")
-	if err := os.WriteFile(cert, []byte("test controller certificate"), 0600); err != nil {
+	if err := os.WriteFile(cert, certPEM, 0600); err != nil {
 		t.Fatal(err)
 	}
 	srv.cfg.TLSCertFile = cert
+	srv.cfg.NodeJoin.PublicBaseURL = "https://nodes.example.net/controller"
 	srv.cfg.NodeAssetsDir = t.TempDir()
 	srv.cfg.RuntimeTunnelAuthorizedKeysFile = filepath.Join(t.TempDir(), "authorized_keys")
 	srv.cfg.RuntimeTunnelSSHHost = "controller.invalid"
@@ -55,7 +62,10 @@ func createJoinCode(t *testing.T, h http.Handler) (string, string) {
 		t.Fatalf("create join code: %d %s", rr.Code, rr.Body.String())
 	}
 	var result struct {
-		Code string `json:"code"`
+		Code         string `json:"code"`
+		InstallerURL string `json:"installer_url"`
+		CAPin        string `json:"ca_pin"`
+		JoinCommand  string `json:"join_command"`
 	}
 	if err := json.Unmarshal(rr.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
@@ -78,7 +88,23 @@ func TestNodeJoinCreateAdminOnlyAndRedeemSingleUse(t *testing.T) {
 			t.Fatalf("non-admin created a join code: token %q returned %d", token, rr.Code)
 		}
 	}
-	code, _ := createJoinCode(t, srv.Handler())
+	code, createResponse := createJoinCode(t, srv.Handler())
+	var created map[string]any
+	if err := json.Unmarshal([]byte(createResponse), &created); err != nil {
+		t.Fatal(err)
+	}
+	certBytes, _, _ := srv.controllerCertificate()
+	block, _ := pem.Decode(certBytes)
+	cert, parseErr := x509.ParseCertificate(block.Bytes)
+	if parseErr != nil {
+		t.Fatal(parseErr)
+	}
+	spki := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	pin := "sha256//" + base64.StdEncoding.EncodeToString(spki[:])
+	command := created["join_command"].(string)
+	if created["installer_url"] != "https://nodes.example.net/controller/node/join.sh" || created["ca_pin"] != pin || !strings.Contains(command, "--pinnedpubkey '") || !strings.Contains(command, " -k '") || !strings.Contains(command, "'"+code+"'") {
+		t.Fatalf("incomplete or unsafe join command fields: %#v", created)
+	}
 	joined := joinRequest(t, srv.Handler(), "127.0.0.1", code, "gpu-node-b18")
 	if joined.Code != http.StatusCreated {
 		t.Fatalf("redeem: %d %s", joined.Code, joined.Body.String())
@@ -94,6 +120,21 @@ func TestNodeJoinCreateAdminOnlyAndRedeemSingleUse(t *testing.T) {
 	}
 	if result.NodeID != "gpu-node-b18" || len(result.NodeToken) != 64 || result.ControllerCert == "" || result.CertSHA256 == "" {
 		t.Fatalf("incomplete join response: %+v", result)
+	}
+	listReq := httptest.NewRequest(http.MethodGet, "/admin/api/node-join-codes", nil)
+	listReq.RemoteAddr = "127.0.0.1:1234"
+	listReq.Header.Set("Authorization", "Bearer admin-token")
+	listRR := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(listRR, listReq)
+	var list struct {
+		Codes []map[string]any `json:"codes"`
+	}
+	if err := json.Unmarshal(listRR.Body.Bytes(), &list); err != nil || len(list.Codes) != 1 {
+		t.Fatalf("list join codes: %d %s err=%v", listRR.Code, listRR.Body.String(), err)
+	}
+	row := list.Codes[0]
+	if row["created_at"] == nil || row["code_prefix"] == nil || len(row["code_prefix"].(string)) != 3 || row["installer_url"] == nil || row["ca_pin"] == nil || row["join_command"] == nil || row["used_at"] == nil || row["node_id"] != "gpu-node-b18" || row["used"] != true {
+		t.Fatalf("join code list omitted required fields: %#v", row)
 	}
 	var response map[string]any
 	if err := json.Unmarshal(joined.Body.Bytes(), &response); err != nil {
@@ -138,6 +179,18 @@ func TestJoinCodeChecksumAllowsHexDigitsZeroAndOne(t *testing.T) {
 	code := formatJoinCode("ABCDE", "10abc123456")
 	if !joinCodeMatchesCertificate(strings.ReplaceAll(code, "-", ""), "10abc123456") {
 		t.Fatalf("certificate checksum with 0/1 did not round trip: %q", code)
+	}
+}
+
+func TestJoinCodeFormatKeepsLegacyAndUsesLongRandomPrefix(t *testing.T) {
+	digest := "10abc123456"
+	if !joinCodeMatchesCertificate("ABCDE"+strings.ToUpper(digest[:5]), digest) {
+		t.Fatal("legacy five-character random code no longer matches")
+	}
+	formatted := formatJoinCode("ABCDEFGHJKLMN", digest)
+	canonical := strings.ReplaceAll(formatted, "-", "")
+	if len(canonical) != 18 || !joinCodeMatchesCertificate(canonical, digest) {
+		t.Fatalf("new join code format did not retain its thirteen-character random prefix: %q", formatted)
 	}
 }
 

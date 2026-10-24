@@ -59,6 +59,15 @@ environment or secret channel. Empty values cannot trigger hidden prompts in
 a non-interactive SSH command. Do not put these values in command arguments,
 chat, or shell history.
 
+For generated join commands, set `node_join.public_base_url` in the controller
+configuration to the controller's public HTTPS URL that new nodes can reach.
+The command pins the installer download to the SHA-256 digest of the
+controller certificate public key. The installer uses curl `-k` only together
+with the same `--pinnedpubkey` check because the controller certificate may be
+self-signed; curl still rejects a different public key before accepting the
+download. The installer checks that pin again while fetching the certificate
+used for all subsequent authenticated requests.
+
 For an upgrade on a database that already has older tables, apply only the
 new migration:
 
