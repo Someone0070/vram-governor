@@ -2211,6 +2211,94 @@ func TestTargetRefreshReconcilesUnservedResidency(t *testing.T) {
 	}
 }
 
+func TestRetiredTargetResidencyTransitionsCold(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	mgr := NewManager(quietLogger(), backing, time.Second)
+	defer mgr.Close()
+	target := Target{ID: "node-retired-router", NodeID: "node", Adapter: "llamacpp", Models: []string{"qwen"}, Enabled: true}
+	mgr.RegisterTarget(target)
+	target = mgr.targetByID(target.ID)
+	if err := seedHotResidency(ctx, backing, target, "qwen", domain.ResidencyAuto); err != nil {
+		t.Fatal(err)
+	}
+	mgr.ReconcileNodeTargets("node", map[string]struct{}{})
+	row, err := backing.GetModelResidency(ctx, target.ID, "qwen")
+	if err != nil || row.ObservedTier != domain.ResidencyColdDisk || row.DesiredTier != domain.ResidencyColdDisk {
+		t.Fatalf("retired target residency was not projected cold: row=%+v err=%v", row, err)
+	}
+	transitions, err := backing.ListResidencyTransitions(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, transition := range transitions {
+		if transition.TargetID == target.ID && transition.Model == "qwen" && transition.ToTier == domain.ResidencyColdDisk && transition.Status == domain.ResidencyTransitionSucceeded && transition.Reason == "target retired" {
+			return
+		}
+	}
+	t.Fatalf("missing target-retired durable transition: %+v", transitions)
+}
+
+func TestUnknownTargetResidencyRequiresConnectedPostStartAdvertisement(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		connected  bool
+		advertised bool
+		wantCold   bool
+	}{
+		{name: "disconnected node", connected: false, advertised: true},
+		{name: "controller just started before advertisement", connected: true},
+		{name: "node re-advertised without target", connected: true, advertised: true, wantCold: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			backing := store.NewMemoryStore()
+			_, err := backing.UpsertNode(ctx, &domain.Node{ID: "node", SchedulingState: domain.SchedulingEnabled, Desired: domain.Desired{SchedulingEnabled: true}, Observed: domain.Observed{Connectivity: func() domain.ConnectivityState {
+				if tc.connected {
+					return domain.ConnectivityConnected
+				}
+				return domain.ConnectivityOffline
+			}()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr := NewManager(quietLogger(), backing, time.Second)
+			defer mgr.Close()
+			mgr.SetNodeStore(backing)
+			mgr.lifecycleMu.Lock()
+			mgr.recoveryStarted = true
+			mgr.lifecycleMu.Unlock()
+			row := &domain.ModelResidency{TargetID: "node-removed-router", Model: "qwen", TargetGeneration: 1, ExecutionFingerprint: "persisted-execution-fingerprint", ObservedTier: domain.ResidencyHotVRAM, DesiredTier: domain.ResidencyHotVRAM}
+			if _, err := backing.UpsertModelResidency(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+			if tc.advertised {
+				mgr.ReconcileNodeTargets("node", map[string]struct{}{})
+				if _, ok := mgr.advertisedConnectedNodeForTarget(ctx, row.TargetID); !ok && tc.connected {
+					t.Fatal("connected node advertisement was not recognized")
+				}
+			}
+			mgr.SetResidencyOptions(DefaultResidencyOptions())
+			if tc.wantCold {
+				if !mgr.residency.Enabled || !mgr.lastResidencySweep.IsZero() {
+					t.Fatalf("sweep preconditions: enabled=%v last=%v", mgr.residency.Enabled, mgr.lastResidencySweep)
+				}
+			}
+			mgr.reconcileResidency(ctx)
+			got, err := backing.GetModelResidency(ctx, row.TargetID, row.Model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantCold && got.ObservedTier != domain.ResidencyColdDisk {
+				t.Fatalf("re-advertised target omission left claim warm: %+v", got)
+			}
+			if !tc.wantCold && got.ObservedTier != domain.ResidencyHotVRAM {
+				t.Fatalf("claim changed without connected post-start advertisement: %+v", got)
+			}
+		})
+	}
+}
+
 func TestStaleRuntimeQueueCountersDoNotBlockDemandEviction(t *testing.T) {
 	ctx := context.Background()
 	backing := store.NewMemoryStore()

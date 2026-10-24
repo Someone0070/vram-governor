@@ -2541,6 +2541,19 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 			if err := m.reconcileUnservedResidency(ctx, target, residency); err != nil {
 				m.log.Warn("reconcile unserved model residency", "target", target.ID, "model", residency.Model, "err", err)
 			}
+		} else if target.ID == "" {
+			if retired, ok := m.retiredTargetForResidency(residency.TargetID); ok {
+				if _, connected := m.advertisedConnectedNodeForTarget(ctx, residency.TargetID); connected {
+					if err := m.reconcileRetiredResidency(ctx, retired, residency); err != nil {
+						m.log.Warn("reconcile retired target residency", "target", residency.TargetID, "model", residency.Model, "err", err)
+					}
+				}
+			} else if nodeID, advertised := m.advertisedConnectedNodeForTarget(ctx, residency.TargetID); advertised {
+				target := Target{ID: residency.TargetID, NodeID: nodeID}
+				if err := m.reconcileRetiredResidency(ctx, target, residency); err != nil {
+					m.log.Warn("reconcile unknown target residency", "target", residency.TargetID, "model", residency.Model, "err", err)
+				}
+			}
 		}
 	}
 	quiet := withinQuietHours(time.Now(), options.QuietHoursStart, options.QuietHoursEnd)
@@ -2594,6 +2607,54 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 	}
 }
 
+func (m *Manager) retireTargetResidencies(ctx context.Context, target Target) {
+	if target.ID == "" {
+		return
+	}
+	rows, err := m.store.ListModelResidencies(ctx)
+	if err != nil {
+		m.log.Warn("list residencies for retired target", "target", target.ID, "error", err)
+		return
+	}
+	for _, row := range rows {
+		if row == nil || row.TargetID != target.ID {
+			continue
+		}
+		if err := m.reconcileRetiredResidency(ctx, target, row); err != nil {
+			m.log.Warn("retire model residency with target", "target", target.ID, "model", row.Model, "error", err)
+		}
+	}
+}
+
+func (m *Manager) retiredTargetForResidency(targetID string) (Target, bool) {
+	m.mu.RLock()
+	target, ok := m.retiredTargets[targetID]
+	m.mu.RUnlock()
+	return target, ok && target.ID != ""
+}
+
+func (m *Manager) advertisedConnectedNodeForTarget(ctx context.Context, targetID string) (string, bool) {
+	m.mu.RLock()
+	nodeIDs := make([]string, 0, len(m.nodeTargetAdvertisements))
+	for nodeID := range m.nodeTargetAdvertisements {
+		if strings.HasPrefix(targetID, nodeID+"-") {
+			nodeIDs = append(nodeIDs, nodeID)
+		}
+	}
+	m.mu.RUnlock()
+	sort.Slice(nodeIDs, func(i, j int) bool { return len(nodeIDs[i]) > len(nodeIDs[j]) })
+	for _, nodeID := range nodeIDs {
+		if m.nodes == nil {
+			continue
+		}
+		node, err := m.nodes.GetNode(ctx, nodeID)
+		if err == nil && node != nil && node.Observed.Connectivity == domain.ConnectivityConnected {
+			return nodeID, true
+		}
+	}
+	return "", false
+}
+
 // reconcileUnservedResidency retires a residency claim once the current
 // advertisement no longer allows the target to serve that model. No runtime
 // mutation is needed: a model outside the advertised catalog cannot be loaded
@@ -2602,6 +2663,17 @@ func (m *Manager) reconcileUnservedResidency(ctx context.Context, target Target,
 	if residency == nil || hasExact(target.Models, residency.Model) || (residency.ObservedTier != domain.ResidencyHotVRAM && residency.ObservedTier != domain.ResidencyWarmRAM) {
 		return nil
 	}
+	return m.reconcileResidencyToCold(ctx, target, residency, "model no longer served by target")
+}
+
+func (m *Manager) reconcileRetiredResidency(ctx context.Context, target Target, residency *domain.ModelResidency) error {
+	if residency == nil || (residency.ObservedTier != domain.ResidencyHotVRAM && residency.ObservedTier != domain.ResidencyWarmRAM) {
+		return nil
+	}
+	return m.reconcileResidencyToCold(ctx, target, residency, "target retired")
+}
+
+func (m *Manager) reconcileResidencyToCold(ctx context.Context, target Target, residency *domain.ModelResidency, reason string) error {
 	current, err := m.store.GetModelResidency(ctx, target.ID, residency.Model)
 	if err != nil {
 		return err
@@ -2610,16 +2682,31 @@ func (m *Manager) reconcileUnservedResidency(ctx context.Context, target Target,
 		return nil
 	}
 	now := time.Now().UTC()
+	unknownTarget := target.Adapter == "" && target.CapabilityVersion == "" && target.ModelFingerprint == ""
 	identity := strings.Join([]string{target.ID, target.Adapter, target.RuntimeProtocol, target.CapabilityVersion, target.ModelFingerprint}, "|")
 	targetGeneration := m.targetGeneration(target.ID)
-	key := fmt.Sprintf("unserved-model:%s:g%d:r%d", stableResidencyKey(target.ID, residency.Model, "cold_disk"), targetGeneration, current.Revision)
+	executionFingerprint := targetExecutionFingerprint(target)
+	acceleratorID := target.AcceleratorID
+	if unknownTarget {
+		// No live route facts exist after restart. Preserve the durable identity
+		// already attached to the claim so the retirement projection does not
+		// invent a conflicting generation or execution fingerprint.
+		targetGeneration = current.TargetGeneration
+		executionFingerprint = current.ExecutionFingerprint
+		acceleratorID = current.AcceleratorID
+		identity = current.ExecutionFingerprint
+	}
+	key := fmt.Sprintf("retire-model:%s:g%d:r%d", stableResidencyKey(target.ID, residency.Model, "cold_disk"), targetGeneration, current.Revision)
+	if reason != "target retired" {
+		key = fmt.Sprintf("unserved-model:%s:g%d:r%d", stableResidencyKey(target.ID, residency.Model, "cold_disk"), targetGeneration, current.Revision)
+	}
 	transition := &domain.ResidencyTransition{
-		ID: newID("rtr-unserved"), IdempotencyKey: key, TargetID: target.ID, AcceleratorID: target.AcceleratorID,
+		ID: newID("rtr-unserved"), IdempotencyKey: key, TargetID: target.ID, AcceleratorID: acceleratorID,
 		Model: residency.Model, FromTier: current.ObservedTier, ToTier: domain.ResidencyColdDisk,
-		ObservedTier: domain.ResidencyColdDisk, Reason: "model no longer served by target", RuntimeIdentity: identity,
+		ObservedTier: domain.ResidencyColdDisk, Reason: reason, RuntimeIdentity: identity,
 		CapabilityVersion: target.CapabilityVersion, CapabilityRevision: target.CapabilityRevision,
 		Status: domain.ResidencyTransitionPlanned, CreatedAt: now, StartedAt: &now, FinishedAt: &now,
-		TargetGeneration: targetGeneration, ExecutionFingerprint: targetExecutionFingerprint(target),
+		TargetGeneration: targetGeneration, ExecutionFingerprint: executionFingerprint,
 	}
 	allocated, _, err := m.store.AllocateResidencyTransition(context.WithoutCancel(ctx), transition)
 	if err != nil {
@@ -2627,7 +2714,7 @@ func (m *Manager) reconcileUnservedResidency(ctx context.Context, target Target,
 	}
 	allocated.Status = domain.ResidencyTransitionSucceeded
 	allocated.ObservedTier = domain.ResidencyColdDisk
-	allocated.Reason = "model no longer served by target"
+	allocated.Reason = reason
 	allocated.FinishedAt = &now
 	if err := m.casResidencyTransition(context.WithoutCancel(ctx), allocated); err != nil {
 		return err
@@ -2645,7 +2732,9 @@ func (m *Manager) reconcileUnservedResidency(ctx context.Context, target Target,
 	current.UpdatedAt = now
 	current.WarmModelBytes = 0
 	current.WarmModelBytesVerified = false
-	bindResidencyTargetFacts(current, target, m.targetGeneration(target.ID))
+	if !unknownTarget {
+		bindResidencyTargetFacts(current, target, m.targetGeneration(target.ID))
+	}
 	if err := m.persistResidencyProjection(context.WithoutCancel(ctx), current, current.Revision); err != nil {
 		return err
 	}

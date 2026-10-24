@@ -59,12 +59,16 @@ type Manager struct {
 	// retiredTargets retains immutable cleanup metadata after an authoritative
 	// node refresh removes a route. Retired targets are never returned by
 	// selection or targetByID, even while their old reservation is unwinding.
-	retiredTargets          map[string]Target
-	runtimeRouteMaintenance map[string]map[string]bool
-	targetGenerations       map[string]uint64
-	cancels                 map[string]context.CancelFunc
-	cancelling              map[string]struct{}
-	pendingStreams          map[string]*pendingStream
+	retiredTargets map[string]Target
+	// nodeTargetAdvertisements records nodes whose authoritative target list
+	// has arrived since this manager started. It prevents startup from treating
+	// an unregistered target as retired before its node has reconnected.
+	nodeTargetAdvertisements map[string]struct{}
+	runtimeRouteMaintenance  map[string]map[string]bool
+	targetGenerations        map[string]uint64
+	cancels                  map[string]context.CancelFunc
+	cancelling               map[string]struct{}
+	pendingStreams           map[string]*pendingStream
 	// streamSessions outlive one backend segment.  An interactive HTTP/SSE
 	// request owns the session until the client disconnects or the workload
 	// reaches a terminal state; checkpoint preemption only replaces the
@@ -289,7 +293,7 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 	m := &Manager{
 		planner: plannerControl{kick: make(chan struct{}, 1)},
 		log:     log, store: backing, leaseTTL: leaseTTL, startedAt: time.Now().UTC(),
-		adapters: make(map[string]Adapter), targets: make(map[string]Target), retiredTargets: make(map[string]Target), runtimeRouteMaintenance: make(map[string]map[string]bool), targetGenerations: make(map[string]uint64),
+		adapters: make(map[string]Adapter), targets: make(map[string]Target), retiredTargets: make(map[string]Target), nodeTargetAdvertisements: make(map[string]struct{}), runtimeRouteMaintenance: make(map[string]map[string]bool), targetGenerations: make(map[string]uint64),
 		cancels: make(map[string]context.CancelFunc), cancelling: make(map[string]struct{}), pendingStreams: make(map[string]*pendingStream), streamSessions: make(map[string]*streamSession), subscribers: make(map[chan domain.AuditEvent]struct{}),
 		kick: make(chan struct{}, 1), targetActive: make(map[string]int), targetLeases: make(map[string]*domain.AcceleratorLease), activePlacements: make(map[string]activePlacement), leaseReleaseInFlight: make(map[string]int), targetReleasedAt: make(map[string]time.Time), targetAdvertisedAt: make(map[string]time.Time), reservations: make(map[string]*targetReservation),
 		powerProfileInFlight:     make(map[string]chan struct{}),
@@ -2907,6 +2911,14 @@ func (m *Manager) runtimeProfileHasPendingLocked(nodeID, acceleratorID string) b
 }
 
 func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]struct{}) {
+	m.lifecycleMu.Lock()
+	started := m.recoveryStarted
+	m.lifecycleMu.Unlock()
+	if started && nodeID != "" {
+		m.mu.Lock()
+		m.nodeTargetAdvertisements[nodeID] = struct{}{}
+		m.mu.Unlock()
+	}
 	prefix := nodeID + "-"
 	// Snapshot candidate advertisements without nesting the manager and
 	// placement locks. Cleanup of active lease metadata is a separate short
@@ -2964,6 +2976,7 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 			}
 		}
 		removed := make([]string, 0, len(candidates))
+		retiredSnapshots := make(map[string]Target, len(candidates))
 		exhaustedRetirements := make([]string, 0)
 		if !retry {
 			for _, snapshot := range candidates {
@@ -2973,6 +2986,7 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 				}
 				retired.Enabled = false
 				m.retiredTargets[snapshot.id] = retired
+				retiredSnapshots[snapshot.id] = retired
 				delete(m.targets, snapshot.id)
 				if m.targetGenerations[snapshot.id] == ^uint64(0) {
 					exhaustedRetirements = append(exhaustedRetirements, snapshot.id)
@@ -3006,6 +3020,9 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 				}
 			}
 			m.placementMu.Unlock()
+			for _, id := range removed {
+				m.retireTargetResidencies(context.TODO(), retiredSnapshots[id])
+			}
 			m.signal()
 		}
 		return
