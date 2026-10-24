@@ -1186,7 +1186,7 @@ func TestMeasuredCapacityAdmissionUsesAggregateBytesAndHardCap(t *testing.T) {
 	mgr := NewManager(quietLogger(), backing, time.Second)
 	target := Target{ID: "capacity-target", Adapter: "llamacpp", AcceleratorID: "capacity-gpu", CapabilityVersion: "runtime-v1", CapabilityRevision: "capacity-rev", ModelFingerprint: "capacity-model", MaxResidentModels: 4, Capacity: domain.CapacityBudget{
 		VRAMTotalBytes: 16 * 1024 * 1024 * 1024, VRAMReserveBytes: 512 * 1024 * 1024, VRAMHardCapBytes: 15 * 1024 * 1024 * 1024,
-	}, Enabled: true}
+	}, Models: []string{"resident", "requested", "model"}, Enabled: true}
 	mgr.RegisterTarget(target)
 	put := func(model string, bytes int64) {
 		t.Helper()
@@ -2129,6 +2129,88 @@ func TestComfyReclaimsIdleLLMResidentBeforeExecution(t *testing.T) {
 	}
 }
 
+func TestUnservedHotResidencyDoesNotBlockAcceleratorReclaim(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	mgr := NewManager(quietLogger(), backing, time.Second)
+	defer mgr.Close()
+	llm := newAdmissionLifecycleAdapter("llamacpp")
+	mgr.RegisterAdapter(llm)
+	selected := Target{ID: "route-next", Adapter: "comfy", AcceleratorID: "shared-gpu", Enabled: true}
+	stale := Target{ID: "router-gpu2", Adapter: "llamacpp", AcceleratorID: "shared-gpu", Models: nil, ResidentModels: []string{"glm-ocr"}, SupportsModelLifecycle: true, MaxResidentModels: 1, Enabled: true}
+	mgr.RegisterTarget(selected)
+	mgr.RegisterTarget(stale)
+	stale = mgr.targetByID(stale.ID)
+	if err := seedHotResidency(ctx, backing, stale, "glm-ocr", domain.ResidencyAuto); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := mgr.reclaimForeignTargets(ctx, selected, &domain.Workload{Request: domain.WorkloadRequest{ID: "qwen-load", OwnerID: "owner"}}, nil)
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("stale residency blocked reclaim: transitions=%v err=%v", ids, err)
+	}
+	row, err := backing.GetModelResidency(ctx, stale.ID, "glm-ocr")
+	if err != nil || row.ObservedTier != domain.ResidencyColdDisk {
+		t.Fatalf("stale residency was not projected cold: row=%+v err=%v", row, err)
+	}
+	transitions, err := backing.ListResidencyTransitions(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, transition := range transitions {
+		if transition.TargetID == stale.ID && transition.Model == "glm-ocr" && transition.ToTier == domain.ResidencyColdDisk && transition.Status == domain.ResidencyTransitionSucceeded && transition.Reason == "model no longer served by target" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing durable stale-residency transition: %+v", transitions)
+	}
+}
+
+func TestResidencySweepReconcilesUnservedWarmAndHotRows(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	mgr := NewManager(quietLogger(), backing, time.Second)
+	defer mgr.Close()
+	target := Target{ID: "empty-router", Adapter: "llamacpp", AcceleratorID: "gpu", Enabled: true, SupportsModelLifecycle: true}
+	mgr.RegisterTarget(target)
+	for _, model := range []string{"old-hot", "old-warm"} {
+		row := &domain.ModelResidency{TargetID: target.ID, Model: model, AcceleratorID: target.AcceleratorID, ObservedTier: domain.ResidencyHotVRAM, DesiredTier: domain.ResidencyHotVRAM}
+		if model == "old-warm" {
+			row.ObservedTier, row.DesiredTier, row.WarmModelBytes, row.WarmModelBytesVerified = domain.ResidencyWarmRAM, domain.ResidencyWarmRAM, 1024, true
+		}
+		if _, err := backing.UpsertModelResidency(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mgr.reconcileResidency(ctx)
+	for _, model := range []string{"old-hot", "old-warm"} {
+		row, err := backing.GetModelResidency(ctx, target.ID, model)
+		if err != nil || row.ObservedTier != domain.ResidencyColdDisk {
+			t.Fatalf("sweep did not reconcile %s: row=%+v err=%v", model, row, err)
+		}
+	}
+}
+
+func TestTargetRefreshReconcilesUnservedResidency(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	mgr := NewManager(quietLogger(), backing, time.Second)
+	defer mgr.Close()
+	target := Target{ID: "refresh-router", Adapter: "llamacpp", AcceleratorID: "gpu", Models: []string{"glm-ocr"}, Enabled: true}
+	mgr.RegisterTarget(target)
+	target = mgr.targetByID(target.ID)
+	if err := seedHotResidency(ctx, backing, target, "glm-ocr", domain.ResidencyAuto); err != nil {
+		t.Fatal(err)
+	}
+	target.Models = nil
+	mgr.RegisterTarget(target)
+	row, err := backing.GetModelResidency(ctx, target.ID, "glm-ocr")
+	if err != nil || row.ObservedTier != domain.ResidencyColdDisk {
+		t.Fatalf("target refresh left an unserved hot residency: row=%+v err=%v", row, err)
+	}
+}
+
 func TestStaleRuntimeQueueCountersDoNotBlockDemandEviction(t *testing.T) {
 	ctx := context.Background()
 	backing := store.NewMemoryStore()
@@ -2415,12 +2497,17 @@ func TestSameModelOnSharedGPUsIsProtectedOnlyByRunningWork(t *testing.T) {
 		mgr := NewManager(quietLogger(), backing, time.Second)
 		adapter := newAdmissionLifecycleAdapter("llm")
 		mgr.RegisterAdapter(adapter)
-		selected := Target{ID: "pair", Adapter: "llm", AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu2"}, SupportsModelLifecycle: true, Enabled: true}
-		foreign := Target{ID: "triple", Adapter: "llm", AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1", "gpu2"}, SupportsModelLifecycle: true, Enabled: true}
+		selected := Target{ID: "pair", Adapter: "llm", AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu2"}, Models: []string{"gemma"}, SupportsModelLifecycle: true, Enabled: true}
+		foreign := Target{ID: "triple", Adapter: "llm", AcceleratorID: "gpu0", CompanionAcceleratorIDs: []string{"gpu1", "gpu2"}, Models: []string{"gemma"}, SupportsModelLifecycle: true, Enabled: true}
 		mgr.RegisterTarget(selected)
 		mgr.RegisterTarget(foreign)
 		adapter.SetLoaded("gemma", true)
-		if _, err := backing.UpsertModelResidency(ctx, &domain.ModelResidency{TargetID: foreign.ID, Model: "gemma", AcceleratorID: "gpu0", Policy: domain.ResidencyAuto, DesiredTier: domain.ResidencyHotVRAM, ObservedTier: domain.ResidencyHotVRAM}); err != nil {
+		residency, err := backing.GetModelResidency(ctx, foreign.ID, "gemma")
+		if err != nil {
+			t.Fatal(err)
+		}
+		residency.Policy, residency.DesiredTier, residency.ObservedTier = domain.ResidencyAuto, domain.ResidencyHotVRAM, domain.ResidencyHotVRAM
+		if _, err = backing.CompareAndSwapModelResidency(ctx, residency, residency.Revision); err != nil {
 			t.Fatal(err)
 		}
 		work := &domain.Workload{Request: domain.WorkloadRequest{ID: "chat", OwnerID: "o", Adapter: "llm", Payload: json.RawMessage(`{"model":"gemma"}`)}, Status: domain.WorkloadQueued}
@@ -2432,7 +2519,7 @@ func TestSameModelOnSharedGPUsIsProtectedOnlyByRunningWork(t *testing.T) {
 			mgr.activePlacements["other"] = activePlacement{workloadID: "other", targetID: foreign.ID, model: "gemma"}
 			mgr.placementMu.Unlock()
 		}
-		_, err := mgr.reclaimForeignTargets(ctx, selected, work, nil)
+		_, err = mgr.reclaimForeignTargets(ctx, selected, work, nil)
 		protected := err != nil && (strings.Contains(err.Error(), "protected") || strings.Contains(err.Error(), "running work"))
 		if protected != running {
 			t.Fatalf("running=%v: err=%v", running, err)

@@ -2258,6 +2258,21 @@ func TestPreflightFailuresDoNotRetainPendingOrBlock(t *testing.T) {
 			t.Fatalf("unknown model retained mutation state: result=%+v pending=%v ready=%v", result, p.pending, p.Ready())
 		}
 	})
+	t.Run("unload absent model", func(t *testing.T) {
+		server := makeServer("other", "loaded")
+		defer server.Close()
+		cfg := &Config{NodeID: "node-1", CommandSigningSecret: strings.Repeat("x", 32), CommandStatePath: filepath.Join(t.TempDir(), "commands.json")}
+		cfg.LlamaCPP.Servers = []LlamaCPPServerConfig{{ID: "runtime", Endpoint: server.URL}}
+		p := newCommandProcessor(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		result := p.Handle(context.Background(), newCommand(cfg, "unload-absent", "unload_model", "missing"))
+		if !result.OK || result.Result["tier"] != "cold_disk" || result.Result["resident"] != false || result.Result["changed"] != false {
+			t.Fatalf("unload of absent model was not an idempotent success: %+v", result)
+		}
+		load := p.Handle(context.Background(), newCommand(cfg, "load-absent", "load_model", "missing"))
+		if load.OK {
+			t.Fatalf("load of non-allowlisted model was accepted: %+v", load)
+		}
+	})
 	t.Run("unsupported runtime", func(t *testing.T) {
 		server := makeServer("model", "loaded")
 		defer server.Close()

@@ -2179,6 +2179,12 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 				}
 				for _, row := range rows {
 					if row.TargetID == foreign.ID && row.ObservedTier == domain.ResidencyHotVRAM {
+						if !hasExact(foreign.Models, row.Model) {
+							if reconcileErr := m.reconcileUnservedResidency(ctx, foreign, row); reconcileErr != nil {
+								return transitionIDs, reconcileErr
+							}
+							continue
+						}
 						if _, exists := seen[row.Model]; !exists {
 							models = append(models, row.Model)
 							seen[row.Model] = struct{}{}
@@ -2192,6 +2198,12 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 			for _, model := range models {
 				residency, err := m.store.GetModelResidency(ctx, foreign.ID, model)
 				if err != nil || residency.ObservedTier != domain.ResidencyHotVRAM {
+					continue
+				}
+				if !hasExact(foreign.Models, model) {
+					if reconcileErr := m.reconcileUnservedResidency(ctx, foreign, residency); reconcileErr != nil {
+						return transitionIDs, reconcileErr
+					}
 					continue
 				}
 				if residency.Policy == domain.ResidencyPinned || residency.Policy == domain.ResidencyManual || residency.Policy == domain.ResidencyOff {
@@ -2215,6 +2227,15 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 					transitionIDs = append(transitionIDs, transition.ID)
 				}
 				if err != nil {
+					if strings.Contains(err.Error(), "not an allowlisted runtime model") {
+						current := m.targetByID(foreign.ID)
+						if current.ID != "" && !hasExact(current.Models, model) {
+							if reconcileErr := m.reconcileUnservedResidency(ctx, current, residency); reconcileErr != nil {
+								return transitionIDs, reconcileErr
+							}
+							continue
+						}
+					}
 					return transitionIDs, err
 				}
 			}
@@ -2514,12 +2535,23 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 		return
 	}
 	ctx = m.withWorkloadSnapshot(ctx)
+	for _, residency := range rows {
+		target := m.targetByID(residency.TargetID)
+		if target.ID != "" && !hasExact(target.Models, residency.Model) {
+			if err := m.reconcileUnservedResidency(ctx, target, residency); err != nil {
+				m.log.Warn("reconcile unserved model residency", "target", target.ID, "model", residency.Model, "err", err)
+			}
+		}
+	}
 	quiet := withinQuietHours(time.Now(), options.QuietHoursStart, options.QuietHoursEnd)
 	for _, residency := range rows {
 		if residency.ObservedTier != domain.ResidencyHotVRAM || residency.Policy != domain.ResidencyAuto {
 			continue
 		}
 		target := m.targetByID(residency.TargetID)
+		if target.ID != "" && !hasExact(target.Models, residency.Model) {
+			continue
+		}
 		if target.ID == "" || !target.Enabled || !target.SupportsModelLifecycle || m.targetActiveCount(target.ID) != 0 {
 			continue
 		}
@@ -2560,6 +2592,64 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 			m.log.Warn("automatic model unload", "target", target.ID, "model", residency.Model, "err", err)
 		}
 	}
+}
+
+// reconcileUnservedResidency retires a residency claim once the current
+// advertisement no longer allows the target to serve that model. No runtime
+// mutation is needed: a model outside the advertised catalog cannot be loaded
+// through this route. Keep the durable transition as the audit record.
+func (m *Manager) reconcileUnservedResidency(ctx context.Context, target Target, residency *domain.ModelResidency) error {
+	if residency == nil || hasExact(target.Models, residency.Model) || (residency.ObservedTier != domain.ResidencyHotVRAM && residency.ObservedTier != domain.ResidencyWarmRAM) {
+		return nil
+	}
+	current, err := m.store.GetModelResidency(ctx, target.ID, residency.Model)
+	if err != nil {
+		return err
+	}
+	if current == nil || (current.ObservedTier != domain.ResidencyHotVRAM && current.ObservedTier != domain.ResidencyWarmRAM) {
+		return nil
+	}
+	now := time.Now().UTC()
+	identity := strings.Join([]string{target.ID, target.Adapter, target.RuntimeProtocol, target.CapabilityVersion, target.ModelFingerprint}, "|")
+	targetGeneration := m.targetGeneration(target.ID)
+	key := fmt.Sprintf("unserved-model:%s:g%d:r%d", stableResidencyKey(target.ID, residency.Model, "cold_disk"), targetGeneration, current.Revision)
+	transition := &domain.ResidencyTransition{
+		ID: newID("rtr-unserved"), IdempotencyKey: key, TargetID: target.ID, AcceleratorID: target.AcceleratorID,
+		Model: residency.Model, FromTier: current.ObservedTier, ToTier: domain.ResidencyColdDisk,
+		ObservedTier: domain.ResidencyColdDisk, Reason: "model no longer served by target", RuntimeIdentity: identity,
+		CapabilityVersion: target.CapabilityVersion, CapabilityRevision: target.CapabilityRevision,
+		Status: domain.ResidencyTransitionPlanned, CreatedAt: now, StartedAt: &now, FinishedAt: &now,
+		TargetGeneration: targetGeneration, ExecutionFingerprint: targetExecutionFingerprint(target),
+	}
+	allocated, _, err := m.store.AllocateResidencyTransition(context.WithoutCancel(ctx), transition)
+	if err != nil {
+		return err
+	}
+	allocated.Status = domain.ResidencyTransitionSucceeded
+	allocated.ObservedTier = domain.ResidencyColdDisk
+	allocated.Reason = "model no longer served by target"
+	allocated.FinishedAt = &now
+	if err := m.casResidencyTransition(context.WithoutCancel(ctx), allocated); err != nil {
+		return err
+	}
+	current, err = m.store.GetModelResidency(ctx, target.ID, residency.Model)
+	if err != nil {
+		return err
+	}
+	if current == nil || (current.ObservedTier != domain.ResidencyHotVRAM && current.ObservedTier != domain.ResidencyWarmRAM) {
+		return nil
+	}
+	current.ObservedTier = domain.ResidencyColdDisk
+	current.DesiredTier = domain.ResidencyColdDisk
+	current.LastError = ""
+	current.UpdatedAt = now
+	current.WarmModelBytes = 0
+	current.WarmModelBytesVerified = false
+	bindResidencyTargetFacts(current, target, m.targetGeneration(target.ID))
+	if err := m.persistResidencyProjection(context.WithoutCancel(ctx), current, current.Revision); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) initializeResidencyRecovery(ctx context.Context) {
@@ -2941,7 +3031,7 @@ func (m *Manager) ConfigureResidency(ctx context.Context, targetID, model string
 	if target.ID == "" {
 		return nil, nil, fmt.Errorf("unknown target %q", targetID)
 	}
-	if !hasExact(target.Models, model) {
+	if !hasExact(target.Models, model) && desired != domain.ResidencyColdDisk {
 		return nil, nil, fmt.Errorf("model %q is not allowlisted on target %s", model, targetID)
 	}
 	if err := ctx.Err(); err != nil {

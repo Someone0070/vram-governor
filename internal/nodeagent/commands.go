@@ -2811,7 +2811,7 @@ func (p *commandProcessor) preflightResidencyEnvelope(ctx context.Context, comma
 	if err != nil {
 		return errors.New("router discovery failed: " + err.Error())
 	}
-	if !containsModel(discovery.Models, model) {
+	if !containsModel(discovery.Models, model) && command.Command != "unload_model" {
 		return errors.New("model is not an allowlisted runtime model")
 	}
 	_, envelopeErr := p.validateResidencyCommandEnvelope(command, canonicalTarget, model, discovery)
@@ -4291,6 +4291,19 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 		runtimeIdentity, envelopeErr := p.validateResidencyCommandEnvelope(command, targetID, model, discovery)
 		if envelopeErr != "" {
 			return nil, envelopeErr
+		}
+		if command.Command == "unload_model" && !containsModel(discovery.Models, model) {
+			// Cleanup is safe for a model that disappeared from live discovery:
+			// it cannot be resident on this router. Loads remain gated by the
+			// discovery allowlist above and in this execution path.
+			if p.warmRAM != nil {
+				if err := p.warmRAM.ReleaseModelFor(targetID, model); err != nil {
+					return nil, "warm residency cleanup failed"
+				}
+			}
+			p.commitFence(command, targetID, model)
+			fence := p.fences[fenceKey(targetID, model)]
+			return map[string]any{"action": "unload_model", "target_id": targetID, "model": model, "resident": false, "warm_ram": false, "changed": false, "cleaned": true, "warm_entry_absent": true, "warm_release_verified": true, "warm_model_bytes": int64(0), "locked_bytes": int64(0), "runtime_identity": canonicalCommandRuntimeIdentity(targetID, discovery), "capability_revision": p.capabilityRevision(), "fencing_token": fence, "observed_after_fence": fence, "tier": "cold_disk"}, ""
 		}
 		available := false
 		for _, candidate := range discovery.Models {

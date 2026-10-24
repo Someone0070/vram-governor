@@ -372,6 +372,33 @@ func TestAdminCanIssueIdempotentResidencyTransition(t *testing.T) {
 	}
 }
 
+func TestAdminCanCleanUnallowlistedResidencyButCannotLoadIt(t *testing.T) {
+	srv, manager, cancel := testServer(t)
+	defer cancel()
+	manager.RegisterAdapter(workloads.NewMockAdapter())
+	manager.RegisterTarget(workloads.Target{ID: "empty-router", Adapter: "mock", AcceleratorID: "gpu-0", Enabled: true})
+	if _, err := srv.workloadStore.UpsertModelResidency(context.Background(), &domain.ModelResidency{TargetID: "empty-router", Model: "glm-ocr", AcceleratorID: "gpu-0", ObservedTier: domain.ResidencyColdDisk, DesiredTier: domain.ResidencyColdDisk}); err != nil {
+		t.Fatal(err)
+	}
+	call := func(tier, key string) *httptest.ResponseRecorder {
+		body := bytes.NewBufferString(`{"target_id":"empty-router","model":"glm-ocr","desired_tier":"` + tier + `"}`)
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/residency/transition", body)
+		req.RemoteAddr = "127.0.0.1:5000"
+		req.Header.Set("Authorization", "Bearer admin-token")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", key)
+		response := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(response, req)
+		return response
+	}
+	if cold := call("cold_disk", "cleanup-unserved"); cold.Code != http.StatusOK {
+		t.Fatalf("cold cleanup of unallowlisted model status=%d body=%s", cold.Code, cold.Body.String())
+	}
+	if hot := call("hot_vram", "load-unserved"); hot.Code != http.StatusConflict {
+		t.Fatalf("hot transition of unallowlisted model status=%d body=%s", hot.Code, hot.Body.String())
+	}
+}
+
 func TestAdminNodeCommandIsSignedDurableAndIdempotent(t *testing.T) {
 	srv, _, cancel := testServer(t)
 	defer cancel()

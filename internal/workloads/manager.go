@@ -1744,6 +1744,15 @@ func (m *Manager) RegisterTarget(target Target) {
 			}
 			m.mu.Unlock()
 		}
+		if rows, listErr := m.store.ListModelResidencies(registrationCtx); listErr == nil {
+			for _, row := range rows {
+				if row.TargetID == target.ID && !hasExact(target.Models, row.Model) {
+					if reconcileErr := m.reconcileUnservedResidency(registrationCtx, target, row); reconcileErr != nil {
+						m.log.Warn("reconcile unserved model after target refresh", "target", target.ID, "model", row.Model, "err", reconcileErr)
+					}
+				}
+			}
+		}
 		if policies, err := m.store.ListTargetPolicyOverrides(registrationCtx); err == nil {
 			for _, policy := range policies {
 				if policy.TargetID == target.ID {
