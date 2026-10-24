@@ -208,6 +208,7 @@ func TestRuntimePausedSpeechResumesForNewUnknownWork(t *testing.T) {
 	b := store.NewMemoryStore()
 	m := NewManager(quietLogger(), b, time.Second)
 	defer m.Close()
+	m.planner.queueIntervals = capability.Measure([]float64{time.Second.Seconds()})
 	m.RegisterAdapter(NewSpeechAdapter(nil))
 	target := Target{ID: "speech", NodeID: "n", Adapter: "speech", AcceleratorID: "n-gpu0", Models: []string{"whisper"}, Enabled: true, Slots: 1}
 	m.RegisterTarget(target)

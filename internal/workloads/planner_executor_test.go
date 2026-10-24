@@ -81,17 +81,41 @@ func plannerExecutorFixture(t *testing.T) (*Manager, *store.MemoryStore, *planne
 func advancePlannerTest(t *testing.T, m *Manager, b *store.MemoryStore) store.PlannerAction {
 	t.Helper()
 	ctx := context.Background()
-	for i := 0; i < 20; i++ {
+	rows, err := b.ListPlannerActions(ctx, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) == 0 {
+		t.Fatalf("planner did not persist an accepted action: mode=%s runtime=%+v health=%v", m.PlannerMode(), m.PlannerRuntime(), m.PlannerHealth())
+	}
+	actionID := rows[0].ID
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
 		if _, err := m.advancePlannerActions(ctx); err != nil {
 			t.Fatal(err)
 		}
-		rows, _ := b.ListPlannerActions(ctx, false, 20)
-		if len(rows) > 0 && rows[0].FinishedAt != nil {
-			return rows[0]
+		rows, err = b.ListPlannerActions(ctx, false, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
+		found := false
+		for _, row := range rows {
+			if row.ID != actionID {
+				continue
+			}
+			found = true
+			if row.FinishedAt != nil {
+				return row
+			}
+			break
+		}
+		if !found {
+			t.Fatalf("accepted planner action %q disappeared", actionID)
+		}
+		time.Sleep(time.Millisecond)
 	}
-	rows, _ := b.ListPlannerActions(ctx, true, 0)
-	t.Fatalf("action did not finish: %+v", rows)
+	rows, _ = b.ListPlannerActions(ctx, true, 0)
+	t.Fatalf("accepted planner action %q did not finish before deadline; pending=%+v", actionID, rows)
 	return store.PlannerAction{}
 }
 func TestPlannerExecutes27BMoveAndAdmitsQueue(t *testing.T) {
