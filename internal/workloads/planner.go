@@ -102,6 +102,14 @@ func (m *Manager) ConfigurePlannerObjective(mode string, objective planner.Objec
 	if backing, ok := m.store.(store.PlannerExecutorStore); ok {
 		v, err := backing.GetPlannerRuntime(context.Background())
 		if err == nil {
+			// Watchdog holds live in memory only, so after a restart nothing owns a
+			// persisted watchdog shadow and it would never clear. A model that is
+			// still blocked is held again on the watchdog's next pass.
+			if dropWatchdogShadows(&v) {
+				if err := backing.SavePlannerRuntime(context.Background(), v); err != nil {
+					return err
+				}
+			}
 			m.applyPlannerRuntime(v)
 			return nil
 		}
@@ -110,6 +118,17 @@ func (m *Manager) ConfigurePlannerObjective(mode string, objective planner.Objec
 		}
 	}
 	return m.SetPlannerRuntime(context.Background(), mode, models, objective)
+}
+
+func dropWatchdogShadows(v *store.PlannerRuntime) bool {
+	changed := false
+	for model, reason := range v.ShadowModels {
+		if strings.HasPrefix(reason, "progress watchdog:") {
+			delete(v.ShadowModels, model)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (m *Manager) SetPlannerRuntime(ctx context.Context, mode string, models []string, objectives ...planner.Objective) error {
