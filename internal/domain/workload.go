@@ -303,31 +303,32 @@ type Workload struct {
 	Request                    WorkloadRequest           `json:"request"`
 	// Revision is the durable optimistic-concurrency version for this workload.
 	// It is initialized on creation and advanced by every persisted mutation.
-	Revision             uint64               `json:"revision"`
-	Status               WorkloadStatus       `json:"status"`
-	Decision             AdmissionDecision    `json:"decision"`
-	Plan                 *ExecutionPlan       `json:"plan,omitempty"`
-	Execution            *ExecutionHandle     `json:"execution,omitempty"`
-	Progress             float64              `json:"progress,omitempty"`
-	ProgressStage        string               `json:"progress_stage,omitempty"`
-	ProgressNode         string               `json:"progress_node,omitempty"`
-	ProgressCurrent      int                  `json:"progress_current,omitempty"`
-	ProgressTotal        int                  `json:"progress_total,omitempty"`
-	OutputRefs           []string             `json:"output_refs,omitempty"`
-	InlineOutput         json.RawMessage      `json:"inline_output,omitempty"`
-	Error                string               `json:"error,omitempty"`
-	CreatedAt            time.Time            `json:"created_at"`
-	StartedAt            *time.Time           `json:"started_at,omitempty"`
-	UpdatedAt            time.Time            `json:"updated_at"`
-	FinishedAt           *time.Time           `json:"finished_at,omitempty"`
-	ExecutionAttempts    int                  `json:"execution_attempts,omitempty"`
-	TargetRetryAfter     map[string]time.Time `json:"target_retry_after,omitempty"`
-	CheckpointRef        string               `json:"checkpoint_ref,omitempty"`
-	PreemptionCount      int                  `json:"preemption_count,omitempty"`
-	RuntimePriority      *int                 `json:"runtime_priority,omitempty"`
-	ActualCostCents      int64                `json:"actual_cost_cents,omitempty"`
-	PreemptionsInitiated int                  `json:"preemptions_initiated,omitempty"`
-	TransitionPlanIDs    []string             `json:"transition_plan_ids,omitempty"`
+	Revision                uint64               `json:"revision"`
+	Status                  WorkloadStatus       `json:"status"`
+	Decision                AdmissionDecision    `json:"decision"`
+	Plan                    *ExecutionPlan       `json:"plan,omitempty"`
+	Execution               *ExecutionHandle     `json:"execution,omitempty"`
+	Progress                float64              `json:"progress,omitempty"`
+	ProgressStage           string               `json:"progress_stage,omitempty"`
+	ProgressNode            string               `json:"progress_node,omitempty"`
+	ProgressCurrent         int                  `json:"progress_current,omitempty"`
+	ProgressTotal           int                  `json:"progress_total,omitempty"`
+	OutputRefs              []string             `json:"output_refs,omitempty"`
+	InlineOutput            json.RawMessage      `json:"inline_output,omitempty"`
+	Error                   string               `json:"error,omitempty"`
+	CreatedAt               time.Time            `json:"created_at"`
+	StartedAt               *time.Time           `json:"started_at,omitempty"`
+	UpdatedAt               time.Time            `json:"updated_at"`
+	FinishedAt              *time.Time           `json:"finished_at,omitempty"`
+	ExecutionAttempts       int                  `json:"execution_attempts,omitempty"`
+	LlamaSamplerInitRetried bool                 `json:"llama_sampler_init_retried,omitempty"`
+	TargetRetryAfter        map[string]time.Time `json:"target_retry_after,omitempty"`
+	CheckpointRef           string               `json:"checkpoint_ref,omitempty"`
+	PreemptionCount         int                  `json:"preemption_count,omitempty"`
+	RuntimePriority         *int                 `json:"runtime_priority,omitempty"`
+	ActualCostCents         int64                `json:"actual_cost_cents,omitempty"`
+	PreemptionsInitiated    int                  `json:"preemptions_initiated,omitempty"`
+	TransitionPlanIDs       []string             `json:"transition_plan_ids,omitempty"`
 	// CancellationOwner is durable ownership of an in-flight cancellation. A
 	// stale observer may not commit while this is set; the cancelling path owns
 	// the row until it records either the terminal cancellation or releases the

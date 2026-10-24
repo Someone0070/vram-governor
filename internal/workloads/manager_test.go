@@ -7392,6 +7392,170 @@ func TestModelNotLoadedRequeuesAndMarksModelCold(t *testing.T) {
 	}
 }
 
+func TestLlamaSamplerInitFailureRetriesOnceBeforeOutput(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	m := NewManager(quietLogger(), backing, time.Second)
+	defer m.Close()
+	target := Target{ID: "router", Adapter: "llamacpp", Enabled: true}
+	m.RegisterTarget(target)
+	work := &domain.Workload{Request: domain.WorkloadRequest{ID: "sampler-retry", OwnerID: "o", Adapter: "llamacpp", InteractiveStream: true}, Status: domain.WorkloadRunning}
+	if _, _, err := backing.CreateWorkload(ctx, work); err != nil {
+		t.Fatal(err)
+	}
+	failure := &BackendError{TargetID: target.ID, Status: 400, Retryable: true, Message: `llama backend returned 400: {"error":{"code":400,"message":"Failed to initialize samplers: std::exception","type":"invalid_request_error"}}`}
+	preOutputFailure := &retryBeforeDeliveryError{cause: failure}
+	if !m.retryProviderFailure(ctx, work, target, preOutputFailure) {
+		t.Fatal("sampler initialization rejection was not retried")
+	}
+	queued, err := backing.GetWorkload(ctx, work.Request.ID)
+	if err != nil || queued.Status != domain.WorkloadQueued || !queued.LlamaSamplerInitRetried {
+		t.Fatalf("retry was not durably queued and bounded: row=%+v err=%v", queued, err)
+	}
+	events, err := backing.ListAuditEvents(ctx, work.Request.OwnerID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundReason := false
+	for _, event := range events {
+		if event.WorkloadID != work.Request.ID || event.Type != "workload.provider_fallback" {
+			continue
+		}
+		var payload map[string]any
+		_ = json.Unmarshal(event.Payload, &payload)
+		foundReason = payload["reason"] == "llama sampler init failed"
+	}
+	if !foundReason {
+		t.Fatal("retry reason was not recorded in workload audit history")
+	}
+	// Model the admitted second execution and verify its sampler rejection is
+	// terminal with the backend's original error.
+	queued.Status = domain.WorkloadRunning
+	queued.UpdatedAt = time.Now().UTC()
+	if _, err := m.replaceWorkloadCAS(ctx, queued, workloadStatuses(domain.WorkloadQueued), ""); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := backing.GetWorkload(ctx, work.Request.ID)
+	if m.retryProviderFailure(ctx, second, target, preOutputFailure) {
+		t.Fatal("second sampler failure scheduled more than one retry")
+	}
+	m.fail(ctx, second, failure.Error())
+	failed, _ := backing.GetWorkload(ctx, work.Request.ID)
+	if failed.Status != domain.WorkloadFailed || failed.Error != failure.Error() {
+		t.Fatalf("second sampler failure did not preserve original error: %+v", failed)
+	}
+}
+
+type samplerInitThenSuccessAdapter struct {
+	gatedAdapter
+	starts atomic.Int32
+}
+
+func (a *samplerInitThenSuccessAdapter) Start(_ context.Context, req domain.WorkloadRequest, _ *domain.ExecutionPlan, target Target) (*domain.ExecutionHandle, error) {
+	if a.starts.Add(1) == 1 {
+		return nil, &BackendError{TargetID: target.ID, Status: 400, Retryable: true, Message: `llama backend returned 400: {"error":{"code":400,"message":"Failed to initialize samplers: std::exception","type":"invalid_request_error"}}`}
+	}
+	return &domain.ExecutionHandle{ExternalID: req.ID, StartedAt: time.Now().UTC()}, nil
+}
+
+func (a *samplerInitThenSuccessAdapter) Observe(context.Context, domain.WorkloadRequest, *domain.ExecutionPlan, *domain.ExecutionHandle, Target) (Observation, error) {
+	return Observation{Status: domain.WorkloadSucceeded, Progress: 1}, nil
+}
+
+func TestLlamaSamplerInitRetrySucceedsOnSecondWorkloadAttempt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	backing := store.NewMemoryStore()
+	m := NewManager(quietLogger(), backing, time.Second)
+	defer m.Close()
+	adapter := &samplerInitThenSuccessAdapter{gatedAdapter: gatedAdapter{name: "llamacpp"}}
+	m.RegisterAdapter(adapter)
+	m.RegisterTarget(Target{ID: "router", Adapter: "llamacpp", AcceleratorID: "gpu", Enabled: true, Slots: 1})
+	m.Start(ctx)
+	work, _, err := m.Submit(ctx, domain.WorkloadRequest{OwnerID: "o", Adapter: "llamacpp", Payload: json.RawMessage(`{"model":"model"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		latest, getErr := m.Get(ctx, work.Request.ID)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if latest.Status == domain.WorkloadSucceeded {
+			if latest.ExecutionAttempts != 2 || !latest.LlamaSamplerInitRetried || adapter.starts.Load() != 2 {
+				t.Fatalf("unexpected retry outcome: starts=%d workload=%+v", adapter.starts.Load(), latest)
+			}
+			break
+		}
+		if latest.Status == domain.WorkloadFailed || time.Now().After(deadline) {
+			t.Fatalf("workload did not succeed after one sampler retry: %+v", latest)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	events, err := backing.ListAuditEvents(ctx, work.Request.OwnerID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.WorkloadID != work.Request.ID || event.Type != "workload.provider_fallback" {
+			continue
+		}
+		var payload map[string]any
+		_ = json.Unmarshal(event.Payload, &payload)
+		if payload["reason"] == "llama sampler init failed" {
+			return
+		}
+	}
+	t.Fatal("successful retry has no sampler failure entry in attempt history")
+}
+
+func TestLlamaSamplerInitFailureDoesNotRetryOther400OrAfterOutput(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		failure *BackendError
+		stream  bool
+		output  bool
+	}{
+		{name: "different 400", failure: &BackendError{Status: 400, Retryable: false, Message: `llama backend returned 400: {"error":{"message":"invalid schema"}}`}},
+		{name: "sampler failure after output", failure: &BackendError{Status: 400, Retryable: true, Message: `llama backend returned 400: {"error":{"message":"Failed to initialize samplers: std::exception"}}`}, stream: true, output: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backing := store.NewMemoryStore()
+			m := NewManager(quietLogger(), backing, time.Second)
+			defer m.Close()
+			target := Target{ID: "router", Adapter: "llamacpp", Enabled: true}
+			m.RegisterTarget(target)
+			work := &domain.Workload{Request: domain.WorkloadRequest{ID: "sampler-no-retry", OwnerID: "o", Adapter: "llamacpp", InteractiveStream: tc.stream}, Status: domain.WorkloadRunning}
+			if _, _, err := backing.CreateWorkload(ctx, work); err != nil {
+				t.Fatal(err)
+			}
+			failure := tc.failure
+			if tc.stream {
+				m.mu.Lock()
+				session := newStreamSession(nil)
+				if tc.output {
+					session.delivered = true
+					session.transcript = []byte("data: token\n\n")
+				}
+				m.streamSessions[work.Request.ID] = session
+				m.mu.Unlock()
+				if tc.output {
+					failure = &BackendError{TargetID: target.ID, Status: 400, Retryable: true, Message: failure.Message}
+					if m.retryProviderFailure(ctx, work, target, failure) {
+						t.Fatal("sampler rejection after streamed output was retried")
+					}
+					return
+				}
+			}
+			if m.retryProviderFailure(ctx, work, target, failure) {
+				t.Fatal("non-sampler 400 was retried")
+			}
+		})
+	}
+}
+
 // poolAdapter is a gated adapter whose requests name a model and a context
 // size ({"model": "m", "ctx": 6000}).
 type poolAdapter struct{ gatedAdapter }

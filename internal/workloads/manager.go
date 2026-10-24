@@ -8389,8 +8389,16 @@ func (m *Manager) recordProviderSuccess(target Target) {
 // recoverable work and structured transient failures. It never loops inside
 // an adapter, persists the failed-target cooldown, and caps total attempts.
 func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Workload, target Target, failure error) bool {
+	samplerInit := isLlamaSamplerInitFailure(workload, failure)
 	retryAt, retryable := m.recordProviderFailure(target, failure)
+	if samplerInit {
+		retryAt, retryable = time.Now().UTC(), true
+	}
 	notLoaded := backendModelNotLoaded(failure)
+	var backend *BackendError
+	if workload.Request.Adapter == "llamacpp" && errors.As(failure, &backend) && backend != nil && backend.Status == 400 && !samplerInit && !notLoaded {
+		retryable = false
+	}
 	overflow := backendContextExceeded(failure)
 	if overflow {
 		// The shared context pool overflowed before anything was generated:
@@ -8416,17 +8424,26 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 	// the error. Streaming clients have seen output; they need Recoverable.
 	var preDeliveryRetry *retryBeforeDeliveryError
 	nothingDelivered := !workload.Request.InteractiveStream || errors.As(failure, &preDeliveryRetry) && !m.streamBytesForwarded(workload)
-	if !retryable || !workload.Request.Recoverable && !notLoaded && !overflow && !parked && !nothingDelivered || workload.ExecutionAttempts >= 4 && !parked {
+	if samplerInit && workload.Request.InteractiveStream && m.streamBytesForwarded(workload) {
+		return false
+	}
+	if samplerInit && (workload.LlamaSamplerInitRetried || !nothingDelivered) {
+		return false
+	}
+	if !retryable || !workload.Request.Recoverable && !notLoaded && !overflow && !parked && !nothingDelivered && !samplerInit || workload.ExecutionAttempts >= 4 && !parked && !samplerInit {
 		return false
 	}
 	latest, err := m.store.GetWorkload(ctx, workload.Request.ID)
-	if err != nil || latest.Status == domain.WorkloadCancelled {
+	if err != nil || latest.Status == domain.WorkloadCancelled || samplerInit && latest.LlamaSamplerInitRetried {
 		return false
 	}
 	if latest.TargetRetryAfter == nil {
 		latest.TargetRetryAfter = make(map[string]time.Time)
 	}
 	latest.TargetRetryAfter[target.ID] = retryAt
+	if samplerInit {
+		latest.LlamaSamplerInitRetried = true
+	}
 	if overflow {
 		reserved := latest.Request.Bounds.ContextTokens
 		if reserved <= 0 {
@@ -8464,9 +8481,25 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 		_, _ = m.replaceWorkloadCAS(ctx, latest, workloadStatuses(domain.WorkloadQueued), "")
 		return true
 	}
-	m.audit(ctx, latest.Request.OwnerID, latest.Request.ID, "workload.provider_fallback", "warn", map[string]any{"failed_target": target.ID, "retry_after": retryAt, "attempt": latest.ExecutionAttempts, "error": failure.Error()})
+	if samplerInit {
+		m.audit(ctx, latest.Request.OwnerID, latest.Request.ID, "workload.provider_fallback", "warn", map[string]any{"failed_target": target.ID, "retry_after": retryAt, "attempt": latest.ExecutionAttempts, "error": failure.Error(), "reason": "llama sampler init failed"})
+	} else {
+		m.audit(ctx, latest.Request.OwnerID, latest.Request.ID, "workload.provider_fallback", "warn", map[string]any{"failed_target": target.ID, "retry_after": retryAt, "attempt": latest.ExecutionAttempts, "error": failure.Error()})
+	}
 	m.signal()
 	return true
+}
+
+func llamaSamplerInitBackendMessage(status int, message string) bool {
+	return status == 400 && strings.Contains(message, "llama backend returned 400:") && strings.Contains(message, "Failed to initialize samplers")
+}
+
+func isLlamaSamplerInitFailure(workload *domain.Workload, failure error) bool {
+	if workload == nil || workload.Request.Adapter != "llamacpp" {
+		return false
+	}
+	var backend *BackendError
+	return errors.As(failure, &backend) && backend != nil && llamaSamplerInitBackendMessage(backend.Status, backend.Message)
 }
 
 func (m *Manager) streamBytesForwarded(workload *domain.Workload) bool {
@@ -11407,6 +11440,20 @@ func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, targ
 	}
 	if err := m.persistStreamPrefix(ctx, w.Request.ID, session); err != nil {
 		return current, errors.Join(failure, err)
+	}
+	if isLlamaSamplerInitFailure(current, failure) {
+		if delivered {
+			if releaseErr := m.releaseBeforeTerminal(ctx, current, reservation, "failure", failure.Error()); releaseErr != nil {
+				return nil, errors.Join(failure, releaseErr)
+			}
+			m.fail(ctx, current, failure.Error())
+			latest, getErr := m.store.GetWorkload(ctx, w.Request.ID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			return latest, failure
+		}
+		failure = &retryBeforeDeliveryError{cause: failure}
 	}
 	if routeStallFailure != nil {
 		retried := false

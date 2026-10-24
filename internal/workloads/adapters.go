@@ -860,7 +860,7 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 			limit = 64 << 10
 		}
 		message := fmt.Sprintf("%s backend returned %d: %s", a.kind, status, truncate(result, limit))
-		return nil, &BackendError{TargetID: target.ID, Status: status, Retryable: status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500, RetryAfter: parseRetryAfter(headers.Get("Retry-After")), Message: message}
+		return nil, &BackendError{TargetID: target.ID, Status: status, Retryable: status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500 || llamaSamplerInitBackendMessage(status, message), RetryAfter: parseRetryAfter(headers.Get("Retry-After")), Message: message}
 	}
 	cacheFinish(result, true)
 	h := &domain.ExecutionHandle{StartedAt: startedAt.wall.UTC()}
@@ -952,7 +952,7 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 			backendID = accepted.ID
 		} else if requestErr == nil {
 			message := fmt.Sprintf("llama backend returned %d: %s", status, truncate(result, 512))
-			requestErr = &BackendError{TargetID: target.ID, Status: status, Retryable: status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500, RetryAfter: 5 * time.Second, Message: message}
+			requestErr = &BackendError{TargetID: target.ID, Status: status, Retryable: status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500 || llamaSamplerInitBackendMessage(status, message), RetryAfter: 5 * time.Second, Message: message}
 		} else {
 			requestErr = &BackendError{TargetID: target.ID, Retryable: true, RetryAfter: 5 * time.Second, Message: "llama transport failed: " + requestErr.Error(), Cause: requestErr}
 		}
@@ -1103,7 +1103,7 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		detail := fmt.Sprintf("%s backend returned %d: %s", a.kind, response.StatusCode, truncate(message, 512))
-		return nil, &BackendError{TargetID: target.ID, Status: response.StatusCode, Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500, RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")), Message: detail}
+		return nil, &BackendError{TargetID: target.ID, Status: response.StatusCode, Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500 || llamaSamplerInitBackendMessage(response.StatusCode, detail), RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")), Message: detail}
 	}
 	handle := &domain.ExecutionHandle{StartedAt: startedAt.wall.UTC()}
 	a.recordCheckpointExecution(handle, req, plan, target)
@@ -1391,7 +1391,8 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 		if requestErr == nil && (response.StatusCode < 200 || response.StatusCode >= 300) {
 			message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 			response.Body.Close()
-			requestErr = &BackendError{TargetID: target.ID, Status: response.StatusCode, Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500, RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")), Message: fmt.Sprintf("%s backend returned %d: %s", a.kind, response.StatusCode, truncate(message, 512))}
+			detail := fmt.Sprintf("%s backend returned %d: %s", a.kind, response.StatusCode, truncate(message, 512))
+			requestErr = &BackendError{TargetID: target.ID, Status: response.StatusCode, Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500 || llamaSamplerInitBackendMessage(response.StatusCode, detail), RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")), Message: detail}
 		}
 		// A live handle is publishable only after the backend request has been
 		// accepted. This keeps transport/status failures on the synchronous

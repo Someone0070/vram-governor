@@ -75,6 +75,20 @@ func TestLocalLLMInstantPerformanceIsAlwaysPublished(t *testing.T) {
 	}
 }
 
+func TestLlamaSamplerInit400IsMarkedRetryable(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"code":400,"message":"Failed to initialize samplers: std::exception","type":"invalid_request_error"}}`))
+	}))
+	defer backend.Close()
+	adapter := NewHTTPAdapter("llamacpp", "llama", backend.Client())
+	_, err := adapter.Start(context.Background(), domain.WorkloadRequest{Payload: json.RawMessage(`{"model":"model","messages":[{"role":"user","content":"hi"}]}`)}, nil, Target{ID: "router", Endpoint: backend.URL})
+	var backendErr *BackendError
+	if !errors.As(err, &backendErr) || backendErr.Status != http.StatusBadRequest || !backendErr.Retryable {
+		t.Fatalf("sampler initialization rejection was not classified transient: %v", err)
+	}
+}
+
 type rawClockFixture struct {
 	times []clockSample
 	index int
