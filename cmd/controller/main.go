@@ -478,7 +478,7 @@ func main() {
 			disabled = "hang recovery requires a host address"
 		}
 		fleet := controllerHangFleet{nodes: controllerStore, nodeID: nodeID, burst: burstEngines[nodeID], plugURL: plugConfig.URL}
-		engine, err := workloads.NewHangRecoveryController(workloads.HangRecoveryConfig{NodeID: nodeID, Host: rc.Host, ProbePorts: rc.ProbePorts, SuspectAfter: time.Duration(rc.SuspectAfterSeconds) * time.Second, OffDuration: time.Duration(rc.OffSeconds) * time.Second, BootGrace: time.Duration(rc.BootGraceSeconds) * time.Second, MaxCycles: rc.MaxCyclesPerWindow, Window: time.Duration(rc.WindowSeconds) * time.Second, DisabledReason: disabled}, filepath.Join(burstStateDir, nodeID+".hang.json"), api.TasmotaPower{Plug: plugConfig}, fleet, nil, nil, log,
+		engine, err := workloads.NewHangRecoveryController(workloads.HangRecoveryConfig{NodeID: nodeID, Host: rc.Host, ProbePorts: rc.ProbePorts, SuspectAfter: time.Duration(rc.SuspectAfterSeconds) * time.Second, OffDuration: time.Duration(rc.OffSeconds) * time.Second, BootGrace: time.Duration(rc.BootGraceSeconds) * time.Second, HardwareGrace: time.Duration(rc.HardwareGraceSeconds) * time.Second, RecycleOnMissingCards: rc.RecycleOnMissingCards, MissingCardsOffDuration: time.Duration(rc.MissingCardsOffSeconds) * time.Second, MaxCycles: rc.MaxCyclesPerWindow, Window: time.Duration(rc.WindowSeconds) * time.Second, DisabledReason: disabled}, filepath.Join(burstStateDir, nodeID+".hang.json"), api.TasmotaPower{Plug: plugConfig}, fleet, nil, nil, log,
 			func(ctx context.Context, id, action string) error {
 				payload, _ := json.Marshal(map[string]string{"node_id": id, "action": action, "source": "hang_recovery"})
 				return controllerStore.AppendAuditEvent(ctx, &domain.AuditEvent{ID: fmt.Sprintf("evt-hang-%d", time.Now().UnixNano()), Timestamp: time.Now().UTC(), ActorID: "system", Type: "node.power.action", Severity: "critical", Payload: payload})
@@ -529,6 +529,17 @@ func (f controllerHangFleet) Connected(ctx context.Context, id string) (bool, er
 		return false, e
 	}
 	return n.Observed.Connectivity == domain.ConnectivityConnected, nil
+}
+func (f controllerHangFleet) Accelerators(ctx context.Context, id string) ([]string, error) {
+	n, err := f.nodes.GetNode(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(n.Accelerators))
+	for _, accelerator := range n.Accelerators {
+		ids = append(ids, accelerator.ID)
+	}
+	return ids, nil
 }
 func (f controllerHangFleet) IntentionalOff(ctx context.Context, id string) (bool, string, error) {
 	if api.PlugActionCoolingDown(f.plugURL, 2*time.Minute) {

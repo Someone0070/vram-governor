@@ -40,6 +40,34 @@ power command have been safely verified on that device. A controller restart app
 changes. Unmapped rigs display "not mapped"; unreachable plugs display an
 error, never a stale ON/OFF value.
 
+Controller-side hang recovery is configured on an enabled plug with
+`hang_recovery`. Before each recovery cycle it snapshots the node's currently
+reported accelerator IDs, then requires those same cards to be present after
+the host and node reconnect. `hardware_grace_seconds` defaults to 300 seconds
+after the node reconnects. Missing cards move recovery to `hardware_missing`,
+raise an alert, and leave the plug ON. Operators can inspect the missing IDs
+through the existing node power status API. If the cards later return, the
+state returns to monitoring with reason `hardware restored`.
+
+Automatic retry is opt-in with `recycle_on_missing_cards: true`. It allows one
+additional cycle, subject to `max_cycles_per_window`, using
+`missing_cards_off_seconds` (default 60) so riser power can drain. Existing
+recovery settings include `suspect_after_seconds`, `off_seconds`,
+`boot_grace_seconds`, and `window_seconds`.
+
+```yaml
+smart_plugs:
+  - node_id: example-rig-node-id
+    url: http://192.168.1.50
+    control_enabled: true
+    hang_recovery:
+      enabled: true
+      host: 192.168.1.51
+      hardware_grace_seconds: 300
+      recycle_on_missing_cards: false
+      missing_cards_off_seconds: 60
+```
+
 The admin-only power API is `POST /admin/api/smart-plugs/{node_id}/power` with
 an `Idempotency-Key` and an explicit `{"state":"ON"}` or
 `{"state":"OFF","acknowledge_hard_power_cut":true}`. It never uses Tasmota's

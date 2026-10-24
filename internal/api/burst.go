@@ -97,11 +97,12 @@ type nodePowerCapabilities struct {
 }
 
 type HangRecoveryStatus struct {
-	Enabled          bool       `json:"enabled"`
-	Phase            string     `json:"phase"`
-	LastCycle        *time.Time `json:"last_cycle,omitempty"`
-	AttemptsInWindow int        `json:"attempts_in_window"`
-	Reason           string     `json:"reason,omitempty"`
+	Enabled             bool       `json:"enabled"`
+	Phase               string     `json:"phase"`
+	LastCycle           *time.Time `json:"last_cycle,omitempty"`
+	AttemptsInWindow    int        `json:"attempts_in_window"`
+	Reason              string     `json:"reason,omitempty"`
+	MissingAccelerators []string   `json:"missing_accelerators,omitempty"`
 }
 
 func hangRecoveryStatus(plug SmartPlugConfig) HangRecoveryStatus {
@@ -169,7 +170,7 @@ func (s *Server) nodePowerInfo(r *http.Request) (nodePowerCapabilities, error) {
 		info.State = BurstState{NodeID: id, Phase: phase, PhaseSince: node.Observed.LastHeartbeat, DisabledReason: info.DisabledReason}
 		if recovery := s.hangRecovery(id); recovery != nil {
 			state := recovery.State()
-			info.HangRecovery = HangRecoveryStatus{Enabled: state.Enabled, Phase: state.Phase, LastCycle: state.LastCycle, AttemptsInWindow: len(state.Attempts), Reason: state.Reason}
+			info.HangRecovery = HangRecoveryStatus{Enabled: state.Enabled, Phase: state.Phase, LastCycle: state.LastCycle, AttemptsInWindow: len(state.Attempts), Reason: state.Reason, MissingAccelerators: append([]string(nil), state.MissingAccelerators...)}
 		}
 		return info, nil
 	}
@@ -198,7 +199,7 @@ func (s *Server) nodePowerInfo(r *http.Request) (nodePowerCapabilities, error) {
 	controller := s.burstController(id)
 	if recovery := s.hangRecovery(id); recovery != nil {
 		state := recovery.State()
-		info.HangRecovery = HangRecoveryStatus{Enabled: state.Enabled, Phase: state.Phase, LastCycle: state.LastCycle, AttemptsInWindow: len(state.Attempts), Reason: state.Reason}
+		info.HangRecovery = HangRecoveryStatus{Enabled: state.Enabled, Phase: state.Phase, LastCycle: state.LastCycle, AttemptsInWindow: len(state.Attempts), Reason: state.Reason, MissingAccelerators: append([]string(nil), state.MissingAccelerators...)}
 	}
 	info.State = BurstState{NodeID: id, Phase: BurstOff}
 	if controller != nil {

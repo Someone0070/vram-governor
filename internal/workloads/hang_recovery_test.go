@@ -30,11 +30,147 @@ func (p *hangFakeProber) Reachable(context.Context, string, []int) bool { return
 type hangFakeFleet struct {
 	connected, intentional bool
 	reason                 string
+	accelerators           []string
 }
 
 func (f *hangFakeFleet) Connected(context.Context, string) (bool, error) { return f.connected, nil }
+func (f *hangFakeFleet) Accelerators(context.Context, string) ([]string, error) {
+	return append([]string(nil), f.accelerators...), nil
+}
 func (f *hangFakeFleet) IntentionalOff(context.Context, string) (bool, string, error) {
 	return f.intentional, f.reason, nil
+}
+
+func finishHangCycle(t *testing.T, c *HangRecoveryController, clock *burstFakeClock) {
+	t.Helper()
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(c.cfg.OffDuration)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHangRecoveryMissingCardsAlertsWithoutFurtherPlugAction(t *testing.T) {
+	c, clock, plug, p, f, _ := newHangFixture(t, 2)
+	f.accelerators = []string{"gpu0", "gpu1"}
+	makeHang(c, plug, p, f, clock)
+	clock.add(6 * time.Second)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	finishHangCycle(t, c, clock)
+	f.connected, p.up = true, true
+	f.accelerators = []string{"gpu0"}
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(5 * time.Minute)
+	alerts := 0
+	c.alert = func(_, _ string) { alerts++ }
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Phase != "hardware_missing" || len(c.State().MissingAccelerators) != 1 || c.State().MissingAccelerators[0] != "gpu1" || alerts != 1 || plug.offCalls != 1 {
+		t.Fatalf("missing-card recovery state=%+v alerts=%d plug=%+v", c.State(), alerts, plug)
+	}
+}
+
+func TestHangRecoveryMissingCardsRetriesExactlyOnceWithLongOff(t *testing.T) {
+	c, clock, plug, p, f, _ := newHangFixture(t, 3)
+	c.cfg.RecycleOnMissingCards = true
+	c.cfg.HardwareGrace = time.Minute
+	c.cfg.MissingCardsOffDuration = time.Minute
+	f.accelerators = []string{"gpu0", "gpu1"}
+	makeHang(c, plug, p, f, clock)
+	clock.add(6 * time.Second)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	finishHangCycle(t, c, clock)
+	f.connected, p.up = true, true
+	f.accelerators = []string{"gpu0"}
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(time.Minute)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if plug.offCalls != 2 || c.State().Phase != "off_issued" {
+		t.Fatalf("retry was not issued: %+v plug=%+v", c.State(), plug)
+	}
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(15 * time.Second)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if plug.onCalls != 1 || plug.on {
+		t.Fatalf("retry did not honor extended off duration: %+v", plug)
+	}
+	clock.add(45 * time.Second)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.connected, p.up = true, true
+	clock.add(time.Minute)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(time.Minute)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Phase != "hardware_missing" || plug.offCalls != 2 || len(c.State().Attempts) != 2 {
+		t.Fatalf("retry looped or did not alert: %+v plug=%+v", c.State(), plug)
+	}
+}
+
+func TestHangRecoveryCardsRestoredReturnsToMonitoring(t *testing.T) {
+	c, clock, plug, p, f, _ := newHangFixture(t, 2)
+	f.accelerators = []string{"gpu0", "gpu1"}
+	makeHang(c, plug, p, f, clock)
+	clock.add(6 * time.Second)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	finishHangCycle(t, c, clock)
+	f.connected, p.up = true, true
+	f.accelerators = []string{"gpu0"}
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(5 * time.Minute)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.accelerators = []string{"gpu0", "gpu1"}
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c.State().Phase != "monitoring" || c.State().Reason != "hardware restored" {
+		t.Fatalf("cards did not restore monitoring: %+v", c.State())
+	}
+}
+
+func TestHangRecoveryRestartPreservesExpectedAccelerators(t *testing.T) {
+	c, clock, plug, p, f, path := newHangFixture(t, 2)
+	f.accelerators = []string{"gpu0", "gpu1"}
+	makeHang(c, plug, p, f, clock)
+	clock.add(6 * time.Second)
+	if err := c.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewHangRecoveryController(c.cfg, path, plug, f, clock, p, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.State().ExpectedAccelerators; len(got) != 2 || got[1] != "gpu1" {
+		t.Fatalf("expected snapshot lost on restart: %+v", got)
+	}
 }
 func newHangFixture(t *testing.T, cap int) (*HangRecoveryController, *burstFakeClock, *hangFakePlug, *hangFakeProber, *hangFakeFleet, string) {
 	t.Helper()

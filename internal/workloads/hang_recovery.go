@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,27 +26,34 @@ type HangProber interface {
 	Reachable(context.Context, string, []int) bool
 }
 type HangRecoveryState struct {
-	Enabled        bool        `json:"enabled"`
-	Phase          string      `json:"phase"`
-	LastCycle      *time.Time  `json:"last_cycle,omitempty"`
-	Attempts       []time.Time `json:"attempts,omitempty"`
-	Reason         string      `json:"reason,omitempty"`
-	SuspectSince   *time.Time  `json:"suspect_since,omitempty"`
-	IdleFloorWatts *float64    `json:"idle_floor_watts,omitempty"`
-	Alert          bool        `json:"alert,omitempty"`
-	OffIssuedAt    *time.Time  `json:"off_issued_at,omitempty"`
-	OffVerifiedAt  *time.Time  `json:"off_verified_at,omitempty"`
-	NodeID         string      `json:"node_id"`
+	Enabled                 bool        `json:"enabled"`
+	Phase                   string      `json:"phase"`
+	LastCycle               *time.Time  `json:"last_cycle,omitempty"`
+	Attempts                []time.Time `json:"attempts,omitempty"`
+	Reason                  string      `json:"reason,omitempty"`
+	SuspectSince            *time.Time  `json:"suspect_since,omitempty"`
+	IdleFloorWatts          *float64    `json:"idle_floor_watts,omitempty"`
+	Alert                   bool        `json:"alert,omitempty"`
+	ExpectedAccelerators    []string    `json:"expected_accelerators,omitempty"`
+	MissingAccelerators     []string    `json:"missing_accelerators,omitempty"`
+	ConnectedAt             *time.Time  `json:"connected_at,omitempty"`
+	MissingCardsRetryUsed   bool        `json:"missing_cards_retry_used,omitempty"`
+	CycleOffDurationSeconds int         `json:"cycle_off_duration_seconds,omitempty"`
+	OffIssuedAt             *time.Time  `json:"off_issued_at,omitempty"`
+	OffVerifiedAt           *time.Time  `json:"off_verified_at,omitempty"`
+	NodeID                  string      `json:"node_id"`
 }
 type HangRecoveryConfig struct {
-	NodeID, Host                                 string
-	ProbePorts                                   []int
-	SuspectAfter, OffDuration, BootGrace, Window time.Duration
-	MaxCycles                                    int
-	DisabledReason                               string
+	NodeID, Host                                                                         string
+	ProbePorts                                                                           []int
+	SuspectAfter, OffDuration, BootGrace, HardwareGrace, MissingCardsOffDuration, Window time.Duration
+	RecycleOnMissingCards                                                                bool
+	MaxCycles                                                                            int
+	DisabledReason                                                                       string
 }
 type HangRecoveryFleet interface {
 	Connected(context.Context, string) (bool, error)
+	Accelerators(context.Context, string) ([]string, error)
 	IntentionalOff(context.Context, string) (bool, string, error)
 }
 type HangRecoveryAudit func(context.Context, string, string) error
@@ -234,12 +242,39 @@ func (c *HangRecoveryController) Step(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if up && connected {
-			s.Phase = "monitoring"
-			s.Reason = "node recovered"
-			s.SuspectSince = nil
+		if connected {
+			if s.ConnectedAt == nil {
+				v := now
+				s.ConnectedAt = &v
+			}
+			present, err := c.fleet.Accelerators(ctx, c.cfg.NodeID)
+			if err != nil {
+				return err
+			}
+			missing := missingAccelerators(s.ExpectedAccelerators, present)
+			s.MissingAccelerators = missing
+			if up && len(missing) == 0 {
+				s.Phase = "monitoring"
+				s.Reason = "node recovered"
+				s.SuspectSince = nil
+				s.ConnectedAt = nil
+				s.ExpectedAccelerators = nil
+				s.MissingCardsRetryUsed = false
+				s.CycleOffDurationSeconds = 0
+				s.Alert = false
+				return c.persist()
+			}
+			grace := c.cfg.HardwareGrace
+			if grace <= 0 {
+				grace = 5 * time.Minute
+			}
+			bootGraceExpired := s.OffIssuedAt != nil && now.Sub(*s.OffIssuedAt) >= c.cfg.BootGrace
+			if len(missing) > 0 && (now.Sub(*s.ConnectedAt) >= grace || bootGraceExpired) {
+				return c.hardwareMissing(ctx, now, missing)
+			}
 			return c.persist()
 		}
+		s.ConnectedAt = nil
 		if s.OffIssuedAt != nil && now.Sub(*s.OffIssuedAt) >= c.cfg.BootGrace {
 			s.Phase = "recovery_failed"
 			s.Reason = "host or node did not recover before boot grace expired"
@@ -248,6 +283,35 @@ func (c *HangRecoveryController) Step(ctx context.Context) error {
 				c.log.Error("hang recovery boot failed", "node_id", c.cfg.NodeID, "reason", s.Reason)
 			}
 			return c.persist()
+		}
+		return nil
+	}
+	if s.Phase == "hardware_missing" {
+		connected, err := c.fleet.Connected(ctx, c.cfg.NodeID)
+		if err != nil {
+			return err
+		}
+		if connected {
+			present, err := c.fleet.Accelerators(ctx, c.cfg.NodeID)
+			if err != nil {
+				return err
+			}
+			missing := missingAccelerators(s.ExpectedAccelerators, present)
+			s.MissingAccelerators = missing
+			if len(missing) == 0 {
+				s.Phase, s.Reason = "monitoring", "hardware restored"
+				s.ExpectedAccelerators = nil
+				s.ConnectedAt = nil
+				s.MissingCardsRetryUsed = false
+				s.CycleOffDurationSeconds = 0
+				s.Alert = false
+				return c.persist()
+			}
+			newReason := "hardware missing: " + strings.Join(missing, ", ")
+			if s.Reason != newReason {
+				s.Reason = newReason
+				return c.persist()
+			}
 		}
 		return nil
 	}
@@ -319,6 +383,15 @@ func (c *HangRecoveryController) Step(ctx context.Context) error {
 		}
 		return c.persist()
 	}
+	expected, err := c.fleet.Accelerators(ctx, c.cfg.NodeID)
+	if err != nil {
+		return err
+	}
+	s.ExpectedAccelerators = append([]string(nil), expected...)
+	s.MissingAccelerators = nil
+	s.ConnectedAt = nil
+	s.MissingCardsRetryUsed = false
+	s.CycleOffDurationSeconds = 0
 	v := now
 	s.OffIssuedAt = &v
 	s.OffVerifiedAt = nil
@@ -393,7 +466,11 @@ func (c *HangRecoveryController) resumeCycle(ctx context.Context, now time.Time)
 		s.OffVerifiedAt = &verified
 		return c.persist()
 	}
-	if s.OffVerifiedAt == nil || now.Sub(*s.OffVerifiedAt) < c.cfg.OffDuration {
+	offDuration := c.cfg.OffDuration
+	if s.CycleOffDurationSeconds > 0 {
+		offDuration = time.Duration(s.CycleOffDurationSeconds) * time.Second
+	}
+	if s.OffVerifiedAt == nil || now.Sub(*s.OffVerifiedAt) < offDuration {
 		return nil
 	}
 	if err := c.auditAction(ctx, "on"); err != nil && c.log != nil {
@@ -411,8 +488,60 @@ func (c *HangRecoveryController) resumeCycle(ctx context.Context, now time.Time)
 	}
 	s.Phase = "boot_grace"
 	s.OffIssuedAt = &now
+	s.ConnectedAt = nil
 	s.Reason = "plug power restored; waiting for host and node"
 	return c.persist()
+}
+func missingAccelerators(expected, present []string) []string {
+	seen := make(map[string]bool, len(present))
+	for _, id := range present {
+		seen[id] = true
+	}
+	missing := make([]string, 0)
+	for _, id := range expected {
+		if id != "" && !seen[id] {
+			missing = append(missing, id)
+		}
+	}
+	return missing
+}
+func (c *HangRecoveryController) hardwareMissing(ctx context.Context, now time.Time, missing []string) error {
+	s := &c.state
+	s.Phase = "hardware_missing"
+	s.MissingAccelerators = append([]string(nil), missing...)
+	s.Reason = "hardware missing: " + strings.Join(missing, ", ")
+	if c.cfg.RecycleOnMissingCards && !s.MissingCardsRetryUsed && len(s.Attempts) < c.cfg.MaxCycles {
+		s.MissingCardsRetryUsed = true
+		s.CycleOffDurationSeconds = int(c.cfg.MissingCardsOffDuration / time.Second)
+		if c.cfg.MissingCardsOffDuration <= 0 {
+			s.CycleOffDurationSeconds = 60
+		}
+		s.OffIssuedAt = &now
+		s.OffVerifiedAt = nil
+		s.LastCycle = &now
+		s.Attempts = append(s.Attempts, now)
+		s.Phase = "off_issued"
+		s.Reason = "retrying recovery with extended power-off for missing accelerators"
+		if err := c.persist(); err != nil {
+			return err
+		}
+		if err := c.auditAction(ctx, "off"); err != nil {
+			return err
+		}
+		return c.plug.Off(ctx)
+	}
+	s.Alert = true
+	if err := c.persist(); err != nil {
+		return err
+	}
+	if c.alert != nil {
+		c.alert(c.cfg.NodeID, s.Reason)
+	}
+	auditErr := c.auditAction(ctx, "hardware_missing")
+	if c.log != nil {
+		c.log.Error("hang recovery hardware missing", "node_id", c.cfg.NodeID, "missing_accelerators", missing)
+	}
+	return auditErr
 }
 func (c *HangRecoveryController) auditAction(ctx context.Context, action string) error {
 	if c.audit != nil {

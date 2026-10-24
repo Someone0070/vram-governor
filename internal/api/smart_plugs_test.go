@@ -120,7 +120,7 @@ func TestHangRecoveryConfigDefaultsAndPerPlugDisableReasons(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := cfg.SmartPlugs[0].HangRecovery
-	if r.DisabledReason != "" || len(r.ProbePorts) != 1 || r.ProbePorts[0] != 22 || r.SuspectAfterSeconds != 300 || r.OffSeconds != 15 || r.BootGraceSeconds != 600 || r.MaxCyclesPerWindow != 2 || r.WindowSeconds != 21600 {
+	if r.DisabledReason != "" || len(r.ProbePorts) != 1 || r.ProbePorts[0] != 22 || r.SuspectAfterSeconds != 300 || r.OffSeconds != 15 || r.BootGraceSeconds != 600 || r.HardwareGraceSeconds != 300 || r.MissingCardsOffSeconds != 60 || r.RecycleOnMissingCards || r.MaxCyclesPerWindow != 2 || r.WindowSeconds != 21600 {
 		t.Fatalf("defaults=%+v", r)
 	}
 	for _, tc := range []struct{ name, field, reason string }{{"controller plug", "powers_controller: true", "hang recovery is forbidden"}, {"control disabled", "control_enabled: false", "requires control_enabled"}} {

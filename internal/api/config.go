@@ -371,6 +371,12 @@ func LoadConfig(path string) (*Config, error) {
 			if r.BootGraceSeconds == 0 {
 				r.BootGraceSeconds = 600
 			}
+			if r.HardwareGraceSeconds == 0 {
+				r.HardwareGraceSeconds = 300
+			}
+			if r.MissingCardsOffSeconds == 0 {
+				r.MissingCardsOffSeconds = 60
+			}
 			if r.MaxCyclesPerWindow == 0 {
 				r.MaxCyclesPerWindow = 2
 			}
@@ -382,7 +388,7 @@ func LoadConfig(path string) (*Config, error) {
 					r.DisabledReason = "hang recovery probe_ports must be between 1 and 65535"
 				}
 			}
-			if (r.SuspectAfterSeconds < 1 || r.OffSeconds < 1 || r.BootGraceSeconds < 1 || r.MaxCyclesPerWindow < 1 || r.WindowSeconds < 1) && r.DisabledReason == "" {
+			if (r.SuspectAfterSeconds < 1 || r.OffSeconds < 1 || r.BootGraceSeconds < 1 || r.HardwareGraceSeconds < 1 || r.MissingCardsOffSeconds < 1 || r.MaxCyclesPerWindow < 1 || r.WindowSeconds < 1) && r.DisabledReason == "" {
 				r.DisabledReason = "hang recovery timing and cycle limits must be positive"
 			}
 		}
@@ -780,15 +786,18 @@ type SmartPlugConfig struct {
 
 // HangRecoveryConfig opts a worker into controller-side host recovery.
 type HangRecoveryConfig struct {
-	Enabled             bool   `yaml:"enabled" json:"enabled"`
-	Host                string `yaml:"host" json:"host"`
-	ProbePorts          []int  `yaml:"probe_ports" json:"probe_ports"`
-	SuspectAfterSeconds int    `yaml:"suspect_after_seconds" json:"suspect_after_seconds"`
-	OffSeconds          int    `yaml:"off_seconds" json:"off_seconds"`
-	BootGraceSeconds    int    `yaml:"boot_grace_seconds" json:"boot_grace_seconds"`
-	MaxCyclesPerWindow  int    `yaml:"max_cycles_per_window" json:"max_cycles_per_window"`
-	WindowSeconds       int    `yaml:"window_seconds" json:"window_seconds"`
-	DisabledReason      string `yaml:"-" json:"disabled_reason,omitempty"`
+	Enabled                bool   `yaml:"enabled" json:"enabled"`
+	Host                   string `yaml:"host" json:"host"`
+	ProbePorts             []int  `yaml:"probe_ports" json:"probe_ports"`
+	SuspectAfterSeconds    int    `yaml:"suspect_after_seconds" json:"suspect_after_seconds"`
+	OffSeconds             int    `yaml:"off_seconds" json:"off_seconds"`
+	BootGraceSeconds       int    `yaml:"boot_grace_seconds" json:"boot_grace_seconds"`
+	HardwareGraceSeconds   int    `yaml:"hardware_grace_seconds" json:"hardware_grace_seconds"`
+	RecycleOnMissingCards  bool   `yaml:"recycle_on_missing_cards" json:"recycle_on_missing_cards"`
+	MissingCardsOffSeconds int    `yaml:"missing_cards_off_seconds" json:"missing_cards_off_seconds"`
+	MaxCyclesPerWindow     int    `yaml:"max_cycles_per_window" json:"max_cycles_per_window"`
+	WindowSeconds          int    `yaml:"window_seconds" json:"window_seconds"`
+	DisabledReason         string `yaml:"-" json:"disabled_reason,omitempty"`
 }
 
 // BurstNodeConfig defines a powered-off worker that can be started when
