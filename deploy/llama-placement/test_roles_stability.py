@@ -1,0 +1,151 @@
+import ast
+import os
+import subprocess
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+
+HERE = os.path.dirname(__file__)
+
+
+def selected_module(filename, names, namespace=None):
+    path = os.path.join(HERE, filename)
+    with open(path, encoding="utf-8") as source:
+        tree = ast.parse(source.read())
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    module = ast.Module(body=nodes, type_ignores=[])
+    result = types.ModuleType("selected")
+    result.__dict__.update(namespace or {})
+    exec(compile(ast.fix_missing_locations(module), path, "exec"), result.__dict__)
+    return result
+
+
+class StableRoleTests(unittest.TestCase):
+    def test_discovery_errors_and_zero_cards_with_index_are_incomplete(self):
+        onboard = selected_module("vram-gpu-onboard", {"validate_discovery", "physical_gpus"}, {
+            "subprocess": subprocess, "os": os, "re": __import__("re"),
+            "normalize_pci": lambda value: value,
+        })
+        with self.assertRaises(RuntimeError):
+            onboard.validate_discovery([], {"0000:01:00.0": 0})
+        with self.assertRaises(RuntimeError):
+            onboard.validate_discovery([], {})
+        # nvidia-smi failures are raised and handled before onboard mutations.
+        with mock.patch.object(subprocess, "run", side_effect=OSError("nvidia-smi unavailable")), \
+             mock.patch.object(os, "listdir", return_value=[]):
+            with self.assertRaises(RuntimeError):
+                onboard.physical_gpus()
+        with open(os.path.join(HERE, "vram-gpu-onboard"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn('timeout=30, check=True', source)
+        self.assertIn('leaving routes and role state unchanged', source)
+
+    def test_unreadable_gpu_index_is_not_treated_as_empty(self):
+        onboard = selected_module("vram-gpu-onboard", {"read_index"}, {"INDEX": "unreadable-index"})
+        with mock.patch("builtins.open", side_effect=OSError("permission denied")):
+            with self.assertRaises(OSError):
+                onboard.read_index()
+
+    def test_only_confirmed_absence_is_disabled_and_present_unmatched_is_unresolved(self):
+        onboard = selected_module("vram-gpu-onboard", {"classify_role_cards"})
+        roles = {"gpu0": ["gpu0"], "gpu1": ["gpu1"], "split": ["gpu0", "gpu1"]}
+        absent, unresolved = onboard.classify_role_cards(roles, {"gpu0", "gpu1"}, {"gpu0": "CUDA0"})
+        self.assertEqual(absent, {})
+        self.assertEqual(unresolved, {"gpu1": ["gpu1"], "split": ["gpu1"]})
+        absent, unresolved = onboard.classify_role_cards(roles, {"gpu0"}, {"gpu0": "CUDA0"})
+        self.assertEqual(absent, {"gpu1": ["gpu1"], "split": ["gpu1"]})
+        self.assertEqual(unresolved, {})
+
+    def test_failed_vulkan_pci_match_stays_unresolved_even_if_names_match(self):
+        onboard = selected_module("vram-gpu-onboard", {"device_for"}, {
+            "cuda_pci": lambda: [], "vulkan_pci": lambda: [],
+            "same_name": lambda left, right: left.lower() in right.lower(),
+        })
+        self.assertIsNone(onboard.device_for(
+            "0000:01:00.0", "amd", "Radeon 6900 XT", {"Vulkan0": "Radeon 6900 XT"}, set()))
+
+    def test_recheck_reenables_returned_card_and_timer_is_installed(self):
+        with open(os.path.join(HERE, "vram-gpu-onboard"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn('recheck = "--recheck" in sys.argv', source)
+        self.assertIn('if not recheck or role in old_absent:', source)
+        with open(os.path.join(HERE, "vram-gpu-onboard-recheck.timer"), encoding="utf-8") as f:
+            timer = f.read()
+        self.assertIn("OnUnitActiveSec=5min", timer)
+
+    def test_placement_keeps_previous_preset_on_discovery_or_present_match_failure(self):
+        with open(os.path.join(HERE, "vram-llama-placement"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn("keeping previous preset for {OUT}", source)
+        self.assertIn("present card device match unresolved", source)
+        self.assertIn("keeping previous preset", source)
+
+    def test_name_based_roles_migrate_and_ambiguous_names_stay_unresolved(self):
+        onboard = selected_module("vram-gpu-onboard", {"migrate_role_cards"}, {"re": __import__("re")})
+        roles, changed = onboard.migrate_role_cards(
+            {"gpu0": ["CUDA0"], "gpus1-2": ["Vulkan1", "CUDA1"], "split": ["same"]},
+            {"CUDA0": ["gpu1"], "Vulkan1": ["gpu2"], "CUDA1": ["gpu3"], "same": ["gpu4", "gpu5"]})
+        self.assertTrue(changed)
+        self.assertEqual(roles["gpu0"], ["gpu1"])
+        self.assertEqual(roles["gpus1-2"], ["gpu2", "gpu3"])
+        self.assertEqual(roles["split"], ["same"])
+
+    def test_removed_route_is_marked_and_return_clears_absence(self):
+        onboard = selected_module("vram-gpu-onboard", {"absent_role_cards"})
+        roles = {"gpu0": ["gpu0"], "gpus1-2": ["gpu1", "gpu2"]}
+        self.assertEqual(onboard.absent_role_cards(roles, {"gpu1", "gpu2"}), {"gpu0": ["gpu0"]})
+        self.assertEqual(onboard.absent_role_cards(roles, {"gpu0", "gpu1", "gpu2"}), {})
+        with open(os.path.join(HERE, "vram-gpu-onboard"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn('["systemctl", "disable", "--now", unit]', source)
+        self.assertIn('["systemctl", "enable", "--now", unit]', source)
+        self.assertIn('roles["_absent_cards"] = absent', source)
+
+    def test_renumbered_route_resolves_all_cards_or_none(self):
+        placement = selected_module("vram-llama-placement", {"resolve_role_cards"}, {"sys": __import__("sys")})
+        roles = {"gpu0": ["gpu0"], "gpu2": ["gpu2"], "gpus1-2": ["gpu1", "gpu2"]}
+        after_removal = placement.resolve_role_cards(roles, {"gpu1": "Vulkan0", "gpu2": "CUDA0"})
+        self.assertEqual(after_removal["gpu0"], [])
+        self.assertEqual(after_removal["gpus1-2"], ["Vulkan0", "CUDA0"])
+        after_return = placement.resolve_role_cards(roles, {"gpu0": "CUDA0", "gpu1": "Vulkan0", "gpu2": "CUDA1"})
+        self.assertEqual(after_return["gpu0"], ["CUDA0"])
+        self.assertEqual(after_return["gpus1-2"], ["Vulkan0", "CUDA1"])
+
+    def test_calibration_keys_reuse_measurement_after_renumbering(self):
+        placement = selected_module("vram-llama-placement", {"rekey_calibration_records"})
+        old = {"role|gpus1-2|model|100|123|CUDA0:11264;CUDA1:8192": {"tg1": 24.5, "device": "CUDA0,CUDA1"}}
+        records, changed = placement.rekey_calibration_records(
+            old, {"CUDA0": "gpu2", "CUDA1": "gpu1"}, {"gpu2": "CUDA0", "gpu1": "Vulkan1"})
+        self.assertTrue(changed)
+        self.assertEqual(records["role|gpus1-2|model|100|123|gpu2:11264;gpu1:8192"]["tg1"], 24.5)
+        self.assertEqual(records["role|gpus1-2|model|100|123|gpu2:11264;gpu1:8192"]["device"], "CUDA0,Vulkan1")
+
+    def test_quickcal_skips_devices_without_current_capacity(self):
+        quickcal = selected_module("vram-llama-quickcal", {"candidate_sets_weight"}, {
+            "MAX_SET_CARDS": 4,
+        })
+        sets = quickcal.candidate_sets_weight(20000, ["CUDA0", "CUDA1"], {"CUDA0": 12000}, False)
+        self.assertEqual(sets, [])
+
+    def test_subprocess_text_reader_replaces_invalid_utf8(self):
+        p = subprocess.Popen(["python", "-c", "import os; os.write(2, bytes([0xa0]))"],
+                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        with p.stderr:
+            self.assertEqual(p.stderr.read(), "\ufffd")
+        self.assertEqual(p.wait(), 0)
+        with open(os.path.join(HERE, "vram-llama-quickcal"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn("stderr=subprocess.PIPE, text=True, errors=\"replace\"", source)
+
+    def test_autocal_keeps_router_idle_gate_and_reports_fence_refusal(self):
+        with open(os.path.join(HERE, "vram-llama-autocal"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertLess(source.index("idle ||"), source.index('"$MAINTENANCE"'))
+        self.assertIn("controller did not acknowledge the maintenance fence", source)
+        self.assertNotIn("queued work; trying again", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

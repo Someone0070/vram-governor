@@ -40,6 +40,8 @@ flock -n 9 || { echo "another calibration is running"; exit 0; }
 # Wait until no loaded model is processing a request.
 idle() {
     for entry in $ROUTERS; do
+        unit=${entry%%:*}
+        systemctl is-active --quiet "$unit" || continue
         port=${entry##*:}
         router_idle "http://127.0.0.1:$port" || return 1
     done
@@ -181,7 +183,7 @@ while time.monotonic() < deadline:
 sys.exit(1)
 PY
 then
-    echo "node has recent or queued work, or controller did not acknowledge; trying again next time"
+    echo "controller did not acknowledge the maintenance fence; trying again next time"
     exit 0
 fi
 idle || { echo "router became busy; trying again next time"; exit 0; }

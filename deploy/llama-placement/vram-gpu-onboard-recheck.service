@@ -1,0 +1,8 @@
+[Unit]
+Description=Reconcile GPU route availability (vram-gpu-onboard)
+After=local-fs.target nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vram-gpu-onboard --recheck
+TimeoutStartSec=300

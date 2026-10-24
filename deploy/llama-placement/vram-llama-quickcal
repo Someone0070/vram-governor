@@ -483,7 +483,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
         for streams in attempts:
             started = time.time()
             log = []
-            proc = subprocess.Popen(server_args(streams), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen(server_args(streams), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
             reader = threading.Thread(target=lambda proc=proc, log=log: log.extend(proc.stderr), daemon=True)
             reader.start()
             healthy = False
@@ -647,6 +647,7 @@ def candidate_sets(path, devices, capacities, fits_single, allow_larger=False):
 
 def candidate_sets_weight(weights, devices, capacities, fits_single, allow_larger=False, alternative_set=True):
     """Weight-only form used by CPU-only capacity simulations."""
+    devices = [device for device in devices if device in capacities]
     if len(devices) < 2:
         return []
     if fits_single:
@@ -656,6 +657,8 @@ def candidate_sets_weight(weights, devices, capacities, fits_single, allow_large
     smallest_count = 0
     total = 0
     for device in devices:
+        if device not in capacities:
+            continue
         total += capacities[device]
         smallest_count += 1
         if smallest_count < 2 or weights + 2048 > total:
@@ -932,16 +935,20 @@ def plan(missing_only, only):
     if len(cards) < 1:
         sys.exit("no GPUs found")
     roles = P.load_roles(cards)
+    roles = {role: devices for role, devices in roles.items() if devices}
     single_roles = {devices[0]: role for role, devices in roles.items() if len(devices) == 1}
-    index_of = {d: int(r[3:]) for d, r in single_roles.items() if re.fullmatch(r"gpu\d+", r)}
+    identities = P.device_identities(cards)
+    index_of = {name: int(identity[3:]) for identity, name in identities.items()
+                if re.fullmatch(r"gpu\d+", identity)}
     used_indexes = set(index_of.values())
     for device, _ in cards:
         if device not in index_of:
             index = next(i for i in range(len(cards) + len(used_indexes) + 1) if i not in used_indexes)
             index_of[device] = index
             used_indexes.add(index)
+            identity = f"gpu{index}"
             role = f"gpu{index}"
-            roles.setdefault(role, [device])
+            roles.setdefault(role, [identity])
             single_roles[device] = role
     capacities = capacity_mib(cards)
     build = build_id()
@@ -996,13 +1003,19 @@ def save_routes(cards, routes, results):
     """Put every multi-GPU route holding a model into the roles file, and
     drop generated ones (gpus...) that hold none; vram-gpu-onboard then
     creates or removes their routers."""
-    roles = P.load_roles(cards)
+    try:
+        with open(P.ROLES, encoding="utf-8") as f:
+            roles = json.load(f)
+    except (OSError, ValueError):
+        roles = {}
+    stable_by_device = {name: identity for identity, name in P.device_identities(cards).items()}
     holds = lambda role: any(k.startswith(f"role|{role}|") and v.get("tg1") and not v.get("skip") for k, v in results.items() if isinstance(v, dict))
     changed = False
     for role, devices in routes.items():
-        if holds(role) and roles.get(role) != devices:
-            roles[role], changed = devices, True
-    for role in [r for r in roles if r.startswith("gpus") and not holds(r)]:
+        stable_devices = [stable_by_device.get(d, d) for d in devices]
+        if holds(role) and roles.get(role) != stable_devices:
+            roles[role], changed = stable_devices, True
+    for role in [r for r in roles if r.startswith("gpus") and all(d in stable_by_device.values() for d in roles[r]) and not holds(r)]:
         del roles[role]
         changed = True
     if changed:

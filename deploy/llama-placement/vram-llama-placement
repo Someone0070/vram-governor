@@ -60,6 +60,10 @@ import threading
 import tempfile
 import time
 import urllib.request
+import importlib.machinery
+import importlib.util
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 MODELS_DIR = os.environ.get("VG_LLAMA_MODELS_DIR", "/etc/vram-governor/llama-models")
 BASE = os.environ.get("VG_LLAMA_PRESETS_BASE", "/etc/vram-governor/llama-presets.base.ini")
@@ -71,14 +75,27 @@ POOLS = os.environ.get("VG_LLAMA_POOLS", "/etc/vram-governor/llama-model-pools.j
 # VRAM left on the chosen GPUs.
 MIN_CONTEXT = int(os.environ.get("VG_LLAMA_MIN_CONTEXT", "8192"))
 CALIBRATION = os.environ.get("VG_LLAMA_CALIBRATION", "/var/lib/vram-governor/llama-placement-calibration.json")
-# Which llama.cpp devices each router role uses, e.g. {"gpu0": ["CUDA0"],
-# "gpu1": ["Vulkan1"], "gpu2": ["CUDA1"], "split": ["CUDA0", "Vulkan1"]}.
+# Which stable card identities each router role uses, e.g. {"gpu0": ["gpu0"],
+# "gpu1": ["gpu1"], "split": ["gpu0", "gpu1"]}; resolved by PCI at runtime.
 # Without it: gpu0 = first card, gpu1 = second, split = both.
 ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
+GPU_INDEX = os.environ.get("VG_GPU_INDEX_TABLE", "/var/lib/vram-governor/gpu-index.json")
 CACHE_BYTES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32, "q4_1": 20 / 32, "q4_0": 18 / 32, "iq4_nl": 18 / 32}
 GIB = 1 << 30
 # This tool's own keys; llama-server would reject them.
 OWN_KEYS = ("placement", "mtp")
+_CALIBRATION_CACHE = {}
+
+
+class DiscoveryIncomplete(RuntimeError):
+    pass
+
+
+class DeviceIdentityMap(dict):
+    def __init__(self, *args, pci_present=(), unresolved=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pci_present = set(pci_present)
+        self.unresolved = set(unresolved)
 
 
 def read_gguf_metadata(path):
@@ -176,7 +193,7 @@ def mtp_settings(meta, weights, options):
 def devices():
     """[(name, total_mib)] for llama.cpp's devices, one entry per physical card."""
     try:
-        out = subprocess.run([SERVER, "--list-devices"], capture_output=True, text=True, timeout=60).stdout
+        out = subprocess.run([SERVER, "--list-devices"], capture_output=True, text=True, errors="replace", timeout=60, env=dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID")).stdout
     except Exception:
         return []
     found = []
@@ -296,19 +313,72 @@ def sweep_key(model, path, cards):
 
 
 def load_roles(cards):
-    """{role: [device names]} from ROLES, or the two-card default."""
+    """Resolve stable gpuN role identities to current llama.cpp device names."""
     try:
         with open(ROLES) as f:
             roles = json.load(f)
         if roles:
-            return roles
+            identities = device_identities(cards)
+            return resolve_role_cards(roles, identities)
     except (OSError, ValueError):
         pass
-    names = [n for n, _ in cards]
-    roles = {"gpu0": names[:1]}
-    if len(names) > 1:
-        roles.update(gpu1=names[1:2], split=names[:2])
+    stable = device_identities(cards)
+    ordered = sorted(stable.items(), key=lambda item: int(item[0][3:]) if re.fullmatch(r"gpu\d+", item[0]) else 1 << 30)
+    roles = {identity: [device] for identity, device in ordered}
+    if len(ordered) > 1:
+        roles["split"] = [device for _, device in ordered[:2]]
     return roles
+
+
+def resolve_role_cards(roles, identities):
+    """Resolve each role only when all of its stable cards are available."""
+    resolved = {}
+    for role, value in roles.items():
+        if role.startswith("_"):
+            continue
+        stable = value.get("cards", []) if isinstance(value, dict) else value
+        found = [identities.get(card) for card in stable]
+        if len(found) != len(stable) or any(not name for name in found):
+            resolved[role] = []
+            print(f"{role}: skipped; absent/unresolved cards " + ", ".join(str(c) for c, n in zip(stable, found) if not n), file=sys.stderr)
+        else:
+            resolved[role] = found
+    return resolved
+
+
+def device_identities(cards):
+    """Map current llama device names to stable gpuN IDs using PCI addresses."""
+    try:
+        path = os.path.join(os.path.dirname(__file__), "vram-gpu-onboard")
+        loader = importlib.machinery.SourceFileLoader("llama_onboard", path)
+        spec = importlib.util.spec_from_loader("llama_onboard", loader)
+        onboard = importlib.util.module_from_spec(spec)
+        loader.exec_module(onboard)
+        onboard.INDEX = GPU_INDEX
+        with open(GPU_INDEX, encoding="utf-8") as f:
+            table = json.load(f)
+        if not isinstance(table, dict):
+            raise ValueError("GPU index table is not an object")
+        physical = onboard.physical_gpus()
+        if not physical and table:
+            raise ValueError("physical GPU discovery returned zero cards with a populated index")
+        if not physical:
+            raise ValueError("physical GPU discovery returned zero cards")
+        devices = onboard.llama_devices()
+        mapping, present, unresolved = {}, set(), set()
+        for pci, vendor, name in physical:
+            if pci not in table:
+                raise ValueError(f"PCI address {pci} is missing from the GPU index table")
+            identity = f"gpu{table[pci]}"
+            present.add(identity)
+            device = onboard.device_for(pci, vendor, name, devices, set())
+            if device and any(d == device for d, _ in cards):
+                mapping[identity] = device
+            else:
+                unresolved.add(identity)
+        return DeviceIdentityMap(mapping, pci_present=present, unresolved=unresolved)
+    except Exception as error:
+        raise DiscoveryIncomplete(f"GPU/device discovery incomplete: {error}") from error
 
 
 def role_cards(role, cards, devices=None):
@@ -527,15 +597,79 @@ def split_candidates(need, capacities):
 
 def calibration_key(model, path, cards):
     stat = os.stat(path)
-    return "|".join([model, str(stat.st_size), str(int(stat.st_mtime)), ";".join(f"{n}:{t}" for n, t in cards)])
+    try:
+        identities = device_identities(cards)
+    except DiscoveryIncomplete:
+        identities = {}
+    return "|".join([model, str(stat.st_size), str(int(stat.st_mtime)), ";".join(f"{identities.get(n, n)}:{t}" for n, t in cards)])
+
+
+def rekey_calibration_records(data, stable_names, current_names=None):
+    """Rewrite legacy device-name suffixes, preserving collisions safely."""
+    current_names = current_names or {}
+    def rename_devices(value):
+        if isinstance(value, dict):
+            result = {}
+            for name, item in value.items():
+                if name in ("device", "projector_device") and isinstance(item, str):
+                    item = ",".join(current_names.get(stable_names.get(part, ""), part) for part in item.split(","))
+                else:
+                    item = rename_devices(item)
+                result[name] = item
+            return result
+        if isinstance(value, list):
+            return [rename_devices(item) for item in value]
+        return value
+    migrated, changed = {}, False
+    for key, value in data.items():
+        parts = key.split("|")
+        if len(parts) < 4:
+            migrated[key] = value
+            continue
+        rewritten = []
+        for item in parts[-1].split(";"):
+            name, sep, capacity = item.partition(":")
+            rewritten.append(stable_names.get(name, name) + (sep + capacity if sep else ""))
+        new_key = "|".join(parts[:-1] + [";".join(rewritten)])
+        if new_key in migrated and migrated[new_key] != value:
+            migrated[key] = value
+            continue
+        rewritten_value = rename_devices(value)
+        migrated[new_key] = rewritten_value
+        changed |= new_key != key or rewritten_value != value
+    return migrated, changed
 
 
 def load_calibration():
     try:
+        stamp = os.stat(CALIBRATION).st_mtime_ns
+        cached = _CALIBRATION_CACHE.get(CALIBRATION)
+        if cached and cached[0] == stamp:
+            return cached[1]
         with open(CALIBRATION) as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, ValueError):
         return {}
+    # Re-key legacy device-name records when every name maps to one stable
+    # card. Keep the source file as a one-time rollback copy.
+    try:
+        cards = devices()
+        try:
+            names_by_identity = device_identities(cards)
+        except DiscoveryIncomplete:
+            names_by_identity = {}
+        stable = {name: identity for identity, name in names_by_identity.items()}
+        migrated, changed = rekey_calibration_records(data, stable, names_by_identity)
+        if changed:
+            if not os.path.exists(CALIBRATION + ".bak"):
+                import shutil
+                shutil.copy2(CALIBRATION, CALIBRATION + ".bak")
+            save_calibration(migrated)
+            return migrated
+    except (OSError, ValueError, TypeError):
+        pass
+    _CALIBRATION_CACHE[CALIBRATION] = (os.stat(CALIBRATION).st_mtime_ns, data)
+    return data
 
 
 def calibrate(base, cards, context):
@@ -735,6 +869,7 @@ def save_calibration(results):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, CALIBRATION)
+        _CALIBRATION_CACHE[CALIBRATION] = (os.stat(CALIBRATION).st_mtime_ns, results)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -1109,7 +1244,30 @@ def main():
     role = os.environ.get("VG_LLAMA_ROLE", "")
     role_dir = os.environ.get("VG_LLAMA_ROLE_MODELS_DIR", "")
     included = []
+    try:
+        role_identities = device_identities(cards) if role else None
+    except DiscoveryIncomplete as error:
+        print(f"{error}; keeping previous preset for {OUT}", file=sys.stderr)
+        return 0
+    resolved_roles = load_roles(cards) if role else {}
+    if role and os.path.exists(ROLES):
+        try:
+            with open(ROLES, encoding="utf-8") as f:
+                role_definitions = json.load(f)
+            definition = role_definitions.get(role, [])
+            stable_cards = definition.get("cards", []) if isinstance(definition, dict) else definition
+            unresolved_present = set(stable_cards) & role_identities.unresolved
+        except (OSError, ValueError, TypeError):
+            unresolved_present = set()
+        if unresolved_present:
+            print(f"{role}: present card device match unresolved ({', '.join(sorted(unresolved_present))}); keeping previous preset", file=sys.stderr)
+            return 0
+    if role and not resolved_roles.get(role):
+        print(f"{role}: absent cards; writing empty model preset", file=sys.stderr)
+        sections = {}
     for model, path in models().items():
+        if role and not resolved_roles.get(role):
+            break
         placed, note = placement(model, path, base, cards, MIN_CONTEXT)
         if role:
             options = base[model] if base.has_section(model) else {}

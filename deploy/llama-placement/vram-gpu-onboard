@@ -13,8 +13,8 @@ For each GPU:
   1. a stable index from its PCI address (same table and rule as the node
      agent: /var/lib/vram-governor/gpu-index.json; new cards take the lowest
      free index, so existing cards never renumber),
-  2. a role gpuN -> its llama.cpp device, matched by PCI address (CUDA from
-     the driver, Vulkan from vulkaninfo; by name when neither answers).
+  2. a role gpuN -> the stable gpuN identity, resolved to a current llama.cpp
+     device by PCI address (CUDA from the driver, Vulkan from vulkaninfo).
 For each route without a router unit (units are found by their
 VG_LLAMA_ROLE, so the hand-made ones count):
   3. a router unit llama-<role>.service on port 8200+n, n from a stable
@@ -24,8 +24,9 @@ VG_LLAMA_ROLE, so the hand-made ones count):
      route runs on its lowest GPU with the others as companions, so the LB
      holds every card it uses,
   5. a tunnel forward.
-Routes this tool created whose role is gone lose their unit, entry and
-forward. Changed services are restarted; a new card starts vram-llama-autocal,
+Routes this tool created whose role definition is removed lose their unit,
+entry and forward. A defined route with an absent card stays installed but is
+disabled until every card returns. Changed services are restarted; a new card starts vram-llama-autocal,
 which measures it (and the card sets it makes possible) when idle.
 
   vram-gpu-onboard            apply
@@ -39,7 +40,9 @@ import re
 import subprocess
 import sys
 
-INDEX = "/var/lib/vram-governor/gpu-index.json"
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
+INDEX = os.environ.get("VG_GPU_INDEX_TABLE", "/var/lib/vram-governor/gpu-index.json")
 PORTS = "/var/lib/vram-governor/route-ports.json"
 ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
 AGENT = "/etc/vram-governor/node-agent.yaml"
@@ -107,13 +110,16 @@ def physical_gpus():
     """[(pci, vendor, name)] in the order the node agent reports them."""
     gpus = []
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=pci.bus_id,name", "--format=csv,noheader"], capture_output=True, text=True, timeout=30).stdout
+        result = subprocess.run(["nvidia-smi", "--query-gpu=pci.bus_id,name", "--format=csv,noheader"], capture_output=True, text=True, timeout=30, check=True)
+        out = result.stdout
         for line in out.splitlines():
             pci, _, name = line.partition(",")
             if pci.strip():
                 gpus.append((normalize_pci(pci), "nvidia", name.strip()))
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except (OSError, subprocess.SubprocessError) as error:
+        nvidia_error = error
+    else:
+        nvidia_error = None
     drm = "/sys/class/drm"
     for card in sorted(os.listdir(drm)):
         if not re.fullmatch(r"card\d+", card):
@@ -130,15 +136,23 @@ def physical_gpus():
         except OSError:
             pass
         gpus.append((os.path.basename(os.path.realpath(device)).lower(), "amd", name or "AMD GPU"))
+    if nvidia_error is not None:
+        raise RuntimeError(f"NVIDIA GPU discovery failed: {nvidia_error}")
     return gpus
+
+
+def read_index():
+    """Read the stable PCI table without treating an unreadable table as empty."""
+    with open(INDEX, encoding="utf-8") as f:
+        table = json.load(f)
+    if not isinstance(table, dict) or any(not isinstance(k, str) or not isinstance(v, int) for k, v in table.items()):
+        raise ValueError(f"invalid GPU index table: {INDEX}")
+    return table
 
 
 def stable_indexes(gpus):
     """{pci: index}, assigning new cards the lowest free index."""
-    try:
-        table = json.load(open(INDEX))
-    except (OSError, ValueError):
-        table = {}
+    table = read_index()
     used = set(table.values())
     changed = False
     for pci, _, _ in gpus:
@@ -156,7 +170,7 @@ def stable_indexes(gpus):
 
 def llama_devices():
     """{device name: label} from llama.cpp."""
-    out = subprocess.run([SERVER, "--list-devices"], capture_output=True, text=True, timeout=120, env=dict(os.environ, LD_LIBRARY_PATH=os.path.dirname(SERVER))).stdout
+    out = subprocess.run([SERVER, "--list-devices"], capture_output=True, text=True, errors="replace", timeout=120, env=dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", LD_LIBRARY_PATH=os.path.dirname(SERVER))).stdout
     found = {}
     for line in out.splitlines():
         match = re.match(r"\s+(\w+): (.+?) \(\d+ MiB, \d+ MiB free\)", line)
@@ -223,9 +237,58 @@ def same_name(a, b):
     return bool(simple(a)) and bool(simple(b)) and (simple(a) in simple(b) or simple(b) in simple(a))
 
 
+def migrate_role_cards(roles, legacy_device_to_gpu):
+    """Convert old llama names to stable IDs only when they are unambiguous."""
+    migrated, changed = {}, False
+    for role, value in roles.items():
+        if role.startswith("_"):
+            continue
+        cards = value.get("cards", []) if isinstance(value, dict) else value
+        converted = []
+        for card in cards if isinstance(cards, list) else []:
+            if isinstance(card, str) and re.fullmatch(r"gpu\d+", card):
+                converted.append(card)
+            elif isinstance(card, str) and len(legacy_device_to_gpu.get(card, [])) == 1:
+                converted.append(legacy_device_to_gpu[card][0])
+                changed = True
+            else:
+                converted.append(card)
+        migrated[role] = converted
+    return migrated, changed
+
+
+def absent_role_cards(roles, present):
+    """{role: missing stable IDs}; a route is present only as a whole."""
+    return {role: [card for card in cards if card not in present]
+            for role, cards in roles.items()
+            if not role.startswith("_")
+            if any(card not in present for card in cards)}
+
+
+def validate_discovery(gpus, table):
+    if not gpus:
+        if table:
+            raise RuntimeError("GPU discovery returned zero cards while gpu-index.json contains configured cards")
+        raise RuntimeError("GPU discovery returned zero cards")
+
+
+def classify_role_cards(roles, pci_present, resolved):
+    """Separate confirmed PCI absence from cards present but unresolved by llama.cpp."""
+    absent, unresolved = {}, {}
+    for role, cards in roles.items():
+        if role.startswith("_"):
+            continue
+        missing = [card for card in cards if card not in pci_present]
+        unmatched = [card for card in cards if card in pci_present and card not in resolved]
+        if missing:
+            absent[role] = missing
+        if unmatched:
+            unresolved[role] = unmatched
+    return absent, unresolved
+
+
 def device_for(pci, vendor, name, devices, taken):
-    """The llama.cpp device for a card: CUDA for NVIDIA, Vulkan for AMD, by
-    PCI address (identical cards stay apart), else by name in order."""
+    """The llama.cpp device for a card, matched only by its PCI address."""
     if vendor == "nvidia":
         for i, address in enumerate(cuda_pci()):
             if address == pci and f"CUDA{i}" in devices:
@@ -235,10 +298,6 @@ def device_for(pci, vendor, name, devices, taken):
             device = f"Vulkan{i}"
             if address == pci and device in devices and same_name(devices[device], vk_name):
                 return device
-    want = "CUDA" if vendor == "nvidia" else "Vulkan"
-    for device, label in devices.items():
-        if device.startswith(want) and device not in taken and same_name(label, name):
-            return device
     return None
 
 
@@ -322,31 +381,48 @@ def agent_blocks(lines):
 
 
 def main():
-    gpus = physical_gpus()
-    if not gpus:
-        log("no GPUs found")
-        return
+    recheck = "--recheck" in sys.argv
+    try:
+        table = read_index()
+        gpus = physical_gpus()
+        validate_discovery(gpus, table)
+        if recheck and any(pci not in table for pci, _, _ in gpus):
+            raise RuntimeError("recheck found a PCI address missing from gpu-index.json")
+    except Exception as error:
+        log(f"ERROR: discovery incomplete ({error}); leaving routes and role state unchanged")
+        return 1
     table = stable_indexes(gpus)
+    index_of = {f"gpu{table[pci]}": table[pci] for pci, _, _ in gpus}
     devices = llama_devices()
     try:
         roles = json.load(open(ROLES))
     except (OSError, ValueError):
         roles = {}
-    taken = {d for devs in roles.values() for d in devs if len(devs) == 1}
-    changed_roles, new_cards = False, []
+    old_absent = roles.get("_absent_cards", {})
+    # Role definitions contain stable gpuN identities. Convert old device-name
+    # entries once, only when a device maps to exactly one physical card.
+    gpu_to_device, legacy_device_to_gpu = {}, {}
     for pci, vendor, name in sorted(gpus, key=lambda g: table[g[0]]):
-        index = table[pci]
-        role = f"gpu{index}"
-        if role in roles:
+        identity = f"gpu{table[pci]}"
+        device = device_for(pci, vendor, name, devices, set())
+        if device:
+            gpu_to_device[identity] = device
+            legacy_device_to_gpu.setdefault(device, []).append(identity)
+    changed_roles, new_cards = False, []
+    roles, migrated_roles = migrate_role_cards(roles, legacy_device_to_gpu)
+    changed_roles |= migrated_roles
+    for role, cards in roles.items():
+        for card in cards:
+            if card not in index_of:
+                log(f"{role}: cannot resolve card {card!r}; keeping role absent")
+    for pci, vendor, name in sorted(gpus, key=lambda g: table[g[0]]):
+        identity = f"gpu{table[pci]}"
+        role = identity
+        if role in roles or recheck:
             continue
-        device = device_for(pci, vendor, name, devices, taken)
-        if not device:
-            log(f"{name} at {pci}: no llama.cpp device matches; skipped")
-            continue
-        roles[role], changed_roles = [device], True
-        taken.add(device)
-        new_cards.append(f"gpu{index} {name} ({device})")
-        log(f"{name} at {pci} -> {role} ({device})")
+        roles[role], changed_roles = [identity], True
+        new_cards.append(f"{identity} {name} ({gpu_to_device.get(identity, 'unmatched')})")
+        log(f"{name} at {pci} -> {role} ({gpu_to_device.get(identity, 'no llama.cpp device')})")
 
     import yaml
     agent_text = open(AGENT).read()
@@ -356,12 +432,14 @@ def main():
     tunnel_text = open(TUNNEL).read() if os.path.exists(TUNNEL) else ""
     restart_agent = restart_tunnel = False
     new_units, removed_units = [], []
-    index_of = {roles[f"gpu{i}"][0]: i for i in set(table.values()) if len(roles.get(f"gpu{i}", [])) == 1}
     units = units_by_role()
     agent_ports = {s.get("endpoint", "").rsplit(":", 1)[-1] for s in servers}
 
-    # routes this tool made whose role is gone: unit, entry and forward go
+    # Keep all role definitions and units when hardware is absent. Only routes
+    # explicitly removed by quickcal may be cleaned up (legacy behavior below).
     for role, (unit, port, mine) in list(units.items()):
+        if recheck:
+            continue
         if role in roles or not mine:
             continue
         removed_units.append(unit)
@@ -382,14 +460,36 @@ def main():
         log(f"removed route {role} ({unit})")
         del units[role]
 
-    for role, devices_of_role in sorted(roles.items()):
-        if any(d not in index_of for d in devices_of_role):
-            continue  # a card that is not here now
-        indexes = [index_of[d] for d in devices_of_role]
+    pci_present = {f"gpu{table[pci]}" for pci, _, _ in gpus}
+    absent, unresolved_roles = classify_role_cards(roles, pci_present, gpu_to_device)
+    enabled_units, disabled_units = [], []
+    for role, cards_of_role in sorted(roles.items()):
+        if role in absent:
+            if role in units:
+                unit, _, _ = units[role]
+                was_absent = role in old_absent
+                if not recheck or not was_absent:
+                    disabled_units.append(unit)
+                if not DRY and (not recheck or not was_absent):
+                    subprocess.run(["systemctl", "disable", "--now", unit], check=False)
+            log(f"{role}: absent cards {', '.join(absent[role])}; route disabled")
+            continue
+        unresolved = unresolved_roles.get(role, [])
+        if unresolved:
+            if role in old_absent:
+                absent[role] = old_absent[role]
+            log(f"{role}: unresolved llama.cpp device for present cards {', '.join(unresolved)}; keeping route state")
+            continue
+        devices_of_role = [gpu_to_device[d] for d in cards_of_role]
+        indexes = [index_of[d] for d in cards_of_role]
         if role in units:
             unit, port, _ = units[role]
             public = None
+            if not recheck or role in old_absent:
+                enabled_units.append(unit)
         else:
+            if recheck:
+                continue
             slot = port_slot(role, units, len(index_of), len(roles))
             if slot is None:
                 log(f"{role}: no free route port")
@@ -435,24 +535,30 @@ def main():
             if tunnel_text and forward not in tunnel_text:
                 tunnel_text = re.sub(r"(\S+@\S+)\s*$", forward + r" \1", tunnel_text.rstrip("\n"), count=1, flags=re.M) + "\n"
                 restart_tunnel = True
-    if changed_roles:
+    roles["_absent_cards"] = absent
+    if (changed_roles and not recheck) or absent != old_absent:
+        if changed_roles and os.path.exists(ROLES) and not DRY and not os.path.exists(ROLES + ".bak"):
+            import shutil
+            shutil.copy2(ROLES, ROLES + ".bak")
         write(ROLES, json.dumps(roles, indent=2) + "\n")
     if restart_agent:
         yaml.safe_load(agent_text)
         write(AGENT, agent_text, 0o640)
     if restart_tunnel:
         write(TUNNEL, tunnel_text)
-    if DRY or not (new_units or removed_units or restart_agent or restart_tunnel or changed_roles):
+    if DRY or not (new_units or removed_units or enabled_units or disabled_units or restart_agent or restart_tunnel or changed_roles):
         log("nothing to change" if not DRY else "dry run done")
         return
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     for unit in new_units:
         subprocess.run(["systemctl", "enable", "--now", unit], check=False)
+    for unit in enabled_units:
+        subprocess.run(["systemctl", "enable", "--now", unit], check=False)
     if restart_tunnel:
         subprocess.run(["systemctl", "restart", "vram-governor-runtime-tunnel"], check=False)
     if restart_agent:
         subprocess.run(["systemctl", "restart", "vram-governor-node-agent"], check=False)
-    if new_cards:
+    if new_cards and not recheck:
         # Measure the new card (and the card sets it makes possible) when the
         # routers are idle; quickcal adds the multi-GPU routes worth keeping.
         subprocess.run(["systemctl", "start", "--no-block", "vram-llama-autocal.service"], check=False)
@@ -461,4 +567,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)

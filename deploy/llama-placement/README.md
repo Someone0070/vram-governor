@@ -271,10 +271,18 @@ majors 226 and kfd's dynamic one; see `fix-lxc-nvidia-uvm.sh` on the host).
 
 ```sh
 install -m 0755 vram-llama-placement /usr/local/sbin/
+install -m 0755 vram-gpu-onboard /usr/local/sbin/
+install -m 0644 vram-gpu-onboard-recheck.service vram-gpu-onboard-recheck.timer /etc/systemd/system/
 mv /etc/vram-governor/llama-presets.ini /etc/vram-governor/llama-presets.base.ini
 install -m 0644 zz-placement.conf /etc/systemd/system/llama-server.service.d/
-systemctl daemon-reload && systemctl restart llama-server
+systemctl daemon-reload
+systemctl enable --now vram-gpu-onboard-recheck.timer
+systemctl restart llama-server
 ```
+
+The five minute recheck only changes availability for configured routes. It
+does nothing when GPU discovery or the stable PCI index table is incomplete;
+onboarding reports an error in that case, and placement keeps its last preset.
 
 Without a second card the tool pins every model to the primary GPU, so the
 mixed build and the placement step are safe to leave in place after the card
