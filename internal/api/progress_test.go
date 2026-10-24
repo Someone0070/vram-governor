@@ -8,15 +8,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"vram-governor/internal/domain"
+	"vram-governor/internal/store"
 	"vram-governor/internal/workloads"
 	"vram-governor/internal/wsproto"
 )
+
+type progressRecoveryScanBarrier struct {
+	store.WorkloadStore
+	scanned chan struct{}
+	once    sync.Once
+}
+
+func (b *progressRecoveryScanBarrier) ListNodeCommandRecovery(ctx context.Context, node, parent string) ([]*domain.NodeCommand, error) {
+	rows, err := b.WorkloadStore.ListNodeCommandRecovery(ctx, node, parent)
+	b.once.Do(func() { close(b.scanned) })
+	return rows, err
+}
 
 func TestProgressAdminVisibilityAndTrace(t *testing.T) {
 	srv, _, stop := testServer(t)
@@ -65,6 +79,8 @@ func TestProgressNodeRefreshRecoversLostResult(t *testing.T) {
 	srv, _, stop := testServer(t)
 	defer stop()
 	srv.commandSecret = []byte(node.cfg.CommandSigningSecret)
+	barrier := &progressRecoveryScanBarrier{WorkloadStore: srv.workloadStore, scanned: make(chan struct{})}
+	srv.workloadStore = barrier
 	gateway := httptest.NewServer(srv.Handler())
 	defer gateway.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -82,9 +98,13 @@ func TestProgressNodeRefreshRecoversLostResult(t *testing.T) {
 	if err := wsjson.Read(ctx, conn, &ack); err != nil || ack.Type != wsproto.MsgAck {
 		t.Fatalf("register: %v", err)
 	}
+	select {
+	case <-barrier.scanned:
+	case <-ctx.Done():
+		t.Fatal("registration recovery scan did not complete")
+	}
 	sent := time.Now().Add(-time.Minute)
-	_, _, err = srv.workloadStore.CreateNodeCommand(ctx, &domain.NodeCommand{ID: original.ID, IdempotencyKey: original.IdempotencyKey, NodeID: original.NodeID, Command: original.Command, Args: original.Args, Signature: original.Signature, CreatedAt: sent, SentAt: &sent, ExpiresAt: original.ExpiresAt, Status: domain.NodeCommandSent, Attempts: 1, UpdatedAt: sent})
-	if err != nil {
+	if _, _, err := srv.workloadStore.CreateNodeCommand(ctx, &domain.NodeCommand{ID: original.ID, IdempotencyKey: original.IdempotencyKey, NodeID: original.NodeID, Command: original.Command, Args: original.Args, Signature: original.Signature, CreatedAt: sent, SentAt: &sent, ExpiresAt: original.ExpiresAt, Status: domain.NodeCommandSent, Attempts: 1, UpdatedAt: sent}); err != nil {
 		t.Fatal(err)
 	}
 	commands := make(chan string, 8)
