@@ -33,6 +33,27 @@ import (
 
 func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
+type missingLeaseOnRenewStore struct {
+	store.WorkloadStore
+	armed    atomic.Bool
+	hideNext atomic.Bool
+}
+
+func (s *missingLeaseOnRenewStore) RenewAcceleratorLease(ctx context.Context, acceleratorID, workloadID string, fencingToken int64, ttl time.Duration) error {
+	if s.armed.CompareAndSwap(true, false) {
+		s.hideNext.Store(true)
+		return store.ErrNotFound
+	}
+	return s.WorkloadStore.RenewAcceleratorLease(ctx, acceleratorID, workloadID, fencingToken, ttl)
+}
+
+func (s *missingLeaseOnRenewStore) GetAcceleratorLease(ctx context.Context, acceleratorID string) (*domain.AcceleratorLease, error) {
+	if s.hideNext.CompareAndSwap(true, false) {
+		return nil, store.ErrNotFound
+	}
+	return s.WorkloadStore.GetAcceleratorLease(ctx, acceleratorID)
+}
+
 func TestManagerCloseCancelsExecutionAndRejectsRestart(t *testing.T) {
 	manager := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
 	parent, cancelParent := context.WithCancel(context.Background())
@@ -780,6 +801,108 @@ func TestOneRuntimeUsesConfiguredSlotsUnderOneAcceleratorLease(t *testing.T) {
 	finished, err := mgr.Wait(waitCtx, third.Request.ID)
 	if err != nil || finished.Status != domain.WorkloadSucceeded {
 		t.Fatalf("waiting request did not use a released slot: %+v err=%v", finished, err)
+	}
+}
+
+func TestConcurrentShortStreamsShareLeaseWhenFirstAcquirerFinishesFirst(t *testing.T) {
+	const streams = 3
+	started := make(chan int, streams)
+	allStarted := make(chan struct{})
+	finishFirst := make(chan struct{})
+	finishLater := make(chan struct{})
+	var startedCount atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		index := -1
+		for i := 0; i < streams; i++ {
+			if strings.Contains(string(body), fmt.Sprintf("hi-%d", i)) {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			http.Error(w, "missing stream identity", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"chunk\"}\n\n")
+		w.(http.Flusher).Flush()
+		started <- index
+		if startedCount.Add(1) == streams {
+			close(allStarted)
+		}
+		if index == 0 {
+			<-allStarted
+			<-finishFirst
+		} else {
+			<-finishLater
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer backend.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	backing := &missingLeaseOnRenewStore{WorkloadStore: store.NewMemoryStore()}
+	mgr := NewManager(quietLogger(), backing, time.Second)
+	managerAdapter := NewHTTPAdapter("llamacpp", "llama", backend.Client())
+	mgr.RegisterAdapter(managerAdapter)
+	target := Target{ID: "multi-slot-streams", Adapter: "llamacpp", Endpoint: backend.URL, AcceleratorID: "gpu-streams", Models: []string{"model"}, ContextLimit: 8192, Slots: streams, Enabled: true}
+	mgr.RegisterTarget(target)
+	mgr.Start(ctx)
+
+	rows := make([]*domain.Workload, streams)
+	for i := range rows {
+		payload := fmt.Sprintf(`{"model":"model","messages":[{"role":"user","content":"hi-%d"}],"stream":true}`, i)
+		row, _, err := mgr.Submit(ctx, domain.WorkloadRequest{OwnerID: "owner", Adapter: "llamacpp", ItemID: fmt.Sprintf("stream-%d", i), Payload: json.RawMessage(payload), InteractiveStream: true})
+		if err != nil || row.Status != domain.WorkloadRunning {
+			t.Fatalf("stream %d admission: row=%+v err=%v", i, row, err)
+		}
+		rows[i] = row
+	}
+
+	done := make([]chan error, streams)
+	for i, row := range rows {
+		done[i] = make(chan error, 1)
+		go func(id string, result chan<- error) {
+			_, err := mgr.RunStream(context.Background(), id, func([]byte) error { return nil })
+			result <- err
+		}(row.Request.ID, done[i])
+	}
+	for i := 0; i < streams; i++ {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("not all stream backends started")
+		}
+	}
+	backing.armed.Store(true)
+	close(finishFirst)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer waitCancel()
+	first, err := mgr.Wait(waitCtx, rows[0].Request.ID)
+	if err != nil || first.Status != domain.WorkloadSucceeded {
+		t.Fatalf("first lease acquirer did not finish successfully: row=%+v err=%v", first, err)
+	}
+	if _, err := backing.GetAcceleratorLease(ctx, target.AcceleratorID); err != nil {
+		t.Fatalf("first completion released shared lease while other streams still ran: %v", err)
+	}
+
+	close(finishLater)
+	for i := 0; i < streams; i++ {
+		select {
+		case err := <-done[i]:
+			if err != nil {
+				t.Fatalf("stream %d failed: %v", i, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("stream %d did not finish", i)
+		}
+		finished, err := mgr.Wait(waitCtx, rows[i].Request.ID)
+		if err != nil || finished.Status != domain.WorkloadSucceeded {
+			t.Fatalf("stream %d terminal state: row=%+v err=%v", i, finished, err)
+		}
 	}
 }
 
