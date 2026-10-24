@@ -43,9 +43,10 @@ type setupPackChoice struct {
 	Models []string `json:"models"`
 }
 type setupPackDefinition struct {
-	Name               string   `yaml:"name"`
-	RequiredGPUVendors []string `yaml:"required_gpu_vendors"`
-	Status             string   `yaml:"status"`
+	Name               string            `yaml:"name"`
+	RequiredGPUVendors []string          `yaml:"required_gpu_vendors"`
+	ModelDirs          map[string]string `yaml:"model_dirs"`
+	Status             string            `yaml:"status"`
 }
 type setupModel struct {
 	Name               string   `json:"name"`
@@ -79,27 +80,22 @@ func readSetupPackDefinitions() []setupPackDefinition {
 func (s *Server) setupModelCatalog(ctx context.Context, inventories []planner.DiskInventory) map[string]setupModel {
 	fileSizes := map[string]int64{}
 	projectors := []planner.DiskFile{}
+	directoryModels := setupDirectoryModelIDs()
+	directoryNames := map[string]bool{}
 	for _, inv := range inventories {
+		addInventorySizes(fileSizes, inv.Files, directoryModels, &projectors)
 		for _, file := range inv.Files {
-			if isSetupProjector(file) {
-				projectors = append(projectors, file)
-				continue
-			}
-			if file.Model != "" && file.Identity.Size > fileSizes[file.Model] {
-				fileSizes[file.Model] = file.Identity.Size
+			if file.ModelPath != "" {
+				directoryNames[setupInventoryModel(file, directoryModels)] = true
 			}
 		}
 		for _, source := range inv.Sources {
-			if !source.Reachable {
-				continue
-			}
-			for _, file := range source.Files {
-				if isSetupProjector(file) {
-					projectors = append(projectors, file)
-					continue
-				}
-				if file.Model != "" && file.Identity.Size > fileSizes[file.Model] {
-					fileSizes[file.Model] = file.Identity.Size
+			if source.Reachable {
+				addInventorySizes(fileSizes, source.Files, directoryModels, &projectors)
+				for _, file := range source.Files {
+					if file.ModelPath != "" {
+						directoryNames[setupInventoryModel(file, directoryModels)] = true
+					}
 				}
 			}
 		}
@@ -132,10 +128,52 @@ func (s *Server) setupModelCatalog(ctx context.Context, inventories []planner.Di
 		weight, method := measured[name], "measured_weights"
 		if weight <= 0 {
 			weight, method = size+size/5, "file_size_estimate"
+			if directoryNames[name] {
+				weight, method = size+size/10, "directory_size_estimate"
+			}
 		}
 		out[name] = setupModel{Name: name, SizeBytes: size, EstimatedVRAMBytes: weight, FitMethod: method}
 	}
 	return out
+}
+
+func addInventorySizes(sizes map[string]int64, files []planner.DiskFile, dirs map[string]string, projectors *[]planner.DiskFile) {
+	batch := map[string]int64{}
+	for _, file := range files {
+		if file.ModelPath == "" && isSetupProjector(file) {
+			*projectors = append(*projectors, file)
+			continue
+		}
+		if name := setupInventoryModel(file, dirs); name != "" {
+			batch[name] += file.Identity.Size
+		}
+	}
+	for name, size := range batch {
+		if size > sizes[name] {
+			sizes[name] = size
+		}
+	}
+}
+
+func setupDirectoryModelIDs() map[string]string {
+	out := map[string]string{}
+	for _, pack := range readSetupPackDefinitions() {
+		for model, dir := range pack.ModelDirs {
+			out[dir] = model
+		}
+	}
+	return out
+}
+
+func setupInventoryModel(file planner.DiskFile, dirs map[string]string) string {
+	if file.ModelPath != "" {
+		name := filepath.Base(file.ModelPath)
+		if mapped := dirs[name]; mapped != "" {
+			return mapped
+		}
+		return name
+	}
+	return file.Model
 }
 
 const setupPerCardReserveBytes int64 = 512 << 20
@@ -224,10 +262,11 @@ func (s *Server) setupServedModels() map[string]map[string]bool {
 
 func setupPresentModels(inventories []planner.DiskInventory, nodeID string) map[string]bool {
 	present := map[string]bool{}
+	dirs := setupDirectoryModelIDs()
 	if inv, ok := inventoryFor(inventories, nodeID); ok {
 		for _, file := range inv.Files {
-			if file.Model != "" && !isSetupProjector(file) {
-				present[file.Model] = true
+			if model := setupInventoryModel(file, dirs); model != "" && (file.ModelPath != "" || !isSetupProjector(file)) {
+				present[model] = true
 			}
 		}
 	}
@@ -236,10 +275,11 @@ func setupPresentModels(inventories []planner.DiskInventory, nodeID string) map[
 
 func setupFetches(nodeID string, packs []setupPackChoice, inventories []planner.DiskInventory) ([]planner.DiskFetch, error) {
 	present := map[string]bool{}
+	directoryIDs := setupDirectoryModelIDs()
 	var targetDirectories []planner.DiskDirectory
 	if inv, ok := inventoryFor(inventories, nodeID); ok {
 		for _, f := range inv.Files {
-			present[f.Model] = true
+			present[setupInventoryModel(f, directoryIDs)] = true
 		}
 		for _, d := range inv.Directories {
 			if !d.InventoryOnly && d.Path != "" {
@@ -248,8 +288,8 @@ func setupFetches(nodeID string, packs []setupPackChoice, inventories []planner.
 		}
 	}
 	type sourceFile struct {
-		id   string
-		file planner.DiskFile
+		id    string
+		files []planner.DiskFile
 	}
 	sources := map[string]sourceFile{}
 	for _, inv := range inventories {
@@ -257,9 +297,23 @@ func setupFetches(nodeID string, packs []setupPackChoice, inventories []planner.
 			if !src.Reachable {
 				continue
 			}
+			groups := map[string][]planner.DiskFile{}
 			for _, f := range src.Files {
-				if f.Model != "" && (sources[f.Model].file.Identity.Size == 0 || f.Identity.Size > sources[f.Model].file.Identity.Size) {
-					sources[f.Model] = sourceFile{id: src.ID, file: f}
+				if name := setupInventoryModel(f, directoryIDs); name != "" {
+					groups[name] = append(groups[name], f)
+				}
+			}
+			for model, files := range groups {
+				var size int64
+				for _, f := range files {
+					size += f.Identity.Size
+				}
+				var oldSize int64
+				for _, f := range sources[model].files {
+					oldSize += f.Identity.Size
+				}
+				if oldSize == 0 || size > oldSize {
+					sources[model] = sourceFile{id: src.ID, files: files}
 				}
 			}
 		}
@@ -276,11 +330,30 @@ func setupFetches(nodeID string, packs []setupPackChoice, inventories []planner.
 	neededBytes := int64(0)
 	for model := range needed {
 		source, ok := sources[model]
-		if !ok || source.file.Identity.Size <= 0 || source.id == "" {
+		if !ok || len(source.files) == 0 || source.id == "" {
 			return nil, fmt.Errorf("model %q has no reachable configured disk source", model)
 		}
-		neededBytes += source.file.Identity.Size
-		out = append(out, planner.DiskFetch{NodeID: nodeID, Model: model, SourceID: source.id, SourcePath: source.file.Path, Name: filepath.Base(source.file.Path), Identity: source.file.Identity})
+		first := source.files[0]
+		if first.ModelPath != "" {
+			fetch := planner.DiskFetch{NodeID: nodeID, Model: model, SourceID: source.id, SourcePath: first.ModelPath, Name: filepath.Base(first.ModelPath)}
+			for _, file := range source.files {
+				rel, err := filepath.Rel(first.ModelPath, file.Path)
+				if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					return nil, fmt.Errorf("invalid model directory inventory")
+				}
+				fetch.Files = append(fetch.Files, planner.DiskFetchFile{Path: filepath.ToSlash(rel), Identity: file.Identity})
+				neededBytes += file.Identity.Size
+			}
+			for _, pack := range readSetupPackDefinitions() {
+				if dir := pack.ModelDirs[model]; dir != "" {
+					fetch.Name = dir
+				}
+			}
+			out = append(out, fetch)
+		} else {
+			neededBytes += first.Identity.Size
+			out = append(out, planner.DiskFetch{NodeID: nodeID, Model: model, SourceID: source.id, SourcePath: first.Path, Name: filepath.Base(first.Path), Identity: first.Identity})
+		}
 	}
 	if len(needed) > 0 {
 		targetDir := ""
@@ -603,8 +676,11 @@ func (s *Server) queueSetupInstalls(ctx context.Context, issuer string, node *do
 func (s *Server) nodeSetupProgress(ctx context.Context, node *domain.Node, plan *nodeSetupPlan, inventory planner.DiskInventory) map[string]any {
 	missing := []string{}
 	present := map[string]bool{}
+	dirs := setupDirectoryModelIDs()
 	for _, f := range inventory.Files {
-		present[f.Model] = true
+		if model := setupInventoryModel(f, dirs); model != "" {
+			present[model] = true
+		}
 	}
 	for _, p := range plan.Packs {
 		for _, m := range p.Models {

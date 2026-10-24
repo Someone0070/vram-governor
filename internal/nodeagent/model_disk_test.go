@@ -155,6 +155,41 @@ func TestDiskEvictionRepeatsSafetyChecks(t *testing.T) {
 		t.Fatal("NAS source touched")
 	}
 }
+
+func TestDiskEvictionRemovesWholeModelDirectoryIdempotently(t *testing.T) {
+	d, _, _ := diskAgentFixture(t)
+	modelPath := filepath.Join(d.cfg.ModelDirectories[0], "glm-ocr")
+	paths := []string{
+		filepath.Join(modelPath, "GLM-OCR-f16.gguf"),
+		filepath.Join(modelPath, "mmproj-GLM-OCR-Q8_0.gguf"),
+	}
+	contents := []string{"weights", "projector"}
+	for i, path := range paths {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents[i]), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inv := d.inventory(context.Background())
+	if len(inv.Files) != 2 {
+		t.Fatalf("directory model inventory: %+v", inv.Files)
+	}
+	first, second := inv.Files[0], inv.Files[1]
+	if first.ModelPath != modelPath || second.ModelPath != modelPath {
+		t.Fatalf("missing model path: %+v", inv.Files)
+	}
+	if err := d.evict(first, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(modelPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("model directory remains: %v", err)
+	}
+	if err := d.evict(second, nil); err != nil {
+		t.Fatalf("second member eviction was not idempotent: %v", err)
+	}
+}
 func TestDiskInventoryIdentityAndSeed(t *testing.T) {
 	d, f, _ := diskAgentFixture(t)
 	inv := d.inventory(context.Background())
@@ -170,6 +205,79 @@ func TestDiskInventoryIdentityAndSeed(t *testing.T) {
 	inv = d.inventory(context.Background())
 	if len(inv.Files) != 1 || inv.Files[0].Identity != f.Identity || !inv.Files[0].Managed {
 		t.Fatal(inv)
+	}
+}
+
+func TestDiskInventoryListsModelDirectoriesAndASRFiles(t *testing.T) {
+	cache := t.TempDir()
+	write := func(path string, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(cache, "bge-m3_latest.gguf"), "single")
+	write(filepath.Join(cache, "gemma-4-31b-it", "gemma-4-31b-it-q4_0.gguf"), "weights")
+	write(filepath.Join(cache, "gemma-4-31b-it", "mmproj-gemma-4-31b-it.gguf"), "projector")
+	write(filepath.Join(cache, "asr", "parakeet-tdt-0.6b-v3-onnx", "encoder.onnx"), "encoder")
+	cfg := &Config{NodeID: "inventory", ModelDirectories: []string{cache}}
+	d := newModelDisk(cfg)
+	inv := d.inventory(context.Background())
+	models := map[string][]planner.DiskFile{}
+	for _, file := range inv.Files {
+		models[file.Model] = append(models[file.Model], file)
+	}
+	if len(models["bge-m3_latest"]) != 1 || len(models["gemma-4-31b-it"]) != 2 || len(models["parakeet-tdt-0.6b-v3"]) != 1 {
+		t.Fatalf("directory inventory grouping incorrect: %+v", models)
+	}
+	if models["gemma-4-31b-it"][0].ModelPath != filepath.Join(cache, "gemma-4-31b-it") || models["gemma-4-31b-it"][1].ModelPath != filepath.Join(cache, "gemma-4-31b-it") {
+		t.Fatalf("model directory path missing: %+v", models["gemma-4-31b-it"])
+	}
+	if models["gemma-4-31b-it"][0].Identity.Size+models["gemma-4-31b-it"][1].Identity.Size != int64(len("weightsprojector")) {
+		t.Fatal("directory member sizes were not individually inventoried")
+	}
+}
+
+func TestDiskFetchCopiesAndVerifiesWholeModelDirectory(t *testing.T) {
+	d, f, _ := diskAgentFixture(t)
+	delete(d.copies, diskCopyKey(f))
+	sourceDir := filepath.Join(d.cfg.ModelSources[0].Path, "gemma-4-31b-it")
+	if err := os.Mkdir(sourceDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	files := []planner.DiskFetchFile{}
+	for name, contents := range map[string]string{"weights.gguf": "model bytes", "mmproj.gguf": "projector bytes"} {
+		path := filepath.Join(sourceDir, name)
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		id, err := diskIdentity(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, planner.DiskFetchFile{Path: name, Identity: id})
+	}
+	f = planner.DiskFetch{NodeID: d.cfg.NodeID, Model: "gemma-4-31b-it", SourceID: "source-0", SourcePath: sourceDir, Directory: f.Directory, Name: "gemma-4-31b-it", Files: files}
+	d.free = func(string) (int64, error) { return 1 << 30, nil }
+	d.lease = time.Now().Add(time.Minute)
+	if err := d.fetch(context.Background(), f, wsproto.DiskSync{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		got, err := os.ReadFile(filepath.Join(f.Directory, f.Name, filepath.FromSlash(file.Path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := diskIdentity(filepath.Join(f.Directory, f.Name, filepath.FromSlash(file.Path)))
+		if err != nil || id != file.Identity {
+			t.Fatalf("directory member verification failed: %+v %v", id, err)
+		}
+		if len(got) != int(file.Identity.Size) {
+			t.Fatalf("directory member truncated: %s", file.Path)
+		}
 	}
 }
 func TestDiskSymlinkAndTraversalSafety(t *testing.T) {

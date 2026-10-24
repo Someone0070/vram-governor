@@ -18,6 +18,7 @@ type DiskIdentity struct {
 type DiskFile struct {
 	Model               string       `json:"model"`
 	Path                string       `json:"path"`
+	ModelPath           string       `json:"model_path,omitempty"`
 	Directory           string       `json:"directory"`
 	Identity            DiskIdentity `json:"identity"`
 	Managed             bool         `json:"managed"`
@@ -64,8 +65,15 @@ type DiskFetch struct {
 	Directory  string                  `json:"directory"`
 	Name       string                  `json:"name"`
 	Identity   DiskIdentity            `json:"identity"`
+	Files      []DiskFetchFile         `json:"files,omitempty"`
 	Duration   capability.Distribution `json:"duration_distribution"`
 	Seconds    float64                 `json:"seconds"`
+}
+
+// DiskFetchFile is one verified member of a directory model copy.
+type DiskFetchFile struct {
+	Path     string       `json:"path"`
+	Identity DiskIdentity `json:"identity"`
 }
 
 // DiskEvictions orders cold files by age. The node repeats local safety checks.
@@ -87,34 +95,80 @@ func DiskEvictions(inv DiskInventory, directory string, needed int64, demand map
 	if needed <= free {
 		return nil, true
 	}
-	counts := map[string]int{}
-	for _, f := range inv.Files {
-		counts[f.Model]++
+	type evictionUnit struct {
+		files      []DiskFile
+		models     map[string]bool
+		advertised map[string]bool
+		size       int64
+		lastUsed   time.Time
+		path       string
+		protected  bool
 	}
-	cold := []DiskFile{}
+	unitsByKey := map[string]*evictionUnit{}
+	units := []*evictionUnit{}
 	for _, f := range inv.Files {
-		if !diskReportedWithin(directory, f.Path) || f.Directory != directory || !f.Managed || f.Loaded || f.Pinned || f.DemandWithinHorizon || demand[f.Model] || (f.Advertised && counts[f.Model] <= 1) {
-			continue
+		key := f.Directory + "\x00file\x00" + f.Path
+		if f.ModelPath != "" {
+			key = f.Directory + "\x00model\x00" + f.ModelPath
 		}
-		cold = append(cold, f)
+		unit := unitsByKey[key]
+		if unit == nil {
+			unit = &evictionUnit{models: map[string]bool{}, advertised: map[string]bool{}, path: f.Path}
+			unitsByKey[key] = unit
+			units = append(units, unit)
+		}
+		unit.files = append(unit.files, f)
+		unit.size += f.Identity.Size
+		unit.models[f.Model] = true
+		if f.Advertised {
+			unit.advertised[f.Model] = true
+		}
+		if f.LastUsed.After(unit.lastUsed) {
+			unit.lastUsed = f.LastUsed
+		}
+		if f.Path < unit.path {
+			unit.path = f.Path
+		}
+		if !diskReportedWithin(directory, f.Path) || f.Directory != directory || !f.Managed || f.Loaded || f.Pinned || f.DemandWithinHorizon || demand[f.Model] {
+			unit.protected = true
+		}
+	}
+	counts := map[string]int{}
+	for _, unit := range units {
+		for model := range unit.models {
+			counts[model]++
+		}
+	}
+	cold := []*evictionUnit{}
+	for _, unit := range units {
+		if !unit.protected {
+			cold = append(cold, unit)
+		}
 	}
 	sort.Slice(cold, func(i, j int) bool {
-		if cold[i].LastUsed.Equal(cold[j].LastUsed) {
-			return cold[i].Path < cold[j].Path
+		if cold[i].lastUsed.Equal(cold[j].lastUsed) {
+			return cold[i].path < cold[j].path
 		}
-		return cold[i].LastUsed.Before(cold[j].LastUsed)
+		return cold[i].lastUsed.Before(cold[j].lastUsed)
 	})
 	out := []DiskFile{}
-	for _, f := range cold {
+	for _, unit := range cold {
 		if needed <= free {
 			break
 		}
-		if f.Advertised && counts[f.Model] <= 1 {
+		lastAdvertised := false
+		for model := range unit.advertised {
+			lastAdvertised = lastAdvertised || counts[model] <= 1
+		}
+		if lastAdvertised {
 			continue
 		}
-		out = append(out, f)
-		counts[f.Model]--
-		free += f.Identity.Size
+		sort.Slice(unit.files, func(i, j int) bool { return unit.files[i].Path < unit.files[j].Path })
+		out = append(out, unit.files...)
+		free += unit.size
+		for model := range unit.models {
+			counts[model]--
+		}
 	}
 	return out, needed <= free
 }

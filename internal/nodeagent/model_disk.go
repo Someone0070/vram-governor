@@ -11,11 +11,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"vram-governor/internal/api/packdefs"
 	"vram-governor/internal/capability"
 	"vram-governor/internal/planner"
 	"vram-governor/internal/wsproto"
@@ -200,8 +202,68 @@ func (d *modelDisk) alias(path string) string {
 }
 func (d *modelDisk) scan(dir string, managed bool) []planner.DiskFile {
 	files := []planner.DiskFile{}
-	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, e error) error {
+	add := func(path, model, modelPath string) {
+		if diskSafePath(dir, path, false) != nil {
+			return
+		}
+		id, e := diskIdentity(path)
 		if e != nil {
+			return
+		}
+		f := planner.DiskFile{Model: model, Path: path, ModelPath: modelPath, Directory: dir, Identity: id, Managed: managed, LastUsed: time.Unix(0, id.MtimeNS)}
+		for _, x := range d.cfg.DiskPinnedModels {
+			f.Pinned = f.Pinned || x == model
+		}
+		for _, server := range d.cfg.LlamaCPP.Servers {
+			_, ok := server.ModelPaths[model]
+			f.Advertised = f.Advertised || ok
+		}
+		files = append(files, f)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return files
+	}
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if !entry.IsDir() {
+			if strings.EqualFold(filepath.Ext(entry.Name()), ".gguf") {
+				add(path, d.alias(path), "")
+			}
+			continue
+		}
+		if entry.Name() == "asr" {
+			models, _ := os.ReadDir(path)
+			for _, model := range models {
+				if model.IsDir() && model.Type()&os.ModeSymlink == 0 {
+					modelPath := filepath.Join(path, model.Name())
+					id := model.Name()
+					if mapped := packdefs.ModelIDsByDirectory()[id]; mapped != "" {
+						id = mapped
+					}
+					files = append(files, d.scanModelTree(dir, modelPath, id, managed)...)
+				}
+			}
+			continue
+		}
+		modelFiles := d.scanModelTree(dir, path, entry.Name(), managed)
+		for _, file := range modelFiles {
+			if strings.EqualFold(filepath.Ext(file.Path), ".gguf") {
+				files = append(files, modelFiles...)
+				break
+			}
+		}
+	}
+	return files
+}
+
+func (d *modelDisk) scanModelTree(root, modelPath, model string, managed bool) []planner.DiskFile {
+	files := []planner.DiskFile{}
+	_ = filepath.WalkDir(modelPath, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
 			return nil
 		}
 		if entry.Type()&os.ModeSymlink != 0 {
@@ -213,20 +275,19 @@ func (d *modelDisk) scan(dir string, managed bool) []planner.DiskFile {
 		if entry.IsDir() {
 			return nil
 		}
-		if strings.ToLower(filepath.Ext(path)) != ".gguf" {
+		if !entry.Type().IsRegular() {
 			return nil
 		}
-		if diskSafePath(dir, path, false) != nil {
+		if diskSafePath(root, path, false) != nil {
 			return nil
 		}
-		id, e := diskIdentity(path)
-		if e != nil {
+		id, err := diskIdentity(path)
+		if err != nil {
 			return nil
 		}
-		model := d.alias(path)
-		f := planner.DiskFile{Model: model, Path: path, Directory: dir, Identity: id, Managed: managed, LastUsed: time.Unix(0, id.MtimeNS)}
-		for _, x := range d.cfg.DiskPinnedModels {
-			f.Pinned = f.Pinned || x == model
+		f := planner.DiskFile{Model: model, Path: path, ModelPath: modelPath, Directory: root, Identity: id, Managed: managed, LastUsed: time.Unix(0, id.MtimeNS)}
+		for _, pinned := range d.cfg.DiskPinnedModels {
+			f.Pinned = f.Pinned || pinned == model
 		}
 		for _, server := range d.cfg.LlamaCPP.Servers {
 			_, ok := server.ModelPaths[model]
@@ -365,11 +426,31 @@ func (d *modelDisk) sync(ctx context.Context, desired wsproto.DiskSync) error {
 		return fmt.Errorf("disk copy lease must be 1..120 seconds")
 	}
 	for _, f := range desired.Fetches {
-		if f.Model == "" || strings.ToLower(filepath.Ext(f.Name)) != ".gguf" || f.Name != filepath.Base(f.SourcePath) || f.NodeID != d.cfg.NodeID || !d.managed(f.Directory) || filepath.Base(f.Name) != f.Name || f.Name == "." || f.Name == ".." || f.Identity.Size <= 0 || len(f.Identity.SHA256) != 64 {
+		invalid := f.Model == "" || f.NodeID != d.cfg.NodeID || !d.managed(f.Directory) || filepath.Base(f.Name) != f.Name || f.Name == "." || f.Name == ".."
+		if len(f.Files) == 0 {
+			invalid = invalid || strings.ToLower(filepath.Ext(f.Name)) != ".gguf" || f.Name != filepath.Base(f.SourcePath) || f.Identity.Size <= 0 || len(f.Identity.SHA256) != 64
+		} else {
+			invalid = invalid || f.Name != filepath.Base(f.SourcePath)
+			for _, file := range f.Files {
+				clean := filepath.Clean(filepath.FromSlash(file.Path))
+				if file.Path == "" || filepath.IsAbs(file.Path) || clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || len(file.Identity.SHA256) != 64 || file.Identity.Size <= 0 {
+					invalid = true
+				}
+			}
+		}
+		if invalid {
 			return fmt.Errorf("invalid disk fetch")
 		}
-		if _, e := hex.DecodeString(f.Identity.SHA256); e != nil {
-			return fmt.Errorf("invalid disk identity hash")
+		ids := []planner.DiskIdentity{f.Identity}
+		for _, file := range f.Files {
+			ids = append(ids, file.Identity)
+		}
+		for _, id := range ids {
+			if id.Size > 0 {
+				if _, e := hex.DecodeString(id.SHA256); e != nil {
+					return fmt.Errorf("invalid disk identity hash")
+				}
+			}
 		}
 	}
 	d.mu.Lock()
@@ -392,7 +473,7 @@ func (d *modelDisk) sync(ctx context.Context, desired wsproto.DiskSync) error {
 	same := policy == d.policy && len(wanted) == len(d.copies) && d.workerCtx != nil && d.workerCtx.Err() == nil
 	for k, c := range wanted {
 		old, ok := d.copies[k]
-		same = same && ok && old.Fetch == c.Fetch && old.State != "paused" && old.State != "failed"
+		same = same && ok && sameDiskFetch(old.Fetch, c.Fetch) && old.State != "paused" && old.State != "failed"
 	}
 	if same {
 		return d.saveLocked()
@@ -421,7 +502,7 @@ func (d *modelDisk) work(ctx context.Context, desired wsproto.DiskSync) {
 		err := d.fetch(ctx, f, desired)
 		d.mu.Lock()
 		c, ok := d.copies[diskCopyKey(f)]
-		if ok && c.Fetch == f {
+		if ok && sameDiskFetch(c.Fetch, f) {
 			if err == nil {
 				c.State = "complete"
 			} else if errors.Is(err, context.Canceled) {
@@ -456,6 +537,9 @@ func (d *modelDisk) check(ctx context.Context) error {
 	return nil
 }
 func (d *modelDisk) fetch(ctx context.Context, f planner.DiskFetch, desired wsproto.DiskSync) error {
+	if len(f.Files) > 0 {
+		return d.fetchDirectory(ctx, f)
+	}
 	if e := d.check(ctx); e != nil {
 		return e
 	}
@@ -572,7 +656,7 @@ func (d *modelDisk) fetch(ctx context.Context, f planner.DiskFetch, desired wspr
 		offset += int64(read)
 		d.mu.Lock()
 		c, ok := d.copies[diskCopyKey(f)]
-		if ok && c.Fetch == f {
+		if ok && sameDiskFetch(c.Fetch, f) {
 			c.Bytes = offset
 			c.State = "copying"
 			d.copies[diskCopyKey(f)] = c
@@ -618,12 +702,190 @@ func (d *modelDisk) fetch(ctx context.Context, f planner.DiskFetch, desired wspr
 	d.mu.Unlock()
 	return e
 }
+
+func (d *modelDisk) fetchDirectory(ctx context.Context, f planner.DiskFetch) error {
+	if err := d.check(ctx); err != nil {
+		return err
+	}
+	var sourceRoot string
+	for i, src := range d.cfg.ModelSources {
+		if fmt.Sprintf("source-%d", i) == f.SourceID {
+			root, err := d.sourceRoot(ctx, f.SourceID, src)
+			if err != nil {
+				return err
+			}
+			if diskSafePath(root, f.SourcePath, false) != nil {
+				return fmt.Errorf("source outside configured NAS root")
+			}
+			sourceRoot = root
+		}
+	}
+	if sourceRoot == "" {
+		return fmt.Errorf("configured model source unavailable")
+	}
+	if err := verifyDiskModelManifest(f.SourcePath, f.Files); err != nil {
+		return err
+	}
+	target := filepath.Join(f.Directory, f.Name)
+	if err := diskSafePath(f.Directory, target, true); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("destination already exists")
+	}
+	var total int64
+	for _, file := range f.Files {
+		total += file.Identity.Size
+	}
+	free, err := d.free(f.Directory)
+	if err != nil || free-d.cfg.DiskReserveBytes < total {
+		return fmt.Errorf("disk reserve prevents fetch")
+	}
+	stage, err := os.MkdirTemp(f.Directory, ".fluid-model-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	start := time.Now()
+	for _, file := range f.Files {
+		if err := d.check(ctx); err != nil {
+			return err
+		}
+		rel := filepath.Clean(filepath.FromSlash(file.Path))
+		source := filepath.Join(f.SourcePath, rel)
+		if diskSafePath(sourceRoot, source, false) != nil {
+			return fmt.Errorf("unsafe source model file")
+		}
+		before, err := diskIdentity(source)
+		if err != nil || before != file.Identity {
+			return fmt.Errorf("source identity changed")
+		}
+		dest := filepath.Join(stage, rel)
+		if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+			return err
+		}
+		in, err := os.Open(source)
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			in.Close()
+			return err
+		}
+		_, copyErr := io.CopyN(out, in, file.Identity.Size)
+		if copyErr == nil {
+			copyErr = out.Sync()
+		}
+		closeOutErr := out.Close()
+		closeInErr := in.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeOutErr != nil {
+			return closeOutErr
+		}
+		if closeInErr != nil {
+			return closeInErr
+		}
+		mt := time.Unix(0, file.Identity.MtimeNS)
+		if err := os.Chtimes(dest, mt, mt); err != nil {
+			return err
+		}
+		copied, err := diskIdentity(dest)
+		if err != nil || copied != file.Identity {
+			return fmt.Errorf("model verification failed")
+		}
+		after, err := diskIdentity(source)
+		if err != nil || after != file.Identity {
+			return fmt.Errorf("source changed during copy")
+		}
+	}
+	if err := verifyDiskModelManifest(f.SourcePath, f.Files); err != nil {
+		return err
+	}
+	if err := d.check(ctx); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("destination appeared during copy")
+	}
+	if err := os.Rename(stage, target); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if elapsed := d.elapsed(start); elapsed > 0 {
+		d.observeThroughputLocked(float64(total) / elapsed.Seconds())
+	}
+	err = d.saveLocked()
+	d.mu.Unlock()
+	return err
+}
+
+func verifyDiskModelManifest(root string, files []planner.DiskFetchFile) error {
+	want := make(map[string]bool, len(files))
+	for _, file := range files {
+		rel := filepath.Clean(filepath.FromSlash(file.Path))
+		if rel == "." || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || want[rel] {
+			return fmt.Errorf("invalid model directory manifest")
+		}
+		want[rel] = true
+	}
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("model directory contains symlink")
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("model directory contains non-regular file")
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil || !want[rel] {
+			return fmt.Errorf("model directory changed")
+		}
+		delete(want, rel)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(want) != 0 {
+		return fmt.Errorf("model directory changed")
+	}
+	return nil
+}
+
 func (d *modelDisk) evict(file planner.DiskFile, demand map[string]bool) error {
 	if d.guard != nil {
 		d.guard.Lock()
 		defer d.guard.Unlock()
 	}
-	if !d.managed(file.Directory) || diskSafePath(file.Directory, file.Path, false) != nil {
+	if !d.managed(file.Directory) {
+		return fmt.Errorf("eviction outside managed directory")
+	}
+	if file.ModelPath != "" {
+		modelPath := filepath.Clean(file.ModelPath)
+		asrPath := filepath.Join(file.Directory, "asr")
+		if (filepath.Dir(modelPath) != file.Directory && filepath.Dir(modelPath) != asrPath) || diskSafePath(file.Directory, modelPath, true) != nil {
+			return fmt.Errorf("eviction outside managed directory")
+		}
+		if _, err := os.Lstat(modelPath); errors.Is(err, os.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if diskSafePath(file.Directory, file.Path, false) != nil || !diskWithin(modelPath, file.Path) {
+			return fmt.Errorf("eviction outside managed directory")
+		}
+	} else if diskSafePath(file.Directory, file.Path, false) != nil {
 		return fmt.Errorf("eviction outside managed directory")
 	}
 	inv := d.inventory(context.Background())
@@ -631,6 +893,12 @@ func (d *modelDisk) evict(file planner.DiskFile, demand map[string]bool) error {
 	safe, _ := planner.DiskEvictions(inv, file.Directory, 1<<62, demand)
 	for _, x := range safe {
 		if x.Path == file.Path && x.Identity == file.Identity {
+			if file.ModelPath != "" {
+				if x.ModelPath != file.ModelPath {
+					continue
+				}
+				return os.RemoveAll(file.ModelPath)
+			}
 			return os.Remove(x.Path)
 		}
 	}
@@ -642,7 +910,7 @@ func sameDiskFetch(a, b planner.DiskFetch) bool {
 	b.Seconds = 0
 	a.Duration = capability.Distribution{}
 	b.Duration = capability.Distribution{}
-	return a == b
+	return reflect.DeepEqual(a, b)
 }
 
 // Each observed read/copy contributes its sample count and scatter.

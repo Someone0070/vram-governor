@@ -187,6 +187,46 @@ func TestDiskEvictionProtectsLastAdvertisedCopyAcrossDirectories(t *testing.T) {
 	}
 }
 
+func TestDiskEvictionTreatsModelDirectoryAsOneUnit(t *testing.T) {
+	dir := t.TempDir()
+	modelPath := filepath.Join(dir, "glm-ocr")
+	now := time.Now()
+	files := []DiskFile{
+		{Model: "glm-ocr", Path: filepath.Join(modelPath, "GLM-OCR-f16.gguf"), ModelPath: modelPath, Directory: dir, Managed: true, Identity: DiskIdentity{Size: 100}, LastUsed: now.Add(-time.Hour)},
+		{Model: "glm-ocr", Path: filepath.Join(modelPath, "mmproj-GLM-OCR-Q8_0.gguf"), ModelPath: modelPath, Directory: dir, Managed: true, Identity: DiskIdentity{Size: 50}, LastUsed: now},
+	}
+	inv := DiskInventory{Directories: []DiskDirectory{{Path: dir, FreeBytes: 0}}, Files: files}
+
+	got, ok := DiskEvictions(inv, dir, 100, nil)
+	if !ok || len(got) != 2 {
+		t.Fatalf("expected whole model unit, got %+v, ok=%v", got, ok)
+	}
+	got, ok = DiskEvictions(inv, dir, 151, nil)
+	if ok || len(got) != 2 {
+		t.Fatalf("expected unavailable space with the whole unit listed, got %+v, ok=%v", got, ok)
+	}
+	standalone := DiskFile{Model: "cold-single", Path: filepath.Join(dir, "cold-single.gguf"), Directory: dir, Managed: true, Identity: DiskIdentity{Size: 200}, LastUsed: now.Add(-30 * time.Minute)}
+	inv.Files = append(inv.Files, standalone)
+	got, ok = DiskEvictions(inv, dir, 200, nil)
+	if !ok || len(got) != 1 || got[0].Path != standalone.Path {
+		t.Fatalf("directory unit did not use its newest member timestamp: %+v, ok=%v", got, ok)
+	}
+	inv.Files = inv.Files[:2]
+
+	inv.Files[0].Advertised = true
+	inv.Files[1].Advertised = true
+	if got, ok := DiskEvictions(inv, dir, 1, nil); ok || len(got) != 0 {
+		t.Fatalf("evicted only advertised directory unit: %+v, ok=%v", got, ok)
+	}
+
+	inv.Files[0].Advertised = false
+	inv.Files[1].Advertised = false
+	inv.Files[1].Loaded = true
+	if got, ok := DiskEvictions(inv, dir, 1, nil); ok || len(got) != 0 {
+		t.Fatalf("loaded member did not protect whole model unit: %+v, ok=%v", got, ok)
+	}
+}
+
 // An unconfigured inventory (no directories, no files) is unknown, not absent:
 // it must not remove on-demand instance candidates (production 2026-10-22).
 func TestAttachDiskUnconfiguredInventoryKeepsCandidates(t *testing.T) {
