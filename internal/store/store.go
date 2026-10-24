@@ -1,7 +1,6 @@
 // Package store defines the controller's persistence interfaces. MemoryStore
 // supports deterministic development; PostgresWorkloadStore implements the
-// aggregate production store defined by the ordered migrations/0001 through
-// 0036 (ending at 0036_workload_payload_retention.sql).
+// aggregate production store defined by the ordered migrations in migrations/.
 package store
 
 import (
@@ -20,6 +19,7 @@ import (
 )
 
 var ErrNotFound = errors.New("store: not found")
+var ErrNodeTunnelRangeExhausted = errors.New("store: node runtime tunnel port range exhausted")
 
 var ErrLLMCheckpointConflict = errors.New("store: llm checkpoint operation conflict")
 
@@ -872,6 +872,42 @@ type NodeEnrollmentStore interface {
 	RevokeNodeEnrollment(ctx context.Context, nodeID string) error
 }
 
+type NodeJoinCode struct {
+	Hash, CertSHA256  string
+	ExpiresAt         time.Time
+	UsedAt, RevokedAt *time.Time
+	Failures          int
+}
+
+type NodeJoinCodeStore interface {
+	CreateNodeJoinCode(context.Context, *NodeJoinCode) error
+	ListNodeJoinCodes(context.Context) ([]NodeJoinCode, error)
+	RevokeNodeJoinCode(context.Context, string, time.Time) error
+	ConsumeNodeJoinCode(context.Context, string, time.Time) (*NodeJoinCode, error)
+	RecordNodeJoinFailure(context.Context, string, int, time.Time, time.Time) (int, error)
+	NodeJoinLocked(context.Context, string, time.Time) (bool, error)
+	AllocateNodeRuntimeTunnelRange(context.Context, string) (NodeRuntimeTunnelRange, error)
+}
+
+type NodeRuntimeTunnelRange struct {
+	Start int `json:"start"`
+	End   int `json:"end"`
+}
+
+type NodeSetupPlan struct {
+	NodeID         string
+	IdempotencyKey string
+	RequestDigest  string
+	Issuer         string
+	Body           json.RawMessage
+	CreatedAt      time.Time
+}
+
+type NodeSetupPlanStore interface {
+	CreateNodeSetupPlan(context.Context, *NodeSetupPlan) (*NodeSetupPlan, bool, error)
+	GetLatestNodeSetupPlan(context.Context, string) (*NodeSetupPlan, error)
+}
+
 // CreatorStudioStore persists immutable logical profiles and advisory working
 // sets. RuntimeProfile insertion must reject a changed digest for an existing
 // profile_id + version instead of silently redefining calibration identity.
@@ -895,6 +931,8 @@ type Store interface {
 	IncidentStore
 	BrowserSessionStore
 	NodeEnrollmentStore
+	NodeJoinCodeStore
+	NodeSetupPlanStore
 	CreatorStudioStore
 }
 

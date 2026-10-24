@@ -63,6 +63,8 @@ func TestDedicatedControllerTemplateMaterializesAsProductionConfig(t *testing.T)
 		"__CMP170_VIDEO_MODEL__":            "video-model.safetensors",
 		"__OPENROUTER_MODEL__":              "example/free-model",
 		"__OPENROUTER_PROVIDER__":           "example",
+		"__RUNTIME_TUNNEL_SSH_HOST__":       "tunnel.example.test",
+		"__RUNTIME_TUNNEL_SSH_HOST_KEY__":   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 	}
 	digest := strings.Repeat("ab", 32)
 	placeholder := regexp.MustCompile(`__[A-Z0-9_]+__`)

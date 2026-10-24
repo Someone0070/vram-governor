@@ -61,6 +61,7 @@ type Server struct {
 	adminNets                  []*net.IPNet
 	authSessions               store.BrowserSessionStore
 	enrollments                store.NodeEnrollmentStore
+	joinStore                  store.NodeJoinCodeStore
 	commandSecret              []byte
 	checkpointProofMu          sync.Mutex
 	checkpointProofNonces      map[string]string
@@ -116,6 +117,9 @@ type Server struct {
 	mux              *http.ServeMux
 
 	modelReconnectDeadlines map[string]time.Time
+	joinCodeMu              sync.Mutex
+	nodeSetupMu             sync.Mutex
+	nodeSetupPlans          map[string]*nodeSetupPlan
 }
 
 func (s *Server) SetHangRecovery(nodeID string, controller interface {
@@ -179,7 +183,7 @@ func NewServer(cfg *Config, log *slog.Logger, backing store.Store, jobsMgr *jobs
 		commandSecret = os.Getenv(cfg.Auth.CommandSigningSecretEnv)
 	}
 	recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, log: log, nodes: backing, engines: backing, profiles: backing, jobs: jobsMgr, workloadStore: backing, incidentStore: backing, authSessions: backing, enrollments: backing, commandSecret: []byte(commandSecret), checkpointProofNonces: make(map[string]string), checkpointProofIssuedAt: make(map[string]time.Time), checkpointProofSessions: make(map[string]string), checkpointProofHighWater: make(map[string]uint64), checkpointProofFences: make(map[string]uint64), checkpointProofGenerations: make(map[string]uint64), nodeConnections: make(map[string]*nodeConnection), nodeRecoveryTimers: make(map[string]*nodeRecoveryTimer), recoveryReadFailures: make(map[string]int), activeConnections: make(map[*nodeConnection]struct{}), recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel, telemetryHistory: make(map[string][]telemetrySnapshot), mux: http.NewServeMux()}
+	s := &Server{cfg: cfg, log: log, nodes: backing, engines: backing, profiles: backing, jobs: jobsMgr, workloadStore: backing, incidentStore: backing, authSessions: backing, enrollments: backing, joinStore: backing, commandSecret: []byte(commandSecret), checkpointProofNonces: make(map[string]string), checkpointProofIssuedAt: make(map[string]time.Time), checkpointProofSessions: make(map[string]string), checkpointProofHighWater: make(map[string]uint64), checkpointProofFences: make(map[string]uint64), checkpointProofGenerations: make(map[string]uint64), nodeConnections: make(map[string]*nodeConnection), nodeRecoveryTimers: make(map[string]*nodeRecoveryTimer), recoveryReadFailures: make(map[string]int), activeConnections: make(map[*nodeConnection]struct{}), recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel, telemetryHistory: make(map[string][]telemetrySnapshot), nodeSetupPlans: make(map[string]*nodeSetupPlan), mux: http.NewServeMux()}
 	s.powerActions = make(map[string]powerActionRecord)
 	if cfg.Workloads.Checkpoint.Enabled && cfg.Workloads.Checkpoint.Root != "" {
 		s.checkpointProofNoncePath = filepath.Join(cfg.Workloads.Checkpoint.Root, ".proof-nonces.json")

@@ -1,0 +1,9 @@
+# Shell scripts, installers and deploy files run on Linux: always LF in the
+# repository whatever the editor or tool (Windows checkouts produced CRLF).
+*.sh text eol=lf
+*.py text eol=lf
+scripts/** text eol=lf
+deploy/** text eol=lf
+migrations/*.sql text eol=lf
+*.service text eol=lf
+*.socket text eol=lf

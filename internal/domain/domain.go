@@ -445,6 +445,7 @@ type LogEntry struct {
 type Node struct {
 	ID                         string                `json:"id"`
 	Name                       string                `json:"name"`
+	SetupStatus                string                `json:"setup_status,omitempty"`
 	CapabilityVersion          string                `json:"capability_version,omitempty"`
 	Capabilities               ResidencyCapabilities `json:"capabilities"`
 	Capacity                   CapacityBudget        `json:"capacity"`

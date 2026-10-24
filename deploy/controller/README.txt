@@ -32,5 +32,16 @@ Quick start
      sudo -u vram-governor /usr/local/libexec/vram-governor/apply-migrations.sh
      sudo systemctl enable --now vram-governor-controller
 
+For node joins, replace the runtime-tunnel SSH host and public host-key
+placeholders with the controller's reachable SSH endpoint and pinned host key.
+Configure sshd to accept the `vram-governor` account for reverse forwards.
+Point its `AuthorizedKeysFile` at the configured
+`runtime_tunnel_authorized_keys_file`, set `AllowTcpForwarding remote` and
+`PermitListen 127.0.0.1:*` for that account, and keep its shell noninteractive.
+Each appended key also pins allowed listen ports and forces the deny-command.
+Build and install the public node assets at the configured node_assets_dir with
+`scripts/build-node-join-assets.sh`; the join code and node credentials are
+issued dynamically and are never stored in the asset bundle.
+
 The validation helper and systemd ExecStartPre refuse unresolved placeholders,
 weak node-command secrets, or application-invalid production configuration.

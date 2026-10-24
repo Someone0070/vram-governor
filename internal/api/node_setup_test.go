@@ -1,0 +1,152 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+	"vram-governor/internal/domain"
+	"vram-governor/internal/planner"
+)
+
+func TestEmbeddedNodeSetupPackDefinitionsMatchDeploymentManifests(t *testing.T) {
+	root := filepath.Join("..", "..", "deploy", "packs")
+	for _, name := range []string{"llm", "speech", "comfy"} {
+		b, err := os.ReadFile(filepath.Join(root, name, "pack.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var source setupPackDefinition
+		if err := yaml.Unmarshal(b, &source); err != nil {
+			t.Fatal(err)
+		}
+		var embedded setupPackDefinition
+		for _, candidate := range readSetupPackDefinitions() {
+			if candidate.Name == name {
+				embedded = candidate
+			}
+		}
+		if source.Name != name {
+			t.Fatalf("unexpected deployment pack: %+v", source)
+		}
+		if source.Status == "not_implemented" {
+			if embedded.Name != "" {
+				t.Fatalf("unimplemented pack %q became installable", name)
+			}
+			continue
+		}
+		if embedded.Name != source.Name || embedded.Status != source.Status || strings.Join(embedded.RequiredGPUVendors, ",") != strings.Join(source.RequiredGPUVendors, ",") {
+			t.Fatalf("embedded pack %q differs from deploy/packs manifest: source=%+v embedded=%+v", name, source, embedded)
+		}
+	}
+}
+
+func setupNodeForSetup(t *testing.T, srv *Server, nodeID, vendor string, vram int64) {
+	t.Helper()
+	node := &domain.Node{ID: nodeID, Name: nodeID, SetupStatus: "needs_setup", MaxAcceleratorsPerWorkload: 1, Accelerators: []domain.Accelerator{{ID: nodeID + "-gpu0", NodeID: nodeID, Vendor: vendor, VRAMTotalMB: vram}}}
+	if _, err := srv.nodes.UpsertNode(context.Background(), node); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func adminSetupRequest(srv *Server, method, path string, body []byte, key string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer admin-token")
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestNodeSetupListsOnlyGPUCompatiblePacksAndModelsThatFit(t *testing.T) {
+	srv, _, cancel := testServer(t)
+	defer cancel()
+	setupNodeForSetup(t, srv, "setup-node", "amd", 16000)
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "model-source", Sources: []planner.DiskSource{{ID: "source", Reachable: true, Files: []planner.DiskFile{{Model: "small", Path: "/models/small.gguf", Identity: planner.DiskIdentity{Size: 8 << 30}}, {Model: "large", Path: "/models/large.gguf", Identity: planner.DiskIdentity{Size: 20 << 30}}}}}})
+	response := adminSetupRequest(srv, http.MethodGet, "/admin/api/nodes/setup-node/setup", nil, "")
+	if response.Code != 200 {
+		t.Fatalf("GET setup: %d %s", response.Code, response.Body.String())
+	}
+	var got struct {
+		Available []struct {
+			Name   string       `json:"name"`
+			Models []setupModel `json:"models"`
+		} `json:"available_packs"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]map[string]bool{}
+	for _, p := range got.Available {
+		seen[p.Name] = map[string]bool{}
+		for _, m := range p.Models {
+			seen[p.Name][m.Name] = true
+		}
+	}
+	if seen["speech"] != nil || seen["llm"] == nil || seen["comfy"] != nil {
+		t.Fatalf("GPU pack filtering failed: %+v", seen)
+	}
+	if !seen["llm"]["small"] || seen["llm"]["large"] {
+		t.Fatalf("model VRAM fit filtering failed: %+v", seen["llm"])
+	}
+}
+
+func TestNodeSetupQueuesDiskSyncBeforeInstallAndIsIdempotent(t *testing.T) {
+	srv, _, cancel := testServer(t)
+	defer cancel()
+	srv.commandSecret = bytes.Repeat([]byte("s"), 32)
+	setupNodeForSetup(t, srv, "setup-node", "nvidia", 16000)
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "setup-node", Directories: []planner.DiskDirectory{{Path: "/models", FreeBytes: 100 << 30}}})
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "source-node", Sources: []planner.DiskSource{{ID: "configured-source", Reachable: true, Files: []planner.DiskFile{{Model: "small", Path: "/source/small.gguf", Identity: planner.DiskIdentity{Size: 8 << 30, SHA256: "sample"}}}}}})
+	body, _ := json.Marshal(map[string]any{"packs": []any{map[string]any{"name": "llm", "models": []string{"small"}}}})
+	first := adminSetupRequest(srv, http.MethodPost, "/admin/api/nodes/setup-node/setup", body, "setup-key")
+	if first.Code != 202 {
+		t.Fatalf("POST setup: %d %s", first.Code, first.Body.String())
+	}
+	commands, err := srv.workloadStore.ListNodeCommands(context.Background(), "setup-node", 20)
+	if err != nil || len(commands) != 1 || commands[0].Command != "disk_sync" {
+		t.Fatalf("expected sync first: %#v err=%v", commands, err)
+	}
+	srv.nodeSetupMu.Lock()
+	srv.nodeSetupPlans = make(map[string]*nodeSetupPlan) // simulate a controller process restart; durable plan is reloaded on GET
+	srv.nodeSetupMu.Unlock()
+	srv.workloads.ObserveDisk(planner.DiskInventory{NodeID: "setup-node", Directories: []planner.DiskDirectory{{Path: "/models", FreeBytes: 90 << 30}}, Files: []planner.DiskFile{{Model: "small", Path: "/models/small.gguf", Identity: planner.DiskIdentity{Size: 8 << 30, SHA256: "sample"}}}})
+	progress := adminSetupRequest(srv, http.MethodGet, "/admin/api/nodes/setup-node/setup", nil, "")
+	if progress.Code != 200 {
+		t.Fatalf("GET progress: %d %s", progress.Code, progress.Body.String())
+	}
+	commands, err = srv.workloadStore.ListNodeCommands(context.Background(), "setup-node", 20)
+	if err != nil || len(commands) != 2 {
+		t.Fatalf("expected sync and install: %#v err=%v", commands, err)
+	}
+	var syncCommand, installCommand *domain.NodeCommand
+	for _, command := range commands {
+		if command.Command == "disk_sync" {
+			syncCommand = command
+		}
+		if command.Command == "install_pack" {
+			installCommand = command
+		}
+	}
+	if syncCommand == nil || installCommand == nil || syncCommand.CreatedAt.After(installCommand.CreatedAt) {
+		t.Fatalf("sync/install order wrong: %+v", commands)
+	}
+	replay := adminSetupRequest(srv, http.MethodPost, "/admin/api/nodes/setup-node/setup", body, "setup-key")
+	if replay.Code != 202 {
+		t.Fatalf("idempotent replay: %d %s", replay.Code, replay.Body.String())
+	}
+	commands, _ = srv.workloadStore.ListNodeCommands(context.Background(), "setup-node", 20)
+	if len(commands) != 2 {
+		t.Fatalf("replay duplicated commands: %d", len(commands))
+	}
+}

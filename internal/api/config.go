@@ -57,17 +57,23 @@ type Config struct {
 		WebhookURL string `yaml:"webhook_url"`
 	} `yaml:"alerts"`
 	// Exact deterministic answers: default TTL 1h, default LRU budget 64 MiB.
-	DuplicateCacheTTL     string `yaml:"duplicate_cache_ttl"`
-	DuplicateCacheBytes   int64  `yaml:"duplicate_cache_bytes"`
-	CoreSocketPath        string `yaml:"core_socket_path"`
-	HoldUnattachedSeconds int    `yaml:"hold_unattached_seconds"`
-	HeldAnswerTTL         string `yaml:"held_answer_ttl"`
-	ListenAddr            string `yaml:"listen_addr"`
-	LogLevel              string `yaml:"log_level"`
-	DatabaseURL           string `yaml:"database_url"`
-	Production            bool   `yaml:"production"`
-	TLSCertFile           string `yaml:"tls_cert_file"`
-	TLSKeyFile            string `yaml:"tls_key_file"`
+	DuplicateCacheTTL               string `yaml:"duplicate_cache_ttl"`
+	DuplicateCacheBytes             int64  `yaml:"duplicate_cache_bytes"`
+	CoreSocketPath                  string `yaml:"core_socket_path"`
+	HoldUnattachedSeconds           int    `yaml:"hold_unattached_seconds"`
+	HeldAnswerTTL                   string `yaml:"held_answer_ttl"`
+	ListenAddr                      string `yaml:"listen_addr"`
+	LogLevel                        string `yaml:"log_level"`
+	DatabaseURL                     string `yaml:"database_url"`
+	Production                      bool   `yaml:"production"`
+	TLSCertFile                     string `yaml:"tls_cert_file"`
+	TLSKeyFile                      string `yaml:"tls_key_file"`
+	NodeAssetsDir                   string `yaml:"node_assets_dir"`
+	RuntimeTunnelAuthorizedKeysFile string `yaml:"runtime_tunnel_authorized_keys_file"`
+	RuntimeTunnelSSHUser            string `yaml:"runtime_tunnel_ssh_user"`
+	RuntimeTunnelSSHHost            string `yaml:"runtime_tunnel_ssh_host"`
+	RuntimeTunnelSSHPort            int    `yaml:"runtime_tunnel_ssh_port"`
+	RuntimeTunnelSSHHostKey         string `yaml:"runtime_tunnel_ssh_host_key"`
 
 	// Auth defines scoped identities for every security plane. SharedToken is
 	// retained only for development compatibility and is forbidden in production.

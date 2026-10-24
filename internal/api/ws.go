@@ -1442,6 +1442,9 @@ func (s *Server) registerNodeWithPlan(ctx context.Context, plan *registrationPla
 		n.SchedulingState = existing.SchedulingState
 		n.Desired = existing.Desired
 		n.PriorityTier = existing.PriorityTier
+		n.SetupStatus = existing.SetupStatus
+	} else if enrollment, enrollmentErr := s.enrollments.GetNodeEnrollment(ctx, reg.NodeID); enrollmentErr == nil && enrollment.Status == "active" {
+		n.SetupStatus = "needs_setup"
 	}
 	stored, err := s.nodes.UpsertNode(ctx, n)
 	if err != nil {

@@ -60,6 +60,11 @@ type MemoryStore struct {
 	targetPolicyOverrides      map[string]*domain.TargetPolicyOverride
 	browserSessions            map[string]*domain.BrowserSession
 	nodeEnrollments            map[string]*domain.NodeEnrollment
+	nodeJoinCodes              map[string]*NodeJoinCode
+	nodeJoinFailures           map[string]int
+	nodeJoinLocks              map[string]time.Time
+	nodeTunnelRanges           map[string]NodeRuntimeTunnelRange
+	nodeSetupPlans             map[string]*NodeSetupPlan
 	runtimeProfiles            map[string]*domain.RuntimeProfile
 	workingSets                map[string]*domain.WorkingSet
 	modelCapacities            map[string]*ModelCapacity
@@ -97,6 +102,11 @@ func NewMemoryStore() *MemoryStore {
 		targetPolicyOverrides:      make(map[string]*domain.TargetPolicyOverride),
 		browserSessions:            make(map[string]*domain.BrowserSession),
 		nodeEnrollments:            make(map[string]*domain.NodeEnrollment),
+		nodeJoinCodes:              make(map[string]*NodeJoinCode),
+		nodeJoinFailures:           make(map[string]int),
+		nodeJoinLocks:              make(map[string]time.Time),
+		nodeTunnelRanges:           make(map[string]NodeRuntimeTunnelRange),
+		nodeSetupPlans:             make(map[string]*NodeSetupPlan),
 		runtimeProfiles:            make(map[string]*domain.RuntimeProfile),
 		workingSets:                make(map[string]*domain.WorkingSet),
 		modelCapacities:            make(map[string]*ModelCapacity),
