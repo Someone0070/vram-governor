@@ -2516,6 +2516,96 @@ type countingReleaseMemoryStore struct {
 	calls    int
 }
 
+type recordingReleaseMemoryStore struct {
+	*store.MemoryStore
+	releaseCalls int
+}
+
+func (s *recordingReleaseMemoryStore) ReleaseAcceleratorLease(ctx context.Context, acceleratorID, workloadID string, fencingToken int64) error {
+	s.releaseCalls++
+	return s.MemoryStore.ReleaseAcceleratorLease(ctx, acceleratorID, workloadID, fencingToken)
+}
+
+func TestLeaseCleanupRetryPreservesLeaseUsedByActivePlacement(t *testing.T) {
+	ctx := context.Background()
+	mgr, _, target, _ := overcommitFixture(t)
+	backing := &recordingReleaseMemoryStore{MemoryStore: mgr.store.(*store.MemoryStore)}
+	mgr.store = backing
+	mgr.leaseTTL = 90 * time.Millisecond
+	target.Slots = 2
+	mgr.RegisterTarget(target)
+	otherTarget := target
+	otherTarget.ID = "triple-alias"
+	mgr.RegisterTarget(otherTarget)
+
+	first, acquired, reason, err := mgr.reserveTarget(ctx, target, &domain.Workload{Request: domain.WorkloadRequest{ID: "lease-first"}}, Requirements{Model: "27b", ContextTokens: 1024})
+	if err != nil || !acquired || first == nil {
+		t.Fatalf("first placement: acquired=%v reason=%q err=%v", acquired, reason, err)
+	}
+	remaining := &targetReservation{targetID: otherTarget.ID, workloadID: "lease-remaining", lease: first.lease}
+	mgr.placementMu.Lock()
+	mgr.activePlacements[remaining.workloadID] = activePlacement{workloadID: remaining.workloadID, targetID: otherTarget.ID, acceleratorID: target.AcceleratorID, model: "27b", contextTokens: 2048, owner: remaining}
+	mgr.targetActive[otherTarget.ID] = 1
+	mgr.targetLeases[otherTarget.ID] = first.lease
+	mgr.placementMu.Unlock()
+	if remaining.lease.WorkloadID != first.workloadID {
+		t.Fatalf("shared lease owner changed unexpectedly: got %q want first holder %q", remaining.lease.WorkloadID, first.workloadID)
+	}
+	if err := mgr.releaseTarget(ctx, first); err != nil {
+		t.Fatalf("release first placement: %v", err)
+	}
+	if backing.releaseCalls != 0 {
+		t.Fatalf("non-last placement issued durable release: calls=%d", backing.releaseCalls)
+	}
+
+	now := time.Now().UTC()
+	intent := &domain.AcceleratorLeaseCleanupIntent{
+		AcceleratorID: first.lease.AcceleratorID, Owner: first.lease.WorkloadID,
+		FencingToken: first.lease.FencingToken, Attempts: 1, CreatedAt: now,
+		UpdatedAt: now, NextRetryAt: func() *time.Time { due := now.Add(-time.Second); return &due }(),
+	}
+	if _, err := backing.RecordAcceleratorLeaseCleanupIntent(ctx, intent); err != nil {
+		t.Fatalf("record exact cleanup intent: %v", err)
+	}
+
+	mgr.retryAcceleratorLeaseCleanupIntents(ctx)
+	if backing.releaseCalls != 0 {
+		t.Fatalf("cleanup retry deleted a lease still held by another placement: calls=%d", backing.releaseCalls)
+	}
+	current, err := backing.GetAcceleratorLease(ctx, first.lease.AcceleratorID)
+	if err != nil || current == nil || current.FencingToken != first.lease.FencingToken {
+		t.Fatalf("shared lease disappeared during remaining placement: lease=%+v err=%v", current, err)
+	}
+	keeperCtx, stopKeeper, keeperErrors := mgr.startLeaseKeeper(ctx, remaining.lease)
+	defer stopKeeper()
+	time.Sleep(250 * time.Millisecond)
+	if err := keeperCtx.Err(); err != nil {
+		t.Fatalf("remaining placement lease keeper stopped unexpectedly: %v", err)
+	}
+	select {
+	case err := <-keeperErrors:
+		t.Fatalf("remaining placement could not renew shared lease: %v", err)
+	default:
+	}
+	current, err = backing.GetAcceleratorLease(ctx, first.lease.AcceleratorID)
+	if err != nil || current == nil || !current.ExpiresAt.After(time.Now().UTC().Add(20*time.Millisecond)) {
+		t.Fatalf("remaining placement did not keep shared lease alive: lease=%+v err=%v", current, err)
+	}
+
+	stopKeeper()
+	if err := mgr.releaseTarget(ctx, remaining); err != nil {
+		t.Fatalf("release last placement: %v", err)
+	}
+	intent.NextRetryAt = nil
+	if _, err := backing.RecordAcceleratorLeaseCleanupIntent(ctx, intent); err != nil {
+		t.Fatalf("make cleanup retry due: %v", err)
+	}
+	mgr.retryAcceleratorLeaseCleanupIntents(ctx)
+	if _, err := backing.GetAcceleratorLease(ctx, first.lease.AcceleratorID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("last placement release left lease behind: err=%v", err)
+	}
+}
+
 type failingCleanupIntentStore struct{ store.WorkloadStore }
 
 func (s *failingCleanupIntentStore) RecordAcceleratorLeaseCleanupIntent(context.Context, *domain.AcceleratorLeaseCleanupIntent) (*domain.AcceleratorLeaseCleanupIntent, error) {

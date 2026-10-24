@@ -80,6 +80,7 @@ type Manager struct {
 	targetActive                   map[string]int
 	targetLeases                   map[string]*domain.AcceleratorLease
 	activePlacements               map[string]activePlacement
+	leaseReleaseInFlight           map[string]int
 	admissionEFT                   atomic.Pointer[admissionEFTSnapshot]
 	poolRuntime                    map[string]poolRuntimeUsage
 	poolProgress                   map[string]placementProgressSample
@@ -290,7 +291,7 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 		log:     log, store: backing, leaseTTL: leaseTTL, startedAt: time.Now().UTC(),
 		adapters: make(map[string]Adapter), targets: make(map[string]Target), retiredTargets: make(map[string]Target), runtimeRouteMaintenance: make(map[string]map[string]bool), targetGenerations: make(map[string]uint64),
 		cancels: make(map[string]context.CancelFunc), cancelling: make(map[string]struct{}), pendingStreams: make(map[string]*pendingStream), streamSessions: make(map[string]*streamSession), subscribers: make(map[chan domain.AuditEvent]struct{}),
-		kick: make(chan struct{}, 1), targetActive: make(map[string]int), targetLeases: make(map[string]*domain.AcceleratorLease), activePlacements: make(map[string]activePlacement), targetReleasedAt: make(map[string]time.Time), targetAdvertisedAt: make(map[string]time.Time), reservations: make(map[string]*targetReservation),
+		kick: make(chan struct{}, 1), targetActive: make(map[string]int), targetLeases: make(map[string]*domain.AcceleratorLease), activePlacements: make(map[string]activePlacement), leaseReleaseInFlight: make(map[string]int), targetReleasedAt: make(map[string]time.Time), targetAdvertisedAt: make(map[string]time.Time), reservations: make(map[string]*targetReservation),
 		powerProfileInFlight:     make(map[string]chan struct{}),
 		managedGPUPerformance:    make(map[string]struct{}),
 		pendingGPUIdleReconcile:  make(map[string]bool),
@@ -1257,6 +1258,15 @@ func (m *Manager) retryAcceleratorLeaseCleanupIntents(ctx context.Context) {
 		if intent == nil {
 			continue
 		}
+		if !m.beginLeaseCleanupRetry(intent.AcceleratorID) {
+			// The intent may predate a placement that adopted this shared lease.
+			// Keep it pending until that placement releases the accelerator.
+			scheduleLeaseCleanupRetry(intent, fmt.Errorf("accelerator lease is still used by another active placement or release"))
+			recordCtx, recordCancel := leaseCleanupContext(ctx)
+			_, _ = m.store.RecordAcceleratorLeaseCleanupIntent(recordCtx, intent)
+			recordCancel()
+			continue
+		}
 		lease := &domain.AcceleratorLease{AcceleratorID: intent.AcceleratorID, WorkloadID: intent.Owner, FencingToken: intent.FencingToken}
 		var releaseErr error
 		if intent.TerminalDisposition != "" {
@@ -1269,6 +1279,7 @@ func (m *Manager) retryAcceleratorLeaseCleanupIntents(ctx context.Context) {
 			scheduleLeaseCleanupRetry(&retryIntent, nil)
 			releaseErr = m.rollbackAcceleratorLeaseWithPreparedIntent(ctx, lease, intent.Owner, false, &retryIntent)
 		}
+		m.endLeaseRelease(intent.AcceleratorID)
 		if releaseErr != nil {
 			// A durable intent means the exact release is still outstanding;
 			// terminal continuation must wait for a later successful/confirmed
@@ -3788,24 +3799,29 @@ func (m *Manager) cleanupCheckpointOperation(ctx context.Context, op *store.LLMC
 		}
 		op = stopped
 	}
-	if releaseErr := m.rollbackAcceleratorLease(ctx, lease, lease.WorkloadID); releaseErr != nil {
-		// The physical backend stop was already durably recorded above.  A
-		// transient lease-store failure cannot roll that boundary back to
-		// failed: doing so would make a restart issue a second backend cancel
-		// or lose the fact that admission may safely wait only on the lease
-		// release.  Keep the stopped row authoritative and let the generic
-		// exact-fence cleanup intent/periodic pass retry the idempotent release.
-		pendingMessage := fmt.Sprintf("lease release pending after confirmed stop: %v", releaseErr)
-		if len(pendingMessage) > 2048 {
-			pendingMessage = pendingMessage[:2048]
+	if m.beginLeaseRelease(lease.AcceleratorID, op.WorkloadID, lease.WorkloadID) {
+		releaseErr := m.rollbackAcceleratorLease(ctx, lease, lease.WorkloadID)
+		m.endLeaseRelease(lease.AcceleratorID)
+		if releaseErr != nil {
+			// The physical backend stop was already durably recorded above.  A
+			// transient lease-store failure cannot roll that boundary back to
+			// failed: doing so would make a restart issue a second backend cancel
+			// or lose the fact that admission may safely wait only on the lease
+			// release.  Keep the stopped row authoritative and let the generic
+			// exact-fence cleanup intent/periodic pass retry the idempotent release.
+			pendingMessage := fmt.Sprintf("lease release pending after confirmed stop: %v", releaseErr)
+			if len(pendingMessage) > 2048 {
+				pendingMessage = pendingMessage[:2048]
+			}
+			if stopped, markErr := m.recordCheckpointCleanupState(ctx, op.ID, "stopped", handle, target, lease, op.CleanupTerminalDisposition, pendingMessage); markErr == nil && stopped != nil {
+				op = stopped
+			} else if markErr != nil {
+				m.log.Warn("checkpoint cleanup stopped marker could not retain release diagnostic", "operation_id", op.ID, "error", markErr)
+			}
+			return fmt.Errorf("checkpoint cleanup lease release remains pending after confirmed stop: %w", releaseErr)
 		}
-		if stopped, markErr := m.recordCheckpointCleanupState(ctx, op.ID, "stopped", handle, target, lease, op.CleanupTerminalDisposition, pendingMessage); markErr == nil && stopped != nil {
-			op = stopped
-		} else if markErr != nil {
-			m.log.Warn("checkpoint cleanup stopped marker could not retain release diagnostic", "operation_id", op.ID, "error", markErr)
-		}
-		return fmt.Errorf("checkpoint cleanup lease release remains pending after confirmed stop: %w", releaseErr)
 	}
+
 	if _, markErr := m.recordCheckpointCleanupState(ctx, op.ID, "confirmed", handle, target, lease, op.CleanupTerminalDisposition, op.CleanupMessage); markErr != nil {
 		return markErr
 	}
@@ -4258,28 +4274,35 @@ func (m *Manager) cancelCheckpointRecoveryHandle(ctx context.Context, op *store.
 			op = stopped
 		}
 	}
-	if err := m.rollbackAcceleratorLease(cleanupCtx, lease, lease.WorkloadID); err != nil {
-		cleanupErr := fmt.Errorf("release restored fence after confirmed stop: %w", err)
-		// The stopped marker is authoritative.  Keep RecoveryState retryable as
-		// well: changing it to failed here sends restart recovery back through
-		// the physical-cancel branch and can duplicate the node operation.
-		if operations, ok := m.store.(store.LLMCheckpointOperationStore); ok {
-			if current, getErr := operations.GetLLMCheckpointOperation(cleanupCtx, op.ID); getErr == nil && current.CleanupState == "stopped" {
-				if _, markErr := m.recordCheckpointCleanupState(cleanupCtx, op.ID, "stopped", handle, target, lease, current.CleanupTerminalDisposition, "lease release pending after confirmed stop: "+err.Error()); markErr != nil {
-					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record stopped checkpoint cleanup: %w", markErr))
+	releaseLease := m.beginLeaseRelease(lease.AcceleratorID, op.WorkloadID, lease.WorkloadID)
+	if releaseLease {
+		err := m.rollbackAcceleratorLease(cleanupCtx, lease, lease.WorkloadID)
+		m.endLeaseRelease(lease.AcceleratorID)
+		if err != nil {
+			cleanupErr := fmt.Errorf("release restored fence after confirmed stop: %w", err)
+			// The stopped marker is authoritative.  Keep RecoveryState retryable as
+			// well: changing it to failed here sends restart recovery back through
+			// the physical-cancel branch and can duplicate the node operation.
+			if operations, ok := m.store.(store.LLMCheckpointOperationStore); ok {
+				if current, getErr := operations.GetLLMCheckpointOperation(cleanupCtx, op.ID); getErr == nil && current.CleanupState == "stopped" {
+					if _, markErr := m.recordCheckpointCleanupState(cleanupCtx, op.ID, "stopped", handle, target, lease, current.CleanupTerminalDisposition, "lease release pending after confirmed stop: "+err.Error()); markErr != nil {
+						cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record stopped checkpoint cleanup: %w", markErr))
+					}
+				} else if markErr := m.markCheckpointRecoveryIntentFailed(cleanupCtx, op.ID, cleanupErr); markErr != nil {
+					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record failed checkpoint lease cleanup: %w", markErr))
 				}
 			} else if markErr := m.markCheckpointRecoveryIntentFailed(cleanupCtx, op.ID, cleanupErr); markErr != nil {
 				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record failed checkpoint lease cleanup: %w", markErr))
 			}
-		} else if markErr := m.markCheckpointRecoveryIntentFailed(cleanupCtx, op.ID, cleanupErr); markErr != nil {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record failed checkpoint lease cleanup: %w", markErr))
+			return cleanupErr
 		}
-		return cleanupErr
 	}
 	if _, markErr := m.recordCheckpointCleanupState(cleanupCtx, op.ID, "confirmed", handle, target, lease, op.CleanupTerminalDisposition, op.CleanupMessage); markErr != nil {
 		return markErr
 	}
-	m.clearCheckpointCompensationLease(lease, lease.WorkloadID, target.ID)
+	if releaseLease {
+		m.clearCheckpointCompensationLease(lease, lease.WorkloadID, target.ID)
+	}
 	return nil
 }
 
@@ -9040,7 +9063,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 				return nil, false, fmt.Sprintf("model accelerator limit %d reached", modelLimit), nil
 			}
 		}
-		if lease := m.targetLeases[target.ID]; lease != nil {
+		if lease := m.targetLeases[target.ID]; lease != nil && !m.leaseReleaseInFlightLocked(lease.AcceleratorID) {
 			placement.owner = &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: lease}
 			m.targetActive[target.ID]++
 			m.activePlacements[workloadID] = placement
@@ -9052,7 +9075,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		}
 		var sharedLease *domain.AcceleratorLease
 		for _, lease := range m.targetLeases {
-			if lease.AcceleratorID == leaseID {
+			if lease.AcceleratorID == leaseID && !m.leaseReleaseInFlightLocked(lease.AcceleratorID) {
 				sharedLease = lease
 				break
 			}
@@ -9354,8 +9377,13 @@ func (m *Manager) restoreCheckpointVictim(ctx context.Context, victim *domain.Wo
 	// the physical snapshot is committed.  Compensation must therefore accept
 	// an already-absent exact lease, while still fencing any live owner that
 	// appeared under the same accelerator before reacquisition.
-	if err := m.store.ReleaseAcceleratorLease(compCtx, oldLease.AcceleratorID, oldLease.WorkloadID, oldLease.FencingToken); err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, nil, fmt.Errorf("checkpoint compensation could not release stale lease: %w", err)
+	if !m.beginLeaseRelease(oldLease.AcceleratorID, victim.Request.ID, oldLease.WorkloadID) {
+		return nil, nil, fmt.Errorf("checkpoint compensation cannot replace a lease still used by another placement")
+	}
+	releaseErr := m.store.ReleaseAcceleratorLease(compCtx, oldLease.AcceleratorID, oldLease.WorkloadID, oldLease.FencingToken)
+	m.endLeaseRelease(oldLease.AcceleratorID)
+	if releaseErr != nil && !errors.Is(releaseErr, store.ErrNotFound) {
+		return nil, nil, fmt.Errorf("checkpoint compensation could not release stale lease: %w", releaseErr)
 	}
 	if current, getErr := m.store.GetAcceleratorLease(compCtx, oldLease.AcceleratorID); getErr == nil && current != nil {
 		if current.WorkloadID != oldLease.WorkloadID || current.FencingToken != oldLease.FencingToken {
@@ -9380,7 +9408,14 @@ func (m *Manager) restoreCheckpointVictim(ctx context.Context, victim *domain.Wo
 		// No physical restore has started yet.  Release this unused fresh lease
 		// immediately; if the release itself is ambiguous, persist the generic
 		// durable lease-cleanup intent so admission remains fenced for retry.
-		if releaseErr := m.store.ReleaseAcceleratorLease(compCtx, lease.AcceleratorID, lease.WorkloadID, lease.FencingToken); releaseErr != nil && !errors.Is(releaseErr, store.ErrNotFound) {
+		var releaseErr error
+		if m.beginLeaseRelease(lease.AcceleratorID, lease.WorkloadID) {
+			releaseErr = m.store.ReleaseAcceleratorLease(compCtx, lease.AcceleratorID, lease.WorkloadID, lease.FencingToken)
+			m.endLeaseRelease(lease.AcceleratorID)
+		} else {
+			releaseErr = fmt.Errorf("fresh checkpoint fence is still used by another placement")
+		}
+		if releaseErr != nil && !errors.Is(releaseErr, store.ErrNotFound) {
 			_ = m.recordLeaseCleanupIntent(context.WithoutCancel(compCtx), lease, lease.WorkloadID, releaseErr, 1)
 			return nil, lease, fmt.Errorf("checkpoint compensation could not arm fresh cleanup custody: %w; unused lease release remains pending: %v", armErr, releaseErr)
 		}
@@ -10157,6 +10192,81 @@ func (m *Manager) tryPreempt(ctx context.Context, newcomer *domain.Workload, tar
 	return true
 }
 
+// leaseReleaseInFlightLocked prevents a placement from adopting a lease after
+// its last holder has elected to release it but before the store confirms delete.
+// The caller must hold placementMu.
+func (m *Manager) leaseReleaseInFlightLocked(acceleratorID string) bool {
+	if m.leaseReleaseInFlight[acceleratorID] > 0 {
+		return true
+	}
+	for _, placement := range m.activePlacements {
+		if placement.acceleratorID == acceleratorID && placement.owner != nil && placement.owner.releaseInFlight {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) beginLeaseCleanupRetry(acceleratorID string) bool {
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
+	if m.leaseReleaseInFlight[acceleratorID] > 0 {
+		return false
+	}
+	for _, placement := range m.activePlacements {
+		if placement.acceleratorID != acceleratorID {
+			continue
+		}
+		reservation := placement.owner
+		if reservation == nil || !reservation.releaseRequested || !reservation.backendStopConfirmed {
+			return false
+		}
+	}
+	if m.leaseReleaseInFlight == nil {
+		m.leaseReleaseInFlight = make(map[string]int)
+	}
+	m.leaseReleaseInFlight[acceleratorID]++
+	return true
+}
+
+func (m *Manager) beginLeaseRelease(acceleratorID string, workloadIDs ...string) bool {
+	excluded := make(map[string]struct{}, len(workloadIDs))
+	for _, id := range workloadIDs {
+		if id != "" {
+			excluded[id] = struct{}{}
+		}
+	}
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
+	if m.leaseReleaseInFlight[acceleratorID] > 0 {
+		return false
+	}
+	for id, placement := range m.activePlacements {
+		if placement.acceleratorID != acceleratorID {
+			continue
+		}
+		if _, ok := excluded[id]; ok {
+			continue
+		}
+		return false
+	}
+	if m.leaseReleaseInFlight == nil {
+		m.leaseReleaseInFlight = make(map[string]int)
+	}
+	m.leaseReleaseInFlight[acceleratorID]++
+	return true
+}
+
+func (m *Manager) endLeaseRelease(acceleratorID string) {
+	m.placementMu.Lock()
+	if m.leaseReleaseInFlight[acceleratorID] <= 1 {
+		delete(m.leaseReleaseInFlight, acceleratorID)
+	} else {
+		m.leaseReleaseInFlight[acceleratorID]--
+	}
+	m.placementMu.Unlock()
+}
+
 func (m *Manager) releaseTarget(ctx context.Context, reservation *targetReservation) error {
 	var intent *domain.AcceleratorLeaseCleanupIntent
 	if reservation != nil {
@@ -10200,6 +10310,10 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 	if !stillActive {
 		reservation.releaseRequested = true
 		reservation.releaseInFlight = true
+		if m.leaseReleaseInFlight == nil {
+			m.leaseReleaseInFlight = make(map[string]int)
+		}
+		m.leaseReleaseInFlight[reservation.lease.AcceleratorID]++
 	} else {
 		// Remove a non-last co-scheduled workload while holding the same fence
 		// used for election. This makes the last-releaser decision atomic and
@@ -10227,6 +10341,7 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 		return nil
 	}
 	cleanupErr := m.rollbackAcceleratorLeaseWithIntent(ctx, reservation.lease, reservation.lease.WorkloadID, false, terminal)
+	m.endLeaseRelease(reservation.lease.AcceleratorID)
 	if cleanupErr != nil && !errors.Is(cleanupErr, errLeaseCleanupRecorded) {
 		m.placementMu.Lock()
 		reservation.releaseInFlight = false
@@ -12517,7 +12632,12 @@ func (m *Manager) CancelWithReason(ctx context.Context, id, ownerID string, admi
 				return leaseErr
 			}
 			if lease != nil && lease.WorkloadID == id {
-				if leaseErr = m.store.ReleaseAcceleratorLease(ctx, acceleratorID, id, lease.FencingToken); leaseErr != nil {
+				if !m.beginLeaseRelease(acceleratorID, id) {
+					continue
+				}
+				leaseErr = m.store.ReleaseAcceleratorLease(ctx, acceleratorID, id, lease.FencingToken)
+				m.endLeaseRelease(acceleratorID)
+				if leaseErr != nil {
 					return leaseErr
 				}
 			}
