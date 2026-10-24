@@ -10,7 +10,10 @@ import type { FleetNode, Overview } from "./types";
 
 type NodeCommand={id:string;command:string;status:string;error?:string;args?:Record<string,unknown>;result?:Record<string,unknown>;updated_at?:string};
 type SetupModel={name:string;size_bytes:number;estimated_vram_bytes:number;fit_method:string;accelerator_ids:string[];present:boolean};
-type NodeSetup={node_id:string;needs_setup:boolean;available_packs:{name:string;models:SetupModel[]}[];progress:{status?:string;missing_models?:string[];disk_sync?:NodeCommand|null;install_commands?:NodeCommand[];error?:string}};
+type PackChoice={name:string;models:string[]};
+type ModelCopy={model:string;state:string;bytes_done:number;bytes_total:number;percent:number};
+type SetupRun={id?:string;status?:string;chosen_packs?:PackChoice[];chosen_models?:string[];started_at?:string;finished_at?:string|null;error?:string};
+type NodeSetup={node_id:string;needs_setup:boolean;available_packs:{name:string;models:SetupModel[]}[];history?:SetupRun[];progress:SetupRun&{setup_id?:string;missing_models?:string[];disk_sync?:NodeCommand|null;install_commands?:NodeCommand[];model_copies?:ModelCopy[];pack_installs?:{pack:string;state:string;error?:string}[]}};
 type PackView={name:string;available:boolean;reason?:string;installed:boolean;progress?:{action?:string;status?:string;error?:string;phase?:string;percent?:number;last_log_line?:string};updated_at?:string};
 type NodePacks={node_id:string;packs:PackView[]};
 type JoinCode={code_hash:string;code_prefix?:string;created_at?:string;expires_at:string;revoked:boolean;used:boolean;expired:boolean};
@@ -29,7 +32,8 @@ const realTime=(value?:string)=>value&&new Date(value).getFullYear()>2000?value:
 // Controller errors for setup, packs and join codes, in plain words. Matched by
 // substring, most specific first; anything else falls through to plain().
 const reasons:[RegExp,string|((m:RegExpMatchArray)=>string)][]=[
-  [/a setup plan already exists/i,"This rig has already been set up once. Install or remove packs one at a time below."],
+  [/a setup (run is already running|plan already exists)/i,"A setup is already running on this rig. Wait for it to finish, then try again."],
+  [/setup runs may only add models to installed packs/i,"Later runs can only add models to packs already installed on this rig. Install the pack first."],
   [/idempotency key conflicts with a different setup/i,"A different setup was already sent from this dialog. Close it and try again."],
   [/idempotency key conflicts/i,"This request was already sent as a different action. Close the dialog and try again."],
   [/packs are required/i,"Choose at least one pack."],
@@ -91,23 +95,32 @@ const setupStates:Record<string,[string,string]>={needs_setup:["Needs setup","p-
 const commandStates:Record<string,string>={queued:"waiting for the rig to pick it up",sent:"running on the rig",succeeded:"finished",failed:"failed",expired:"not picked up in time"};
 
 // The setup body is fixed when the dialog opens so a retry with the same Idempotency-Key sends the same request.
-type Pending={kind:"setup";packs:{name:string;models:string[]}[];copy:number;copyBytes:number}|{kind:"install";pack:string;models:string[]}|{kind:"remove";pack:string};
+type Pending={kind:"setup";first:boolean;packs:PackChoice[];copy:number;copyBytes:number}|{kind:"install";pack:string;models:string[]}|{kind:"remove";pack:string};
+const runActive=(status?:string)=>["syncing_models","installing_packs","setting_up"].includes(status||"");
+const copyStates:Record<string,string>={pending:"waiting",copying:"copying",paused:"paused",complete:"on this rig",failed:"failed"};
+const packInstallStates:Record<string,string>={...commandStates,pending:"waits for the copy"};
+const chosenText=(packs?:PackChoice[])=>(packs||[]).map(p=>`${packName(p.name)}: ${p.models?.length?p.models.join(", "):"no models"}`).join(" · ")||"–";
 
 export function SetupTab({node,data}:{node:FleetNode;data:Overview}){
-  const setup=useAdaptivePoll<NodeSetup>(setupPath(node.id),{node_id:node.id,needs_setup:false,available_packs:[],progress:{}},d=>["syncing_models","installing_packs","setting_up"].includes(d.progress?.status||""));
+  const setup=useAdaptivePoll<NodeSetup>(setupPath(node.id),{node_id:node.id,needs_setup:false,available_packs:[],progress:{}},d=>runActive(d.progress?.status));
   const packs=useAdaptivePoll<NodePacks>(packsPath(node.id),{node_id:node.id,packs:[]},d=>(d.packs||[]).some(p=>busyCommand(p.progress?.status)));
   const [include,setInclude]=useState<Record<string,boolean>>({}),[chosen,setChosen]=useState<Record<string,string[]>>({});
   const [pending,setPending]=useState<Pending|null>(null),[key,setKey]=useState(""),[busy,setBusy]=useState(false),[error,setError]=useState(""),[message,setMessage]=useState<{ok:boolean;text:string}|null>(null);
   const seeded=useRef(false);
   const name=node.name,s=setup.data,progress=s.progress||{};
   const planExists=Array.isArray(progress.missing_models);
-  const modelsFor=(pack:string)=>s.available_packs?.find(p=>p.name===pack)?.models||[];
-  // Models already on the rig start ticked: choosing them costs no copy.
-  useEffect(()=>{if(seeded.current||!setup.loaded)return;seeded.current=true;setChosen(Object.fromEntries((s.available_packs||[]).map(p=>[p.name,p.models.filter(m=>m.present).map(m=>m.name)])))},[setup.loaded,s]);
-  const running=nodeJobs(node,data.workloads).filter(j=>j.status==="running").length;
+  const active=runActive(progress.status);
   const views=packs.data.packs||[];
-  const picks=(pack:string)=>(chosen[pack]||[]).filter(m=>modelsFor(pack).some(x=>x.name===m&&(!planExists||x.present)));
-  const included=views.filter(p=>include[p.name]&&p.available&&!p.installed&&!packState(p).busy).map(p=>p.name);
+  const modelsFor=(pack:string)=>s.available_packs?.find(p=>p.name===pack)?.models||[];
+  const viewOf=(pack:string)=>views.find(p=>p.name===pack);
+  // Once a setup has run, a pack that is not installed installs on its own, from models already on the rig.
+  const installOnly=(pack:string)=>{const v=viewOf(pack);return planExists&&Boolean(v&&!v.installed)};
+  // For a first setup, models already on the rig start ticked in packs being installed: they cost no copy.
+  useEffect(()=>{if(seeded.current||!setup.loaded||!packs.loaded)return;seeded.current=true;setChosen(Object.fromEntries((s.available_packs||[]).filter(p=>!viewOf(p.name)?.installed).map(p=>[p.name,p.models.filter(m=>m.present).map(m=>m.name)])))},[setup.loaded,packs.loaded,s,views]);
+  const running=nodeJobs(node,data.workloads).filter(j=>j.status==="running").length;
+  const picks=(pack:string)=>(chosen[pack]||[]).filter(m=>modelsFor(pack).some(x=>x.name===m&&(!installOnly(pack)||x.present)));
+  // A run holds the packs turned on for a first setup, plus installed packs with ticked models.
+  const included=views.filter(p=>p.available&&!packState(p).busy&&(p.installed?picks(p.name).length>0:!planExists&&include[p.name])).map(p=>p.name);
   const toCopy=[...new Map(included.flatMap(pack=>modelsFor(pack).filter(m=>picks(pack).includes(m.name)&&!m.present)).map(m=>[m.name,m])).values()];
   const copyBytes=toCopy.reduce((n,m)=>n+m.size_bytes,0);
   const toggleModel=(pack:string,model:string)=>setChosen(c=>{const cur=c[pack]||[];return {...c,[pack]:cur.includes(model)?cur.filter(m=>m!==model):[...cur,model]}});
@@ -121,7 +134,8 @@ export function SetupTab({node,data}:{node:FleetNode;data:Overview}){
       if(pending.kind==="setup"){
         await api(setupPath(node.id),{method:"POST",headers,body:JSON.stringify({packs:pending.packs})});
         const names=listText(pending.packs.map(p=>packName(p.name)));
-        setMessage({ok:true,text:pending.copy?`Setup sent. Copying ${plural(pending.copy,"model")}, then installing ${names}.`:`Setup sent. Installing ${names}.`});setInclude({});
+        setMessage({ok:true,text:pending.copy?`Setup sent. Copying ${plural(pending.copy,"model")}, then ${pending.first?"installing":"updating"} ${names}.`:`Setup sent. ${pending.first?"Installing":"Updating"} ${names}.`});
+        setInclude({});setChosen(c=>({...c,...Object.fromEntries(pending.packs.map(p=>[p.name,[]]))}));
       }else{
         await api(`${packsPath(node.id)}/${encodeURIComponent(pending.pack)}`,{method:"POST",headers,body:JSON.stringify({action:pending.kind,models:pending.kind==="install"?pending.models:[]})});
         setMessage({ok:true,text:`${pending.kind==="install"?"Install":"Remove"} sent for ${packName(pending.pack)}.`});
@@ -131,14 +145,19 @@ export function SetupTab({node,data}:{node:FleetNode;data:Overview}){
   }
 
   const [stateLabel,stateTone]=setupStates[progress.status||""]||(planExists?["Setting up","p-wait"]:["Not started","p-idle"]);
-  const sync=progress.disk_sync||undefined,missing=progress.missing_models||[];
-  const syncFailed=sync&&(sync.status==="failed"||sync.status==="expired")&&missing.length>0;
+  const copies=progress.model_copies||[],installs=progress.pack_installs||[],history=s.history||[];
+  const runModels=included.reduce((n,p)=>n+picks(p).length,0);
   let dialog:React.ReactNode=null;
-  if(pending?.kind==="setup"){const names=listText(pending.packs.map(p=>packName(p.name)));dialog=<ConfirmDialog title={`Set up ${name}?`} confirmLabel="Set up" busy={busy} error={error} onConfirm={()=>void confirm()} onCancel={close}>
-    <p><b>{pending.copy?`Copies ${plural(pending.copy,"model")} (${bytes(pending.copyBytes)}) to ${name}, then installs ${names}.`:`Installs ${names} on ${name}. Every chosen model is already on this rig.`}</b></p>
-    <p>New work stops landing on {name} while a pack installs. <b>{plural(running,"running job")}</b> on {name} will finish first.</p>
-    <p>Setup runs once per rig. Later changes are made one pack at a time on this tab.</p>
-  </ConfirmDialog>}
+  if(pending?.kind==="setup"){
+    const names=listText(pending.packs.map(p=>packName(p.name))),models=[...new Set(pending.packs.flatMap(p=>p.models))];
+    dialog=<ConfirmDialog title={pending.first?`Set up ${name}?`:`Add models to ${name}?`} confirmLabel={pending.first?"Set up":"Add models"} busy={busy} error={error} onConfirm={()=>void confirm()} onCancel={close}>
+      <p><b>{pending.first
+        ?pending.copy?`Copies ${plural(pending.copy,"model")} (${bytes(pending.copyBytes)}) to ${name}, then installs ${names}.`:`Installs ${names} on ${name}. Every chosen model is already on this rig.`
+        :pending.copy?`Copies ${plural(pending.copy,"model")} (${bytes(pending.copyBytes)}) to ${name}, then adds ${listText(models)} to ${names}.`:`Adds ${listText(models)} to ${names} on ${name}. Every chosen model is already on this rig.`}</b></p>
+      <p>New work stops landing on {name} while {pending.first?"a pack installs":"the packs update"}. <b>{plural(running,"running job")}</b> on {name} will finish first.</p>
+      {!pending.first&&<p>Models the packs already serve stay as they are.</p>}
+    </ConfirmDialog>;
+  }
   if(pending&&pending.kind!=="setup"){
     const label=packName(pending.pack),models=pending.kind==="install"?pending.models:[];
     dialog=pending.kind==="install"?<ConfirmDialog title={`Install ${label} on ${name}?`} confirmLabel="Install" busy={busy} error={error} onConfirm={()=>void confirm()} onCancel={close}>
@@ -151,24 +170,38 @@ export function SetupTab({node,data}:{node:FleetNode;data:Overview}){
     </ConfirmDialog>;
   }
 
+  const loading=!setup.loaded||!packs.loaded;
+  const rowText=loading?"Reading what fits this rig's cards…"
+    :active?"A setup is running on this rig. More models can be added when it finishes."
+    :included.length?`${listText(included.map(packName))} · ${plural(runModels,"model")}${toCopy.length?` · ${bytes(copyBytes)} to copy`:" · nothing to copy"}`
+    :!planExists?(s.needs_setup?"This rig has joined but runs nothing yet. Turn on the packs it should run below, choose their models, then set it up.":"Turn on the packs this rig should run below and choose their models. Models not on the rig are copied from the farm's model shares first.")
+    :"Tick models in an installed pack below to copy them to this rig and add them to that pack.";
   const loadError=setup.error||packs.error;
   return <>
     {loadError&&<p className="c-bad banner">{plainSetup(loadError)}</p>}
     <section className="c-card"><div className="c-card-h"><h2>Set up {name}</h2><span className={`c-pill ${stateTone}`}>{stateLabel}</span></div>
-      {!planExists&&<div className="c-ctl-row"><div><b>Packs and models</b><p>{!setup.loaded||!packs.loaded?"Reading what fits this rig's cards…":included.length?`${listText(included.map(packName))} · ${plural(included.reduce((n,p)=>n+picks(p).length,0),"model")}${toCopy.length?` · ${bytes(copyBytes)} to copy`:" · nothing to copy"}`:s.needs_setup?"This rig has joined but runs nothing yet. Turn on the packs it should run below, choose their models, then set it up.":"Turn on the packs this rig should run below and choose their models. Models not on the rig are copied from the farm's model shares first."}</p></div>
-        <button className="c-btn" disabled={busy||!included.length} onClick={()=>open({kind:"setup",packs:included.map(pack=>({name:pack,models:picks(pack)})),copy:toCopy.length,copyBytes})}>Set up</button></div>}
+      <div className="c-ctl-row"><div><b>{planExists?"Add models":"Packs and models"}</b><p>{rowText}</p></div>
+        <button className="c-btn" disabled={busy||loading||active||!included.length} onClick={()=>open({kind:"setup",first:!planExists,packs:included.map(pack=>({name:pack,models:picks(pack)})),copy:toCopy.length,copyBytes})}>{planExists?"Add models":"Set up"}</button></div>
       {planExists&&<>
         <div className="c-kv">
-          <span>Model copy</span><b>{missing.length?sync?`${plural(missing.length,"model")} left · ${commandStates[sync.status]||"unknown"}`:`${plural(missing.length,"model")} left · not started`:"All chosen models are on this rig"}</b>
-          {missing.length>0&&<><span>Still to copy</span><b>{missing.join(", ")}</b></>}
-          <span>Packs</span><b>{progress.install_commands?.length?progress.install_commands.map(c=>`${packName(String(c.args?.pack||""))} ${commandStates[c.status]||"unknown"}`).join(" · "):missing.length?"install after the copy":"queued"}</b>
+          <span>{active?"Running since":"Last run"}</span><b>{progress.started_at?when(progress.started_at):"not reported"}{!active&&progress.finished_at?` · finished ${when(progress.finished_at)}`:""}</b>
+          <span>Chosen</span><b>{chosenText(progress.chosen_packs)}</b>
+          <span>Packs</span><b>{installs.length?installs.map(p=>`${packName(p.pack)} ${packInstallStates[p.state]||"unknown"}`).join(" · "):"–"}</b>
         </div>
-        {(progress.error||syncFailed)&&<p className="c-bad c-pad">{plainSetup(progress.error||sync?.error)||"The model copy did not finish."}</p>}
-        <div className="c-card-f"><span>Setup runs once per rig. Install or remove packs one at a time below.</span></div>
+        {copies.length>0&&<div className="c-prog">{copies.map(c=><React.Fragment key={c.model}>
+          <span className={c.state==="failed"?"c-bad":"c-mono"}>{c.model} · {copyStates[c.state]||"unknown"} · {c.bytes_total?`${bytes(c.bytes_done)} / ${bytes(c.bytes_total)}`:"size not reported"} · {Math.round(c.percent)}%</span>
+          <Bar value={c.percent}/></React.Fragment>)}</div>}
+        {progress.error&&<p className="c-bad c-pad">{plainSetup(progress.error)}</p>}
       </>}
       {message&&<p className={`${message.ok?"c-good":"c-bad"} c-pad`}>{message.text}</p>}
+      {history.length>0&&<div className="c-scroll"><table className="c-tbl"><thead><tr><th>Earlier run</th><th>Chosen</th><th>Result</th></tr></thead><tbody>
+        {history.map((h,i)=>{const [label,tone]=setupStates[h.status||""]||["Unknown","p-fail"];return <tr key={h.id||i}>
+          <td className="c-mono">{h.started_at?when(h.started_at):"not reported"}</td>
+          <td>{chosenText(h.chosen_packs)}</td>
+          <td><span className={`c-pill ${tone}`}>{label}</span>{h.error&&<div className="c-step bad">{plainSetup(h.error)}</div>}</td></tr>})}
+      </tbody></table></div>}
     </section>
-    <div className="c-two">{views.map(p=><PackCard key={p.name} pack={p} state={packState(p)} models={modelsFor(p.name)} node={node} planExists={planExists} loaded={setup.loaded}
+    <div className="c-two">{views.map(p=><PackCard key={p.name} pack={p} state={packState(p)} models={modelsFor(p.name)} node={node} planExists={planExists} runActive={active} loaded={!loading}
       include={Boolean(include[p.name])} onInclude={()=>setInclude(v=>({...v,[p.name]:!v[p.name]}))} chosen={chosen[p.name]||[]} onToggle={m=>toggleModel(p.name,m)}
       busy={busy} onInstall={()=>open({kind:"install",pack:p.name,models:picks(p.name)})} onRemove={()=>open({kind:"remove",pack:p.name})}/>)}
       {packs.loaded&&!views.length&&<section className="c-card"><div className="c-empty">The controller reported no runtime packs for this rig.</div></section>}</div>
@@ -176,11 +209,13 @@ export function SetupTab({node,data}:{node:FleetNode;data:Overview}){
   </>;
 }
 
-function PackCard({pack,state,models,node,planExists,loaded,include,onInclude,chosen,onToggle,busy,onInstall,onRemove}:{pack:PackView;state:PackState;models:SetupModel[];node:FleetNode;planExists:boolean;loaded:boolean;include:boolean;onInclude:()=>void;chosen:string[];onToggle:(model:string)=>void;busy:boolean;onInstall:()=>void;onRemove:()=>void}){
+function PackCard({pack,state,models,node,planExists,runActive,loaded,include,onInclude,chosen,onToggle,busy,onInstall,onRemove}:{pack:PackView;state:PackState;models:SetupModel[];node:FleetNode;planExists:boolean;runActive:boolean;loaded:boolean;include:boolean;onInclude:()=>void;chosen:string[];onToggle:(model:string)=>void;busy:boolean;onInstall:()=>void;onRemove:()=>void}){
   const [label,effect]=packNames[pack.name]||[pack.name,""];
   const canAdd=pack.available&&!pack.installed&&!state.busy;
-  // Before setup, a pack is chosen with its toggle and installed by "Set up"; after it, packs install on their own.
-  const picking=canAdd&&(planExists||include);
+  // First setup: a pack is turned on with its toggle. After that, a missing pack installs on its own from
+  // models already on the rig, and an installed pack takes more models through a new run.
+  const firstPick=canAdd&&!planExists&&include,installPick=canAdd&&planExists,addPick=pack.installed&&!state.busy&&!runActive;
+  const picking=firstPick||installPick||addPick;
   const percent=typeof pack.progress?.percent==="number"?pack.progress.percent:0;
   const gpuLabel=(id:string)=>{const g=node.accelerators.find(a=>a.id===id);return g?`gpu${gpuIndex(g)} ${gpuChip(g.model)}`:id};
   return <section className="c-card"><div className="c-card-h"><h2>{label}</h2><span className={`c-pill ${state.tone}`}>{state.busy&&percent>0?`${state.label} · ${percent}%`:state.label}</span></div>
@@ -188,19 +223,20 @@ function PackCard({pack,state,models,node,planExists,loaded,include,onInclude,ch
     <div className="c-ctl-row"><div><b>{effect||label}</b><p>{state.busy?(pack.progress?.action==="remove"?"Removing from this rig.":"Installing on this rig."):state.text}</p></div>
       <div className="c-actions">
         {canAdd&&!planExists&&loaded&&<button className={`c-toggle ${include?"":"off"}`} aria-pressed={include} aria-label={`Include ${label} in setup`} disabled={busy} onClick={onInclude}>{include?"On":"Off"}<i/></button>}
-        {canAdd&&planExists&&<button className="c-btn ghost" disabled={busy} onClick={onInstall}>Install</button>}
+        {installPick&&<button className="c-btn ghost" disabled={busy} onClick={onInstall}>Install</button>}
         {pack.installed&&!state.busy&&<button className="c-btn danger" disabled={busy} onClick={onRemove}>Remove</button>}
       </div></div>
     {pack.available&&loaded&&(models.length?<div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model</th><th>Size</th><th>VRAM</th><th>Fits on</th><th>On this rig</th></tr></thead><tbody>
-      {models.map(m=>{const locked=planExists&&!m.present;return <tr key={m.name}>
-        <td>{picking?<label className="c-pick" title={locked?"Not on this rig. Models are copied only during setup.":undefined}><input type="checkbox" checked={chosen.includes(m.name)&&!locked} disabled={busy||locked} onChange={()=>onToggle(m.name)}/>{m.name}</label>:m.name}</td>
+      {models.map(m=>{const locked=installPick&&!m.present;return <tr key={m.name}>
+        <td>{picking?<label className="c-pick" title={locked?"Not on this rig. Install the pack, then add this model with a new run.":undefined}><input type="checkbox" checked={chosen.includes(m.name)&&!locked} disabled={busy||locked} onChange={()=>onToggle(m.name)}/>{m.name}</label>:m.name}</td>
         <td className="c-mono">{bytes(m.size_bytes)}</td>
         <td className="c-mono">{bytes(m.estimated_vram_bytes)} {m.fit_method==="measured_weights"?"measured":"estimated"}</td>
         <td>{m.accelerator_ids.map(id=><span className="c-chip" key={id}>{gpuLabel(id)}</span>)}</td>
-        <td>{m.present?<span className="c-pill p-run">On this rig</span>:<span className="c-mono">{planExists?"not here":"copied in setup"}</span>}</td></tr>})}
+        <td>{m.present?<span className="c-pill p-run">On this rig</span>:<span className="c-mono">{installPick?"not here":"copied if chosen"}</span>}</td></tr>})}
     </tbody></table></div>:<div className="c-empty">No models for this pack fit this rig's cards, or none is on a reachable model share.</div>)}
-    {picking&&!planExists&&<div className="c-card-f"><span>Ticked models are copied to this rig if missing, then served by {label}.</span></div>}
-    {picking&&planExists&&<div className="c-card-f"><span>Only models already on this rig can be installed here. Models are copied only during setup.</span></div>}
+    {firstPick&&<div className="c-card-f"><span>Ticked models are copied to this rig if missing, then served by {label}.</span></div>}
+    {addPick&&planExists&&<div className="c-card-f"><span>Ticked models are copied to this rig if missing and added to {label} with Add models above.</span></div>}
+    {installPick&&<div className="c-card-f"><span>Install uses models already on this rig. To copy more, install the pack, then add models with a new run.</span></div>}
   </section>;
 }
 

@@ -27,7 +27,7 @@ Rig tabs (`rigTabs` in `rig.tsx`) and what each holds:
 | Logs | Agent, scheduler and command log lines |
 | Hardware | Read-only facts per GPU and host (`c-kv`) |
 | Power & control | Every rig or card control: Power (burst mode, power on, shut down, restart, cut power), Control (use for work, unload all, refresh agent), Card reservations, Hang recovery status, Wall plug readings |
-| Set up | Runtime packs (speech, language models, ComfyUI) with install progress, the one-time setup that copies chosen models and installs packs, per-pack install and remove (`setup.tsx`) |
+| Set up | Runtime packs (speech, language models, ComfyUI) with install progress, setup runs that copy chosen models (per-model copy bars) and install packs or add models to installed ones, recent runs, per-pack install and remove (`setup.tsx`) |
 
 Rules:
 - A control for one rig or one card lives on that rig's page. Per-rig and per-card controls go
