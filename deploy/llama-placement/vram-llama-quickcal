@@ -191,6 +191,28 @@ def schedule_lanes(jobs):
     return timeline
 
 
+SPILL_MIB = 1024  # system RAM an AMD card may take on load before it counts as spilled
+
+
+def amd_gtt_mib(drm="/sys/class/drm"):
+    """System RAM (GTT) the amdgpu cards hold, MiB. RADV does not refuse an
+    allocation larger than VRAM: it puts the rest in system RAM, and the
+    model runs at a fraction of its speed (Gemma 4 26B at 64 streams on the
+    20 GB 7900 XT spilled 9.7 GB: 47 instead of 110 tok/s)."""
+    total = 0
+    try:
+        cards = os.listdir(drm)
+    except OSError:
+        return 0
+    for card in cards:
+        try:
+            with open(os.path.join(drm, card, "device", "mem_info_gtt_used")) as f:
+                total += int(f.read()) >> 20
+        except (OSError, ValueError):
+            continue
+    return total
+
+
 def context_for_streams(streams, prompt_tokens, output_tokens=256):
     return max(TEST_CONTEXT, streams * (prompt_tokens + output_tokens))
 
@@ -518,6 +540,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
         for streams in attempts:
             started = time.time()
             log = []
+            gtt_before = amd_gtt_mib()
             proc = subprocess.Popen(server_args(streams), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
             reader = threading.Thread(target=lambda proc=proc, log=log: log.extend(proc.stderr), daemon=True)
             reader.start()
@@ -533,8 +556,14 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
                     break
                 time.sleep(0.2)
             if healthy:
-                max_streams = streams
-                break
+                spilled = amd_gtt_mib() - gtt_before
+                if spilled > SPILL_MIB and streams > 1:
+                    print(f"{model} [{config['device']}] {streams} streams: {spilled} MiB spilled to system RAM; trying fewer",
+                          file=sys.stderr, flush=True)
+                    healthy = False
+                else:
+                    max_streams = streams
+                    break
             proc.kill()
             proc.wait()
         if not healthy:
