@@ -802,7 +802,11 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
         loaded_context = active["context"]
         load_seconds = time.time() - active["started"]
         single = first
-        if progress: progress("benchmark", 35)
+        if progress:
+            # live numbers for the LB: what one request just did on this card
+            progress("benchmark", 35, live={"concurrency": 1, "tg": round(first.get("predicted_per_second", 0.0), 1),
+                                             "pp": round(first.get("prompt_per_second", 0.0), 1), "device": config["device"]},
+                     curve=[])
         # prompt_n counts tokens; _prompt counts words (~5 tokens each). A
         # 128-word prompt (~650 tokens) plus 256 generated fits the 1024
         # tokens per stream the server context was sized for.
@@ -833,7 +837,11 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
                      "tg": sum(r.get("predicted_per_second", 0.0) for r in results),
                      "pp": sum(r.get("prompt_per_second", 0.0) for r in results)}
             curve.append(point)
-            if progress: progress("benchmark", min(75, 35 + int(40 * concurrency / max(1, max_streams))))
+            if progress:
+                # each finished load point: N parallel requests, their summed output and prompt tok/s
+                progress("benchmark", min(75, 35 + int(40 * concurrency / max(1, max_streams))),
+                         live={"concurrency": concurrency, "tg": round(point["tg"], 1), "pp": round(point["pp"], 1), "device": config["device"]},
+                         curve=[{"concurrency": c["concurrency"], "tg": round(c["tg"], 1), "pp": round(c["pp"], 1)} for c in curve])
             sweep_limit = concurrency
             if previous is not None:
                 if abs(point["tg"] - previous) <= max(1.0, previous * 0.05):
@@ -1458,7 +1466,7 @@ def main():
         reference = best_pp(model, config["device"]) if config.get("tensor-split") else 0.0
         row = next((entry for entry in progress["models"] if entry["model"] == model), None)
         measured = run_config(model, path, config, options, mtp, port, reference,
-                              progress=(lambda phase, value: update_row(row, phase=phase, progress=value)) if row else None)
+                              progress=(lambda phase, value, **live: update_row(row, phase=phase, progress=value, **live)) if row else None)
         runs[model].append((config, measured))
         report(model, config, measured)
         if row:
@@ -1509,7 +1517,7 @@ def main():
         prefetch.ahead([path] + upcoming)
         row = next((entry for entry in progress["models"] if entry["model"] == model), None)
         measured = run_config(model, path, config, options, mtp, port, best_pp(model, config["device"]),
-                              progress=(lambda phase, value: update_row(row, phase=phase, progress=value)) if row else None)
+                              progress=(lambda phase, value, **live: update_row(row, phase=phase, progress=value, **live)) if row else None)
         runs[model].append((config, measured))
         report(model, config, measured)
         if row:
