@@ -14,7 +14,7 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
          "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory", "log_memory", "overcommitted",
-         "choose_flash_attn", "prefetch_budget", "select_confirm_flash_attn", "confirmed_flash_attn_record",
+         "choose_flash_attn", "prefetch_room", "select_confirm_flash_attn", "confirmed_flash_attn_record",
          "flash_attn_curve_point", "calibration_record_current"}
 patterns = {"_BUFFER", "_CLIP", "_KV_HEADER", "_N_SWA"}
 module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
@@ -22,6 +22,7 @@ module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.Fun
 quickcal = types.ModuleType("quickcal")
 quickcal.TEST_CONTEXT = 8192
 quickcal.SERVER_SLOTS = 8
+quickcal.PREFETCH_RESERVE = 8 << 30
 quickcal.CALIBRATION_PORT_BASE = 8191
 quickcal.RUN_CAP_FORMULA = "N + 3 * (MAX_SET_CARDS + 2)"
 quickcal.MAX_SET_CARDS = 4
@@ -134,15 +135,13 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(quickcal.overcommitted(memory, ["Vulkan0"], {"Vulkan0": 24000}), [])
         self.assertEqual(quickcal.overcommitted(memory, ["Vulkan0"], {}), [])
 
-    def test_prefetch_budget_follows_free_ram(self):
-        import tempfile
-        with tempfile.NamedTemporaryFile("w", delete=False) as f:
-            f.write("MemTotal:       129024000 kB" + chr(10) + "MemAvailable:    97517568 kB" + chr(10))
-        try:
-            self.assertEqual(quickcal.prefetch_budget(f.name) >> 30, 46)
-            self.assertEqual(quickcal.prefetch_budget("/nonexistent") >> 30, 32)
-        finally:
-            os.unlink(f.name)
+    def test_prefetch_uses_free_ram_minus_reserve(self):
+        gib = 1 << 30
+        # 93 GB free: a 22 GB model fits; after pins took RAM down to 20 GB free, it waits
+        self.assertTrue(quickcal.prefetch_room(22 * gib, 93 * gib, 0, None, 8 * gib))
+        self.assertFalse(quickcal.prefetch_room(22 * gib, 20 * gib, 60 * gib, None, 8 * gib))
+        self.assertFalse(quickcal.prefetch_room(22 * gib, 93 * gib, 20 * gib, 32 * gib, 8 * gib))  # cap
+        self.assertTrue(quickcal.prefetch_room(4 * gib, None, 20 * gib, None, 8 * gib))  # unknown RAM: old 32 GiB rule
 
     def test_stopped_run_is_not_left_running(self):
         # A crashed or SIGTERMed quickcal must not show as running forever.

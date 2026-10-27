@@ -54,21 +54,31 @@ TEST_SLOTS = 4  # retained as the legacy warm-up count
 SERVER_SLOTS = 8
 CALIBRATION_PORT_BASE = 30000
 SAFETY = 1 << 30            # bytes left free per GPU beyond the router reserve
-def prefetch_budget(meminfo="/proc/meminfo", share=0.5, floor=8 << 30):
-    """Model bytes kept locked in RAM ahead of the runs: a share of the RAM
-    free when calibration starts (a fixed 32 GiB held one big model ahead on
-    a 126 GB node with 93 GB free). QUICKCAL_PREFETCH_GIB overrides it."""
-    if os.environ.get("QUICKCAL_PREFETCH_GIB"):
-        return int(float(os.environ["QUICKCAL_PREFETCH_GIB"]) * (1 << 30))
+PREFETCH_RESERVE = 8 << 30  # RAM always left free for the llama-servers and the node
+
+
+def mem_available(meminfo="/proc/meminfo"):
     try:
         with open(meminfo) as f:
-            available = next(int(line.split()[1]) << 10 for line in f if line.startswith("MemAvailable:"))
+            return next(int(line.split()[1]) << 10 for line in f if line.startswith("MemAvailable:"))
     except (OSError, StopIteration, ValueError):
-        return 32 << 30
-    return max(floor, int(available * share))
+        return None
 
 
-PREFETCH_BYTES = prefetch_budget()
+def prefetch_room(size, available, pinned, cap=None, reserve=PREFETCH_RESERVE):
+    """Whether one more file of size bytes may be locked in RAM now: the
+    queue is pinned in order into whatever RAM is free, keeping a reserve;
+    finished models are unpinned, so their room goes to the next ones in the
+    queue. QUICKCAL_PREFETCH_GIB caps the total (a fixed 32 GiB held one big
+    model ahead on a 126 GB node with 93 GB free)."""
+    if cap is not None and pinned + size > cap:
+        return False
+    if available is None:
+        return pinned + size <= 32 << 30
+    return available - size >= reserve
+
+
+PREFETCH_CAP = int(float(os.environ["QUICKCAL_PREFETCH_GIB"]) * (1 << 30)) if os.environ.get("QUICKCAL_PREFETCH_GIB") else None
 GIB = 1 << 30
 POOL_VERSION = 3  # 2: curve-less records re-measured; 3: SWA/recurrent-state pools and 256 MiB confirm headroom (skips from older formulas are stale)
 # Per-model run bound: N eligible single-card runs plus at most three runs
@@ -459,6 +469,7 @@ class Prefetcher:
     def __init__(self):
         self.pins = {}
         self.busy = set()
+        self.busy_bytes = 0  # files being locked right now (not yet counted by MemAvailable)
         self.pending = {}
         self.lock = threading.Lock()
 
@@ -470,8 +481,9 @@ class Prefetcher:
         for name in self.files(path):
             size = os.path.getsize(name)
             with self.lock:
-                if name in self.pins or name in self.busy or self.pinned_locked() + size > PREFETCH_BYTES:
+                if name in self.pins or name in self.busy or not prefetch_room(size, mem_available(), self.pinned_locked() + self.busy_bytes, PREFETCH_CAP):
                     continue
+                self.busy_bytes += size
                 self.busy.add(name)
             fd = os.open(name, os.O_RDONLY)
             try:
@@ -483,6 +495,7 @@ class Prefetcher:
                 _libc.munmap(address, size)
             with self.lock:
                 self.busy.discard(name)
+                self.busy_bytes -= size
                 if ok:
                     self.pins[name] = (address, size)
 
@@ -510,9 +523,10 @@ class Prefetcher:
             self.unpin(path)
 
     def ahead(self, queue):
-        """Pin the queued models in order while they fit the prefetch budget."""
-        for path in queue:
-            threading.Thread(target=self.pin, args=(path,), daemon=True).start()
+        """Pin the queued models in order while RAM allows; one thread pins
+        them one after another, so MemAvailable is current at each check and
+        the front of the queue is loaded first."""
+        threading.Thread(target=lambda: [self.pin(path) for path in queue], daemon=True).start()
 
     def release_all(self):
         for name in list(self.pins):
