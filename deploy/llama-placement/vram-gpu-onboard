@@ -121,6 +121,7 @@ def physical_gpus():
     else:
         nvidia_error = None
     drm = "/sys/class/drm"
+    vulkan_names = None
     for card in sorted(os.listdir(drm)):
         if not re.fullmatch(r"card\d+", card):
             continue
@@ -135,7 +136,21 @@ def physical_gpus():
             name = open(os.path.join(device, "product_name")).read().strip()
         except OSError:
             pass
-        gpus.append((os.path.basename(os.path.realpath(device)).lower(), "amd", name or "AMD GPU"))
+        pci = normalize_pci(os.path.basename(os.path.realpath(device)))
+        if not name:
+            if vulkan_names is None:
+                vulkan_names = dict((address, value) for address, value in vulkan_pci())
+            name = vulkan_names.get(pci, "")
+            name = re.sub(r"\s*\(RADV [^)]*\)\s*$", "", name).strip()
+        if not name:
+            name = amd_lspci_name(pci)
+        if not name:
+            try:
+                pci_id = open(os.path.join(device, "device")).read().strip()
+            except OSError:
+                pci_id = ""
+            name = amd_pci_ids_name(pci_id)
+        gpus.append((pci, "amd", name or "AMD GPU"))
     # nvidia-smi also fails when no NVIDIA card is installed (driver loaded,
     # nothing to manage). That is a complete discovery with zero NVIDIA cards;
     # only an NVIDIA display device on the bus makes the failure "incomplete".
@@ -247,6 +262,80 @@ def vulkan_pci():
             pci = ""
         out.append((pci, d.get("deviceName", "")))
     return out
+
+
+def amd_name_from_vulkan(raw, pci):
+    """Return a Vulkan device name only when its PCI address matches."""
+    for address, name in parse_vulkan_summary(raw):
+        if normalize_pci(address) == normalize_pci(pci):
+            return name
+    return ""
+
+
+def parse_vulkan_summary(raw):
+    devices, current = [], None
+    for line in raw.splitlines():
+        if re.match(r"^GPU\d+:", line):
+            current = {}
+            devices.append(current)
+        elif current is not None:
+            match = re.match(r"\s+(deviceName|pciDomain|pciBus|pciDevice|pciFunction)\s*=\s*(.+)", line)
+            if match:
+                current.setdefault(match.group(1), match.group(2).strip().strip('"'))
+    out = []
+    for device in devices:
+        try:
+            pci = "%04x:%02x:%02x.%x" % (int(device.get("pciDomain", "0"), 0), int(device["pciBus"], 10), int(device["pciDevice"], 10), int(device.get("pciFunction", "0"), 10))
+        except (KeyError, ValueError):
+            continue
+        out.append((pci, device.get("deviceName", "")))
+    return out
+
+
+def amd_lspci_name(pci):
+    try:
+        out = subprocess.run(["lspci", "-mm", "-s", pci], capture_output=True, text=True, timeout=15, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return amd_name_from_pci_description(out)
+
+
+def amd_name_from_lspci(raw):
+    return amd_name_from_pci_description(raw)
+
+
+def amd_name_from_pci_description(raw):
+    for model in reversed(re.findall(r"\[([^\]]+)\]", raw)):
+        model = model.strip()
+        if model.lower().startswith("radeon "):
+            return "AMD " + model
+        if "radeon" in model.lower() or "rx " in model.lower():
+            return "AMD Radeon " + model
+    return ""
+
+
+def amd_pci_ids_name(pci_id, paths=("/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids")):
+    device = pci_id.strip().lower()
+    if device.startswith("0x"):
+        device = device[2:]
+    if not re.fullmatch(r"[0-9a-f]{4}", device):
+        return ""
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as source:
+                vendor = False
+                for line in source:
+                    if not line.strip() or line.startswith("#"):
+                        continue
+                    if not line.startswith("\t"):
+                        vendor = line.lower().startswith("1002 ")
+                    elif vendor and re.match(r"\t" + device + r"\s", line, re.I):
+                        name = amd_name_from_pci_description(line)
+                        if name:
+                            return name
+        except OSError:
+            continue
+    return ""
 
 
 def simple(text):
