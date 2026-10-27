@@ -1,4 +1,5 @@
 import ast
+import json
 import os
 import types
 import unittest
@@ -12,7 +13,7 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "slot_cost_cached", "import_slot_cost_records", "split_from_memory",
          "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
-         "split_perturbation", "available_calibration_port", "route_for"}
+         "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress"}
 module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names], type_ignores=[])
 quickcal = types.ModuleType("quickcal")
 quickcal.TEST_CONTEXT = 8192
@@ -22,6 +23,10 @@ quickcal.RUN_CAP_FORMULA = "N + 3 * (MAX_SET_CARDS + 2)"
 quickcal.MAX_SET_CARDS = 4
 quickcal.DEFAULT_RUN_SECONDS = 120.0
 quickcal.os = os
+quickcal.json = json
+quickcal.sys = __import__("sys")
+quickcal.time = __import__("time")
+quickcal.PROGRESS = {"document": None, "path": None, "published": False}
 exec(compile(ast.fix_missing_locations(module), SCRIPT, "exec"), quickcal.__dict__)
 
 ONBOARD = os.path.join(os.path.dirname(__file__), "vram-gpu-onboard")
@@ -35,6 +40,36 @@ exec(compile(ast.fix_missing_locations(onboard_module), ONBOARD, "exec"), onboar
 
 
 class SweepTests(unittest.TestCase):
+    def test_stopped_run_is_not_left_running(self):
+        # A crashed or SIGTERMed quickcal must not show as running forever.
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "calibration.json")
+            document = {"run_id": "r", "outcome": "running",
+                        "models": [{"model": "a", "phase": "benchmark"}, {"model": "b", "phase": "done"},
+                                   {"model": "c", "phase": "does not fit"}]}
+            quickcal.PROGRESS.update(document=document, path=path, published=False)
+            quickcal.finish_progress("interrupted")
+            self.assertFalse(os.path.exists(path))  # never published: --check, nothing to do
+            quickcal.PROGRESS["published"] = True
+            quickcal.finish_progress("interrupted")
+            with open(path, encoding="utf-8") as stream:
+                saved = json.load(stream)
+            self.assertEqual(saved["outcome"], "interrupted")
+            self.assertEqual([m["phase"] for m in saved["models"]], ["interrupted", "done", "does not fit"])
+            self.assertIn("finished_at", saved)
+
+    def test_calibration_progress_document_round_trip(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "calibration.json")
+            document = {"run_id": "run-1", "trigger": "autocal", "cards": ["gpu0"],
+                        "models": [{"model": "m", "phase": "benchmark", "progress": 65}]}
+            quickcal.write_progress_document(path, document)
+            with open(path, encoding="utf-8") as stream:
+                self.assertEqual(json.load(stream), document)
+            self.assertFalse(os.path.exists(path + ".tmp"))
+
     def test_slot_cost_cache_identity_and_import(self):
         import tempfile
         with tempfile.NamedTemporaryFile() as model:

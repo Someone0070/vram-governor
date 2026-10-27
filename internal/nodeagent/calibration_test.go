@@ -71,6 +71,11 @@ func TestCalibrationAcknowledgementRequiresCurrentToken(t *testing.T) {
 func TestCalibrationHeartbeatReportsHoldAndRecovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "maintenance")
 	t.Setenv("VRAM_LLAMA_MAINTENANCE_FILE", path)
+	progressPath := filepath.Join(t.TempDir(), "calibration.json")
+	t.Setenv("VRAM_CALIBRATION_PROGRESS_FILE", progressPath)
+	if err := os.WriteFile(progressPath, []byte(`{"run_id":"run-a","outcome":"running","cards":["gpu0"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	messages := make(chan calibrationHeartbeat, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -115,6 +120,9 @@ func TestCalibrationHeartbeatReportsHoldAndRecovery(t *testing.T) {
 		}
 	}
 	hb := send()
+	if string(hb.Calibration) != `{"run_id":"run-a","outcome":"running","cards":["gpu0"]}` {
+		t.Fatalf("progress not forwarded: %s", hb.Calibration)
+	}
 	if hb.CalibrationToken == nil || *hb.CalibrationToken != "current" || hb.CalibrationIdleSeconds != 120 || hb.CalibrationGranted || !hb.Ready {
 		t.Fatalf("marker missing: %+v", hb)
 	}

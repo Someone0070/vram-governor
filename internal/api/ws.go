@@ -552,16 +552,20 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		case wsproto.MsgHeartbeat:
 			var heartbeat struct {
 				wsproto.HeartbeatPayload
-				UnavailableTargets      []string `json:"unavailable_targets"`
-				UnavailableAccelerators []string `json:"unavailable_accelerators"`
-				CalibrationToken        *string  `json:"calibration_token"`
-				CalibrationIdleSeconds  int      `json:"calibration_idle_seconds"`
-				CalibrationGranted      bool     `json:"calibration_granted"`
+				UnavailableTargets      []string        `json:"unavailable_targets"`
+				UnavailableAccelerators []string        `json:"unavailable_accelerators"`
+				CalibrationToken        *string         `json:"calibration_token"`
+				CalibrationIdleSeconds  int             `json:"calibration_idle_seconds"`
+				CalibrationGranted      bool            `json:"calibration_granted"`
+				Calibration             json.RawMessage `json:"calibration"`
 			}
 			hb := &heartbeat.HeartbeatPayload
 			if err := json.Unmarshal(env.Payload, &heartbeat); err != nil {
 				s.log.Warn("ws: bad heartbeat payload", "node_id", reg.NodeID, "err", err)
 				continue
+			}
+			if len(heartbeat.Calibration) > 0 {
+				s.recordCalibration(ctx, reg.NodeID, heartbeat.Calibration)
 			}
 			var heartbeatErr error
 			calibrationAck := ""

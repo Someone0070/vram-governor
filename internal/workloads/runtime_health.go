@@ -146,6 +146,11 @@ func (m *Manager) CalibrationHeld(nodeID, token string) bool {
 	return ok && held == token
 }
 
+func (m *Manager) CalibrationActive(nodeID string) bool {
+	_, ok := m.calibrationHolds.Load(nodeID)
+	return ok
+}
+
 // SetCalibrationHold closes admission before the controller acknowledges a
 // maintenance marker. Existing reservations must drain before routers stop.
 func (m *Manager) SetCalibrationHold(nodeID, token string) {
