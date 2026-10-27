@@ -148,6 +148,11 @@ class SweepTests(unittest.TestCase):
         measured = {"pp": 1574, "tg1": 117}
         self.assertGreater(quickcal.served_jobs_per_min(curve, measured, 12), quickcal.served_jobs_per_min(curve, measured, 8))
         self.assertEqual(quickcal.served_jobs_per_min([], {"pp": 0, "tg1": 0}, 4), 0.0)
+        # measured Qwen3.8 27B on the RTX 5090: flat past 8 streams, 6 interpolates below 8
+        flat = [{"concurrency": 1, "tg": 111}, {"concurrency": 2, "tg": 164}, {"concurrency": 4, "tg": 263},
+                {"concurrency": 8, "tg": 348}, {"concurrency": 12, "tg": 349}, {"concurrency": 16, "tg": 350}]
+        m = {"pp": 1487, "tg1": 111}
+        self.assertGreater(quickcal.served_jobs_per_min(flat, m, 8), quickcal.served_jobs_per_min(flat, m, 6))
 
     def test_stopped_run_is_not_left_running(self):
         # A crashed or SIGTERMed quickcal must not show as running forever.

@@ -1097,10 +1097,18 @@ def memory_probe(path, config, measured, options, mtp, trained):
 def served_jobs_per_min(curve, measured, slots):
     """Jobs per minute at a given slot count, from the measured curve point
     nearest to it (the same job shape estimate() uses)."""
-    points = [p for p in curve if p.get("concurrency")] or [{"concurrency": 1, "tg": measured.get("tg1", 0), "pp": measured.get("pp", 0)}]
-    point = min(points, key=lambda p: abs(p["concurrency"] - slots))
-    per_stream = point["tg"] / max(1, point["concurrency"])
-    pp = measured.get("pp") or point.get("pp") or 0
+    points = sorted((p for p in curve if p.get("concurrency")), key=lambda p: p["concurrency"])         or [{"concurrency": 1, "tg": measured.get("tg1", 0), "pp": measured.get("pp", 0)}]
+    # aggregate output tok/s at `slots`, interpolated between measured points
+    # (flat beyond the last one: more streams than measured add nothing)
+    below = [p for p in points if p["concurrency"] <= slots] or points[:1]
+    above = [p for p in points if p["concurrency"] >= slots] or points[-1:]
+    lo, hi = below[-1], above[0]
+    if hi["concurrency"] == lo["concurrency"]:
+        tg = lo["tg"]
+    else:
+        tg = lo["tg"] + (hi["tg"] - lo["tg"]) * (slots - lo["concurrency"]) / (hi["concurrency"] - lo["concurrency"])
+    per_stream = tg / max(1, slots)
+    pp = measured.get("pp") or lo.get("pp") or 0
     seconds = slots * 1024 / pp + 192 / per_stream if pp and per_stream else 0
     return 60 * slots / seconds if seconds else 0.0
 
@@ -1657,12 +1665,16 @@ def main():
                         if fits(smaller, score["slots"]):
                             options_found.append((smaller, score["slots"]))
                             break
-                    slots = score["slots"]
-                    while slots > 1:
-                        slots = max(1, slots // 2)
-                        if fits(pool, slots):
-                            options_found.append((pool, slots))
-                            break
+                    # largest slot count that loads on the full pool (binary search)
+                    lo, hi = 0, score["slots"] - 1
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        if fits(pool, mid):
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    if lo >= 1:
+                        options_found.append((pool, lo))
                     if options_found:
                         pool, chosen = max(options_found, key=lambda o: served_jobs_per_min(curve_points, measured, o[1]))
                         score = estimate(config, measured, capacities, pool=pool)
