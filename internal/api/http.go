@@ -17,6 +17,7 @@ func (s *Server) routes(dashboardFS http.FileSystem) {
 	s.mux.HandleFunc("GET /node/packs/bundle", s.handleNodePackBundle)
 	s.mux.HandleFunc("POST /node/runtime-routes-idle", s.handleNodeRuntimeRoutesIdle)
 	s.mux.HandleFunc("GET /nodes/{id}", s.handleGetNode)
+	s.mux.HandleFunc("GET /admin/api/nodes/{id}/calibrations", s.handleNodeCalibrations)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /v1/admin/trace", s.handleAdminTrace)
 	s.mux.HandleFunc("GET /v1/admin/fleet", s.handleAdminFleet)

@@ -959,8 +959,9 @@ type AcceleratorTelemetry struct {
 // richer telemetry rides in TelemetryPayload on the same cadence in Phase 1
 // (they could be decoupled later).
 type HeartbeatPayload struct {
-	NodeID string `json:"node_id"`
-	Ready  bool   `json:"ready"`
+	NodeID      string          `json:"node_id"`
+	Ready       bool            `json:"ready"`
+	Calibration json.RawMessage `json:"calibration,omitempty"`
 }
 
 // RuntimeVRAMObservation is one process allocation on a physical accelerator.

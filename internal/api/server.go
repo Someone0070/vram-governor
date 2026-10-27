@@ -109,6 +109,9 @@ type Server struct {
 	nodeConnections  map[string]*nodeConnection
 	telemetryMu      sync.RWMutex
 	telemetryHistory map[string][]telemetrySnapshot
+	calibrationRuns  map[string][]CalibrationRun
+	calibrationMu    sync.RWMutex
+	calibrationLast  map[string]string
 	ramReports       map[string]json.RawMessage
 	ramHints         map[string]wsproto.WarmHintPayload
 	diskReports      map[string]wsproto.DiskInventoryPayload

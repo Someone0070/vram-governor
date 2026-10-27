@@ -28,6 +28,18 @@ type calibrationHeartbeat struct {
 	CalibrationGranted      bool     `json:"calibration_granted"`
 }
 
+func calibrationProgress() json.RawMessage {
+	path := os.Getenv("VRAM_CALIBRATION_PROGRESS_FILE")
+	if path == "" {
+		path = "/run/vram-governor/calibration.json"
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 || len(data) > 1<<20 || !json.Valid(data) {
+		return nil
+	}
+	return json.RawMessage(data)
+}
+
 func sendCalibrationHeartbeat(ctx context.Context, conn *websocket.Conn, nodeID string, ready bool, availability ...commandAvailability) error {
 	data, err := os.ReadFile(calibrationMarker())
 	token := ""
@@ -54,7 +66,7 @@ func sendCalibrationHeartbeat(ctx context.Context, conn *websocket.Conn, nodeID 
 	if len(availability) > 0 {
 		blocked = availability[0]
 	}
-	return sendEnvelope(ctx, conn, wsproto.MsgHeartbeat, calibrationHeartbeat{UnavailableTargets: blocked.Targets, UnavailableAccelerators: blocked.Accelerators, HeartbeatPayload: wsproto.HeartbeatPayload{NodeID: nodeID, Ready: ready}, CalibrationToken: &token, CalibrationIdleSeconds: seconds, CalibrationGranted: granted})
+	return sendEnvelope(ctx, conn, wsproto.MsgHeartbeat, calibrationHeartbeat{UnavailableTargets: blocked.Targets, UnavailableAccelerators: blocked.Accelerators, HeartbeatPayload: wsproto.HeartbeatPayload{NodeID: nodeID, Ready: ready, Calibration: calibrationProgress()}, CalibrationToken: &token, CalibrationIdleSeconds: seconds, CalibrationGranted: granted})
 }
 
 func recordCalibrationAck(payload []byte) {

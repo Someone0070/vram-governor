@@ -6097,7 +6097,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		}
 		if m.runtimeUnavailable(target, req.Model) {
 			unlockAdmission()
-			blockers = append(blockers, coded(domain.BlockerNodeOffline, target.ID+": runtime unavailable or under calibration"))
+			reason := "runtime unavailable"
+			if m.CalibrationActive(target.NodeID) {
+				reason = "active calibration on node " + target.NodeID
+			}
+			blockers = append(blockers, coded(domain.BlockerNodeOffline, target.ID+": "+reason))
 			continue
 		}
 		if target.ID == "" {
@@ -8050,7 +8054,10 @@ const (
 
 func (m *Manager) inventoryBlocker(ctx context.Context, target Target, requirements Requirements) string {
 	if m.runtimeUnavailable(target, requirements.Model) {
-		return "runtime unavailable or under calibration"
+		if m.CalibrationActive(target.NodeID) {
+			return "active calibration on node " + target.NodeID
+		}
+		return "runtime unavailable"
 	}
 	if m.nodes == nil || target.Cloud || target.AcceleratorID == "" {
 		return ""

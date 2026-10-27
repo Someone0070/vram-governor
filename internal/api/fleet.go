@@ -102,6 +102,14 @@ func (s *Server) handleAdminFleet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "fleet snapshot unavailable"})
 		return
 	}
+	activeCalibrations := map[string]any{}
+	for _, node := range nodes {
+		runs := s.calibrationSnapshot(node.ID)
+		if len(runs) > 0 && runs[len(runs)-1].Outcome == "running" {
+			activeCalibrations[node.ID] = map[string]any{"run_id": runs[len(runs)-1].RunID, "trigger": runs[len(runs)-1].Trigger, "cards": runs[len(runs)-1].Cards, "models": runs[len(runs)-1].Models, "started_at": runs[len(runs)-1].StartedAt}
+		}
+	}
+	result.ActiveCalibrations = activeCalibrations
 	if s.workloads != nil {
 		result.Planner, err = s.workloads.PlannerStatus(r.Context())
 		if err != nil {

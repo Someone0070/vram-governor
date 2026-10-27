@@ -214,7 +214,7 @@ for unit in $units; do
     systemctl stop "$unit" || exit 1
 done
 if [ "$quick_pending" = 1 ]; then
-    QUICKCAL_MAINTENANCE_ACK="$MAINTENANCE.ack" QUICKCAL_MAINTENANCE_TOKEN="$token" \
+    QUICKCAL_TRIGGER=autocal QUICKCAL_MAINTENANCE_ACK="$MAINTENANCE.ack" QUICKCAL_MAINTENANCE_TOKEN="$token" \
         setsid "$QUICKCAL" --missing --budget-seconds "$BUDGET_SECONDS" &
     child=$!
     wait "$child"

@@ -25,6 +25,7 @@ usage: vram-llama-quickcal [--missing | --check] [model ...]
   --simulate-timeline  estimate 4/8-card mixed-node schedules without GPU queries
 """
 
+import signal
 import configparser
 import concurrent.futures
 import ctypes
@@ -60,6 +61,39 @@ POOL_VERSION = 3  # 2: curve-less records re-measured; 3: SWA/recurrent-state po
 # (seed, memory-derived ratio, one perturbation) for each of two card sets.
 MAX_SET_CARDS = 4  # a model needing more cards than this gets no alternatives
 RUN_CAP_FORMULA = "N + 3 * (MAX_SET_CARDS + 2)"
+
+UNFIT = []  # models plan() found no card or card set for, with the reason
+PROGRESS = {"document": None, "path": None, "published": False}
+
+
+def finish_progress(outcome, error=None):
+    """Close a published run that did not reach its normal end, so the LB
+    never shows a crashed or stopped calibration as still running."""
+    document = PROGRESS["document"]
+    if not PROGRESS["published"] or not document or document.get("outcome") != "running":
+        return
+    document["outcome"] = outcome
+    document["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if error:
+        document["error"] = error
+    for row in document.get("models", []):
+        if row.get("phase") not in ("done", "failed", "skipped", "does not fit"):
+            row["phase"] = outcome
+    write_progress_document(PROGRESS["path"], document)
+
+
+def write_progress_document(path, document):
+    """Atomically publish the current calibration snapshot for the node agent."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as stream:
+            json.dump(document, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except OSError as error:
+        print(f"cannot write calibration progress: {error}", file=sys.stderr, flush=True)
 
 def sweep_concurrencies(maximum=128):
     """Increasing load points; continue doubling beyond 32 until capped."""
@@ -447,7 +481,7 @@ def projector_device(config):
     return config["device"].split(",")[-1]
 
 
-def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_streams=128):
+def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_streams=128, progress=None):
     """Load model with config, run the sample jobs, return measurements or None.
 
     reference_pp is the best prompt speed already measured on the same cards
@@ -469,6 +503,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
         return args
 
     projector = P.mmproj_path(path)
+    if progress: progress("loading", 10)
     # The sweep needs KV for every stream: start with room for the most
     # streams and halve until the server loads, so a config that fits at
     # normal context is never reported as "does not load" for lack of KV.
@@ -504,6 +539,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
             proc.wait()
         if not healthy:
             return None
+        if progress: progress("benchmark", 35)
         loaded_context = context_for_streams(max_streams, 768)
         load_seconds = time.time() - started
         # Untimed warm-up at the measured shapes: the Vulkan backend compiles
@@ -553,6 +589,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
                      "tg": sum(r.get("predicted_per_second", 0.0) for r in results),
                      "pp": sum(r.get("prompt_per_second", 0.0) for r in results)}
             curve.append(point)
+            if progress: progress("benchmark", min(75, 35 + int(40 * concurrency / max(1, max_streams))))
             sweep_limit = concurrency
             if previous is not None:
                 if abs(point["tg"] - previous) <= max(1.0, previous * 0.05):
@@ -983,6 +1020,14 @@ def plan(missing_only, only):
         multi = {role: multi_configs(path, cards, devices, bool(single), options) for role, devices in sets.items()}
         multi = {role: configs for role, configs in multi.items() if configs}
         routes.update((role, sets[role]) for role in multi)
+        if not single and not multi:
+            size_mib = os.path.getsize(path) // (1 << 20)
+            largest = max(capacities.values(), default=0)
+            UNFIT.append({"model": model, "weights_mib": size_mib, "largest_card_mib": largest,
+                          "cards": len(cards)})
+            print(f"{model}: does not fit on any card or card set ({size_mib} MiB weights; "
+                  f"largest card {largest} MiB, {len(cards)} card(s))", file=sys.stderr, flush=True)
+            continue
         if missing_only:
             # Only what has no record for this build: a newly added card or
             # route measures just its own runs, not every model everywhere.
@@ -1033,6 +1078,18 @@ def save_routes(cards, routes, results):
 
 def main():
     started = time.time()
+    progress_path = os.environ.get("QUICKCAL_PROGRESS_FILE", "/run/vram-governor/calibration.json")
+    progress = {"run_id": f"{int(started)}-{os.getpid()}", "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+                "trigger": os.environ.get("QUICKCAL_TRIGGER", "manual"), "routes": [], "cards": [], "models": [], "outcome": "running"}
+    progress_lock = threading.Lock()
+    PROGRESS.update(document=progress, path=progress_path)
+    def save_progress():
+        PROGRESS["published"] = True
+        write_progress_document(progress_path, progress)
+    def update_row(row, **values):
+        with progress_lock:
+            row.update(values)
+            save_progress()
     phase_times = {"slot costs": 0.0, "tests": 0.0, "confirms": 0.0}
     missing_only = "--missing" in sys.argv or "--check" in sys.argv
     budget_seconds = int(os.environ.get("QUICKCAL_BUDGET_SECONDS", "900"))
@@ -1071,6 +1128,12 @@ def main():
         print_simulated_timeline(sizes)
         return
     work, cards, roles, routes = plan(missing_only, only)
+    progress["cards"] = sorted(device for device, _ in cards)
+    progress["routes"] = [{"route": role, "devices": devices} for role, devices in routes.items()]
+    progress["models"] = [{"model": model, "placement": sorted(set([c["device"] for c in single] + [d for group in multi.values() for c in group for d in c["device"].split(",")])), "devices": sorted(set([d for d in [c["device"] for c in single] + [c["device"] for group in multi.values() for c in group] for d in d.split(",")])), "phase": "queued", "progress": 0} for model, _, _, _, single, multi in work]
+    progress["models"] += [{"model": row["model"], "placement": [], "devices": [], "phase": "does not fit", "progress": 0,
+                            "result": {"fits": False, "error": f"{row['weights_mib']} MiB of weights; largest card {row['largest_card_mib']} MiB"}}
+                           for row in UNFIT]
     if "--check" in sys.argv:
         # what --missing would run, without touching a GPU
         print("uncalibrated:", " ".join(f"{model} ({', '.join([c['device'] for c in single] + list(multi))})" for model, _, _, _, single, multi in work) or "none", flush=True)
@@ -1120,6 +1183,7 @@ def main():
         save_routes(cards, routes, P.load_calibration())
         print("nothing to calibrate", flush=True)
         sys.exit(3)
+    save_progress()
     single_roles = {devices[0]: role for role, devices in roles.items() if len(devices) == 1}
     capacities = capacity_mib(cards)
     build = build_id()
@@ -1166,9 +1230,16 @@ def main():
         model, path, options, mtp, config = (job[k] for k in ("model", "path", "options", "mtp", "config"))
         prefetch.ahead([path] + upcoming)
         reference = best_pp(model, config["device"]) if config.get("tensor-split") else 0.0
-        measured = run_config(model, path, config, options, mtp, port, reference)
+        row = next((entry for entry in progress["models"] if entry["model"] == model), None)
+        measured = run_config(model, path, config, options, mtp, port, reference,
+                              progress=(lambda phase, value: update_row(row, phase=phase, progress=value)) if row else None)
         runs[model].append((config, measured))
         report(model, config, measured)
+        if row:
+            update_row(row, phase="done" if measured else "failed", progress=80,
+                       result={"fits": bool(measured), "slots": measured.get("stream_limit") if measured else None,
+                               "tok_s": measured.get("tgN", measured.get("tg1")) if measured else None,
+                               "placement": config["device"], "error": None if measured else "model did not load or placement collapsed"})
         prefetch.done(path)
     jobs.sort(key=lambda j: j["priority"], reverse=True)
     tests_started = time.time()
@@ -1210,11 +1281,21 @@ def main():
     def execute_adaptive(job, port, upcoming):
         model, path, options, mtp, config = (job[k] for k in ("model", "path", "options", "mtp", "config"))
         prefetch.ahead([path] + upcoming)
-        measured = run_config(model, path, config, options, mtp, port, best_pp(model, config["device"]))
+        row = next((entry for entry in progress["models"] if entry["model"] == model), None)
+        measured = run_config(model, path, config, options, mtp, port, best_pp(model, config["device"]),
+                              progress=(lambda phase, value: update_row(row, phase=phase, progress=value)) if row else None)
         runs[model].append((config, measured))
         report(model, config, measured)
+        if row:
+            update_row(row, phase="done" if measured else "failed", progress=80,
+                       result={"fits": bool(measured), "slots": measured.get("stream_limit") if measured else None,
+                               "tok_s": measured.get("tgN", measured.get("tg1")) if measured else None,
+                               "placement": config["device"], "error": None if measured else "model did not load or placement collapsed"})
         prefetch.done(path)
     run_continuously(adaptive_jobs, execute_adaptive, max(1, len(cards)), budget_seconds, started)
+    for row in progress["models"]:
+        if row["phase"] == "queued":
+            update_row(row, phase="skipped", progress=0, result={"fits": False, "error": "calibration budget ended before this model ran"})
     phase_times["tests"] = time.time() - tests_started
     # choose and confirm, per route
     confirm_started = time.time()
@@ -1363,7 +1444,18 @@ def main():
     total = time.time() - started
     print(f"\nphase timing: slot costs {phase_times['slot costs']:.0f}s; tests {phase_times['tests']:.0f}s; confirms {phase_times['confirms']:.0f}s; total {total:.0f}s", flush=True)
     print(f"calibrated {len(work)} models in {total:.0f}s", flush=True)
+    progress["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    progress["outcome"] = "partial" if any(row["phase"] in ("failed", "skipped") for row in progress["models"]) else "completed"
+    save_progress()
 
 
 if __name__ == "__main__":
-    main()
+    # autocal stops a run with SIGTERM to the process group; record it, then
+    # exit at once as before (worker threads must not keep the process alive).
+    signal.signal(signal.SIGTERM, lambda *_: (finish_progress("interrupted"), os._exit(143)))
+    try:
+        main()
+    except BaseException as error:
+        finish_progress("interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed",
+                        None if isinstance(error, SystemExit) else f"{type(error).__name__}: {error}")
+        raise
