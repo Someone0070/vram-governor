@@ -1094,6 +1094,17 @@ def memory_probe(path, config, measured, options, mtp, trained):
             break
 
 
+def served_jobs_per_min(curve, measured, slots):
+    """Jobs per minute at a given slot count, from the measured curve point
+    nearest to it (the same job shape estimate() uses)."""
+    points = [p for p in curve if p.get("concurrency")] or [{"concurrency": 1, "tg": measured.get("tg1", 0), "pp": measured.get("pp", 0)}]
+    point = min(points, key=lambda p: abs(p["concurrency"] - slots))
+    per_stream = point["tg"] / max(1, point["concurrency"])
+    pp = measured.get("pp") or point.get("pp") or 0
+    seconds = slots * 1024 / pp + 192 / per_stream if pp and per_stream else 0
+    return 60 * slots / seconds if seconds else 0.0
+
+
 def estimate(config, measured, capacities, pool=None):
     """Rank with fixed + growing KV; only real loads establish the pool."""
     pools = []
@@ -1628,13 +1639,36 @@ def main():
                 while pool >= TEST_CONTEXT and not fits(pool):
                     pool = max(0, int(pool * 0.9))
                 score = estimate(config, measured, capacities, pool=pool)
-                # The preset serves score["slots"], not the parallel count the
-                # pool was verified with; per-slot state (recurrent "rs cache")
-                # grows with it: Qwen3.8 27B was verified at 8 and written at 12,
-                # which needed 5.4 GB more and never loaded on the RTX 5090.
-                verified_slots = max(1, min(8, pool // 8192)) if pool else 0
-                while pool and score["slots"] > verified_slots and not fits(pool, score["slots"]):
-                    score["slots"] = max(verified_slots, score["slots"] // 2)
+                # The preset serves score["slots"]; per-slot state (recurrent
+                # "rs cache") grows with it: Qwen3.8 27B written at 12 slots
+                # needed 5.4 GB more than the load that verified the pool and
+                # never loaded on the RTX 5090. Verify the served slots; when
+                # they do not fit, measure both ways out (same slots on a
+                # smaller pool, or fewer slots on this pool) and keep the one
+                # with more jobs per minute.
+                if pool and not fits(pool, score["slots"]):
+                    curve_points = measured.get("curve") or []
+                    options_found = []
+                    smaller = pool
+                    while True:
+                        smaller = int(smaller * 0.85)
+                        if smaller < min(needed, trained):
+                            break
+                        if fits(smaller, score["slots"]):
+                            options_found.append((smaller, score["slots"]))
+                            break
+                    slots = score["slots"]
+                    while slots > 1:
+                        slots = max(1, slots // 2)
+                        if fits(pool, slots):
+                            options_found.append((pool, slots))
+                            break
+                    if options_found:
+                        pool, chosen = max(options_found, key=lambda o: served_jobs_per_min(curve_points, measured, o[1]))
+                        score = estimate(config, measured, capacities, pool=pool)
+                        score["slots"] = chosen
+                    else:
+                        pool = 0
                 flash_on_preset = dict(config, **mtp)
                 if P.mmproj_path(path):
                     flash_on_preset["mmproj-device"] = projector_device(config)

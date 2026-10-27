@@ -14,7 +14,7 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
          "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory", "log_memory", "overcommitted",
-         "choose_flash_attn", "prefetch_room", "select_confirm_flash_attn", "confirmed_flash_attn_record",
+         "choose_flash_attn", "prefetch_room", "served_jobs_per_min", "select_confirm_flash_attn", "confirmed_flash_attn_record",
          "flash_attn_curve_point", "calibration_record_current"}
 patterns = {"_BUFFER", "_CLIP", "_KV_HEADER", "_N_SWA"}
 module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
@@ -142,6 +142,12 @@ class SweepTests(unittest.TestCase):
         self.assertFalse(quickcal.prefetch_room(22 * gib, 20 * gib, 60 * gib, None, 8 * gib))
         self.assertFalse(quickcal.prefetch_room(22 * gib, 93 * gib, 20 * gib, 32 * gib, 8 * gib))  # cap
         self.assertTrue(quickcal.prefetch_room(4 * gib, None, 20 * gib, None, 8 * gib))  # unknown RAM: old 32 GiB rule
+
+    def test_served_jobs_per_min_prefers_more_slots_when_curve_scales(self):
+        curve = [{"concurrency": 1, "tg": 117}, {"concurrency": 8, "tg": 230}, {"concurrency": 12, "tg": 278}]
+        measured = {"pp": 1574, "tg1": 117}
+        self.assertGreater(quickcal.served_jobs_per_min(curve, measured, 12), quickcal.served_jobs_per_min(curve, measured, 8))
+        self.assertEqual(quickcal.served_jobs_per_min([], {"pp": 0, "tg1": 0}, 4), 0.0)
 
     def test_stopped_run_is_not_left_running(self):
         # A crashed or SIGTERMed quickcal must not show as running forever.
