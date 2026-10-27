@@ -997,6 +997,19 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 		if advertised.AcceleratorVRAMMB > 0 {
 			acceleratorVRAMMB = advertised.AcceleratorVRAMMB
 		}
+		var idleUnloadAfter time.Duration
+		if advertised.IdleUnloadSeconds > 0 {
+			idleUnloadAfter = time.Duration(advertised.IdleUnloadSeconds) * time.Second
+		}
+		if seconds := s.cfg.Workloads.Residency.NodeIdleUnloadSeconds[nodeID]; seconds > 0 {
+			idleUnloadAfter = time.Duration(seconds) * time.Second
+		}
+		for _, staticTarget := range s.cfg.Workloads.Targets {
+			if staticTarget.ID == targetID && staticTarget.IdleUnloadSeconds > 0 {
+				idleUnloadAfter = time.Duration(staticTarget.IdleUnloadSeconds) * time.Second
+				break
+			}
+		}
 		target := workloads.Target{
 			ID: targetID, NodeID: nodeID, Adapter: advertised.Adapter, Endpoint: advertised.Endpoint,
 			AcceleratorID: acceleratorID, CompanionAcceleratorIDs: companions, AcceleratorVRAMMB: acceleratorVRAMMB,
@@ -1010,7 +1023,7 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 			MaxResidentModels: plan.capabilities.MaxResidentModels, WarmRAMSupported: plan.capabilities.SupportsWarmRAM,
 			QueueRunning: advertised.QueueRunning, QueuePending: advertised.QueuePending,
 			StandaloneVRAMMB: advertised.StandaloneVRAMMB, StandaloneVRAMSource: advertised.StandaloneVRAMSource, StandaloneVRAMVerified: advertised.StandaloneVRAMVerified,
-			ResidencyPolicy: domain.ResidencyAuto, Enabled: true,
+			ResidencyPolicy: domain.ResidencyAuto, Enabled: true, IdleUnloadAfter: idleUnloadAfter,
 			RuntimeProfiles: runtimeCapacityProfiles(advertised.RuntimeProfiles), ActiveRuntimeProfile: advertised.ActiveRuntimeProfile, SupportsRuntimeProfileSwitch: advertised.SupportsRuntimeProfileSwitch,
 			CheckpointProof: advertised.CheckpointProof,
 		}

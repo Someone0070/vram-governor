@@ -1117,6 +1117,40 @@ func TestIdleReconcilerUnloadsButQueuedDemandRetainsModel(t *testing.T) {
 	}
 }
 
+func TestIdleReconcilerAdaptsForSixtySecondTargetTimeout(t *testing.T) {
+	fixture, backend := newRouterFixture(t, "small")
+	defer backend.Close()
+	backing := store.NewMemoryStore()
+	mgr := NewManager(quietLogger(), backing, time.Second)
+	mgr.SetResidencyOptions(ResidencyOptions{Enabled: true, ReconcileInterval: 2 * time.Minute, DefaultIdleUnloadAfter: 15 * time.Minute, DefaultMinResidency: 0, TransitionTimeout: time.Second})
+	mgr.RegisterAdapter(NewHTTPAdapter("llamacpp", "llama", backend.Client()))
+	target := Target{ID: "router", Adapter: "llamacpp", Endpoint: backend.URL, AcceleratorID: "gpu-0", Models: []string{"small"}, ResidentModels: []string{"small"}, SupportsModelLifecycle: true, Enabled: true, IdleUnloadAfter: 60 * time.Second}
+	mgr.RegisterTarget(target)
+	if err := seedHotResidency(context.Background(), backing, target, "small", domain.ResidencyAuto); err != nil {
+		t.Fatal(err)
+	}
+	row, err := backing.GetModelResidency(context.Background(), target.ID, "small")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastLoaded := time.Now().Add(-61 * time.Second).UTC()
+	row.LastLoadedAt = &lastLoaded
+	if _, err := backing.CompareAndSwapModelResidency(context.Background(), row, row.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.residencySweepInterval(); got != 30*time.Second {
+		t.Fatalf("sweep interval did not adapt to the shortest target timeout: %s", got)
+	}
+	mgr.reconcileMu.Lock()
+	mgr.lastResidencySweep = time.Now().Add(-31 * time.Second)
+	mgr.reconcileMu.Unlock()
+	mgr.reconcileResidency(context.Background())
+	events, resident := fixture.snapshot()
+	if len(events) != 1 || events[0] != "unload:small" || resident["small"] {
+		t.Fatalf("sixty-second idle model was not unloaded on the adaptive sweep: events=%v resident=%+v", events, resident)
+	}
+}
+
 func TestQuietHoursAcrossMidnight(t *testing.T) {
 	inside := time.Date(2026, 8, 25, 1, 30, 0, 0, time.Local)
 	outside := time.Date(2026, 8, 25, 12, 0, 0, 0, time.Local)

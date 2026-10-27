@@ -53,6 +53,7 @@ type Config struct {
 	Capabilities               domain.ResidencyCapabilities `yaml:"capabilities"`
 	Capacity                   domain.CapacityBudget        `yaml:"capacity"`
 	MaxAcceleratorsPerWorkload int                          `yaml:"max_accelerators_per_workload"`
+	IdleUnloadSeconds          int                          `yaml:"idle_unload_seconds"`
 	CommandSigningSecret       string                       `yaml:"command_signing_secret"`
 	CommandSigningSecretEnv    string                       `yaml:"command_signing_secret_env"`
 	// CommandRecoveryEpoch is an administrator/controller supplied epoch.  It
@@ -238,6 +239,7 @@ type LlamaCPPServerConfig struct {
 	RuntimeFingerprints         map[string]string      `yaml:"runtime_fingerprints"`
 	RouterManaged               bool                   `yaml:"router_managed"`
 	MaxResidentModels           int                    `yaml:"max_resident_models"`
+	IdleUnloadSeconds           int                    `yaml:"idle_unload_seconds"`
 	RuntimeProfiles             []RuntimeProfileConfig `yaml:"runtime_profiles"`
 	// ModelPoolsFile is the JSON map {model: {pool_tokens, slots,
 	// max_request_tokens}} written by vram-llama-placement; read on every
@@ -297,6 +299,9 @@ func LoadConfig(path string) (*Config, error) {
 	if c.NodeID == "" {
 		return nil, fmt.Errorf("node_id is required")
 	}
+	if c.IdleUnloadSeconds < 0 {
+		return nil, fmt.Errorf("idle_unload_seconds may not be negative")
+	}
 	if err := c.validateRuntimeTargets(); err != nil {
 		return nil, err
 	}
@@ -306,6 +311,9 @@ func LoadConfig(path string) (*Config, error) {
 	seenServerIDs := make(map[string]struct{}, len(c.LlamaCPP.Servers))
 	seenTargetAliases := make(map[string]string, len(c.LlamaCPP.Servers)*2)
 	for _, server := range c.LlamaCPP.Servers {
+		if server.IdleUnloadSeconds < 0 {
+			return nil, fmt.Errorf("llamacpp server %q idle_unload_seconds may not be negative", server.ID)
+		}
 		if server.ID == "" {
 			return nil, fmt.Errorf("llamacpp server id is required")
 		}

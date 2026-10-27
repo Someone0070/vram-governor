@@ -124,6 +124,10 @@ workloads:
     enabled: true
     reconcile_seconds: 10
     idle_unload_seconds: 900
+    # Optional node-wide override (seconds); static target idle_unload_seconds
+    # takes precedence over this, which takes precedence over the node agent.
+    # node_idle_unload_seconds:
+    #   cmp170-node: 60
     min_residency_seconds: 300
     transition_timeout_seconds: 120
     # Empty disables quiet-hour unloading. Example overnight window:

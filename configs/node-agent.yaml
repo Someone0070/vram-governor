@@ -11,6 +11,9 @@ command_state_path: "data/node-command-state.json"
 node_id: "gpu-node-01"
 node_name: "rtx3080-workstation"
 log_level: "info"
+# Optional node-wide automatic model idle unload timeout (seconds). Omit to
+# use the controller's global policy. A llama.cpp server may override this.
+# idle_unload_seconds: 60
 
 # Capability flags, not an architectural split (architecture.md §45 #33/#34).
 location_class: "local"       # local | remote
@@ -57,6 +60,8 @@ llamacpp:
       endpoint: "http://127.0.0.1:8081"
       public_endpoint: "http://127.0.0.1:8081"
       accelerator_index: 0
+      # Optional override for this llama.cpp runtime only.
+      # idle_unload_seconds: 60
       router_managed: false
       max_resident_models: 1
       context_limit: 8192

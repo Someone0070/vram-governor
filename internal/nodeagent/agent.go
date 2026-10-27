@@ -476,6 +476,7 @@ func discoverAdaptersForSession(ctx context.Context, cfg *Config, log *slog.Logg
 			log.Warn("llama.cpp discovery failed", "server_index", serverIndex, "err", boundedLogText(err.Error(), 240))
 			continue
 		}
+		applyIdleUnloadConfig(cfg, &server, &advertisement)
 		if advertisement.CapabilityGeneration == 0 {
 			advertisement.CapabilityGeneration = cfg.CommandRecoveryGeneration
 			if advertisement.CapabilityGeneration == 0 {
@@ -509,7 +510,25 @@ func discoverAdaptersForSession(ctx context.Context, cfg *Config, log *slog.Logg
 	if p, ok := commandHandler.(*commandProcessor); ok {
 		advertisements = append(advertisements, p.instanceManager().advertisements()...)
 	}
+	if cfg.IdleUnloadSeconds > 0 {
+		for index := range advertisements {
+			applyIdleUnloadConfig(cfg, nil, &advertisements[index])
+		}
+	}
 	return advertisements
+}
+
+func applyIdleUnloadConfig(cfg *Config, server *LlamaCPPServerConfig, advertisement *wsproto.AdapterAdvertisement) {
+	if cfg == nil || advertisement == nil || advertisement.IdleUnloadSeconds > 0 {
+		return
+	}
+	if server != nil && server.IdleUnloadSeconds > 0 {
+		advertisement.IdleUnloadSeconds = server.IdleUnloadSeconds
+		return
+	}
+	if cfg.IdleUnloadSeconds > 0 {
+		advertisement.IdleUnloadSeconds = cfg.IdleUnloadSeconds
+	}
 }
 
 func checkpointProofMatchesAdvertisement(proof runtime.CheckpointCapabilityProof, cfg *Config, server LlamaCPPServerConfig, advertisement wsproto.AdapterAdvertisement) bool {

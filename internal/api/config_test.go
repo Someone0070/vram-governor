@@ -37,6 +37,26 @@ func TestSampleControllerConfigParsesResidencyPolicy(t *testing.T) {
 	}
 }
 
+func TestResidencyNodeIdleUnloadOverrideParsesAndRequiresPositiveSeconds(t *testing.T) {
+	sample, err := os.ReadFile("../../configs/controller.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.ReplaceAll(string(sample), "\r\n", "\n")
+	body = strings.Replace(body, "    # node_idle_unload_seconds:\n    #   cmp170-node: 60", "    node_idle_unload_seconds:\n      cmp170-node: 60", 1)
+	config, err := LoadConfig(writeConfig(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Workloads.Residency.NodeIdleUnloadSeconds["cmp170-node"] != 60 {
+		t.Fatalf("node idle unload override was not parsed: %+v", config.Workloads.Residency.NodeIdleUnloadSeconds)
+	}
+	invalid := strings.Replace(body, "cmp170-node: 60", "cmp170-node: 0", 1)
+	if _, err := LoadConfig(writeConfig(t, invalid)); err == nil {
+		t.Fatal("non-positive node idle unload override was accepted")
+	}
+}
+
 func signedAPIProof(secret, nonce string, generation, fence uint64) checkpointRuntime.CheckpointCapabilityProof {
 	parts := strings.Split(nonce, "-")
 	epoch := uint64(1)

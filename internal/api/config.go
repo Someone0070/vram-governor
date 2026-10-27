@@ -474,6 +474,11 @@ func LoadConfig(path string) (*Config, error) {
 	if c.Workloads.Residency.ReconcileSeconds < 0 || c.Workloads.Residency.IdleUnloadSeconds < 0 || c.Workloads.Residency.MinResidencySeconds < 0 || c.Workloads.Residency.TransitionTimeoutSeconds < 0 {
 		return nil, fmt.Errorf("workload residency durations may not be negative")
 	}
+	for nodeID, seconds := range c.Workloads.Residency.NodeIdleUnloadSeconds {
+		if strings.TrimSpace(nodeID) == "" || seconds <= 0 {
+			return nil, fmt.Errorf("residency node_idle_unload_seconds requires non-empty node IDs and positive seconds")
+		}
+	}
 	quietStart := c.Workloads.Residency.QuietHoursStart
 	quietEnd := c.Workloads.Residency.QuietHoursEnd
 	if (quietStart == "") != (quietEnd == "") {
@@ -855,13 +860,14 @@ type AgentConfig struct {
 }
 
 type ResidencyConfig struct {
-	Enabled                  *bool  `yaml:"enabled"`
-	ReconcileSeconds         int    `yaml:"reconcile_seconds"`
-	IdleUnloadSeconds        int    `yaml:"idle_unload_seconds"`
-	MinResidencySeconds      int    `yaml:"min_residency_seconds"`
-	TransitionTimeoutSeconds int    `yaml:"transition_timeout_seconds"`
-	QuietHoursStart          string `yaml:"quiet_hours_start"`
-	QuietHoursEnd            string `yaml:"quiet_hours_end"`
+	Enabled                  *bool          `yaml:"enabled"`
+	ReconcileSeconds         int            `yaml:"reconcile_seconds"`
+	IdleUnloadSeconds        int            `yaml:"idle_unload_seconds"`
+	NodeIdleUnloadSeconds    map[string]int `yaml:"node_idle_unload_seconds"`
+	MinResidencySeconds      int            `yaml:"min_residency_seconds"`
+	TransitionTimeoutSeconds int            `yaml:"transition_timeout_seconds"`
+	QuietHoursStart          string         `yaml:"quiet_hours_start"`
+	QuietHoursEnd            string         `yaml:"quiet_hours_end"`
 }
 
 type CredentialConfig struct {
