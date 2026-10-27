@@ -92,6 +92,28 @@ func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
 	}
 }
 
+func TestRouteStallWatchdogForgetsSlotsFromAnEarlierLoad(t *testing.T) {
+	// 2026-10-27: Qwen3.8 27B was unloaded with a slot mid-request; an hour
+	// later it was reloaded and the first poll found that slot busy again.
+	// The stale clock declared it "stalled for 1h2m" and requeued six jobs.
+	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	target := Target{ID: "router", ModelPools: map[string]ModelPool{"qwen": {PromptTPS: 1500, DecodeTPS: 100}}}
+	base := time.Now()
+	busy := func(task int64) llamaSlotTelemetry {
+		return llamaSlotTelemetry{ID: 0, TaskID: task, Processing: true, PromptTokens: 700, PromptProcessed: 0}
+	}
+	m.observeRouteSlots(target, "qwen", []llamaSlotTelemetry{busy(1)}, base)
+	m.observeRouteSlots(target, "qwen", []llamaSlotTelemetry{busy(1)}, base.Add(2*time.Second))
+	if stall := m.observeRouteSlots(target, "qwen", []llamaSlotTelemetry{busy(1)}, base.Add(time.Hour)); stall != nil {
+		t.Fatalf("slot from an earlier load stalled at the first poll after reload: %+v", stall)
+	}
+	// a new request on a slot that was seen recently starts its own clock
+	m.observeRouteSlots(target, "qwen", []llamaSlotTelemetry{busy(2)}, base.Add(time.Hour+time.Second))
+	if stall := m.observeRouteSlots(target, "qwen", []llamaSlotTelemetry{busy(3)}, base.Add(time.Hour+2*time.Second)); stall != nil {
+		t.Fatalf("new request inherited the previous request's clock: %+v", stall)
+	}
+}
+
 func TestRouteStallWatchdogIgnoresPromptProgressAndIdleSlots(t *testing.T) {
 	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
 	target := Target{ID: "router", ModelPools: map[string]ModelPool{"gemma": {PromptTPS: 100, DecodeTPS: 10}}}

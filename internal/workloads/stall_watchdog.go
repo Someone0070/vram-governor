@@ -182,6 +182,14 @@ func (m *Manager) observeRouteSlots(target Target, model string, slots []llamaSl
 		key := target.ID + "\x00" + model + "\x00" + fmt.Sprint(slotID)
 		seen[key] = true
 		state := w.slots[key]
+		// A slot last seen long ago belongs to an earlier load of the model
+		// (it is only cleaned up while the model is polled): starting from its
+		// old clock declared a freshly reloaded Qwen3.8 27B "stalled for 1h2m"
+		// at its first poll, unloaded it and requeued six running jobs, again
+		// on every retry (2026-10-27).
+		if state != nil && now.Sub(state.lastAt) > routeStallStaleAfter(m.leaseTTL) {
+			state = nil
+		}
 		if state == nil {
 			state = &routeStallSlot{lastAt: now, noProgressSince: now, lastPromptDone: observed.PromptProcessed, lastDecoded: decodedTokens(observed),
 				taskID: observed.TaskID, maxPromptDone: observed.PromptProcessed, maxDecoded: decodedTokens(observed)}
@@ -203,7 +211,9 @@ func (m *Manager) observeRouteSlots(target Target, model string, slots []llamaSl
 			}
 		}
 		if observed.TaskID != state.taskID {
+			// a new request on this slot starts its own no-progress clock
 			state.taskID, state.maxPromptDone, state.maxDecoded = observed.TaskID, 0, 0
+			state.noProgressSince, state.fired = now, false
 		}
 		// Only moving past the furthest point counts: a router stuck
 		// re-processing the same prompt (context checkpoint loop) moves its
@@ -236,6 +246,15 @@ func (m *Manager) observeRouteSlots(target Target, model string, slots []llamaSl
 		}
 	}
 	return stalled
+}
+
+// routeStallStaleAfter is how long a slot may go unobserved before its
+// tracked state is considered to belong to an earlier load.
+func routeStallStaleAfter(leaseTTL time.Duration) time.Duration {
+	if leaseTTL < 30*time.Second {
+		return 30 * time.Second
+	}
+	return leaseTTL
 }
 
 func decodedTokens(slot llamaSlotTelemetry) int64 {
