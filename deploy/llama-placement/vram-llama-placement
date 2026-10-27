@@ -346,8 +346,28 @@ def resolve_role_cards(roles, identities):
     return resolved
 
 
+_IDENTITY_CACHE = {}
+
+
 def device_identities(cards):
-    """Map current llama device names to stable gpuN IDs using PCI addresses."""
+    """Map stable gpuN IDs to current llama device names (cached per process).
+
+    Discovery runs nvidia-smi, reads PCI and lists llama.cpp devices; doing it
+    for every calibration key made a router's ExecStartPre exceed its start
+    timeout. Cards cannot change within one placement run."""
+    key = tuple(cards)
+    if key not in _IDENTITY_CACHE:
+        try:
+            _IDENTITY_CACHE[key] = _discover_device_identities(cards)
+        except DiscoveryIncomplete as error:
+            _IDENTITY_CACHE[key] = error
+    value = _IDENTITY_CACHE[key]
+    if isinstance(value, DiscoveryIncomplete):
+        raise value
+    return value
+
+
+def _discover_device_identities(cards):
     try:
         path = os.path.join(os.path.dirname(__file__), "vram-gpu-onboard")
         loader = importlib.machinery.SourceFileLoader("llama_onboard", path)
