@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -197,6 +198,47 @@ capacity:
 	refresh := capabilitiesPayloadForConfig(cfg, []wsproto.AdapterAdvertisement{{ID: "llm", Adapter: "llamacpp", Endpoint: "http://node.invalid"}})
 	if register.CapabilityVersion != domain.CapabilityContractVersion || refresh.CapabilityVersion != register.CapabilityVersion || !register.Capabilities.WarmRAMVerified || refresh.Capacity.VRAMReserveBytes != 100 {
 		t.Fatalf("registration/refresh dropped capability envelope: register=%+v refresh=%+v", register, refresh)
+	}
+}
+
+func TestIdleUnloadConfigParsesAndAdvertisesRuntimeOverrides(t *testing.T) {
+	cfg, err := LoadConfig(writeAgentConfig(t, `controller_url: ws://127.0.0.1/ws/node
+token: dev
+node_id: node-a
+idle_unload_seconds: 60
+llamacpp:
+  servers:
+    - id: router
+      endpoint: http://127.0.0.1:8081
+      idle_unload_seconds: 25
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IdleUnloadSeconds != 60 || len(cfg.LlamaCPP.Servers) != 1 || cfg.LlamaCPP.Servers[0].IdleUnloadSeconds != 25 {
+		t.Fatalf("idle unload config did not parse: %+v", cfg)
+	}
+	global := wsproto.AdapterAdvertisement{ID: "global", Adapter: "llamacpp", Endpoint: "http://node.invalid"}
+	override := wsproto.AdapterAdvertisement{ID: "router", Adapter: "llamacpp", Endpoint: "http://node.invalid"}
+	applyIdleUnloadConfig(cfg, nil, &global)
+	applyIdleUnloadConfig(cfg, &cfg.LlamaCPP.Servers[0], &override)
+	if global.IdleUnloadSeconds != 60 || override.IdleUnloadSeconds != 25 {
+		t.Fatalf("node and runtime idle unload values not applied: global=%d override=%d", global.IdleUnloadSeconds, override.IdleUnloadSeconds)
+	}
+	wire, err := json.Marshal(capabilitiesPayloadForConfig(cfg, []wsproto.AdapterAdvertisement{global, override}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded wsproto.CapabilitiesPayload
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Adapters) != 2 || decoded.Adapters[0].IdleUnloadSeconds != 60 || decoded.Adapters[1].IdleUnloadSeconds != 25 {
+		t.Fatalf("idle unload values were not advertised: %+v JSON=%s", decoded.Adapters, wire)
+	}
+	legacy, err := json.Marshal(wsproto.AdapterAdvertisement{ID: "legacy"})
+	if err != nil || strings.Contains(string(legacy), "idle_unload_seconds") {
+		t.Fatalf("unset idle unload value should remain optional on the wire: %s err=%v", legacy, err)
 	}
 }
 

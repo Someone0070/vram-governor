@@ -609,7 +609,8 @@ func validateAdapterAdvertisementJSON(raw []byte) error {
 		"context_limit": {}, "slots": {}, "workload_class": {}, "vram_reserve_mb": {}, "accelerator_vram_mb": {}, "capacity_source": {}, "capabilities_verified": {},
 		"runtime_args": {}, "supports_model_lifecycle": {}, "supports_accelerator_reclaim": {},
 		"max_resident_models": {}, "warm_ram_supported": {}, "queue_running": {}, "queue_pending": {},
-		"standalone_vram_mb": {}, "standalone_vram_source": {}, "standalone_vram_verified": {},
+		"idle_unload_seconds": {},
+		"standalone_vram_mb":  {}, "standalone_vram_source": {}, "standalone_vram_verified": {},
 		"runtime_profiles": {}, "active_runtime_profile": {}, "supports_runtime_profile_switch": {},
 		"capability_version": {}, "capability_revision": {}, "capability_generation": {}, "capabilities": {}, "capacity": {},
 		"max_accelerators_per_workload": {}, "model_capacity_observations": {}, "checkpoint_proof": {},
@@ -620,6 +621,12 @@ func validateAdapterAdvertisementJSON(raw []byte) error {
 	}
 	if err := validateNonNullFields(fields, "adapter advertisement"); err != nil {
 		return err
+	}
+	if raw := fields["idle_unload_seconds"]; raw != nil {
+		var seconds int
+		if err := json.Unmarshal(raw, &seconds); err != nil || seconds <= 0 {
+			return fmt.Errorf("adapter advertisement idle_unload_seconds must be positive")
+		}
 	}
 	if raw := fields["model_pools"]; raw != nil {
 		var pools map[string]json.RawMessage
@@ -897,6 +904,7 @@ type AdapterAdvertisement struct {
 	SupportsModelLifecycle       bool                                    `json:"supports_model_lifecycle,omitempty"`
 	SupportsAcceleratorReclaim   bool                                    `json:"supports_accelerator_reclaim,omitempty"`
 	MaxResidentModels            int                                     `json:"max_resident_models,omitempty"`
+	IdleUnloadSeconds            int                                     `json:"idle_unload_seconds,omitempty"`
 	WarmRAMSupported             bool                                    `json:"warm_ram_supported,omitempty"`
 	QueueRunning                 int                                     `json:"queue_running,omitempty"`
 	QueuePending                 int                                     `json:"queue_pending,omitempty"`

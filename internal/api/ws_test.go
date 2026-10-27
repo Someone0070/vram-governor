@@ -1235,6 +1235,52 @@ func TestPassiveLlamaAdvertisementRoundTripsFalseLifecycleThroughController(t *t
 	testPassiveLlamaAdvertisementRoundTripsFalseLifecycleThroughController(t)
 }
 
+func TestNodeIdleUnloadPrecedenceForRegisteredTargets(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		agentSeconds int
+		nodeSeconds  int
+		staticSecs   int
+		wantSeconds  int
+	}{
+		{name: "advertised agent value", agentSeconds: 20, wantSeconds: 20},
+		{name: "controller node override wins", agentSeconds: 20, nodeSeconds: 30, wantSeconds: 30},
+		{name: "static target wins", agentSeconds: 20, nodeSeconds: 30, staticSecs: 40, wantSeconds: 40},
+		{name: "legacy agent keeps global default", wantSeconds: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv, manager, cancel := testServer(t)
+			defer cancel()
+			if test.nodeSeconds > 0 {
+				srv.cfg.Workloads.Residency.NodeIdleUnloadSeconds = map[string]int{"node-idle": test.nodeSeconds}
+			}
+			if test.staticSecs > 0 {
+				srv.cfg.Workloads.Targets = []WorkloadTargetConfig{{ID: "node-idle-router", IdleUnloadSeconds: test.staticSecs}}
+			}
+			if _, err := srv.registerNode(context.Background(), wsproto.RegisterPayload{
+				NodeID: "node-idle", CapabilityVersion: domain.CapabilityContractVersion,
+				Capabilities:               domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion},
+				MaxAcceleratorsPerWorkload: 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			srv.registerAdapterAdvertisements("node-idle", []wsproto.AdapterAdvertisement{{
+				ID: "router", Adapter: "llamacpp", Endpoint: "http://node.invalid",
+				IdleUnloadSeconds: test.agentSeconds,
+			}})
+			for _, target := range manager.Targets() {
+				if target.ID == "node-idle-router" {
+					if target.IdleUnloadAfter != time.Duration(test.wantSeconds)*time.Second {
+						t.Fatalf("idle unload precedence produced %s, want %d seconds", target.IdleUnloadAfter, test.wantSeconds)
+					}
+					return
+				}
+			}
+			t.Fatalf("registered target missing: %+v", manager.Targets())
+		})
+	}
+}
+
 func TestWireCapabilityValidationRejectsAdapterCeilingAboveNode(t *testing.T) {
 	defaults := domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, MaxAcceleratorsPerWorkload: 1}
 	fixture := wsproto.AdapterAdvertisement{ID: "too-wide", Adapter: "llamacpp", Endpoint: "http://node.invalid", MaxAcceleratorsPerWorkload: 2}

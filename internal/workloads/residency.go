@@ -2516,6 +2516,7 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 		return
 	}
 	defer releaseOperation()
+	sweepInterval := m.residencySweepInterval()
 	m.reconcileMu.Lock()
 	options := m.residency
 	now := time.Now().UTC()
@@ -2523,7 +2524,7 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 		m.reconcileMu.Unlock()
 		return
 	}
-	if !m.lastResidencySweep.IsZero() && now.Sub(m.lastResidencySweep) < options.ReconcileInterval {
+	if !m.lastResidencySweep.IsZero() && now.Sub(m.lastResidencySweep) < sweepInterval {
 		m.reconcileMu.Unlock()
 		return
 	}
@@ -2605,6 +2606,28 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 			m.log.Warn("automatic model unload", "target", target.ID, "model", residency.Model, "err", err)
 		}
 	}
+}
+
+func (m *Manager) residencySweepInterval() time.Duration {
+	m.reconcileMu.Lock()
+	interval := m.residency.ReconcileInterval
+	defaultIdle := m.residency.DefaultIdleUnloadAfter
+	m.reconcileMu.Unlock()
+	if defaultIdle > 0 && defaultIdle/2 < interval {
+		interval = defaultIdle / 2
+	}
+	m.mu.RLock()
+	for _, target := range m.targets {
+		if target.IdleUnloadAfter <= 0 {
+			continue
+		}
+		adaptive := target.IdleUnloadAfter / 2
+		if adaptive > 0 && adaptive < interval {
+			interval = adaptive
+		}
+	}
+	m.mu.RUnlock()
+	return interval
 }
 
 func (m *Manager) retireTargetResidencies(ctx context.Context, target Target) {
