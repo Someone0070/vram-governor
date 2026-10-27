@@ -27,7 +27,7 @@ Rig tabs (`rigTabs` in `rig.tsx`) and what each holds:
 | Logs | Agent, scheduler and command log lines |
 | Hardware | Read-only facts per GPU and host (`c-kv`) |
 | Power & control | Every rig or card control: Power (burst mode, power on, shut down, restart, cut power), Control (use for work, unload all, refresh agent), Card reservations, Hang recovery status, Wall plug readings |
-| Calibration | The active calibration run with per-model live progress (polled every 5 s while one runs), recent runs with outcome and duration, and per-model results (tok/s, slots, placement, why a model did not fit) (`calibration.tsx`). Stats and Jobs show the same "Calibrating now" row while a run is active, so GPU load and power are explained |
+| Calibration | The active calibration run with per-model live speed (parallel requests, output and prompt tok/s, per stream) and the speed curve measured so far (polled every 5 s while one runs), recent runs with outcome and duration, and per-model results (tok/s, slots, placement, why a model did not fit, and an expandable speed curve with its peak marked) (`calibration.tsx`). Stats and Jobs show the same "Calibrating now" row while a run is active, so GPU load and power are explained |
 | Set up | Runtime packs (speech, language models, ComfyUI) with install progress, setup runs that copy chosen models (per-model copy bars) and install packs or add models to installed ones, recent runs, per-pack install and remove (`setup.tsx`) |
 
 Rules:
