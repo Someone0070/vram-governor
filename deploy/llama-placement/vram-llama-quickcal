@@ -1644,7 +1644,16 @@ def main():
                 pool = max(pool, min(needed, trained))
                 # A single measured verification load validates the memory
                 # estimate. Step down only when this predicted pool fails.
-                while pool >= TEST_CONTEXT and not fits(pool):
+                # Verify each candidate pool at the slots it would serve (from
+                # the measured curve), not at a fixed min(8, pool/8192): Gemma 4
+                # 31B on the RTX 5090 had 71757 and 79730 refused at 8 slots and
+                # kept 64581 with ~5 GB of VRAM unused at the 4 slots served.
+                def pool_fits(candidate):
+                    want = estimate(config, measured, capacities, pool=candidate)["slots"]
+                    # half the curve's peak still uses the pool well; the
+                    # served-slot check below settles the final count
+                    return fits(candidate, want) or (want > 2 and fits(candidate, want // 2))
+                while pool >= TEST_CONTEXT and not pool_fits(pool):
                     pool = max(0, int(pool * 0.9))
                 score = estimate(config, measured, capacities, pool=pool)
                 # The preset serves score["slots"]; per-slot state (recurrent
