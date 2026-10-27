@@ -24,6 +24,7 @@ import time
 import urllib.request
 
 ENV = os.environ.get("FILLER_ENV", "/etc/vram-governor/gpu-filler.env")
+STATE = "/var/lib/vram-governor/gpu-filler.json"  # measured filler VRAM; routes reserve it
 LOCK = "/run/vram-llama-autocal.lock"
 
 
@@ -83,6 +84,37 @@ def llama_children():
     return found
 
 
+def filler_vram_mib(pid, pci):
+    """MiB the filler process holds on its card right now, or None."""
+    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_bus_id,used_memory", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 3 and parts[0] == str(pid) and parts[1].lower().endswith(pci.lower()):
+            try:
+                return int(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
+def record_vram(mib):
+    """Keep the largest measured footprint (plus 256 MiB headroom) for
+    vram-llama-placement, which subtracts it from every card's capacity."""
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            old = int(json.load(f).get("vram_mib", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        old = 0
+    new = mib + 256
+    if new > old:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"vram_mib": new, "measured_mib": mib, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
+        os.replace(STATE + ".tmp", STATE)
+        log(f"filler holds {mib} MiB on the card; routes reserve {new} MiB (recalibrate to apply)")
+
+
 def processing(ports):
     for port in ports:
         try:
@@ -100,6 +132,7 @@ def main():
     pci = cfg.get("FILLER_PCI", "")
     resume_s = float(cfg.get("FILLER_RESUME_S", "30"))
     proc, frozen, idle_since, known = None, False, time.time(), set()
+    started_at = 0.0
 
     def stop(reason):
         nonlocal proc, frozen
@@ -143,7 +176,12 @@ def main():
                 proc, frozen = None, False
             if proc is None:
                 proc = subprocess.Popen(cmd)
+                started_at = now
                 log("filler started")
+            elif pci and now - started_at > 20 and now - started_at < 120:
+                held = filler_vram_mib(proc.pid, pci)
+                if held:
+                    record_vram(held)
         time.sleep(0.5)
 
 
