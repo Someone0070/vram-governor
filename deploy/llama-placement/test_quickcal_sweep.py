@@ -13,7 +13,7 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "slot_cost_cached", "import_slot_cost_records", "split_from_memory",
          "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
-         "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_gtt_mib"}
+         "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory"}
 module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names], type_ignores=[])
 quickcal = types.ModuleType("quickcal")
 quickcal.TEST_CONTEXT = 8192
@@ -40,21 +40,26 @@ exec(compile(ast.fix_missing_locations(onboard_module), ONBOARD, "exec"), onboar
 
 
 class SweepTests(unittest.TestCase):
-    def test_amd_gtt_spill_is_measured_per_card(self):
+    def test_amd_spill_needs_full_vram(self):
         # 2026-10-27: RADV put 9.7 GB of a 64-stream Gemma 4 26B in system RAM
-        # instead of failing the load; calibration recorded 47 tok/s, not 110.
+        # instead of failing the load (VRAM full); calibration recorded 47
+        # tok/s, not 110. A 4B model also stages ~1.6 GB there with VRAM free.
         import tempfile
+        def card(drm, name, gtt, used, total):
+            os.makedirs(os.path.join(drm, name, "device"))
+            for key, value in (("gtt_used", gtt), ("vram_used", used), ("vram_total", total)):
+                with open(os.path.join(drm, name, "device", "mem_info_" + key), "w") as f:
+                    f.write(str(value << 20))
         with tempfile.TemporaryDirectory() as drm:
-            for card, used in (("card0", 3 << 20), ("card1", 9735 << 20), ("card1-DP-1", None)):
-                os.makedirs(os.path.join(drm, card, "device"))
-                if used is not None:
-                    with open(os.path.join(drm, card, "device", "mem_info_gtt_used"), "w") as f:
-                        f.write(str(used))
-            self.assertEqual(quickcal.amd_gtt_mib(drm), 9738)
-        self.assertEqual(quickcal.amd_gtt_mib("/nonexistent"), 0)
+            card(drm, "card0", 1600, 5000, 20480)
+            os.makedirs(os.path.join(drm, "card0-DP-1"))
+            self.assertEqual(quickcal.amd_memory(drm), (1600, False))
+            card(drm, "card1", 9735, 20451, 20480)
+            self.assertEqual(quickcal.amd_memory(drm), (11335, True))
+        self.assertEqual(quickcal.amd_memory("/nonexistent"), (0, False))
         with open(SCRIPT, encoding="utf-8") as f:
             source = f.read()
-        self.assertIn("spilled to system RAM; trying fewer", source)
+        self.assertIn("if vram_full and spilled > SPILL_MIB", source)
 
     def test_stopped_run_is_not_left_running(self):
         # A crashed or SIGTERMed quickcal must not show as running forever.

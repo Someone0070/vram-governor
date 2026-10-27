@@ -82,6 +82,27 @@ def finish_progress(outcome, error=None):
     write_progress_document(PROGRESS["path"], document)
 
 
+def stop_children(proc="/proc"):
+    """SIGTERM every child process (the llama-servers being measured), so a
+    stopped run does not leave one holding the card."""
+    me = os.getpid()
+    try:
+        entries = os.listdir(proc)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, entry, "stat")) as f:
+                # pid (comm) state ppid ...; comm may contain spaces
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            if ppid == me:
+                os.kill(int(entry), signal.SIGTERM)
+        except (OSError, ValueError, IndexError):
+            continue
+
+
 def write_progress_document(path, document):
     """Atomically publish the current calibration snapshot for the node agent."""
     try:
@@ -194,23 +215,30 @@ def schedule_lanes(jobs):
 SPILL_MIB = 1024  # system RAM an AMD card may take on load before it counts as spilled
 
 
-def amd_gtt_mib(drm="/sys/class/drm"):
-    """System RAM (GTT) the amdgpu cards hold, MiB. RADV does not refuse an
-    allocation larger than VRAM: it puts the rest in system RAM, and the
-    model runs at a fraction of its speed (Gemma 4 26B at 64 streams on the
-    20 GB 7900 XT spilled 9.7 GB: 47 instead of 110 tok/s)."""
-    total = 0
+def amd_memory(drm="/sys/class/drm"):
+    """(system RAM the amdgpu cards hold in MiB, whether any card's VRAM is
+    full). RADV does not refuse an allocation larger than VRAM: it puts the
+    rest in system RAM, and the model runs at a fraction of its speed (Gemma 4
+    26B at 64 streams on the 20 GB 7900 XT: VRAM full plus 9.7 GB in system
+    RAM, 47 instead of 110 tok/s). Every load also stages ~1.6 GB of ordinary
+    host buffers there, so system RAM alone is not a spill."""
+    total, full = 0, False
     try:
         cards = os.listdir(drm)
     except OSError:
-        return 0
+        return 0, False
     for card in cards:
+        device = os.path.join(drm, card, "device")
         try:
-            with open(os.path.join(drm, card, "device", "mem_info_gtt_used")) as f:
+            with open(os.path.join(device, "mem_info_gtt_used")) as f:
                 total += int(f.read()) >> 20
+            with open(os.path.join(device, "mem_info_vram_used")) as f:
+                used = int(f.read()) >> 20
+            with open(os.path.join(device, "mem_info_vram_total")) as f:
+                full = full or used >= (int(f.read()) >> 20) - 512
         except (OSError, ValueError):
             continue
-    return total
+    return total, full
 
 
 def context_for_streams(streams, prompt_tokens, output_tokens=256):
@@ -540,7 +568,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
         for streams in attempts:
             started = time.time()
             log = []
-            gtt_before = amd_gtt_mib()
+            gtt_before, _ = amd_memory()
             proc = subprocess.Popen(server_args(streams), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
             reader = threading.Thread(target=lambda proc=proc, log=log: log.extend(proc.stderr), daemon=True)
             reader.start()
@@ -556,8 +584,9 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
                     break
                 time.sleep(0.2)
             if healthy:
-                spilled = amd_gtt_mib() - gtt_before
-                if spilled > SPILL_MIB and streams > 1:
+                gtt_after, vram_full = amd_memory()
+                spilled = gtt_after - gtt_before
+                if vram_full and spilled > SPILL_MIB and streams > 1:
                     print(f"{model} [{config['device']}] {streams} streams: {spilled} MiB spilled to system RAM; trying fewer",
                           file=sys.stderr, flush=True)
                     healthy = False
@@ -1481,7 +1510,7 @@ def main():
 if __name__ == "__main__":
     # autocal stops a run with SIGTERM to the process group; record it, then
     # exit at once as before (worker threads must not keep the process alive).
-    signal.signal(signal.SIGTERM, lambda *_: (finish_progress("interrupted"), os._exit(143)))
+    signal.signal(signal.SIGTERM, lambda *_: (stop_children(), finish_progress("interrupted"), os._exit(143)))
     try:
         main()
     except BaseException as error:
