@@ -1429,6 +1429,10 @@ def main():
 
                 pool = pool_from_kv(measured["memory"], measured.get("context", TEST_CONTEXT), config["device"].split(","), capacities, swa=measured.get("swa"), slots_loaded=measured.get("server_slots"))
                 pool = min(trained, pool)
+                # An estimate below what a route needs is checked by a real
+                # load at that size, not trusted (Gemma 4 31B on the 7900 XT:
+                # estimated 2682 tokens from an overfull probe load).
+                pool = max(pool, min(needed, trained))
                 # A single measured verification load validates the memory
                 # estimate. Step down only when this predicted pool fails.
                 while pool >= TEST_CONTEXT and not fits(pool):
