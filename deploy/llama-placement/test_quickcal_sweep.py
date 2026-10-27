@@ -14,7 +14,8 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
          "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory", "log_memory", "overcommitted",
-         "choose_flash_attn", "flash_attn_curve_point", "calibration_record_current"}
+         "choose_flash_attn", "select_confirm_flash_attn", "confirmed_flash_attn_record",
+         "flash_attn_curve_point", "calibration_record_current"}
 patterns = {"_BUFFER", "_CLIP", "_KV_HEADER", "_N_SWA"}
 module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
                           or isinstance(node, ast.Assign) and any(getattr(t, "id", None) in patterns for t in node.targets)], type_ignores=[])
@@ -58,6 +59,33 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(quickcal.choose_flash_attn(on, off), "on")
         self.assertEqual(quickcal.choose_flash_attn({**on, "predicted_per_second": 54.9}, off), "off")
         self.assertEqual(quickcal.choose_flash_attn({**on, "prompt_per_second": 650}, off), "off")
+
+    def test_confirm_flash_attention_selection_requires_fit_and_guards_smaller_pool(self):
+        on = {"fits": True, "pool": 32768, "slots": 4,
+              "prompt_per_second": 120, "predicted_per_second": 60}
+        off = {"fits": True, "pool": 32768, "slots": 4,
+               "prompt_per_second": 700, "predicted_per_second": 57}
+        self.assertEqual(quickcal.select_confirm_flash_attn(on, {**off, "fits": False}, 8192), "on")
+        self.assertEqual(quickcal.select_confirm_flash_attn(on, off, 8192), "off")
+        smaller = {**off, "pool": 16384, "slots": 2}
+        self.assertEqual(quickcal.select_confirm_flash_attn(on, smaller, 8192), "off")
+        self.assertEqual(quickcal.select_confirm_flash_attn(on, {**smaller, "prompt_per_second": 179}, 8192), "on")
+        self.assertEqual(quickcal.select_confirm_flash_attn(on, {**smaller, "predicted_per_second": 56}, 8192), "on")
+        self.assertEqual(quickcal.select_confirm_flash_attn(on, {**smaller, "pool": 4096}, 8192), "on")
+        # a failed on probe must not cost the route its confirmed pool
+        self.assertEqual(quickcal.select_confirm_flash_attn({"fits": False}, off, 8192), "off")
+        self.assertIsNone(quickcal.select_confirm_flash_attn({"fits": False}, {"fits": False}, 8192))
+        self.assertNotIn("flash-attn", quickcal.confirmed_flash_attn_record({"fits": False}, None, 8192))
+        record = quickcal.confirmed_flash_attn_record(on, smaller, 8192)
+        self.assertEqual(record["flash-attn"], "off")
+        self.assertEqual(record["flash_attn_probe"], {"on": on, "off": smaller})
+
+    def test_sweep_runs_with_default_flash_attention(self):
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_config")
+        with open(SCRIPT, encoding="utf-8") as source_file:
+            source = ast.get_source_segment(source_file.read(), node)
+        self.assertNotIn("--flash-attn", source)
+        self.assertNotIn("load_and_probe(\"off\"", source)
 
     def test_flash_attention_record_curve_and_preset_round_trip_with_legacy_compatibility(self):
         record = json.loads(json.dumps({"device": "Vulkan0", "flash-attn": "off", "curve": [{"concurrency": 4, "flash-attn": "off"}]}))
