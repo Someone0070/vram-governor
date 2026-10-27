@@ -1600,8 +1600,9 @@ def main():
                 with confirm_port_lock:
                     port = next(confirm_ports)
 
-                def fits(pool):
-                    preset.update({"ctx-size": str(pool), "parallel": str(max(1, min(8, pool // 8192))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
+                def fits(pool, slots=None):
+                    parallel = slots if slots else max(1, min(8, pool // 8192))
+                    preset.update({"ctx-size": str(pool), "parallel": str(parallel), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
                     why = []
                     gtt_before, _ = amd_memory()
                     ok = P.loads_on_gpus(path, preset, options, capacities=capacities, port=port, why=why)
@@ -1627,6 +1628,13 @@ def main():
                 while pool >= TEST_CONTEXT and not fits(pool):
                     pool = max(0, int(pool * 0.9))
                 score = estimate(config, measured, capacities, pool=pool)
+                # The preset serves score["slots"], not the parallel count the
+                # pool was verified with; per-slot state (recurrent "rs cache")
+                # grows with it: Qwen3.8 27B was verified at 8 and written at 12,
+                # which needed 5.4 GB more and never loaded on the RTX 5090.
+                verified_slots = max(1, min(8, pool // 8192)) if pool else 0
+                while pool and score["slots"] > verified_slots and not fits(pool, score["slots"]):
+                    score["slots"] = max(verified_slots, score["slots"] // 2)
                 flash_on_preset = dict(config, **mtp)
                 if P.mmproj_path(path):
                     flash_on_preset["mmproj-device"] = projector_device(config)
