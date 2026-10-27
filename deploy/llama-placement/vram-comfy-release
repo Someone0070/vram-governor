@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Make an idle ComfyUI give its VRAM back.
+
+ComfyUI keeps models in VRAM after a job until told to free them, and the LB
+cannot reclaim from native ComfyUI: on the RTX 5090 it held 19.3 GB after a
+video job, every llama.cpp load then failed with out-of-memory and 74 jobs
+waited (2026-10-27). Twice a second, while ComfyUI's queue is empty and it
+holds more than COMFY_RELEASE_MIN_MIB on the card:
+  - a new llama-server process appears (a model is loading): free now;
+  - ComfyUI has been idle for COMFY_RELEASE_IDLE_S seconds: free.
+Never while a ComfyUI prompt is running or queued.
+"""
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.request
+
+COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
+IDLE_S = float(os.environ.get("COMFY_RELEASE_IDLE_S", "60"))
+MIN_MIB = int(os.environ.get("COMFY_RELEASE_MIN_MIB", "1024"))
+
+
+def log(message):
+    print(time.strftime("%H:%M:%S"), message, flush=True)
+
+
+def comfy_busy():
+    """True when ComfyUI runs or queues a prompt; None when it is unreachable."""
+    try:
+        queue = json.load(urllib.request.urlopen(COMFY + "/queue", timeout=3))
+    except Exception:
+        return None
+    return bool(queue.get("queue_running") or queue.get("queue_pending"))
+
+
+def comfy_vram_mib():
+    out = subprocess.run(["nvidia-smi", "--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True).stdout
+    held = 0
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.rsplit(",", 1)]
+        if len(parts) == 2 and "ComfyUI" in parts[0]:
+            try:
+                held += int(parts[1])
+            except ValueError:
+                pass
+    return held
+
+
+def llama_pids():
+    out = subprocess.run(["ss", "-Hltnp"], capture_output=True, text=True).stdout
+    return set(re.findall(r"\"llama-server\",pid=(\d+)", out))
+
+
+def free(reason):
+    request = urllib.request.Request(COMFY + "/free", data=json.dumps({"unload_models": True, "free_memory": True}).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        urllib.request.urlopen(request, timeout=5)
+        log(f"asked ComfyUI to free its VRAM: {reason}")
+    except Exception as error:
+        log(f"ComfyUI free failed: {error}")
+
+
+def main():
+    idle_since, known = time.time(), llama_pids()
+    while True:
+        now = time.time()
+        busy = comfy_busy()
+        pids = llama_pids()
+        loading = bool(pids - known)
+        known = pids
+        if busy is not False:
+            idle_since = now
+        else:
+            held = comfy_vram_mib()
+            if held > MIN_MIB and (loading or now - idle_since >= IDLE_S):
+                free(f"{held} MiB held, " + ("a model is loading" if loading else f"idle {int(now - idle_since)} s"))
+                idle_since = now
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    main()
