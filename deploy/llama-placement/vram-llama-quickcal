@@ -54,7 +54,21 @@ TEST_SLOTS = 4  # retained as the legacy warm-up count
 SERVER_SLOTS = 8
 CALIBRATION_PORT_BASE = 30000
 SAFETY = 1 << 30            # bytes left free per GPU beyond the router reserve
-PREFETCH_BYTES = 32 << 30   # model bytes kept locked in RAM ahead of the runs
+def prefetch_budget(meminfo="/proc/meminfo", share=0.5, floor=8 << 30):
+    """Model bytes kept locked in RAM ahead of the runs: a share of the RAM
+    free when calibration starts (a fixed 32 GiB held one big model ahead on
+    a 126 GB node with 93 GB free). QUICKCAL_PREFETCH_GIB overrides it."""
+    if os.environ.get("QUICKCAL_PREFETCH_GIB"):
+        return int(float(os.environ["QUICKCAL_PREFETCH_GIB"]) * (1 << 30))
+    try:
+        with open(meminfo) as f:
+            available = next(int(line.split()[1]) << 10 for line in f if line.startswith("MemAvailable:"))
+    except (OSError, StopIteration, ValueError):
+        return 32 << 30
+    return max(floor, int(available * share))
+
+
+PREFETCH_BYTES = prefetch_budget()
 GIB = 1 << 30
 POOL_VERSION = 3  # 2: curve-less records re-measured; 3: SWA/recurrent-state pools and 256 MiB confirm headroom (skips from older formulas are stale)
 # Per-model run bound: N eligible single-card runs plus at most three runs
