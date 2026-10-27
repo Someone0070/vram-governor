@@ -415,14 +415,15 @@ def role_key(role, model, path, cards, devices=None):
 
 
 def sweep_placed(record):
+    flash_attn = {"flash-attn": record["flash-attn"]} if record.get("flash-attn") in ("on", "off") else {}
     if record.get("tensor-split"):
-        placed = {"device": record["device"], "tensor-split": record["tensor-split"], "n-gpu-layers": "99", "fit": "off"}
+        placed = {"device": record["device"], "tensor-split": record["tensor-split"], "n-gpu-layers": "99", "fit": "off", **flash_attn}
         if record.get("projector_device"):
             placed["mmproj-device"] = record["projector_device"]
         return placed
     # Measured with every layer on the GPU and auto-fit off; auto-fit could
     # otherwise move layers to the CPU at the measured pool.
-    placed = {"device": record["device"], "n-gpu-layers": "99", "fit": "off"}
+    placed = {"device": record["device"], "n-gpu-layers": "99", "fit": "off", **flash_attn}
     if record.get("projector"):
         # the vision projector stays on the model's GPU
         placed["mmproj-device"] = record["device"]
@@ -1305,6 +1306,7 @@ def main():
             else:
                 continue
             included.append((model, path))
+        swept = None
         try:
             swept = load_calibration().get(role_key(role, model, path, cards)) if role else load_calibration().get(sweep_key(model, path, cards))
             if swept:
@@ -1346,6 +1348,8 @@ def main():
                     print(f"{model}: prefix calibration error {error}; keeping plain preset", flush=True)
         merged = dict(placed)
         merged.update(sections.pop(model, {}))
+        if swept and swept.get("flash-attn") in ("on", "off"):
+            merged["flash-attn"] = swept["flash-attn"]
         lines += [f"; {note}", f"[{model}]"] + [f"{k} = {v}" for k, v in merged.items()] + [""]
     if not role:
         for model, options in sections.items():
