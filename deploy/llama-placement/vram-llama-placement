@@ -601,7 +601,10 @@ def calibration_key(model, path, cards):
         identities = device_identities(cards)
     except DiscoveryIncomplete:
         identities = {}
-    return "|".join([model, str(stat.st_size), str(int(stat.st_mtime)), ";".join(f"{identities.get(n, n)}:{t}" for n, t in cards)])
+    # device_identities maps stable id -> current device name; keys use the
+    # stable id so records survive renumbering (quickcal writes them that way).
+    stable_by_device = {name: identity for identity, name in identities.items()}
+    return "|".join([model, str(stat.st_size), str(int(stat.st_mtime)), ";".join(f"{stable_by_device.get(n, n)}:{t}" for n, t in cards)])
 
 
 def rekey_calibration_records(data, stable_names, current_names=None):

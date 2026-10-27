@@ -23,6 +23,21 @@ def selected_module(filename, names, namespace=None):
 
 
 class StableRoleTests(unittest.TestCase):
+    def test_calibration_key_uses_stable_identity_like_quickcal(self):
+        # 2026-10-27: quickcal saved "gpu3:20480" records but placement looked up
+        # "Vulkan0:20480" (map read backwards), so the new card got no models.
+        placement = selected_module("vram-llama-placement", {"calibration_key"}, {
+            "os": os, "device_identities": lambda cards: {"gpu3": "Vulkan0"},
+            "DiscoveryIncomplete": RuntimeError,
+        })
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(b"x" * 10)
+        try:
+            key = placement.calibration_key("glm-ocr", f.name, [("Vulkan0", 20480)])
+        finally:
+            os.unlink(f.name)
+        self.assertTrue(key.endswith("|gpu3:20480"), key)
+
     def test_nvidia_smi_failure_without_nvidia_cards_is_complete(self):
         # 2026-10-27: CMP had only an AMD RX 7900 XT left; nvidia-smi exits 17
         # and onboarding refused to run although discovery was complete.
