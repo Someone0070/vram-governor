@@ -13,7 +13,8 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "slot_cost_cached", "import_slot_cost_records", "split_from_memory",
          "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
-         "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory"}
+         "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory",
+         "choose_flash_attn", "flash_attn_curve_point", "calibration_record_current"}
 module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names], type_ignores=[])
 quickcal = types.ModuleType("quickcal")
 quickcal.TEST_CONTEXT = 8192
@@ -29,6 +30,14 @@ quickcal.time = __import__("time")
 quickcal.PROGRESS = {"document": None, "path": None, "published": False}
 exec(compile(ast.fix_missing_locations(module), SCRIPT, "exec"), quickcal.__dict__)
 
+PLACEMENT = os.path.join(os.path.dirname(__file__), "vram-llama-placement")
+placement_tree = ast.parse(open(PLACEMENT, encoding="utf-8").read())
+placement_module = ast.Module(body=[node for node in placement_tree.body
+                                    if isinstance(node, ast.FunctionDef) and node.name == "sweep_placed"],
+                              type_ignores=[])
+placement = types.ModuleType("placement")
+exec(compile(ast.fix_missing_locations(placement_module), PLACEMENT, "exec"), placement.__dict__)
+
 ONBOARD = os.path.join(os.path.dirname(__file__), "vram-gpu-onboard")
 onboard_tree = ast.parse(open(ONBOARD, encoding="utf-8").read())
 onboard_module = ast.Module(body=[node for node in onboard_tree.body
@@ -40,6 +49,27 @@ exec(compile(ast.fix_missing_locations(onboard_module), ONBOARD, "exec"), onboar
 
 
 class SweepTests(unittest.TestCase):
+    def test_flash_attention_choice_uses_prompt_speed_with_five_percent_generation_floor(self):
+        on = {"prompt_per_second": 900, "predicted_per_second": 60}
+        off = {"prompt_per_second": 700, "predicted_per_second": 58}
+        self.assertEqual(quickcal.choose_flash_attn(on, off), "on")
+        self.assertEqual(quickcal.choose_flash_attn({**on, "predicted_per_second": 54.9}, off), "off")
+        self.assertEqual(quickcal.choose_flash_attn({**on, "prompt_per_second": 650}, off), "off")
+
+    def test_flash_attention_record_curve_and_preset_round_trip_with_legacy_compatibility(self):
+        record = json.loads(json.dumps({"device": "Vulkan0", "flash-attn": "off", "curve": [{"concurrency": 4, "flash-attn": "off"}]}))
+        preset = placement.sweep_placed(record)
+        self.assertEqual(preset["flash-attn"], "off")
+        self.assertEqual(record["curve"][0]["flash-attn"], "off")
+        legacy = {"device": "Vulkan0", "curve": [{"concurrency": 4}]}
+        self.assertNotIn("flash-attn", placement.sweep_placed(legacy))
+        self.assertTrue(quickcal.calibration_record_current({**legacy, "build": "same"}, "same", 3))
+        self.assertFalse(quickcal.calibration_record_current({**legacy, "build": "old"}, "same", 3))
+        self.assertEqual(quickcal.flash_attn_curve_point(2, [
+            {"predicted_per_second": 10, "prompt_per_second": 100},
+            {"predicted_per_second": 11, "prompt_per_second": 110},
+        ], "off"), {"concurrency": 2, "flash-attn": "off", "tg": 21, "pp": 210})
+
     def test_amd_spill_needs_full_vram(self):
         # 2026-10-27: RADV put 9.7 GB of a 64-stream Gemma 4 26B in system RAM
         # instead of failing the load (VRAM full); calibration recorded 47

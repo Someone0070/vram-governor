@@ -531,6 +531,21 @@ def projector_device(config):
     return config["device"].split(",")[-1]
 
 
+def choose_flash_attn(on, off):
+    """Prefer prompt speed unless its generation rate drops by over five percent."""
+    faster, other = ("on", "off") if on.get("prompt_per_second", 0) >= off.get("prompt_per_second", 0) else ("off", "on")
+    speeds = {"on": on, "off": off}
+    if speeds[faster].get("predicted_per_second", 0) < speeds[other].get("predicted_per_second", 0) * 0.95:
+        return other
+    return faster
+
+
+def flash_attn_curve_point(concurrency, timings, flash_attn):
+    return {"concurrency": concurrency, "flash-attn": flash_attn,
+            "tg": sum(r.get("predicted_per_second", 0.0) for r in timings),
+            "pp": sum(r.get("prompt_per_second", 0.0) for r in timings)}
+
+
 def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_streams=128, progress=None):
     """Load model with config, run the sample jobs, return measurements or None.
 
@@ -538,9 +553,10 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
     at another ratio: a split reading its first prompt at under a quarter of
     it is a layer-boundary collapse and stops there (Gemma 4 31B spent 406 s proving a 19 tok/s
     ratio bad); it returns None, like a placement that does not load."""
-    def server_args(streams):
+    def server_args(streams, flash_attn):
         args = [P.SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-lv", "4",
-                "-dev", config["device"], "-ngl", "99", "-fit", "off", "-c", str(context_for_streams(streams, 768)), "-np", str(streams), "--kv-unified"]
+                "-dev", config["device"], "-ngl", "99", "-fit", "off", "-c", str(context_for_streams(streams, 768)), "-np", str(streams), "--kv-unified",
+                "--flash-attn", flash_attn]
         if config.get("tensor-split"):
             args += ["-ts", config["tensor-split"]]
         if projector:
@@ -552,24 +568,25 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
                 args += ["--" + key, options[key]]
         return args
 
-    projector = P.mmproj_path(path)
-    if progress: progress("loading", 10)
-    # The sweep needs KV for every stream: start with room for the most
-    # streams and halve until the server loads, so a config that fits at
-    # normal context is never reported as "does not load" for lack of KV.
-    # down to one stream: a large model on a small node (gemma 4 31B on
-    # 3080 + 2080 Ti) only fits with a short context
-    stream_cap = max_streams
-    max_streams = min(max_streams, 64)  # the sweep stopped by 32 on every card measured so far
-    attempts = sorted({max_streams, 32, 16, SERVER_SLOTS, 4, 2, 1}, reverse=True)
-    attempts = [n for n in attempts if n <= max_streams] or [1]
-    proc, log, healthy, started = None, [], False, time.time()
-    try:
-        for streams in attempts:
+    def stop_server(server):
+        if not server:
+            return
+        proc, reader = server[0], server[1]
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        reader.join(timeout=5)
+
+    def load_and_probe(flash_attn, stream_attempts, probe=True):
+        for streams in stream_attempts:
             started = time.time()
             log = []
             gtt_before, _ = amd_memory()
-            proc = subprocess.Popen(server_args(streams), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+            proc = subprocess.Popen(server_args(streams, flash_attn), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
             reader = threading.Thread(target=lambda proc=proc, log=log: log.extend(proc.stderr), daemon=True)
             reader.start()
             healthy = False
@@ -587,40 +604,85 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
                 gtt_after, vram_full = amd_memory()
                 spilled = gtt_after - gtt_before
                 if vram_full and spilled > SPILL_MIB and streams > 1:
-                    print(f"{model} [{config['device']}] {streams} streams: {spilled} MiB spilled to system RAM; trying fewer",
+                    print(f"{model} [{config['device']}] {streams} streams, flash-attn {flash_attn}: {spilled} MiB spilled to system RAM; trying fewer",
                           file=sys.stderr, flush=True)
                     healthy = False
-                else:
-                    max_streams = streams
-                    break
-            proc.kill()
-            proc.wait()
-        if not healthy:
-            return None
+            if not healthy:
+                proc.kill()
+                proc.wait()
+                reader.join(timeout=5)
+                continue
+            loaded_context = context_for_streams(streams, 768)
+            first = None
+            if probe:
+                if reference_pp and config.get("tensor-split"):
+                    # Compile split Vulkan kernels before the timed probe.
+                    _post(port, "/completion", {"prompt": _prompt(64, 98), "n_predict": 2, "cache_prompt": False})
+                probe_timeout = max(10.0, 4 * 512 / reference_pp + 5) if reference_pp and config.get("tensor-split") else 600
+                try:
+                    first = _post(port, "/completion", {"prompt": _prompt(512, 99), "n_predict": 8, "cache_prompt": False}, timeout=probe_timeout)["timings"]
+                except Exception:
+                    if probe_timeout < 600:
+                        proc.terminate()
+                        proc.wait()
+                        reader.join(timeout=5)
+                        return None
+                    stop_server((proc, reader))
+                    raise
+                if reference_pp and config.get("tensor-split") and first.get("prompt_per_second", 0) < reference_pp / 4:
+                    stop_server((proc, reader))
+                    return None
+            return {"proc": proc, "reader": reader, "log": log, "streams": streams,
+                    "context": loaded_context, "first": first, "started": started, "flash-attn": flash_attn}
+        return None
+
+    projector = P.mmproj_path(path)
+    if progress: progress("loading", 10)
+    # Both settings use the normal halving attempts. Each gets one 512-word
+    # probe; only the winner stays up for the concurrency sweep.
+    stream_cap = max_streams
+    max_streams = min(max_streams, 64)
+    attempts = sorted({max_streams, 32, 16, SERVER_SLOTS, 4, 2, 1}, reverse=True)
+    attempts = [n for n in attempts if n <= max_streams] or [1]
+    active = None
+    started = time.time()
+    try:
+        enabled = load_and_probe("on", attempts)
+        if enabled is None:
+            disabled = load_and_probe("off", attempts)
+            if disabled is None:
+                return None
+            active = disabled
+            first = disabled["first"]
+        else:
+            alternate_attempts = [n for n in attempts if n <= enabled["streams"]]
+            disabled = load_and_probe("off", alternate_attempts)
+            if disabled is None or choose_flash_attn(enabled["first"], disabled["first"]) == "on":
+                if disabled is not None:
+                    stop_server((disabled["proc"], disabled["reader"]))
+                active = load_and_probe("on", [enabled["streams"]], probe=False)
+                if active is None:
+                    stop_server((enabled["proc"], enabled["reader"]))
+                    return None
+                active.update({"first": enabled["first"], "context": enabled["context"],
+                               "streams": enabled["streams"], "log": enabled["log"]})
+                stop_server((enabled["proc"], enabled["reader"]))
+                first = active["first"]
+            else:
+                stop_server((enabled["proc"], enabled["reader"]))
+                active = disabled
+                first = disabled["first"]
+        max_streams = active["streams"]
+        log = active["log"]
+        proc, reader = active["proc"], active["reader"]
+        loaded_context = active["context"]
+        load_seconds = time.time() - active["started"]
+        single = first
         if progress: progress("benchmark", 35)
-        loaded_context = context_for_streams(max_streams, 768)
-        load_seconds = time.time() - started
-        # Untimed warm-up at the measured shapes: the Vulkan backend compiles
-        # each kernel on first use (Gemma 4 on the 6900 XT read its first
-        # prompt at 97 tok/s instead of ~1000).
-        if reference_pp and config.get("tensor-split"):
-            # compiles the Vulkan kernels, so the timed probe measures the split
-            _post(port, "/completion", {"prompt": _prompt(64, 98), "n_predict": 2, "cache_prompt": False})
-        # with a reference, a probe slower than a quarter of it times out
-        probe_timeout = max(10.0, 4 * 512 / reference_pp + 5) if reference_pp and config.get("tensor-split") else 600
-        try:
-            first = _post(port, "/completion", {"prompt": _prompt(512, 99), "n_predict": 8, "cache_prompt": False}, timeout=probe_timeout)["timings"]
-        except Exception:
-            if probe_timeout < 600:
-                return None  # collapsed: slower than a quarter of the best
-            raise
-        if reference_pp and config.get("tensor-split") and first.get("prompt_per_second", 0) < reference_pp / 4:
-            return None
         # prompt_n counts tokens; _prompt counts words (~5 tokens each). A
         # 128-word prompt (~650 tokens) plus 256 generated fits the 1024
         # tokens per stream the server context was sized for.
         prompt_words = 128
-        single = first
         curve = []
         previous = None
         stable_points = 0
@@ -643,9 +705,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
             if request_errors:
                 stop = "server error"
                 break
-            point = {"concurrency": concurrency,
-                     "tg": sum(r.get("predicted_per_second", 0.0) for r in results),
-                     "pp": sum(r.get("prompt_per_second", 0.0) for r in results)}
+            point = flash_attn_curve_point(concurrency, results, active["flash-attn"])
             curve.append(point)
             if progress: progress("benchmark", min(75, 35 + int(40 * concurrency / max(1, max_streams))))
             sweep_limit = concurrency
@@ -661,18 +721,13 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
         else:
             stop = "memory" if sweep_limit < max_streams else "aggregate fell"
         if not curve:
-            curve = [{"concurrency": 1, "tg": single.get("predicted_per_second", 0.0), "pp": single.get("prompt_per_second", 0.0)}]
+            curve = [{"concurrency": 1, "flash-attn": active["flash-attn"], "tg": single.get("predicted_per_second", 0.0), "pp": single.get("prompt_per_second", 0.0)}]
         aggregate = next((p["tg"] for p in curve if p["concurrency"] == TEST_SLOTS), curve[-1]["tg"])
     except Exception:
         return None
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        reader.join(timeout=5)
+        if active:
+            stop_server((active["proc"], active["reader"]))
     memory = {}
     clip_device = None
     swa_section = False
@@ -699,7 +754,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
     if projector and clip_device:
         memory.setdefault(clip_device, {}).setdefault("projector", 0.0)
         memory[clip_device]["projector"] += os.path.getsize(projector) / (1 << 20)
-    return {"tg1": curve[0]["tg"], "pp": curve[0]["pp"], "tg_parallel": aggregate, "curve": curve,
+    return {"flash-attn": active["flash-attn"], "tg1": curve[0]["tg"], "pp": curve[0]["pp"], "tg_parallel": aggregate, "curve": curve,
             "sweep_limit": sweep_limit, "stream_limit": max_streams, "stream_cap": stream_cap,
             "reason": "server error" if stop == "server error" else ("memory" if stop == "memory" else ""), "stop": stop,
             "context": loaded_context, "server_slots": max_streams, "swa": swa if "cells" in swa else None, "load_s": round(load_seconds, 1), "run_s": round(time.time() - started, 1), "memory": memory}
@@ -1020,6 +1075,12 @@ def build_id():
     return f"{stat.st_size}:{int(stat.st_mtime)}"
 
 
+def calibration_record_current(record, build, pool_version):
+    measured_sweep = bool(record.get("curve")) or (record.get("skip") and record.get("pool_version") == pool_version)
+    return (record.get("build") == build and measured_sweep and
+            (not record.get("skip") or "pool" in record or record.get("pool_version") == pool_version))
+
+
 def plan(missing_only, only):
     """(work, cards, roles, routes): the runs each model needs on each route;
     routes maps every multi-GPU role measured to its cards."""
@@ -1092,8 +1153,7 @@ def plan(missing_only, only):
             # A route judged and refused keeps a {"skip": true} record.
             def current(role):
                 record = existing.get(P.role_key(role, model, path, cards, sets.get(role))) or {}
-                measured_sweep = bool(record.get("curve")) or (record.get("skip") and record.get("pool_version") == POOL_VERSION)
-                return record.get("build") == build and measured_sweep and (not record.get("skip") or "pool" in record or record.get("pool_version") == POOL_VERSION)
+                return calibration_record_current(record, build, POOL_VERSION)
             single = [c for c in single if c["device"] not in single_roles or not current(single_roles[c["device"]])]
             multi = {role: configs for role, configs in multi.items() if not current(role)}
             if not single and not multi:
@@ -1375,10 +1435,13 @@ def main():
             same = [(c, m) for c, m in measured_runs if c["device"] == config["device"]]
             if config.get("tensor-split") and cliff(measured, same):
                 continue
-            memory_probe(path, config, measured, options, mtp, trained)
-            est = estimate(config, measured, capacities)
+            candidate_config = dict(config)
+            if measured.get("flash-attn") in ("on", "off"):
+                candidate_config["flash-attn"] = measured["flash-attn"]
+            memory_probe(path, candidate_config, measured, options, mtp, trained)
+            est = estimate(candidate_config, measured, capacities)
             extra = {"n-gpu-layers": "99", "fit": "off"}
-            candidates.append((dict(config, **extra), measured, est))
+            candidates.append((dict(candidate_config, **extra), measured, est))
         confirmed = {}
         confirm_ports = itertools.count(CALIBRATION_PORT_BASE + len(cards))
         confirm_port_lock = threading.Lock()
@@ -1398,11 +1461,19 @@ def main():
                 def fits(pool):
                     preset.update({"ctx-size": str(pool), "parallel": str(max(1, min(8, pool // 8192))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
                     why = []
+                    gtt_before, _ = amd_memory()
                     ok = P.loads_on_gpus(path, preset, options, capacities=capacities, port=port, why=why)
+                    gtt_after, vram_full = amd_memory()
+                    spilled = gtt_after - gtt_before
+                    if ok and vram_full and spilled > SPILL_MIB:
+                        ok = False
+                        why.append(f"{spilled} MiB spilled to system RAM with VRAM full")
                     if not ok:
                         print(f"  {model} {config['device']} pool {pool} x{preset['parallel']}: load refused: {'; '.join(why) or 'unknown'}", flush=True)
                     return ok
 
+                # This memory map and KV sample were loaded with the chosen
+                # flash-attention setting, so its compute-buffer size is included.
                 pool = pool_from_kv(measured["memory"], measured.get("context", TEST_CONTEXT), config["device"].split(","), capacities, swa=measured.get("swa"), slots_loaded=measured.get("server_slots"))
                 pool = min(trained, pool)
                 # A single measured verification load validates the memory
@@ -1411,7 +1482,7 @@ def main():
                     pool = max(0, int(pool * 0.9))
                 score = estimate(config, measured, capacities, pool=pool)
                 confirmed[key] = dict(config, build=build, projector=bool(P.mmproj_path(path)), projector_device=projector_device(config) if P.mmproj_path(path) else "",
-                                      pool=pool, slots=score["slots"], tg1=measured["tg1"], pp=measured["pp"], tgN=score["tgN"], curve=measured.get("curve", []),
+                                      pool=pool, slots=score["slots"], tg1=measured["tg1"], pp=measured["pp"], tgN=score["tgN"], curve=measured.get("curve", []), **({"flash-attn": measured["flash-attn"]} if measured.get("flash-attn") in ("on", "off") else {}),
                                       sweep_limit=measured.get("sweep_limit", 1), stream_limit=measured.get("stream_limit", SERVER_SLOTS),
                                       stream_cap=measured.get("stream_cap", SERVER_SLOTS),
                                       reason=measured.get("reason", ""), stop=measured.get("stop", "server error"),
