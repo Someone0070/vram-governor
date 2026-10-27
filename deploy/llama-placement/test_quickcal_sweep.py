@@ -13,8 +13,10 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "slot_cost_cached", "import_slot_cost_records", "split_from_memory",
          "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
-         "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory"}
-module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names], type_ignores=[])
+         "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory", "log_memory", "overcommitted"}
+patterns = {"_BUFFER", "_CLIP", "_KV_HEADER", "_N_SWA"}
+module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
+                          or isinstance(node, ast.Assign) and any(getattr(t, "id", None) in patterns for t in node.targets)], type_ignores=[])
 quickcal = types.ModuleType("quickcal")
 quickcal.TEST_CONTEXT = 8192
 quickcal.SERVER_SLOTS = 8
@@ -23,6 +25,7 @@ quickcal.RUN_CAP_FORMULA = "N + 3 * (MAX_SET_CARDS + 2)"
 quickcal.MAX_SET_CARDS = 4
 quickcal.DEFAULT_RUN_SECONDS = 120.0
 quickcal.os = os
+quickcal.re = __import__("re")
 quickcal.json = json
 quickcal.sys = __import__("sys")
 quickcal.time = __import__("time")
@@ -59,7 +62,19 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(quickcal.amd_memory("/nonexistent"), (0, False))
         with open(SCRIPT, encoding="utf-8") as f:
             source = f.read()
-        self.assertIn("if vram_full and spilled > SPILL_MIB", source)
+        self.assertIn("over or (vram_full and spilled > SPILL_MIB)", source)
+
+    def test_overcommitted_uses_llama_buffer_sizes(self):
+        # Gemma 4 31B at 16 streams: buffers past the 20 GB card, RADV served
+        # the rest from system RAM at 12.5 instead of 29.5 tok/s.
+        log = ["load_tensors:      Vulkan0 model buffer size = 16833.12 MiB",
+               "llama_kv_cache:    Vulkan0 KV buffer size =  3200.00 MiB",
+               "sched_reserve:     Vulkan0 compute buffer size =   600.00 MiB"]
+        memory, _ = quickcal.log_memory(log, None)
+        self.assertEqual(round(sum(memory["Vulkan0"].values())), 20633)
+        self.assertEqual(quickcal.overcommitted(memory, ["Vulkan0"], {"Vulkan0": 19968}), ["Vulkan0"])
+        self.assertEqual(quickcal.overcommitted(memory, ["Vulkan0"], {"Vulkan0": 24000}), [])
+        self.assertEqual(quickcal.overcommitted(memory, ["Vulkan0"], {}), [])
 
     def test_stopped_run_is_not_left_running(self):
         # A crashed or SIGTERMed quickcal must not show as running forever.

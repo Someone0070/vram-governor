@@ -212,7 +212,8 @@ def schedule_lanes(jobs):
     return timeline
 
 
-SPILL_MIB = 1024  # system RAM an AMD card may take on load before it counts as spilled
+SPILL_MIB = 4096  # system RAM growth (with VRAM full) that counts as a spill when llama.cpp's own buffer sizes do not show it
+CARD_CAPACITY = {}  # usable MiB per device, set by main()
 
 
 def amd_memory(drm="/sys/class/drm"):
@@ -531,6 +532,44 @@ def projector_device(config):
     return config["device"].split(",")[-1]
 
 
+def log_memory(log, projector):
+    """({device: {kind: MiB}}, SWA info) from a -lv 4 llama-server log."""
+    memory = {}
+    clip_device = None
+    swa_section = False
+    swa = {}
+    for line in list(log):
+        header = _KV_HEADER.search(line)
+        if header:
+            swa_section = header.group(1) == "SWA"
+            if swa_section:
+                swa["cells"] = int(header.group(2))
+        n_swa = _N_SWA.search(line)
+        if n_swa and "n_swa" not in swa:
+            swa["n_swa"] = int(n_swa.group(1))
+        match = _BUFFER.search(line)
+        if match:
+            device, kind, mib = match.group(1), match.group(2), float(match.group(3))
+            if kind == "KV" and swa_section:
+                kind = "SWA_KV"
+            memory.setdefault(device, {}).setdefault(kind, 0.0)
+            memory[device][kind] += mib
+        clip = _CLIP.search(line)
+        if clip:
+            clip_device = clip.group(1)
+    if projector and clip_device:
+        memory.setdefault(clip_device, {}).setdefault("projector", 0.0)
+        memory[clip_device]["projector"] += os.path.getsize(projector) / (1 << 20)
+    return memory, swa
+
+
+def overcommitted(memory, devices, capacities):
+    """Devices whose llama.cpp-reported buffers exceed the card. RADV accepts
+    such a load and serves the excess from system RAM (Gemma 4 31B at 16
+    streams on the 7900 XT: 12.5 instead of 29.5 tok/s)."""
+    return [d for d in devices if d in capacities and sum(memory.get(d, {}).values()) > capacities[d]]
+
+
 def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_streams=128, progress=None):
     """Load model with config, run the sample jobs, return measurements or None.
 
@@ -586,8 +625,11 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
             if healthy:
                 gtt_after, vram_full = amd_memory()
                 spilled = gtt_after - gtt_before
-                if vram_full and spilled > SPILL_MIB and streams > 1:
-                    print(f"{model} [{config['device']}] {streams} streams: {spilled} MiB spilled to system RAM; trying fewer",
+                time.sleep(0.5)  # the stderr reader may still hold the buffer lines
+                over = overcommitted(log_memory(log, projector)[0], config["device"].split(","), CARD_CAPACITY)
+                if streams > 1 and (over or (vram_full and spilled > SPILL_MIB)):
+                    print(f"{model} [{config['device']}] {streams} streams: "
+                          + (f"buffers exceed {', '.join(over)}" if over else f"{spilled} MiB spilled to system RAM") + "; trying fewer",
                           file=sys.stderr, flush=True)
                     healthy = False
                 else:
@@ -673,32 +715,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
             proc.kill()
             proc.wait()
         reader.join(timeout=5)
-    memory = {}
-    clip_device = None
-    swa_section = False
-    swa = {}
-    for line in log:
-        header = _KV_HEADER.search(line)
-        if header:
-            swa_section = header.group(1) == "SWA"
-            if swa_section:
-                swa["cells"] = int(header.group(2))
-        n_swa = _N_SWA.search(line)
-        if n_swa and "n_swa" not in swa:
-            swa["n_swa"] = int(n_swa.group(1))
-        match = _BUFFER.search(line)
-        if match:
-            device, kind, mib = match.group(1), match.group(2), float(match.group(3))
-            if kind == "KV" and swa_section:
-                kind = "SWA_KV"
-            memory.setdefault(device, {}).setdefault(kind, 0.0)
-            memory[device][kind] += mib
-        clip = _CLIP.search(line)
-        if clip:
-            clip_device = clip.group(1)
-    if projector and clip_device:
-        memory.setdefault(clip_device, {}).setdefault("projector", 0.0)
-        memory[clip_device]["projector"] += os.path.getsize(projector) / (1 << 20)
+    memory, swa = log_memory(log, projector)
     return {"tg1": curve[0]["tg"], "pp": curve[0]["pp"], "tg_parallel": aggregate, "curve": curve,
             "sweep_limit": sweep_limit, "stream_limit": max_streams, "stream_cap": stream_cap,
             "reason": "server error" if stop == "server error" else ("memory" if stop == "memory" else ""), "stop": stop,
@@ -1250,6 +1267,7 @@ def main():
     save_progress()
     single_roles = {devices[0]: role for role, devices in roles.items() if len(devices) == 1}
     capacities = capacity_mib(cards)
+    CARD_CAPACITY.update(capacities)
     build = build_id()
     prefetch = Prefetcher()
     for model, path, options, mtp, single, multi in work:
