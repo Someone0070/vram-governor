@@ -727,10 +727,16 @@ def weights_mib(path):
     return (os.path.getsize(path) + P.mmproj_bytes(path)) / (1 << 20)
 
 
+SINGLE_TRY_MARGIN_MIB = 512  # room beyond the weights before a card is worth a real load
+
+
 def single_configs(path, cards, options):
-    """A config for every card the model fits alone."""
+    """A config for every card the model might fit alone. Only the weights are
+    estimated; the load attempts (halving streams down to one) and the spill
+    check measure the rest. A 2 GB rule of thumb kept Gemma 4 31B (63 MiB
+    over it) and Qwen3-VL 30B off the 20 GB 7900 XT, where both run."""
     capacities = capacity_mib(cards)
-    return [{"device": n} for n, _ in cards if weights_mib(path) + 2048 <= capacities[n]]
+    return [{"device": n} for n, _ in cards if weights_mib(path) + SINGLE_TRY_MARGIN_MIB <= capacities[n]]
 
 
 # Routes searched per model: a greedy prefix in measured-speed order, plus
