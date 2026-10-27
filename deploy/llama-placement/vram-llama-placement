@@ -69,22 +69,7 @@ MODELS_DIR = os.environ.get("VG_LLAMA_MODELS_DIR", "/etc/vram-governor/llama-mod
 BASE = os.environ.get("VG_LLAMA_PRESETS_BASE", "/etc/vram-governor/llama-presets.base.ini")
 OUT = os.environ.get("VG_LLAMA_PRESETS", "/etc/vram-governor/llama-presets.ini")
 SERVER = os.environ.get("VG_LLAMA_SERVER", "/root/llama.cpp-mixed/build/bin/llama-server")
-FILLER_STATE = "/var/lib/vram-governor/gpu-filler.json"
-
-
-def filler_vram_mib(path=FILLER_STATE):
-    """VRAM the node's background GPU job (vram-gpu-filler, a miner) was
-    measured to hold. Routes leave it free: a model load can start while the
-    miner still runs, and on CUDA a load that meets it fails (Qwen3.8 27B on
-    the RTX 5090 was sized for the whole card and failed against 1 GB)."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            return max(0, int(json.load(f).get("vram_mib", 0)))
-    except (OSError, ValueError, TypeError, AttributeError):
-        return 0
-
-
-RESERVE_MIB = int(os.environ.get("VG_LLAMA_RESERVE_MIB", "512")) + filler_vram_mib()
+RESERVE_MIB = int(os.environ.get("VG_LLAMA_RESERVE_MIB", "512"))
 POOLS = os.environ.get("VG_LLAMA_POOLS", "/etc/vram-governor/llama-model-pools.json")
 # Placement only needs room for this much context; the pool then takes all
 # VRAM left on the chosen GPUs.
