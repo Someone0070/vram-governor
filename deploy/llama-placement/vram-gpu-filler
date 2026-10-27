@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Run a background GPU job (a miner) on a card only while the LB leaves it idle.
+
+The filler command comes from /etc/vram-governor/gpu-filler.env (FILLER_CMD,
+FILLER_PCI, FILLER_RESUME_S). Twice a second:
+  - calibration running (autocal lock held, or quickcal alive): filler stopped,
+    so measurements see the whole card;
+  - a new llama-server child on this card (a model is loading): filler killed
+    at once - CUDA does not spill, a load that meets the filler's memory fails;
+  - a llama slot on this card is processing: filler frozen (SIGSTOP);
+  - otherwise, after FILLER_RESUME_S idle seconds: filler continued, or
+    started again when it was killed.
+"""
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+ENV = os.environ.get("FILLER_ENV", "/etc/vram-governor/gpu-filler.env")
+LOCK = "/run/vram-llama-autocal.lock"
+
+
+def load_env(path):
+    values = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip().strip('"')
+    return values
+
+
+def log(message):
+    print(time.strftime("%H:%M:%S"), message, flush=True)
+
+
+def calibrating():
+    try:
+        with open(LOCK, "a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(f, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    return subprocess.run(["pgrep", "-f", "[v]ram-llama-quickcal"], capture_output=True).returncode == 0
+
+
+def card_llama_pids(pci):
+    """PIDs of llama-server processes holding memory on this card."""
+    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_bus_id", "--format=csv,noheader"],
+                         capture_output=True, text=True).stdout
+    pids = set()
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 2 and parts[1].lower().endswith(pci.lower()):
+            try:
+                with open(f"/proc/{parts[0]}/comm") as f:
+                    if "llama" in f.read():
+                        pids.add(int(parts[0]))
+            except OSError:
+                continue
+    return pids
+
+
+def llama_children():
+    """{pid: port} of llama-server processes listening on localhost."""
+    out = subprocess.run(["ss", "-Hltnp"], capture_output=True, text=True).stdout
+    found = {}
+    for line in out.splitlines():
+        m = re.search(r"127\.0\.0\.1:(\d+)\s.*\"llama-server\",pid=(\d+)", line)
+        if m:
+            found[int(m.group(2))] = int(m.group(1))
+    return found
+
+
+def processing(ports):
+    for port in ports:
+        try:
+            slots = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/slots", timeout=1))
+        except Exception:
+            continue
+        if isinstance(slots, list) and any(s.get("is_processing") for s in slots):
+            return True
+    return False
+
+
+def main():
+    cfg = load_env(ENV)
+    cmd = shlex.split(cfg["FILLER_CMD"])
+    pci = cfg.get("FILLER_PCI", "")
+    resume_s = float(cfg.get("FILLER_RESUME_S", "30"))
+    proc, frozen, idle_since, known = None, False, time.time(), set()
+
+    def stop(reason):
+        nonlocal proc, frozen
+        if proc and proc.poll() is None:
+            if frozen:
+                proc.send_signal(signal.SIGCONT)
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            log(f"filler stopped: {reason}")
+        proc, frozen = None, False
+
+    signal.signal(signal.SIGTERM, lambda *_: (stop("service stopping"), sys.exit(0)))
+    while True:
+        now = time.time()
+        if calibrating():
+            if proc:
+                stop("calibration running")
+            idle_since = now
+            time.sleep(2)
+            continue
+        on_card = card_llama_pids(pci) if pci else set()
+        children = llama_children()
+        card_ports = [port for pid, port in children.items() if pid in on_card]
+        new = set(children) - known
+        known = set(children)
+        if new and proc:
+            # a model is loading somewhere; it may need this card's memory
+            stop("model loading")
+            idle_since = now
+        elif processing(card_ports):
+            if proc and not frozen and proc.poll() is None:
+                proc.send_signal(signal.SIGSTOP)
+                frozen = True
+                log("filler paused: LB job running")
+            idle_since = now
+        elif now - idle_since >= resume_s:
+            if proc and proc.poll() is not None:
+                log(f"filler exited with {proc.returncode}")
+                proc, frozen = None, False
+            if proc is None:
+                proc = subprocess.Popen(cmd)
+                log("filler started")
+            elif frozen:
+                proc.send_signal(signal.SIGCONT)
+                frozen = False
+                log("filler resumed")
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    main()

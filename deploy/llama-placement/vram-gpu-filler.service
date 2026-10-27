@@ -1,0 +1,16 @@
+[Unit]
+Description=Background GPU job (miner) that yields to LB work (vram-gpu-filler)
+After=nvidia-persistenced.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/vram-governor/gpu-filler.env
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/vram-gpu-filler
+Restart=always
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
