@@ -42,7 +42,7 @@ export function Shell({title,section,children}:{title:string;section:string;chil
 
 export function Status({value}:{value:string}) { return <span className={`status ${value}`}>{value.replaceAll("_"," ")}</span> }
 
-export function usePoll<T>(path:string|null, initial:T, interval=2000) { const [data,setData]=useState(initial); const [error,setError]=useState(""); const refresh=()=>{if(!path)return;api<T>(path).then(v=>{setData(v);setError("")}).catch(e=>setError(e.message))}; useEffect(()=>{if(!path)return;refresh();const id=setInterval(refresh,interval);return()=>clearInterval(id)},[path]); return {data,error,refresh}; }
+export function usePoll<T>(path:string|null, initial:T, interval=2000) { const [data,setData]=useState(initial); const [error,setError]=useState(""); const refresh=()=>{if(!path)return;api<T>(path).then(v=>{setData(v);setError("")}).catch(e=>setError(e.message))}; useEffect(()=>{if(!path)return;refresh();const id=setInterval(refresh,interval);return()=>clearInterval(id)},[path,interval]); return {data,error,refresh}; }
 
 /** The one confirmation dialog for actions that change hardware or interrupt work. Pass typeToConfirm only for irreversible cuts. */
 export function ConfirmDialog({title,children,confirmLabel="Confirm",danger=false,typeToConfirm,busy=false,error="",onConfirm,onCancel}:{title:string;children:ReactNode;confirmLabel?:string;danger?:boolean;typeToConfirm?:string;busy?:boolean;error?:string;onConfirm:(typed:string)=>void;onCancel:()=>void}) {

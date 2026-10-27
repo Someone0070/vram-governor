@@ -19,6 +19,7 @@ type CalibrationRun struct {
 	Models     []map[string]any `json:"models,omitempty"`
 	FinishedAt *time.Time       `json:"finished_at,omitempty"`
 	Outcome    string           `json:"outcome,omitempty"`
+	Error      string           `json:"error,omitempty"`
 }
 
 func (s *Server) recordCalibration(ctx context.Context, nodeID string, raw json.RawMessage) {

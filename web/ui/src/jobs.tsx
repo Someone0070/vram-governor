@@ -45,6 +45,15 @@ export type JobView = {
   doneIn?:number; doneNote:string; startsIn?:number; elapsedFrom?:string; interrupted?:boolean;
 };
 
+/** Scheduler blocker text in plain words. A calibration holds a rig's cards
+ *  until it ends, so name the rig rather than its id. */
+export function plainBlocker(blocker:string,nodes:FleetNode[]){
+  const m=blocker.match(/active calibration on node (\S+)/);
+  if(!m)return blocker;
+  const node=nodes.find(n=>n.id===m[1]);
+  return `${node?.name||m[1]} is calibrating its cards; starts when the run ends`;
+}
+
 /** Everything a job row shows, from the overview row alone. */
 export function describeJob(job:Workload,data:Overview,typical:Typical,now:number):JobView{
   const target=data.targets.find(t=>t.id===jobTarget(job));
@@ -65,7 +74,7 @@ export function describeJob(job:Workload,data:Overview,typical:Typical,now:numbe
   if(job.status==="cancelled"){view.state="cancel";view.line=job.error||"cancelled";view.doneNote=`cancelled ${timeOf(job.finished_at)}`;return view}
   if(waitingStatuses.has(job.status)||!activeStatuses.has(job.status)||!startedAt){
     view.state="wait";view.elapsedFrom=job.created_at;
-    view.line=job.decision?.blocker?`waiting: ${job.decision.blocker}`:"waiting for a slot";
+    view.line=job.decision?.blocker?`waiting: ${plainBlocker(job.decision.blocker,data.nodes)}`:"waiting for a slot";
     const start=job.decision?.estimated_start?Math.max(0,(new Date(job.decision.estimated_start).getTime()-now)/1000):undefined;
     view.startsIn=start;
     const run=typ?.durationMs?typ.durationMs/1000:job.decision?.estimated_start&&job.decision.estimated_end?(new Date(job.decision.estimated_end).getTime()-new Date(job.decision.estimated_start).getTime())/1000:undefined;

@@ -3,7 +3,8 @@ import { createRoot } from "react-dom/client";
 import { api, Login, Status, usePoll } from "./common";
 import { IncidentDesk, ResidencyRow, TargetPolicyCard, TransitionRow } from "./controls";
 import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTargets, routeName, sum, targetGPUs, tps, waitingStatuses, when } from "./helpers";
-import { describeJob, interrupted, JobTable, typicalByModel } from "./jobs";
+import { describeJob, interrupted, JobTable, plainBlocker, typicalByModel } from "./jobs";
+import { CalibrationActivity, type ActiveCalibrations } from "./calibration";
 import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
 import type { FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target } from "./types";
 import { PowerChip } from "./power";
@@ -28,8 +29,8 @@ function useNow(interval=1000){const [now,setNow]=useState(Date.now());useEffect
 
 function Strip({items}:{items:[string,React.ReactNode,string?][]}){return <div className="c-strip">{items.map(([label,value,tone])=><div key={label}><span className="c-lbl">{label}</span><span className="c-big" style={tone?{color:tone}:undefined}>{value}</span></div>)}</div>}
 
-function RigBox({node,data,plug,live,onOpen}:{node:FleetNode;data:Overview;plug?:SmartPlug;live:number;onOpen:()=>void}){
-  const state=rigState(node,data),off=state.tone==="p-fail";
+function RigBox({node,data,plug,live,calibrating,onOpen}:{node:FleetNode;data:Overview;plug?:SmartPlug;live:number;calibrating:boolean;onOpen:()=>void}){
+  const state=rigState(node,data,calibrating),off=state.tone==="p-fail";
   const used=sum(node.accelerators.map(g=>g.vram_used_mb)),total=sum(node.accelerators.map(g=>g.vram_total_mb));
   const loaded=[...new Set(nodeTargets(node,data.targets).flatMap(t=>t.resident_models||[]))];
   return <button className={`c-rig ${off?"off":""}`} onClick={onOpen}>
@@ -47,7 +48,7 @@ function attentionItems(data:Overview,now:number):Attention[]{
   for(const node of data.nodes)if(["lost","offline"].includes(node.observed.connectivity))out.push({tone:"p-fail",label:"Offline",text:<><b>{node.name}</b> stopped answering{node.observed.last_seen_at?` at ${new Date(node.observed.last_seen_at).toLocaleTimeString()}`:""}.</>,action:["Open rig",`#rig/${node.id}/stats`]});
   for(const check of data.readiness?.checks||[])if(check.status==="missing")out.push({tone:"p-fail",label:"Health",text:<><b>{check.label}</b>: {check.detail}</>,action:["Settings","#settings"]});
   const waiting=data.workloads.filter(j=>waitingStatuses.has(j.status));
-  if(waiting.length){const blockers=new Map<string,number>();waiting.forEach(j=>{const b=(j.decision?.blocker||"waiting for a slot").replace(/\d[\d,]*/g,"#");blockers.set(b,(blockers.get(b)||0)+1)});const top=[...blockers.entries()].sort((a,b)=>b[1]-a[1])[0];
+  if(waiting.length){const blockers=new Map<string,number>();waiting.forEach(j=>{const raw=j.decision?.blocker||"waiting for a slot",plain=plainBlocker(raw,data.nodes);const b=plain!==raw?plain:raw.replace(/\d[\d,]*/g,"#");blockers.set(b,(blockers.get(b)||0)+1)});const top=[...blockers.entries()].sort((a,b)=>b[1]-a[1])[0];
     const oldest=Math.max(...waiting.map(j=>(now-new Date(j.created_at).getTime())/1000));
     out.push({tone:"p-wait",label:"Backlog",text:<><b>{waiting.length} job{waiting.length>1?"s":""}</b> waiting, oldest {clock(oldest)}. Most common reason: {top[0].replaceAll("#","…")}</>,action:["See jobs","#jobs"]})}
   const failed=data.workloads.filter(j=>j.status==="failed"&&!interrupted(j)&&j.finished_at&&now-new Date(j.finished_at).getTime()<86_400_000);
@@ -59,7 +60,7 @@ function attentionItems(data:Overview,now:number):Attention[]{
   return out;
 }
 
-function FarmPage({data,plugs,typical,now,go}:{data:Overview;plugs:SmartPlug[];typical:ReturnType<typeof typicalByModel>;now:number;go:(h:string)=>void}){
+function FarmPage({data,plugs,typical,calibrations,now,go}:{data:Overview;plugs:SmartPlug[];typical:ReturnType<typeof typicalByModel>;calibrations:ActiveCalibrations;now:number;go:(h:string)=>void}){
   const gpus=data.nodes.flatMap(n=>n.accelerators),online=data.nodes.filter(n=>n.observed.connectivity==="connected").flatMap(n=>n.accelerators).length;
   const live=new Map(data.nodes.map(n=>[n.id,rigLiveTPS(n,data,typical,now)]));
   const active=data.workloads.filter(j=>j.status==="running"||waitingStatuses.has(j.status)).sort((a,b)=>(a.status==="running"?0:1)-(b.status==="running"?0:1)||new Date(a.created_at).getTime()-new Date(b.created_at).getTime());
@@ -70,15 +71,16 @@ function FarmPage({data,plugs,typical,now,go}:{data:Overview;plugs:SmartPlug[];t
     <Strip items={[["GPUs online",<>{online} <small>/ {gpus.length}</small></>],["VRAM in use",<>{gb(sum(gpus.map(g=>g.vram_used_mb)))} <small>/ {gb(sum(gpus.map(g=>g.vram_total_mb)))}</small></>],["Generating now",<>{tps(sum([...live.values()]))} <small>tok/s</small></>],["Running",`${data.workloads.filter(j=>j.status==="running").length}`],["Waiting",`${data.workloads.filter(j=>waitingStatuses.has(j.status)).length}`,data.workloads.some(j=>waitingStatuses.has(j.status))?"var(--amber)":undefined],["Wall power",wall?<>{Math.round(wall)} <small>W</small></>:"–"]]}/>
     {attention.length>0&&<section className="c-card"><div className="c-card-h"><h2>Needs attention</h2><span className="c-sub">{attention.length} item{attention.length>1?"s":""}</span></div>
       {attention.map((a,i)=><div className="c-attn" key={i}><span className={`c-pill ${a.tone}`}>{a.label}</span><span>{a.text}</span>{a.action&&<button className="c-btn ghost" onClick={()=>go(a.action![1])}>{a.action[0]}</button>}</div>)}</section>}
-    <div className="c-farm">{data.nodes.map(node=><RigBox node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} live={live.get(node.id)||0} onOpen={()=>go(`#rig/${node.id}/stats`)} key={node.id}/>)}
+    <div className="c-farm">{data.nodes.map(node=><RigBox node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} live={live.get(node.id)||0} calibrating={Boolean(calibrations[node.id])} onOpen={()=>go(`#rig/${node.id}/stats`)} key={node.id}/>)}
       <div className="c-add"><b>Add a rig</b><span className="c-sub">Create a join code in Settings and run its one-line command on the new machine. It shows up here, then its Set up tab installs runtimes and models.</span><a className="c-chip link" href="#settings">Settings · Add a rig</a></div></div>
+    <CalibrationActivity active={calibrations} nodes={data.nodes} now={now} go={go}/>
     <section className="c-card"><div className="c-card-h"><h2>Running now</h2><span className="c-sub">across the whole farm · tok/s measured live</span></div>
       <JobTable views={active.slice(0,40).map(j=>describeJob(j,data,typical,now))} now={now} empty="The farm is idle. New work shows up here as it is placed."/></section>
   </>;
 }
 
 const jobFilters=[["active","Active"],["waiting","Waiting"],["running","Running"],["failed","Failed 24 h"],["all","All"]] as const;
-function JobsPage({data,typical,now,filter,go}:{data:Overview;typical:ReturnType<typeof typicalByModel>;now:number;filter:string;go:(h:string)=>void}){
+function JobsPage({data,typical,calibrations,now,filter,go}:{data:Overview;typical:ReturnType<typeof typicalByModel>;calibrations:ActiveCalibrations;now:number;filter:string;go:(h:string)=>void}){
   const [kind,setKind]=useState("all");
   const kinds=[...new Set(data.workloads.map(j=>j.request.workload_type))];
   const rows=[...data.workloads].sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime()).filter(j=>{
@@ -93,6 +95,7 @@ function JobsPage({data,typical,now,filter,go}:{data:Overview;typical:ReturnType
     <div className="c-head"><div><h1>Jobs</h1><div className="c-sub">Everything sent to the LB: chat, API, images, speech and video. The newest {data.workloads.length} are kept here.</div></div>
       <div className="c-actions"><div className="c-seg">{jobFilters.map(([f,label])=><button className={filter===f?"on":""} onClick={()=>go(`#jobs/${f}`)} key={f}>{label} {count(f)}</button>)}</div>
         <select className="c-select" value={kind} onChange={e=>setKind(e.target.value)} aria-label="Kind"><option value="all">All kinds</option>{kinds.map(k=><option value={k} key={k}>{k}</option>)}</select></div></div>
+    <CalibrationActivity active={calibrations} nodes={data.nodes} now={now} go={go}/>
     <section className="c-card"><JobTable views={rows.slice(0,200).map(j=>describeJob(j,data,typical,now))} now={now} empty="No jobs match this filter."/></section>
   </>;
 }
@@ -170,6 +173,11 @@ function Admin(){
   const {data:enrollmentData,refresh:refreshEnrollments}=usePoll<{nodes:NodeEnrollment[]}>(ready?"/admin/api/node-enrollments":null,{nodes:[]},15000);
   const data=useMemo<Overview>(()=>({...emptyOverview,...raw,nodes:raw.nodes||[],targets:raw.targets||[],workloads:raw.workloads||[],events:raw.events||[],model_residencies:raw.model_residencies||[],residency_transitions:raw.residency_transitions||[],budget_reservations:raw.budget_reservations||[],scheduler_learning_samples:raw.scheduler_learning_samples||[],interference_profiles:raw.interference_profiles||[],performance_profiles:raw.performance_profiles||[],transition_plans:raw.transition_plans||[],node_commands:raw.node_commands||[],incidents:raw.incidents||[],notifications:raw.notifications||[]}),[raw]);
   const typical=useMemo(()=>typicalByModel(data.workloads),[data.workloads]);
+  // Active calibrations ride on the fleet report; poll faster while one runs.
+  const [calibrating,setCalibrating]=useState(false);
+  const {data:fleet}=usePoll<{active_calibrations?:ActiveCalibrations|null}>(ready?"/v1/admin/fleet?window=1h":null,{},calibrating?5000:15000);
+  const calibrations=fleet.active_calibrations||{};
+  useEffect(()=>setCalibrating(Object.keys(fleet.active_calibrations||{}).length>0),[fleet]);
   if(!ready)return <Login kind="admin" onReady={()=>setReady(true)}/>;
   const plugs=plugData.smart_plugs||[];
   const both=()=>{refresh();refreshPlugs()};
@@ -181,10 +189,10 @@ function Admin(){
       <nav>{nav.map(([label,hash,on])=><a className={on?"on":""} href={hash} key={label}>{label}</a>)}<i className="sep"/><a href="/chat/">Chat</a>{data.targets.some(t=>t.comfy_ui)&&<a href="/comfy/" target="_blank" rel="noreferrer">ComfyUI ↗</a>}<i className="sep"/><a className={route.view==="settings"?"on":""} href="#settings">Settings</a></nav>
       <div className={`c-live ${error?"bad":""}`}><i/>{error?"TELEMETRY DEGRADED":"CONTROL ONLINE"}</div></header>
     <main className="c-main">{error&&<p className="c-bad banner">{error}</p>}
-      {route.view==="farm"&&<FarmPage data={data} plugs={plugs} typical={typical} now={now} go={go}/>}
-      {route.view==="rig"&&(node?<RigPage node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} tab={route.tab} typical={typical} now={now} refresh={both} go={go}/>:<div className="c-empty">{data.nodes.length?"That rig is not registered.":"Loading…"} <button className="c-btn ghost" onClick={()=>go("#farm")}>Back to the farm</button></div>)}
+      {route.view==="farm"&&<FarmPage data={data} plugs={plugs} typical={typical} calibrations={calibrations} now={now} go={go}/>}
+      {route.view==="rig"&&(node?<RigPage node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} tab={route.tab} typical={typical} calibration={calibrations[node.id]} now={now} refresh={both} go={go}/>:<div className="c-empty">{data.nodes.length?"That rig is not registered.":"Loading…"} <button className="c-btn ghost" onClick={()=>go("#farm")}>Back to the farm</button></div>)}
       {route.view==="fleet"&&<FleetPage/>}
-      {route.view==="jobs"&&<JobsPage data={data} typical={typical} now={now} filter={jobFilter} go={go}/>}
+      {route.view==="jobs"&&<JobsPage data={data} typical={typical} calibrations={calibrations} now={now} filter={jobFilter} go={go}/>}
       {route.view==="models"&&<ModelsPage data={data} go={go} refresh={refresh}/>}
       {route.view==="settings"&&<SettingsPage data={data} integrations={integrations} enrollments={enrollmentData.nodes||[]} refreshEnrollments={refreshEnrollments} refresh={refresh}/>}
     </main></div>;
