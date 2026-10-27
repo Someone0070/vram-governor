@@ -23,8 +23,32 @@ def selected_module(filename, names, namespace=None):
 
 
 class StableRoleTests(unittest.TestCase):
+    def test_nvidia_smi_failure_without_nvidia_cards_is_complete(self):
+        # 2026-10-27: CMP had only an AMD RX 7900 XT left; nvidia-smi exits 17
+        # and onboarding refused to run although discovery was complete.
+        onboard = selected_module("vram-gpu-onboard", {"physical_gpus", "nvidia_gpus_on_bus"}, {
+            "subprocess": subprocess, "os": os, "re": __import__("re"),
+            "normalize_pci": lambda value: value,
+        })
+        with tempfile.TemporaryDirectory() as root:
+            for name, vendor, klass in [("pci-05-00.0", "0x1002", "0x030000"), ("pci-00-1f.3", "0x10de", "0x040300")]:
+                os.makedirs(os.path.join(root, name))
+                with open(os.path.join(root, name, "vendor"), "w") as f:
+                    f.write(vendor + "\n")
+                with open(os.path.join(root, name, "class"), "w") as f:
+                    f.write(klass + "\n")
+            self.assertFalse(onboard.nvidia_gpus_on_bus(root))  # NVIDIA audio only, no display
+            with open(os.path.join(root, "pci-00-1f.3", "class"), "w") as f:
+                f.write("0x030200\n")
+            self.assertTrue(onboard.nvidia_gpus_on_bus(root))
+        self.assertTrue(onboard.nvidia_gpus_on_bus("/nonexistent/pci"))  # unknown counts as present
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(17, "nvidia-smi")), \
+             mock.patch.dict(onboard.__dict__, {"nvidia_gpus_on_bus": lambda: False}), \
+             mock.patch.object(os, "listdir", return_value=[]):
+            self.assertEqual(onboard.physical_gpus(), [])
+
     def test_discovery_errors_and_zero_cards_with_index_are_incomplete(self):
-        onboard = selected_module("vram-gpu-onboard", {"validate_discovery", "physical_gpus"}, {
+        onboard = selected_module("vram-gpu-onboard", {"validate_discovery", "physical_gpus", "nvidia_gpus_on_bus"}, {
             "subprocess": subprocess, "os": os, "re": __import__("re"),
             "normalize_pci": lambda value: value,
         })
@@ -34,7 +58,8 @@ class StableRoleTests(unittest.TestCase):
             onboard.validate_discovery([], {})
         # nvidia-smi failures are raised and handled before onboard mutations.
         with mock.patch.object(subprocess, "run", side_effect=OSError("nvidia-smi unavailable")), \
-             mock.patch.object(os, "listdir", return_value=[]):
+             mock.patch.object(os, "listdir", return_value=[]), \
+             mock.patch.dict(onboard.__dict__, {"nvidia_gpus_on_bus": lambda: True}):
             with self.assertRaises(RuntimeError):
                 onboard.physical_gpus()
         with open(os.path.join(HERE, "vram-gpu-onboard"), encoding="utf-8") as f:

@@ -136,9 +136,29 @@ def physical_gpus():
         except OSError:
             pass
         gpus.append((os.path.basename(os.path.realpath(device)).lower(), "amd", name or "AMD GPU"))
-    if nvidia_error is not None:
+    # nvidia-smi also fails when no NVIDIA card is installed (driver loaded,
+    # nothing to manage). That is a complete discovery with zero NVIDIA cards;
+    # only an NVIDIA display device on the bus makes the failure "incomplete".
+    if nvidia_error is not None and nvidia_gpus_on_bus():
         raise RuntimeError(f"NVIDIA GPU discovery failed: {nvidia_error}")
     return gpus
+
+
+def nvidia_gpus_on_bus(root="/sys/bus/pci/devices"):
+    """True when PCI lists an NVIDIA display controller; unknown counts as True."""
+    try:
+        devices = os.listdir(root)
+    except OSError:
+        return True
+    for device in devices:
+        try:
+            vendor = open(os.path.join(root, device, "vendor")).read().strip().lower()
+            klass = open(os.path.join(root, device, "class")).read().strip().lower()
+        except OSError:
+            continue
+        if vendor == "0x10de" and klass.startswith("0x03"):
+            return True
+    return False
 
 
 def read_index():
