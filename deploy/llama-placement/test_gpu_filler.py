@@ -13,6 +13,7 @@ def load(names):
         tree = ast.parse(source.read())
     module = types.ModuleType("filler")
     module.os = os
+    module.json = __import__("json")
     body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), path, "exec"), module.__dict__)
     return module
@@ -44,7 +45,7 @@ class FillerCalibrationSignalTests(unittest.TestCase):
             filler.quickcal_benchmarking = lambda proc="/proc": False
             self.assertFalse(filler.calibrating())
             with open(marker, "w") as f:
-                f.write("tok-1\n")
+                f.write('{"token": "tok-1", "idle_seconds": 3600}\n')  # autocal's marker format
             self.assertFalse(filler.calibrating())  # fence requested, not acknowledged
             with open(marker + ".ack", "w") as f:
                 f.write("tok-0\n")

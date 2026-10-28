@@ -57,9 +57,14 @@ def calibrating():
     """
     try:
         with open(MAINTENANCE) as marker, open(MAINTENANCE + ".ack") as ack:
-            token = marker.read().strip()
-            if token and ack.read().strip() == token:
-                return True
+            raw = marker.read().strip()
+            acked = ack.read().strip()
+        try:
+            token = str(json.loads(raw).get("token", ""))  # autocal writes {"token": ..., "idle_seconds": ...}
+        except (ValueError, AttributeError):
+            token = raw
+        if token and acked == token:
+            return True
     except OSError:
         pass
     return quickcal_benchmarking()
