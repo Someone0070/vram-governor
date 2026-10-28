@@ -5,11 +5,191 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"vram-governor/internal/domain"
 )
+
+const (
+	dispatchReconcileLimit = 5
+	dispatchReconcileEvery = 10 * time.Second
+)
+
+type dispatchRouteQuarantine struct {
+	model, transitionID string
+	since, next         time.Time
+	attempts            int
+	blocker             string
+	inFlight            bool
+}
+
+func (m *Manager) dispatchClockNow() time.Time {
+	m.mu.RLock()
+	now := m.dispatchNow
+	m.mu.RUnlock()
+	if now == nil {
+		return time.Now().UTC()
+	}
+	return now().UTC()
+}
+
+// SetDispatchClock injects the dispatch/reconciliation clock for deterministic tests.
+func (m *Manager) SetDispatchClock(now func() time.Time) {
+	m.mu.Lock()
+	m.dispatchNow = now
+	m.mu.Unlock()
+}
+
+func (m *Manager) startDispatchTransitionReconcile(targetID, model string) {
+	rows, err := m.store.ListRecoverableResidencyTransitions(m.lifecycleContext(), targetID)
+	if err != nil {
+		return
+	}
+	var candidate *domain.ResidencyTransition
+	for _, row := range rows {
+		if row != nil && row.Model == model && (row.Status == domain.ResidencyTransitionPlanned || row.Status == domain.ResidencyTransitionRunning) {
+			if candidate == nil || candidate.CreatedAt.Before(row.CreatedAt) {
+				candidate = row
+			}
+		}
+	}
+	if candidate == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.dispatchRouteQuarantines == nil {
+		m.dispatchRouteQuarantines = make(map[string]dispatchRouteQuarantine)
+	}
+	key := targetID + "\x00" + model
+	if _, exists := m.dispatchRouteQuarantines[key]; !exists {
+		now := m.dispatchNow
+		started := candidate.CreatedAt
+		if started.IsZero() {
+			started = time.Now().UTC()
+		}
+		if now == nil {
+			now = time.Now
+		}
+		m.dispatchRouteQuarantines[key] = dispatchRouteQuarantine{model: model, transitionID: candidate.ID, since: started.UTC(), next: now().UTC().Add(dispatchReconcileEvery)}
+	}
+	m.mu.Unlock()
+}
+
+// reconcileDispatchRouteQuarantines runs one correlated recovery pass every ten
+// seconds. Five unsuccessful passes close the route until fresh evidence or an
+// operator clear arrives.
+func (m *Manager) reconcileDispatchRouteQuarantines() {
+	now := m.dispatchClockNow()
+	m.mu.Lock()
+	var due []string
+	for key, state := range m.dispatchRouteQuarantines {
+		if !state.inFlight && state.blocker == "" && !state.next.After(now) {
+			state.inFlight = true
+			m.dispatchRouteQuarantines[key] = state
+			due = append(due, key)
+		}
+	}
+	m.mu.Unlock()
+	for _, key := range due {
+		m.mu.RLock()
+		state := m.dispatchRouteQuarantines[key]
+		m.mu.RUnlock()
+		m.recoverResidencyTransitionsForTarget(m.lifecycleContext(), strings.SplitN(key, "\x00", 2)[0])
+		rows, err := m.store.ListRecoverableResidencyTransitions(m.lifecycleContext(), strings.SplitN(key, "\x00", 2)[0])
+		stillPending := false
+		if err != nil {
+			m.mu.Lock()
+			current := m.dispatchRouteQuarantines[key]
+			current.inFlight = false
+			current.next = now.Add(dispatchReconcileEvery)
+			m.dispatchRouteQuarantines[key] = current
+			m.mu.Unlock()
+			continue
+		} else {
+			for _, row := range rows {
+				if row != nil && row.ID == state.transitionID && (row.Status == domain.ResidencyTransitionPlanned || row.Status == domain.ResidencyTransitionRunning) {
+					stillPending = true
+					break
+				}
+			}
+		}
+		if !stillPending {
+			terminal, getErr := m.store.GetResidencyTransition(m.lifecycleContext(), state.transitionID)
+			if getErr == nil && terminal != nil && terminal.Status == domain.ResidencyTransitionSucceeded && terminal.ObservedFence > 0 {
+				m.clearDispatchRouteQuarantine(strings.SplitN(key, "\x00", 2)[0], state.model)
+				continue
+			}
+		}
+		m.mu.Lock()
+		current := m.dispatchRouteQuarantines[key]
+		current.attempts++
+		current.inFlight = false
+		current.next = now.Add(dispatchReconcileEvery)
+		if current.attempts >= dispatchReconcileLimit {
+			current.blocker = fmt.Sprintf("route quarantined: transition %s unresolved since %s", current.transitionID, current.since.UTC().Format(time.RFC3339))
+		}
+		m.dispatchRouteQuarantines[key] = current
+		quarantined := current.blocker != ""
+		m.mu.Unlock()
+		if quarantined {
+			parts := strings.SplitN(key, "\x00", 2)
+			m.mu.Lock()
+			delete(m.recoveryTransitions, current.transitionID)
+			m.mu.Unlock()
+			m.sendDispatchEvent(parts[0], DispatchRouteQuarantined{Quarantined: true})
+			m.clearControllerResidencyPending(parts[0])
+		}
+	}
+}
+
+func (m *Manager) clearControllerResidencyPending(targetID string) {
+	m.mu.RLock()
+	adapter := m.controllerResidency
+	m.mu.RUnlock()
+	if adapter == nil {
+		return
+	}
+	adapter.mu.Lock()
+	for key, pending := range adapter.pending {
+		if pending.TargetID == targetID {
+			delete(adapter.pending, key)
+		}
+	}
+	adapter.mu.Unlock()
+}
+
+func (m *Manager) clearDispatchRouteQuarantine(targetID, model string) {
+	key := targetID + "\x00" + model
+	m.mu.Lock()
+	_, exists := m.dispatchRouteQuarantines[key]
+	delete(m.dispatchRouteQuarantines, key)
+	m.mu.Unlock()
+	if exists {
+		m.sendDispatchEvent(targetID, DispatchRouteQuarantined{Quarantined: false})
+		m.sendDispatchEvent(targetID, DispatchTimer{At: m.dispatchClockNow()})
+	}
+}
+
+// ClearDispatchRouteQuarantine is the explicit operator recovery path.
+func (m *Manager) ClearDispatchRouteQuarantine(targetID, model string) bool {
+	m.mu.RLock()
+	state, exists := m.dispatchRouteQuarantines[targetID+"\x00"+model]
+	m.mu.RUnlock()
+	if exists {
+		m.clearControllerResidencyPending(targetID)
+		m.clearDispatchRouteQuarantine(targetID, model)
+		m.mu.Lock()
+		if m.recoveryTransitions == nil {
+			m.recoveryTransitions = make(map[string]struct{})
+		}
+		m.recoveryTransitions[state.transitionID] = struct{}{}
+		m.mu.Unlock()
+		m.NotifyResidencyRecovery()
+	}
+	return exists
+}
 
 type dispatchTargetContextKey struct{}
 type dispatchAttemptContextKey struct{}
@@ -87,6 +267,9 @@ func (m *Manager) ensureDispatchActor(target Target) {
 				if row.Error != "" {
 					errText = row.Error
 				}
+			}
+			if !ok {
+				m.startDispatchTransitionReconcile(target.ID, model)
 			}
 			m.sendDispatchEvent(target.ID, DispatchSwitchDone{Model: model, OK: ok, Generation: generation, Err: errText})
 		}()
@@ -401,6 +584,7 @@ func (m *Manager) startDispatchActorPoller(ctx context.Context) {
 		inflight := map[string]bool{}
 		var inflightMu sync.Mutex
 		poll := func() {
+			m.reconcileDispatchRouteQuarantines()
 			if len(m.dispatchActorTargetIDs()) == 0 {
 				return
 			}

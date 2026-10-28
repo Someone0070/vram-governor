@@ -136,6 +136,7 @@ func (s *Server) routes(dashboardFS http.FileSystem) {
 	s.mux.HandleFunc("POST /admin/api/nodes/{id}/drain", s.handleAdminNodeDrain)
 	s.mux.HandleFunc("GET /admin/api/integrations", s.handleAdminIntegrations)
 	s.mux.HandleFunc("PUT /admin/api/targets/{id}/policy", s.handleAdminTargetPolicy)
+	s.mux.HandleFunc("POST /admin/api/targets/{id}/dispatch-quarantine/clear", s.handleClearDispatchQuarantine)
 	s.mux.HandleFunc("POST /admin/api/incidents", s.handleCreateIncident)
 	s.mux.HandleFunc("GET /admin/api/incidents", s.handleListIncidents)
 	s.mux.HandleFunc("GET /admin/api/incidents/{id}", s.handleGetIncident)

@@ -378,6 +378,7 @@ func (m *Manager) acceptSucceededResidencyTransition(ctx context.Context, transi
 	if !m.refreshStableLifecycleTarget(&target, &generation) {
 		return fmt.Errorf("transition target changed after acceptance")
 	}
+	m.clearDispatchRouteQuarantine(transition.TargetID, transition.Model)
 	return nil
 }
 
@@ -709,6 +710,13 @@ func (m *Manager) observeTargetResidencyLocked(ctx context.Context, target Targe
 				if attempt == 3 {
 					ok = false
 				}
+			}
+		}
+	}
+	if ok {
+		for _, model := range target.Models {
+			if model != "" && model != "*" {
+				m.clearDispatchRouteQuarantine(target.ID, model)
 			}
 		}
 	}

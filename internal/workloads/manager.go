@@ -30,6 +30,8 @@ type Manager struct {
 	dispatchActors              map[string]*acceleratorDispatcher
 	dispatchSwitchCommitted     map[string]bool
 	dispatchSwitchLoadCosts     map[string]float64
+	dispatchRouteQuarantines    map[string]dispatchRouteQuarantine
+	dispatchNow                 func() time.Time
 	progress                    progressWatch
 	promptCache                 promptCacheState
 	planner                     plannerControl
@@ -3089,6 +3091,16 @@ func (m *Manager) Targets() []Target {
 		if quarantines := m.routeStallQuarantines(target.ID, time.Now()); len(quarantines) > 0 {
 			target.ModelQuarantines = quarantines
 		}
+		m.mu.RLock()
+		for key, state := range m.dispatchRouteQuarantines {
+			if strings.HasPrefix(key, target.ID+"\x00") && state.blocker != "" {
+				if target.ModelQuarantines == nil {
+					target.ModelQuarantines = make(map[string]string)
+				}
+				target.ModelQuarantines[state.model] = state.blocker
+			}
+		}
+		m.mu.RUnlock()
 		out = append(out, target)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })

@@ -143,6 +143,10 @@ type DispatchResidencySettled struct {
 
 func (DispatchResidencySettled) dispatchEvent() {}
 
+type DispatchRouteQuarantined struct{ Quarantined bool }
+
+func (DispatchRouteQuarantined) dispatchEvent() {}
+
 type dispatchBarrier struct{ done chan struct{} }
 
 func (dispatchBarrier) dispatchEvent() {}
@@ -171,6 +175,7 @@ type dispatchActorState struct {
 	failedReason     map[string]string
 	failureCount     map[string]int
 	switchGeneration uint64
+	quarantined      bool
 }
 
 type acceleratorDispatcher struct {
@@ -407,6 +412,8 @@ func (a *acceleratorDispatcher) run() {
 			if !e.At.IsZero() {
 				now = e.At
 			}
+		case DispatchRouteQuarantined:
+			s.quarantined = e.Quarantined
 		case dispatchBarrier:
 			shouldPlan = false
 			close(e.done)
@@ -436,6 +443,9 @@ func removeDispatchID(ids []string, id string) []string {
 }
 
 func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
+	if s.quarantined {
+		return
+	}
 	if s.switching != "" {
 		if len(s.inflight) == 0 && a.onSwitch != nil && !s.switchIssued {
 			oldest := oldestDispatchID(s.queues[s.switching], s.jobs)

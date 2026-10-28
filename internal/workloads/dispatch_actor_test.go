@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,6 +34,65 @@ func TestDispatchActorCompletionRefillsWithinEventAndEnforcesBudget(t *testing.T
 	next := receiveDispatch(t, admitted)
 	if len(next) != 1 || next[0] != "e" {
 		t.Fatalf("completion did not refill next waiter immediately: %v", next)
+	}
+}
+
+func TestDispatchActorQuarantineStopsFeedingAndWakesWaiters(t *testing.T) {
+	clock := &fakeDispatchClock{now: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	admitted := make(chan []string, 4)
+	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, func(ids []string) { admitted <- ids })
+	defer a.close()
+	a.send(DispatchRouteQuarantined{Quarantined: true})
+	a.send(DispatchRebuild{Resident: "model", Waiting: []JobArrived{{ID: "waiter", Model: "model"}}})
+	a.send(MetricsSample{At: clock.read(), Model: "model", Slots: 1})
+	barrierDispatch(t, a)
+	select {
+	case got := <-admitted:
+		t.Fatalf("quarantined route fed waiters: %v", got)
+	default:
+	}
+	a.send(DispatchRouteQuarantined{Quarantined: false})
+	got := receiveDispatch(t, admitted)
+	if len(got) != 1 || got[0] != "waiter" {
+		t.Fatalf("clearing quarantine did not wake waiter: %v", got)
+	}
+}
+
+func TestDispatchTransitionQuarantineBoundAndOperatorClear(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	now := time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
+	transition := &domain.ResidencyTransition{ID: "transition-stuck", IdempotencyKey: "key", TargetID: "route-a", Model: "model", Status: domain.ResidencyTransitionRunning, CreatedAt: now}
+	if _, created, err := backing.CreateResidencyTransition(ctx, transition); err != nil || !created {
+		t.Fatalf("create unresolved transition: created=%v err=%v", created, err)
+	}
+	m := NewManager(nil, backing, time.Minute)
+	clock := &fakeDispatchClock{now: now}
+	m.SetDispatchClock(clock.read)
+	m.mu.Lock()
+	m.targets["route-a"] = Target{ID: "route-a", Models: []string{"model"}}
+	m.mu.Unlock()
+	m.ensureDispatchActor(Target{ID: "route-a"})
+	defer m.stopDispatchActors()
+	m.startDispatchTransitionReconcile("route-a", "model")
+	for i := 0; i < dispatchReconcileLimit; i++ {
+		clock.advance(dispatchReconcileEvery)
+		m.reconcileDispatchRouteQuarantines()
+	}
+	m.mu.RLock()
+	state := m.dispatchRouteQuarantines["route-a\x00model"]
+	m.mu.RUnlock()
+	if state.attempts != dispatchReconcileLimit || state.blocker == "" || !strings.Contains(state.blocker, "route quarantined: transition transition-stuck unresolved since "+now.Format(time.RFC3339)) {
+		t.Fatalf("route did not quarantine at bound: %+v", state)
+	}
+	if !m.ClearDispatchRouteQuarantine("route-a", "model") {
+		t.Fatal("explicit clear did not find quarantine")
+	}
+	m.mu.RLock()
+	_, exists := m.dispatchRouteQuarantines["route-a\x00model"]
+	m.mu.RUnlock()
+	if exists {
+		t.Fatal("operator clear retained quarantine")
 	}
 }
 

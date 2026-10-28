@@ -630,6 +630,28 @@ func (s *Server) handleAdminTargetPolicy(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"policy": stored, "target": updated})
 }
 
+func (s *Server) handleClearDispatchQuarantine(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	var body struct {
+		Model string `json:"model"`
+	}
+	if err := decodeJSONLimit(r, &body, 16<<10); err != nil || strings.TrimSpace(body.Model) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model is required"})
+		return
+	}
+	if s.workloads == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "workload manager is unavailable"})
+		return
+	}
+	if !s.workloads.ClearDispatchRouteQuarantine(r.PathValue("id"), body.Model) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "dispatch route quarantine not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared", "target_id": r.PathValue("id"), "model": body.Model})
+}
+
 func jsonSlice[T any](values []T) []T {
 	if values == nil {
 		return []T{}
