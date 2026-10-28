@@ -96,6 +96,11 @@ func main() {
 
 	var workloadStore store.WorkloadStore = controllerStore
 	workloadMgr := workloads.NewManager(log, workloadStore, time.Duration(cfg.Workloads.LeaseTTLSeconds)*time.Second)
+	workloadMgr.SetDispatchActorV1(workloads.DispatchActorConfig{
+		Enabled: cfg.Workloads.DispatchActorV1.Enabled, Routes: cfg.Workloads.DispatchActorV1.Routes,
+		EngineQueueFactor: cfg.Workloads.DispatchActorV1.EngineQueueFactor,
+		MetricsStaleAfter: time.Duration(cfg.Workloads.DispatchActorV1.MetricsStaleMS) * time.Millisecond,
+	})
 	modelPolicies := make(map[string]int, len(cfg.Workloads.ModelCapacityPolicies))
 	for _, policy := range cfg.Workloads.ModelCapacityPolicies {
 		modelPolicies[policy.Model] = policy.MaxAccelerators

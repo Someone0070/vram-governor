@@ -25,6 +25,9 @@ import (
 )
 
 type Manager struct {
+	dispatchActorConfig         DispatchActorConfig
+	dispatchActorRoutes         map[string]struct{}
+	dispatchActors              map[string]*acceleratorDispatcher
 	progress                    progressWatch
 	promptCache                 promptCacheState
 	planner                     plannerControl
@@ -173,6 +176,29 @@ type Manager struct {
 	capacityMu      sync.Mutex
 	capacityPending map[string]int64
 	capacityWorker  bool
+}
+
+// SetDispatchActorV1 sets the route allowlist for the opt-in dispatcher. Actor
+// instances are created only for matching targets after target registration.
+func (m *Manager) SetDispatchActorV1(config DispatchActorConfig) {
+	config = config.normalized()
+	routes := make(map[string]struct{}, len(config.Routes))
+	for _, route := range config.Routes {
+		if route != "" {
+			routes[route] = struct{}{}
+		}
+	}
+	m.mu.Lock()
+	m.dispatchActorConfig = config
+	m.dispatchActorRoutes = routes
+	targets := make([]Target, 0, len(m.targets))
+	for _, target := range m.targets {
+		targets = append(targets, target)
+	}
+	m.mu.Unlock()
+	for _, target := range targets {
+		m.ensureDispatchActor(target)
+	}
 }
 
 // pendingResidencyObservation is versioned by target registration. A slower
@@ -1777,6 +1803,7 @@ func (m *Manager) RegisterTarget(target Target) {
 		default:
 		}
 	}
+	m.ensureDispatchActor(target)
 	m.signal()
 }
 
@@ -3438,6 +3465,7 @@ func (m *Manager) Start(ctx context.Context) {
 		}
 	}
 	for _, target := range m.Targets() {
+		m.ensureDispatchActor(target)
 		m.reconcileRecoveredExecutionsForTarget(recoveryCtx, target.ID)
 	}
 	// Recovery may load runtimes for minutes before the socket can open.
@@ -3455,6 +3483,7 @@ func (m *Manager) Start(ctx context.Context) {
 	// complete. Close may race this boundary, but it will either wait for the
 	// reserved goroutines or observe the closed state and skip their launch.
 	m.loopWG.Add(4)
+	m.startDispatchActorPoller(recoveryCtx)
 	m.lifecycleStarting = false
 	m.lifecycleMu.Unlock()
 	go func() { defer m.loopWG.Done(); m.loop(recoveryCtx) }()
@@ -4366,6 +4395,7 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 	m.recoveryWG.Wait()
 	m.loopWG.Wait()
+	m.stopDispatchActors()
 	m.asyncWG.Wait()
 	m.streamClients.Clear()
 }
@@ -5094,6 +5124,7 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 	defer m.admissionEFT.Store(nil)
 	phaseStarted = time.Now()
 	for _, w := range rows {
+		m.syncDispatchArrival(w)
 		m.redriveCancellation(ctx, w)
 	}
 	m.reconcileRunningNodeLoss(ctx, rows)
@@ -5723,6 +5754,8 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		m.fail(ctx, w, err.Error())
 		return
 	}
+	forced, _ := ctx.Value(dispatchTargetContextKey{}).(string)
+	targets = m.dispatchAdmissionTargets(targets, req.Model, forced)
 	concurrencyBlocked := w.Request.ConcurrencyLimit > 0 && m.principalActiveCount(ctx, w.Request.PrincipalID, w.Request.ID) >= w.Request.ConcurrencyLimit
 	boundTarget := ""
 	if w.Request.PlacementPolicy == domain.PlacementSticky {
@@ -6676,6 +6709,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				return admitCandidateNext
 			}
 			w = updatedWorkload
+			if m.dispatchActorOwnsTarget(target, req.Model) {
+				m.sendDispatchEvent(target.ID, JobStarted{ID: w.Request.ID})
+			}
 			m.progressStarted(ctx, w)
 			m.placementMu.Lock()
 			reservation.admitted = true
@@ -10480,6 +10516,10 @@ func (m *Manager) finishReleasedReservation(reservation *targetReservation) {
 		return
 	}
 	stopped := reservation.backendStopConfirmed
+	disposition := ""
+	if reservation.cleanupIntent != nil {
+		disposition = reservation.cleanupIntent.TerminalDisposition
+	}
 	m.finishReleasedReservationLocked(reservation)
 	if stopped {
 		m.noteTargetCapacityReleasedLocked(reservation.targetID)
@@ -10494,6 +10534,14 @@ func (m *Manager) finishReleasedReservation(reservation *targetReservation) {
 	m.dropIdleCompanionHold(m.lifecycleContext(), reservation.targetID)
 	if stopped {
 		m.signal()
+		switch disposition {
+		case "failure":
+			m.sendDispatchEvent(reservation.targetID, JobFailed{ID: reservation.workloadID})
+		case "cancel":
+			m.sendDispatchEvent(reservation.targetID, JobCancelled{ID: reservation.workloadID})
+		default:
+			m.sendDispatchEvent(reservation.targetID, JobCompleted{ID: reservation.workloadID})
+		}
 	}
 }
 
@@ -12392,6 +12440,9 @@ func (m *Manager) fail(ctx context.Context, w *domain.Workload, message string) 
 		return
 	}
 	m.settleWorkloadBudget(ctx, latest)
+	if !latest.Decision.Admitted && latest.Plan != nil {
+		m.sendDispatchEvent(latest.Plan.TargetID, JobFailed{ID: latest.Request.ID})
+	}
 	m.audit(ctx, latest.Request.OwnerID, latest.Request.ID, "workload.failed", "error", map[string]string{"error": message})
 	if latest.Request.Notifications.OnFinish {
 		m.enqueueNotification(ctx, latest, "workload.failed")
@@ -12755,6 +12806,9 @@ func (m *Manager) CancelWithReason(ctx context.Context, id, ownerID string, admi
 	})
 	if err == nil {
 		w = cancelled
+		if cancelled.Plan != nil {
+			m.sendDispatchEvent(cancelled.Plan.TargetID, JobCancelled{ID: id})
+		}
 		m.settleWorkloadBudget(ctx, w)
 		m.audit(ctx, w.Request.OwnerID, id, "workload.cancelled", "warn", map[string]string{"actor": cancellationOwner, "reason": reason})
 		if w.Request.Notifications.OnFinish {

@@ -103,6 +103,12 @@ type Config struct {
 		LANCredential string `yaml:"lan_credential"`
 	} `yaml:"comfy_ui"`
 	Workloads struct {
+		DispatchActorV1 struct {
+			Enabled           bool     `yaml:"enabled"`
+			Routes            []string `yaml:"routes"`
+			EngineQueueFactor float64  `yaml:"engine_queue_factor"`
+			MetricsStaleMS    int      `yaml:"metrics_stale_ms"`
+		} `yaml:"dispatch_actor_v1"`
 		Planner struct {
 			DiskMode   string            `yaml:"disk_mode"`
 			Objective  planner.Objective `yaml:"objective"`
