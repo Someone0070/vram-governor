@@ -20,18 +20,13 @@ fi
 MAINTENANCE=${VRAM_LLAMA_MAINTENANCE_FILE:-/run/vram-llama-maintenance}
 ACK_WAIT=${MAINTENANCE_ACK_SECONDS:-15}
 BUDGET_SECONDS=${QUICKCAL_BUDGET_SECONDS:-900}
-# Match the installed timer rather than treating a gap between jobs as idle.
-IDLE_SECONDS=${CALIBRATION_IDLE_SECONDS:-$(systemctl cat vram-llama-autocal.timer | python3 -c '
-import re, sys
-text = sys.stdin.read()
-cal = re.findall(r"^OnCalendar=(.+)$", text, re.M)
-periods = {"minutely": 60, "hourly": 3600, "daily": 86400, "nightly": 86400}
-if cal and cal[-1].strip() in periods:
-    print(periods[cal[-1].strip()])
-else:
-    sys.exit(1)
-')}
-[[ "$IDLE_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "unknown timer period; set CALIBRATION_IDLE_SECONDS"; exit 0; }
+# Quiet time the controller requires on the node before it acknowledges the
+# fence; it also requires no queued or running job for the node's models, so
+# a gap inside a pipeline does not count. The timer period (3600 s) was used
+# before and a busy node never got a full quiet hour: 42 refused fences in
+# three days and no prefix probe ever ran (2026-10-28).
+IDLE_SECONDS=${CALIBRATION_IDLE_SECONDS:-600}
+[[ "$IDLE_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "CALIBRATION_IDLE_SECONDS must be a positive integer"; exit 0; }
 LOCK=${CALIBRATION_LOCK_FILE:-/run/vram-llama-autocal.lock}
 
 exec 9>"$LOCK"

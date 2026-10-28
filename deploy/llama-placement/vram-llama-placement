@@ -1164,6 +1164,10 @@ def measured_prefix_settings(model, path, placed, options, cards, allow_probe=Fa
     sizes = sorted(job_sizes().get(os.path.realpath(path), []))
     budget = int(placed["ctx-size"]) // max(1, int(placed["parallel"]))
     length = min(budget // 2, sizes[len(sizes) // 2] // 2 if sizes else budget // 4)
+    # Round down to a power of two: the length is part of the probe identity,
+    # and the raw weekly median moved with traffic, so every hourly check
+    # wanted a new probe (2026-10-28).
+    length = 1 << (length.bit_length() - 1) if length > 0 else 0
     if length < 64:
         return {}
     # Advance beyond the reuse boundary: one output token cannot test SWA eviction.
