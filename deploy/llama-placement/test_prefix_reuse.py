@@ -165,7 +165,10 @@ class PrefixTests(unittest.TestCase):
             self.assertEqual(subprocess.call([bash, "-c", script], env=env), expected)
         self.assertLess(text.index('idle || { echo "router became busy before calibration'), text.index('systemctl stop "$unit"'))
         self.assertLess(text.index('systemctl stop "$unit"'), text.index('--calibrate-prefix &'))
-        self.assertLess(text.index('if ! python3 - "$MAINTENANCE.ack"'), text.index('--prefix-check'))
+        # the decisive check runs under the acknowledged fence; an earlier
+        # passive --prefix-check only decides whether to request the fence
+        self.assertLess(text.index('if ! python3 - "$MAINTENANCE.ack"'), text.index('--prefix-check && prefix_pending=1'))
+        self.assertLess(text.index('pending_work ||'), text.index('if ! python3 - "$MAINTENANCE.ack"'))
 
 
 if __name__ == "__main__":

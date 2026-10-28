@@ -80,6 +80,42 @@ PY
 
 # Slots follow the job sizes each model has served: restart an idle router
 # whose generated pools (slots, pool) differ from what it runs with.
+# Would resize_idle_routers restart anything? Same dry-run comparison, no restart.
+resize_needed() {
+    for entry in $ROUTERS; do
+        unit=${entry%%:*} port=${entry##*:}
+        env=$(systemctl show -p Environment --value "$unit")
+        pools=$(echo "$env" | tr ' ' '\n' | sed -n 's/^VG_LLAMA_POOLS=//p')
+        [ -n "$pools" ] && [ -f "$pools" ] || continue
+        # shellcheck disable=SC2086
+        if env $env "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --dry-run 2>/dev/null | python3 -c '
+import json, sys
+text = sys.stdin.read()
+new = json.loads(text[text.rindex("\n{") + 1:]) if "\n{" in text else {}
+old = json.load(open(sys.argv[1]))
+pick = lambda d: {m: (v.get("slots"), v.get("pool_tokens")) for m, v in d.items()}
+sys.exit(0 if pick(new) != pick(old) else 1)' "$pools" && router_empty "http://127.0.0.1:$port"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Passive checks only (no GPU, no router stop): is there calibration, prefix
+# or sizing work at all? The hourly run used to request the maintenance fence
+# first and find nothing to do, which paused admission and stopped the miner
+# every hour on a node with nothing pending (2026-10-28).
+pending_work() {
+    "$QUICKCAL" --check >/dev/null 2>&1 && return 0
+    for entry in $ROUTERS; do
+        unit=${entry%%:*}
+        env=$(systemctl show -p Environment --value "$unit")
+        # shellcheck disable=SC2086
+        env $env "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --prefix-check >/dev/null 2>&1 && return 0
+    done
+    resize_needed
+}
+
 resize_idle_routers() {
     for entry in $ROUTERS; do
         unit=${entry%%:*} port=${entry##*:}
@@ -133,6 +169,10 @@ if echo "$recent" | grep -Eq 'proxying request to model|POST[[:space:]]+(/v1/|/)
     exit 0
 fi
 idle || { echo "router busy or slots unknown; trying again next time"; exit 0; }
+# CPU-only and allowed beside running routers, so no fence: a missing slot cost
+# must not depend on there also being GPU work to fence for.
+"$QUICKCAL" --slot-costs || echo "slot cost measurement failed"
+pending_work || { echo "nothing to calibrate, probe or resize; no maintenance fence requested"; exit 0; }
 
 stopped=""
 child=""
@@ -188,9 +228,8 @@ then
 fi
 idle || { echo "router became busy; trying again next time"; exit 0; }
 
-# Anything to do? --check is passive; slot-cost measurement and resizing run
-# only under the same hold as full calibration.
-"$QUICKCAL" --slot-costs || echo "slot cost measurement failed"
+# Anything to do? --check is passive; resizing runs only under the same hold
+# as full calibration.
 prefix_pending=0
 for entry in $ROUTERS; do
     unit=${entry%%:*}
