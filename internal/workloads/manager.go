@@ -28,6 +28,8 @@ type Manager struct {
 	dispatchActorConfig         DispatchActorConfig
 	dispatchActorRoutes         map[string]struct{}
 	dispatchActors              map[string]*acceleratorDispatcher
+	dispatchSwitchCommitted     map[string]bool
+	dispatchSwitchLoadCosts     map[string]float64
 	progress                    progressWatch
 	promptCache                 promptCacheState
 	planner                     plannerControl
@@ -544,8 +546,6 @@ func (m *Manager) CurrentlyAvailableSlotsForModel(ctx context.Context, target Ta
 		return 0
 	}
 	modelLimit := m.MaxAcceleratorsForModel(model)
-	m.placementMu.Lock()
-	defer m.placementMu.Unlock()
 	slots := target.Slots
 	if pool, pooled := modelPool(target, model); pooled {
 		slots = pool.Slots
@@ -553,6 +553,9 @@ func (m *Manager) CurrentlyAvailableSlotsForModel(ctx context.Context, target Ta
 	if slots <= 0 {
 		slots = 1
 	}
+	slots = m.dispatchLeaseLimit(ctx, target.ID, slots)
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
 	free := slots - m.targetActive[target.ID]
 	if free <= 0 || model == "" || target.AcceleratorID == "" || target.Cloud {
 		if free < 0 {
@@ -8752,6 +8755,7 @@ type activePlacement struct {
 	contextTokens      int
 	outputTokens       int  // part of contextTokens reserved for the answer
 	parkable           bool // the job can be paused at a safe output boundary
+	engineQueued       bool // actor lease beyond runtime slots; no KV/context is allocated yet
 	targetGeneration   uint64
 	profileID          string
 	runtimeIdentity    string
@@ -9048,6 +9052,10 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 	if leaseID == "" {
 		leaseID = "virtual/" + target.ID
 	}
+	baseSlots := slots
+	actorSlots := m.dispatchLeaseLimit(ctx, target.ID, slots)
+	actorQueueEnabled := actorSlots > slots
+	slots = actorSlots
 	placement := activePlacement{
 		workloadID: workloadID, targetID: target.ID, acceleratorID: leaseID,
 		workloadClass: targetWorkloadClass(target), runtimeVersion: target.CapabilityVersion, fingerprint: workloadProfileFingerprint(target, workload.Request), disruption: workload.Request.Disruption,
@@ -9137,6 +9145,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			m.residencyAdmissionMu.Unlock()
 			return nil, false, "all execution slots are busy", nil
 		}
+		placement.engineQueued = actorQueueEnabled && m.targetActive[target.ID] >= baseSlots
 		if pooled {
 			if _, reason := m.poolAdmitForWorkloadLocked(target.ID, pool, requirements.ContextTokens, m.poolPrompt(workload, requirements), workload, requirements.Model); reason != "" {
 				m.placementMu.Unlock()

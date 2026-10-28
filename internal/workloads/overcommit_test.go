@@ -127,6 +127,27 @@ func TestPoolAdmitsOnActualUseWhenReservationsAreFull(t *testing.T) {
 	}
 }
 
+func TestActorEngineQueuedLeasesDoNotConsumeContextOrTriggerParking(t *testing.T) {
+	mgr, adapter, target, pool := overcommitFixture(t)
+	for _, id := range []string{"queued-a", "queued-b"} {
+		mgr.placementMu.Lock()
+		mgr.activePlacements[id] = activePlacement{workloadID: id, targetID: target.ID, acceleratorID: target.AcceleratorID, model: "27b", contextTokens: 60000, outputTokens: 20000, parkable: true, engineQueued: true}
+		mgr.placementMu.Unlock()
+	}
+	mgr.placementMu.Lock()
+	over, reason := mgr.poolAdmitLocked(target.ID, pool, 50000, 30000, true, "27b")
+	mgr.placementMu.Unlock()
+	if over || reason != "" {
+		t.Fatalf("engine queue leases consumed context pool: over=%v reason=%q", over, reason)
+	}
+	mgr.checkOvercommittedPools(context.Background(), time.Now())
+	adapter.mu.Lock()
+	defer adapter.mu.Unlock()
+	if len(adapter.parked) != 0 {
+		t.Fatalf("engine-queued requests were parked as context consumers: %v", adapter.parked)
+	}
+}
+
 func TestPoolOverAdmitsWhenOnlyStreamsRun(t *testing.T) {
 	mgr, adapter, target, pool := overcommitFixture(t)
 	place(mgr, adapter, target, "chat", 8000, 90000, 100, false)
