@@ -151,6 +151,17 @@ func (m *Manager) persistResidencyTransition(ctx context.Context, transition *do
 	}
 	if transition.Status == domain.ResidencyTransitionSucceeded || transition.Status == domain.ResidencyTransitionFailed {
 		m.signal()
+		m.mu.RLock()
+		actorOwned := m.dispatchActorConfig.Enabled && m.dispatchActors[transition.TargetID] != nil
+		_, allowlisted := m.dispatchActorRoutes[transition.TargetID]
+		m.mu.RUnlock()
+		if actorOwned && allowlisted {
+			m.sendDispatchEvent(transition.TargetID, DispatchResidencySettled{
+				Model: transition.Model, Tier: string(transition.ObservedTier),
+				OK:  transition.Status == domain.ResidencyTransitionSucceeded,
+				Err: transition.Error,
+			})
+		}
 	}
 	return true
 }
@@ -859,6 +870,11 @@ func (m *Manager) ensureModelResidentLocked(ctx context.Context, target Target, 
 		}
 	}
 	loadKey := demandLoadKey(workload.Request.ID, target.ID, model, workload.Request.IdempotencyKey, lease)
+	if attempt, _ := ctx.Value(dispatchAttemptContextKey{}).(string); attempt != "" {
+		// Actor switches have one durable idempotency identity per switch attempt.
+		// A terminal failure can therefore never poison a later retry.
+		loadKey = demandTransitionKey(loadKey+":actor-"+attempt, workload.Request.ID, lease)
+	}
 	transition, err := m.transitionModel(ctx, lifecycle, target, model, domain.ResidencyHotVRAM, "workload_demand", workload.Request.OwnerID, workload.Request.ID, loadKey, lease)
 	if err != nil {
 		for i := len(evicted) - 1; i >= 0; i-- {

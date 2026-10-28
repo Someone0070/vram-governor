@@ -190,7 +190,7 @@ func TestDispatchActorCommitsAgeBoundSwitchAfterDrainAndFeedsBatch(t *testing.T)
 	admitted := make(chan []string, 8)
 	switched := make(chan [2]string, 4)
 	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{EngineQueueFactor: 1, MaxWaitSeconds: 120}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, func(ids []string) { admitted <- ids })
-	a.onSwitch = func(model, id string) { switched <- [2]string{model, id} }
+	a.onSwitch = func(model, id string, _ uint64) { switched <- [2]string{model, id} }
 	defer a.close()
 	a.send(DispatchRebuild{Resident: "qwen", Waiting: []JobArrived{{ID: "resident-1", Model: "qwen"}}})
 	a.send(MetricsSample{At: clock.read(), Model: "qwen", Slots: 1})
@@ -240,7 +240,7 @@ func TestDispatchActorSwitchEconomicsAvoidsSingleJobAndSwitchesBatch(t *testing.
 	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{MaxWaitSeconds: 120, SwitchCostSeconds: 10}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, nil)
 	defer a.close()
 	got := make(chan [2]string, 2)
-	a.onSwitch = func(model, id string) { got <- [2]string{model, id} }
+	a.onSwitch = func(model, id string, _ uint64) { got <- [2]string{model, id} }
 	a.send(DispatchRebuild{Resident: "qwen", Waiting: []JobArrived{{ID: "challenger-01", Model: "gemma"}}})
 	a.send(MetricsSample{At: clock.read(), Model: "qwen", Slots: 1})
 	barrierDispatch(t, a)
@@ -259,6 +259,53 @@ func TestDispatchActorSwitchEconomicsAvoidsSingleJobAndSwitchesBatch(t *testing.
 		}
 	case <-time.After(time.Second):
 		t.Fatal("economic batch did not commit a switch")
+	}
+}
+
+func TestDispatchActorIgnoresLateGenerationAndAppliesExponentialBackoff(t *testing.T) {
+	clock := &fakeDispatchClock{now: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	switched := make(chan uint64, 4)
+	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{MaxWaitSeconds: 1}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, nil)
+	a.onSwitch = func(_, _ string, generation uint64) { switched <- generation }
+	defer a.close()
+	a.send(DispatchRebuild{Resident: "resident", Waiting: []JobArrived{{ID: "challenger", Model: "model"}}})
+	barrierDispatch(t, a)
+	clock.advance(time.Second)
+	a.send(DispatchTimer{At: clock.read()})
+	generation := receiveGeneration(t, switched)
+	a.send(DispatchSwitchDone{Model: "model", OK: true, Generation: generation + 1})
+	barrierDispatch(t, a)
+	select {
+	case <-switched:
+		t.Fatal("late callback caused a second switch")
+	default:
+	}
+	a.send(DispatchSwitchDone{Model: "model", OK: false, Generation: generation, Err: "out of memory"})
+	barrierDispatch(t, a)
+	clock.advance(35 * time.Second)
+	a.send(DispatchTimer{At: clock.read()})
+	if got := receiveGeneration(t, switched); got <= generation {
+		t.Fatalf("retry reused generation %d after %d", got, generation)
+	}
+	if got := dispatchFailureBackoff("route-a", "model", 1); got < 27*time.Second || got > 33*time.Second {
+		t.Fatalf("first backoff=%s, want jittered 30s", got)
+	}
+	if got := dispatchFailureBackoff("route-a", "model", 2); got < 54*time.Second || got > 66*time.Second {
+		t.Fatalf("second backoff=%s, want jittered 60s", got)
+	}
+	if got := dispatchFailureBackoff("route-a", "model", 99); got > 15*time.Minute {
+		t.Fatalf("backoff exceeded cap: %s", got)
+	}
+}
+
+func receiveGeneration(t *testing.T, ch <-chan uint64) uint64 {
+	t.Helper()
+	select {
+	case got := <-ch:
+		return got
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for switch generation")
+		return 0
 	}
 }
 

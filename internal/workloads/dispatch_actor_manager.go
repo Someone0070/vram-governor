@@ -2,6 +2,7 @@ package workloads
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sort"
 	"sync"
@@ -11,6 +12,7 @@ import (
 )
 
 type dispatchTargetContextKey struct{}
+type dispatchAttemptContextKey struct{}
 
 // dispatchLeaseLimit expands only actor-forced admissions on an enabled,
 // allowlisted route. Ordinary reconciliation keeps the target's slot cap.
@@ -55,7 +57,7 @@ func (m *Manager) ensureDispatchActor(target Target) {
 		m.asyncWG.Add(1)
 		go func() { defer m.asyncWG.Done(); m.dispatchActorAdmit(target.ID, ids) }()
 	})
-	a.onSwitch = func(model, id string) {
+	a.onSwitch = func(model, id string, generation uint64) {
 		m.mu.Lock()
 		if m.dispatchSwitchCommitted[target.ID] {
 			m.mu.Unlock()
@@ -68,6 +70,7 @@ func (m *Manager) ensureDispatchActor(target Target) {
 		go func() {
 			defer m.asyncWG.Done()
 			ctx := context.WithValue(m.lifecycleContext(), dispatchTargetContextKey{}, target.ID)
+			ctx = context.WithValue(ctx, dispatchAttemptContextKey{}, fmt.Sprintf("actor-%s-%d", target.ID, generation))
 			row, err := m.store.GetWorkload(ctx, id)
 			ok := err == nil && row != nil && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting)
 			if ok {
@@ -78,7 +81,21 @@ func (m *Manager) ensureDispatchActor(target Target) {
 			if ok {
 				m.sendDispatchEvent(target.ID, JobLeaseGranted{ID: id})
 			}
-			m.sendDispatchEvent(target.ID, DispatchSwitchDone{Model: model, OK: ok})
+			errText := ""
+			if !ok && row != nil {
+				errText = row.Decision.Blocker
+				if row.Error != "" {
+					errText = row.Error
+				}
+			}
+			m.sendDispatchEvent(target.ID, DispatchSwitchDone{Model: model, OK: ok, Generation: generation, Err: errText})
+		}()
+	}
+	a.onSwitchFailure = func(model string, retry time.Time, cause string) {
+		m.asyncWG.Add(1)
+		go func() {
+			defer m.asyncWG.Done()
+			m.recordDispatchLoadFailure(target.ID, model, retry, cause)
 		}()
 	}
 	a.onSwitchSettled = func() {
@@ -88,6 +105,34 @@ func (m *Manager) ensureDispatchActor(target Target) {
 	}
 	m.dispatchActors[target.ID] = a
 	m.mu.Unlock()
+}
+
+func (m *Manager) recordDispatchLoadFailure(targetID, model string, retry time.Time, cause string) {
+	if cause == "" {
+		cause = "load command failed"
+	}
+	rows, err := m.listWorkloads(m.withWorkloadSnapshot(m.lifecycleContext()))
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	for _, row := range rows {
+		if row == nil || (row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting) {
+			continue
+		}
+		rowModel := workloadModel(row)
+		if row.Plan != nil && row.Plan.Model != "" {
+			rowModel = row.Plan.Model
+		}
+		if rowModel != model {
+			continue
+		}
+		text := fmt.Sprintf("model load failed on %s; retry after %s: %s", targetID, retry.Format(time.RFC3339), cause)
+		row.Status = domain.WorkloadWaiting
+		row.Decision = domain.AdmissionDecision{Admitted: false, Blocker: text, BlockerCode: domain.BlockerModelLoadFailed, RetryAfter: &retry, Confidence: 1}
+		row.UpdatedAt = now
+		_, _ = m.replaceWorkloadCAS(m.lifecycleContext(), row, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting), "")
+	}
 }
 
 func (m *Manager) dispatchActorAdmit(targetID string, ids []string) {

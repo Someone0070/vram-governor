@@ -97,6 +97,7 @@ const (
 	BlockerRuntimeUnsupported AdmissionBlocker = "runtime_unsupported"
 	BlockerNodeOffline        AdmissionBlocker = "node_offline"
 	BlockerTransitionBusy     AdmissionBlocker = "transition_busy"
+	BlockerModelLoadFailed    AdmissionBlocker = "model_load_failed"
 )
 
 type NotificationPreferences struct {

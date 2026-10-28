@@ -2045,7 +2045,8 @@ func (m *Manager) handoffAdmissionOwnedPlacementGeneration(
 			if hasExact(cursor.ResidentModels, model) {
 				return fmt.Errorf("requested model is already resident before its owned load")
 			}
-			if transition.IdempotencyKey != demandLoadKey(reservation.workloadID, cursor.ID, model, idempotencyKey, lease) {
+			expectedLoadKey := demandLoadKey(reservation.workloadID, cursor.ID, model, idempotencyKey, lease)
+			if transition.IdempotencyKey != expectedLoadKey && !strings.HasPrefix(transition.IdempotencyKey, expectedLoadKey+":actor-") {
 				return fmt.Errorf("requested model transition has an unexpected idempotency key")
 			}
 			if err := validateAuthoritativeTransitionEvidence(transition, cursor, model, domain.ResidencyHotVRAM); err != nil {

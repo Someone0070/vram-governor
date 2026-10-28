@@ -1,12 +1,36 @@
 package workloads
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"math"
 	"sync"
 	"time"
 )
+
+func dispatchFailureBackoff(route, model string, count int) time.Duration {
+	if count < 1 {
+		count = 1
+	}
+	base := 30 * time.Second
+	for i := 1; i < count && base < 15*time.Minute; i++ {
+		base *= 2
+	}
+	if base > 15*time.Minute {
+		base = 15 * time.Minute
+	}
+	h := sha256.Sum256([]byte(route + "\x00" + model + "\x00" + fmt.Sprint(count)))
+	// Stable ±10% jitter keeps tests deterministic and avoids synchronized retries.
+	n := int64(binary.BigEndian.Uint16(h[:2]))
+	offset := (n*2000/65535 - 1000) // -1000..1000 per 10000
+	result := time.Duration(int64(base) * (10000 + offset) / 10000)
+	if result > 15*time.Minute {
+		return 15 * time.Minute
+	}
+	return result
+}
 
 // DispatchActorConfig opts selected routes into resident-model fast admission.
 type DispatchActorConfig struct {
@@ -95,8 +119,10 @@ type DispatchTimer struct{ At time.Time }
 func (DispatchTimer) dispatchEvent() {}
 
 type DispatchSwitchDone struct {
-	Model string
-	OK    bool
+	Model      string
+	OK         bool
+	Generation uint64
+	Err        string
 }
 
 func (DispatchSwitchDone) dispatchEvent() {}
@@ -104,6 +130,15 @@ func (DispatchSwitchDone) dispatchEvent() {}
 type DispatchTransitionStarted struct{ Model string }
 
 func (DispatchTransitionStarted) dispatchEvent() {}
+
+type DispatchResidencySettled struct {
+	Model string
+	Tier  string
+	OK    bool
+	Err   string
+}
+
+func (DispatchResidencySettled) dispatchEvent() {}
 
 type dispatchBarrier struct{ done chan struct{} }
 
@@ -116,20 +151,23 @@ type dispatchJob struct {
 }
 
 type dispatchActorState struct {
-	jobs          map[string]dispatchJob
-	queues        map[string][]string
-	inflight      map[string]bool
-	resident      string
-	slots, busy   int
-	metricsAt     time.Time
-	startedAt     map[string]time.Time
-	meanSeconds   map[string]float64
-	switching     string
-	switchSince   time.Time
-	switchIssued  bool
-	switchCost    map[string]float64
-	modelLoadCost map[string]float64
-	failedUntil   map[string]time.Time
+	jobs             map[string]dispatchJob
+	queues           map[string][]string
+	inflight         map[string]bool
+	resident         string
+	slots, busy      int
+	metricsAt        time.Time
+	startedAt        map[string]time.Time
+	meanSeconds      map[string]float64
+	switching        string
+	switchSince      time.Time
+	switchIssued     bool
+	switchCost       map[string]float64
+	modelLoadCost    map[string]float64
+	failedUntil      map[string]time.Time
+	failedReason     map[string]string
+	failureCount     map[string]int
+	switchGeneration uint64
 }
 
 type acceleratorDispatcher struct {
@@ -140,7 +178,8 @@ type acceleratorDispatcher struct {
 	events          chan DispatchEvent
 	done            chan struct{}
 	onAdmit         func([]string)
-	onSwitch        func(string, string)
+	onSwitch        func(string, string, uint64)
+	onSwitchFailure func(string, time.Time, string)
 	onSwitchSettled func()
 	now             func() time.Time
 	mu              sync.Mutex
@@ -185,7 +224,7 @@ func (a *acceleratorDispatcher) close() {
 
 func (a *acceleratorDispatcher) run() {
 	defer close(a.done)
-	s := dispatchActorState{jobs: map[string]dispatchJob{}, queues: map[string][]string{}, inflight: map[string]bool{}, startedAt: map[string]time.Time{}, meanSeconds: map[string]float64{}, switchCost: map[string]float64{}, modelLoadCost: map[string]float64{}, failedUntil: map[string]time.Time{}}
+	s := dispatchActorState{jobs: map[string]dispatchJob{}, queues: map[string][]string{}, inflight: map[string]bool{}, startedAt: map[string]time.Time{}, meanSeconds: map[string]float64{}, switchCost: map[string]float64{}, modelLoadCost: map[string]float64{}, failedUntil: map[string]time.Time{}, failedReason: map[string]string{}, failureCount: map[string]int{}, switchGeneration: uint64(time.Now().UnixNano())}
 	for event := range a.events {
 		now := a.now()
 		shouldPlan := true
@@ -238,7 +277,7 @@ func (a *acceleratorDispatcher) run() {
 		case JobFailed:
 			dispatchForget(&s, e.ID)
 		case DispatchSwitchDone:
-			if e.Model == s.switching {
+			if e.Model == s.switching && (e.Generation == 0 || e.Generation == s.switchGeneration) {
 				s.switchIssued = false
 				if e.OK {
 					if !s.switchSince.IsZero() && now.After(s.switchSince) {
@@ -258,7 +297,16 @@ func (a *acceleratorDispatcher) run() {
 					s.switching = ""
 					s.switchSince = time.Time{}
 				} else {
-					s.failedUntil[e.Model] = now.Add(30 * time.Second)
+					// Exponential route/model circuit breaker. A deterministic route/model
+					// jitter spreads retries without making fake-clock behavior flaky.
+					s.failureCount[e.Model]++
+					duration := dispatchFailureBackoff(a.target, e.Model, s.failureCount[e.Model])
+					s.failedUntil[e.Model] = now.Add(duration)
+					s.failedReason[e.Model] = e.Err
+					a.log.Warn("dispatch model load failed", "route", a.target, "model", e.Model, "retry_at", s.failedUntil[e.Model].UTC(), "error", e.Err)
+					if a.onSwitchFailure != nil {
+						a.onSwitchFailure(e.Model, s.failedUntil[e.Model], e.Err)
+					}
 					s.switching = ""
 					s.switchSince = time.Time{}
 				}
@@ -269,6 +317,24 @@ func (a *acceleratorDispatcher) run() {
 		case DispatchTransitionStarted:
 			if e.Model == s.switching {
 				s.switchSince = now
+			}
+		case DispatchResidencySettled:
+			if e.Model == s.switching {
+				// The in-flight actor switch reports its correlated generation through
+				// DispatchSwitchDone after admission finishes.
+				break
+			}
+			if e.OK {
+				if e.Tier == "hot_vram" {
+					s.resident = e.Model
+				} else if s.resident == e.Model {
+					s.resident = ""
+				}
+				s.metricsAt = time.Time{}
+			} else {
+				s.failureCount[e.Model]++
+				s.failedUntil[e.Model] = now.Add(dispatchFailureBackoff(a.target, e.Model, s.failureCount[e.Model]))
+				s.failedReason[e.Model] = e.Err
 			}
 		case MetricsSample:
 			if (s.resident == "" || e.Model == s.resident) && e.At.After(s.metricsAt) {
@@ -356,7 +422,8 @@ func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
 			oldest := oldestDispatchID(s.queues[s.switching], s.jobs)
 			if oldest != "" {
 				s.switchIssued = true
-				a.onSwitch(s.switching, oldest)
+				s.switchGeneration++
+				a.onSwitch(s.switching, oldest, s.switchGeneration)
 			}
 		}
 		return
@@ -367,6 +434,7 @@ func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
 			continue
 		}
 		if s.failedUntil[model].After(now) {
+			a.log.Info("dispatch switch candidate skipped", "route", a.target, "challenger", model, "retry_at", s.failedUntil[model].UTC(), "reason", s.failedReason[model])
 			continue
 		}
 		oldest := oldestDispatchTime(queue, s.jobs)
@@ -403,7 +471,8 @@ func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
 			oldest := oldestDispatchID(s.queues[challenger], s.jobs)
 			if oldest != "" {
 				s.switchIssued = true
-				a.onSwitch(challenger, oldest)
+				s.switchGeneration++
+				a.onSwitch(challenger, oldest, s.switchGeneration)
 			}
 		}
 		return
