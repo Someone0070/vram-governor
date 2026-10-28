@@ -25,11 +25,9 @@ import (
 // react fits. A watchdog follows actual use; when the pool would fill before
 // a pause could free room (the route's measured writing rate times its
 // measured pause time), it pauses the job with the least invested work at
-// a safe delta boundary, including streams: its run
-// is cancelled, llama.cpp moves its KV to the RAM prompt cache
-// (--cache-idle-slots), and the job returns to the queue. It starts again
-// once another job on the route has finished, and its prompt then comes back
-// from RAM instead of being read again. Nothing here is a fixed limit: the
+// a safe delta boundary, including streams: its run is cancelled and the job
+// returns to the queue. The runtime may retain its KV in RAM; if that cache is
+// disabled or evicted, resume safely reads the prompt again. Nothing here is a fixed limit: the
 // margins come from what each route is measured doing.
 //
 // A stream keeps its client attached: before output it replays, and after
@@ -41,7 +39,7 @@ var (
 	parkLatency0 = 5 * time.Second // pause time assumed until one is measured
 )
 
-const parkedMessage = "paused: the context pool is nearly full; the job resumes when another finishes (its KV is kept in RAM)"
+const parkedMessage = "paused: the context pool is nearly full; the job resumes when another finishes"
 
 // backendParked reports a run the LB paused to free context.
 func backendParked(failure error) bool {
@@ -162,6 +160,11 @@ func (m *Manager) asyncProgress(workloadID string) (LiveProgressSnapshot, bool) 
 // (as llama.cpp reports it once reading starts, estimated before) plus what
 // it has written.
 func (m *Manager) placementUsage(p activePlacement) (used int, written int64) {
+	if p.engineQueued {
+		if _, alive := m.asyncProgress(p.workloadID); !alive {
+			return 0, 0
+		}
+	}
 	prompt := p.contextTokens - p.outputTokens
 	if prompt < 0 {
 		prompt = 0
@@ -192,6 +195,11 @@ func (m *Manager) poolAdmitForWorkloadLocked(targetID string, pool ModelPool, ne
 	for _, active := range m.activePlacements {
 		if active.targetID != targetID {
 			continue
+		}
+		if active.engineQueued {
+			if _, alive := m.asyncProgress(active.workloadID); !alive {
+				continue
+			}
 		}
 		reserved += active.contextTokens
 		u, _ := m.placementUsage(active)
@@ -398,6 +406,11 @@ func (m *Manager) checkOvercommittedPools(ctx context.Context, now time.Time) {
 	for _, active := range m.activePlacements {
 		if active.contextTokens <= 0 || active.model == "" {
 			continue
+		}
+		if active.engineQueued {
+			if _, alive := m.asyncProgress(active.workloadID); !alive {
+				continue
+			}
 		}
 		state := routes[active.targetID]
 		if state == nil {

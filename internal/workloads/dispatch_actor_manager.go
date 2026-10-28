@@ -2,6 +2,8 @@ package workloads
 
 import (
 	"context"
+	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -9,6 +11,24 @@ import (
 )
 
 type dispatchTargetContextKey struct{}
+
+// dispatchLeaseLimit expands only actor-forced admissions on an enabled,
+// allowlisted route. Ordinary reconciliation keeps the target's slot cap.
+func (m *Manager) dispatchLeaseLimit(ctx context.Context, targetID string, slots int) int {
+	forced, _ := ctx.Value(dispatchTargetContextKey{}).(string)
+	if forced == "" || forced != targetID {
+		return slots
+	}
+	m.mu.RLock()
+	enabled := m.dispatchActorConfig.Enabled
+	_, allowed := m.dispatchActorRoutes[targetID]
+	factor := m.dispatchActorConfig.normalized().EngineQueueFactor
+	m.mu.RUnlock()
+	if enabled && allowed && slots > 0 {
+		return slots + int(math.Ceil(float64(slots)*factor))
+	}
+	return slots
+}
 
 func (m *Manager) ensureDispatchActor(target Target) {
 	m.mu.Lock()
@@ -23,6 +43,9 @@ func (m *Manager) ensureDispatchActor(target Target) {
 	if m.dispatchActors == nil {
 		m.dispatchActors = make(map[string]*acceleratorDispatcher)
 	}
+	if m.dispatchSwitchCommitted == nil {
+		m.dispatchSwitchCommitted = make(map[string]bool)
+	}
 	if m.dispatchActors[target.ID] != nil {
 		m.mu.Unlock()
 		return
@@ -32,6 +55,37 @@ func (m *Manager) ensureDispatchActor(target Target) {
 		m.asyncWG.Add(1)
 		go func() { defer m.asyncWG.Done(); m.dispatchActorAdmit(target.ID, ids) }()
 	})
+	a.onSwitch = func(model, id string) {
+		m.mu.Lock()
+		if m.dispatchSwitchCommitted[target.ID] {
+			m.mu.Unlock()
+			return
+		}
+		m.dispatchSwitchCommitted[target.ID] = true
+		m.mu.Unlock()
+		m.sendDispatchEvent(target.ID, DispatchTransitionStarted{Model: model})
+		m.asyncWG.Add(1)
+		go func() {
+			defer m.asyncWG.Done()
+			ctx := context.WithValue(m.lifecycleContext(), dispatchTargetContextKey{}, target.ID)
+			row, err := m.store.GetWorkload(ctx, id)
+			ok := err == nil && row != nil && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting)
+			if ok {
+				m.tryAdmit(ctx, row)
+				row, err = m.store.GetWorkload(ctx, id)
+				ok = err == nil && row != nil && row.Decision.Admitted && row.Decision.TargetID == target.ID
+			}
+			if ok {
+				m.sendDispatchEvent(target.ID, JobLeaseGranted{ID: id})
+			}
+			m.sendDispatchEvent(target.ID, DispatchSwitchDone{Model: model, OK: ok})
+		}()
+	}
+	a.onSwitchSettled = func() {
+		m.mu.Lock()
+		delete(m.dispatchSwitchCommitted, target.ID)
+		m.mu.Unlock()
+	}
 	m.dispatchActors[target.ID] = a
 	m.mu.Unlock()
 }
@@ -52,6 +106,8 @@ func (m *Manager) dispatchActorAdmit(targetID string, ids []string) {
 		}
 		if err != nil || row == nil || !row.Decision.Admitted {
 			actor.send(JobAdmissionRejected{ID: id})
+		} else if row.Decision.TargetID != targetID {
+			actor.send(JobCancelled{ID: id})
 		} else {
 			actor.send(JobLeaseGranted{ID: id})
 		}
@@ -70,8 +126,43 @@ func (m *Manager) syncDispatchArrival(row *domain.Workload) {
 		return
 	}
 	for _, targetID := range m.dispatchActorTargetIDs() {
-		m.sendDispatchEvent(targetID, JobArrived{ID: row.Request.ID, Model: model, EnqueuedAt: row.CreatedAt})
+		target := m.targetByID(targetID)
+		if !dispatchTargetSupportsModel(target, model) {
+			continue
+		}
+		m.sendDispatchEvent(targetID, JobArrived{ID: row.Request.ID, Model: model, EnqueuedAt: row.CreatedAt, EstimatedSeconds: dispatchWorkEstimate(target, model, row)})
 	}
+}
+
+func dispatchTargetSupportsModel(target Target, model string) bool {
+	if target.ID == "" || model == "" {
+		return false
+	}
+	if _, pooled := modelPool(target, model); pooled {
+		return true
+	}
+	return len(target.Models) == 0 || containsString(target.Models, model)
+}
+
+func dispatchWorkEstimate(target Target, model string, row *domain.Workload) float64 {
+	if row == nil {
+		return 0
+	}
+	pool, ok := modelPool(target, model)
+	if !ok {
+		return 0
+	}
+	output := row.Request.Bounds.MaxOutput
+	contextTokens := row.Request.Bounds.ContextTokens
+	prompt := max(0, contextTokens-output)
+	seconds := 0.0
+	if output > 0 && pool.DecodeTPS > 0 {
+		seconds += float64(output) / pool.DecodeTPS
+	}
+	if prompt > 0 && pool.PromptTPS > 0 {
+		seconds += float64(prompt) / pool.PromptTPS
+	}
+	return seconds
 }
 
 func (m *Manager) sendDispatchEvent(targetID string, event DispatchEvent) {
@@ -109,6 +200,12 @@ func (m *Manager) dispatchResidentModel(ctx context.Context, target Target) stri
 }
 
 func (m *Manager) syncDispatchActor(ctx context.Context, targetID string, rows []*domain.Workload) {
+	m.mu.RLock()
+	committed := m.dispatchSwitchCommitted[targetID]
+	m.mu.RUnlock()
+	if committed {
+		return
+	}
 	target := m.targetByID(targetID)
 	if target.ID == "" {
 		return
@@ -124,27 +221,58 @@ func (m *Manager) syncDispatchActor(ctx context.Context, targetID string, rows [
 		if row.Plan != nil && row.Plan.Model != "" {
 			model = row.Plan.Model
 		}
-		if model != resident {
+		if !dispatchTargetSupportsModel(target, model) {
 			continue
 		}
 		if row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting {
-			waiting = append(waiting, JobArrived{ID: row.Request.ID, Model: model, EnqueuedAt: row.CreatedAt})
+			waiting = append(waiting, JobArrived{ID: row.Request.ID, Model: model, EnqueuedAt: row.CreatedAt, EstimatedSeconds: dispatchWorkEstimate(target, model, row)})
 			continue
 		}
 		if row.Decision.Admitted || row.Status == domain.WorkloadRunning {
 			if row.Decision.TargetID == targetID || row.Plan != nil && row.Plan.TargetID == targetID {
-				lease, err := m.store.GetAcceleratorLease(ctx, target.AcceleratorID)
-				if err == nil && lease != nil && lease.WorkloadID == row.Request.ID {
-					inflight = append(inflight, JobArrived{ID: row.Request.ID, Model: model, EnqueuedAt: row.CreatedAt})
-				}
+				inflight = append(inflight, JobArrived{ID: row.Request.ID, Model: model, EnqueuedAt: row.CreatedAt})
 			}
 		}
+	}
+	sort.SliceStable(waiting, func(i, j int) bool {
+		if waiting[i].EnqueuedAt.Equal(waiting[j].EnqueuedAt) {
+			return waiting[i].ID < waiting[j].ID
+		}
+		return waiting[i].EnqueuedAt.Before(waiting[j].EnqueuedAt)
+	})
+	sort.SliceStable(inflight, func(i, j int) bool {
+		if inflight[i].EnqueuedAt.Equal(inflight[j].EnqueuedAt) {
+			return inflight[i].ID < inflight[j].ID
+		}
+		return inflight[i].EnqueuedAt.Before(inflight[j].EnqueuedAt)
+	})
+	loadCosts := map[string]float64{}
+	for _, job := range waiting {
+		if _, done := loadCosts[job.Model]; done {
+			continue
+		}
+		key := targetID + "\x00" + job.Model
+		m.mu.RLock()
+		seconds := m.dispatchSwitchLoadCosts[key]
+		m.mu.RUnlock()
+		if seconds <= 0 {
+			seconds = m.progressLoadReclaim(ctx, job.Model, []Target{target}, false).Seconds()
+			if seconds > 0 {
+				m.mu.Lock()
+				if m.dispatchSwitchLoadCosts == nil {
+					m.dispatchSwitchLoadCosts = map[string]float64{}
+				}
+				m.dispatchSwitchLoadCosts[key] = seconds
+				m.mu.Unlock()
+			}
+		}
+		loadCosts[job.Model] = seconds
 	}
 	m.mu.RLock()
 	actor := m.dispatchActors[targetID]
 	m.mu.RUnlock()
 	if actor != nil {
-		actor.send(DispatchRebuild{Resident: resident, Waiting: waiting, InFlight: inflight})
+		actor.send(DispatchRebuild{Resident: resident, Waiting: waiting, InFlight: inflight, LoadCosts: loadCosts})
 	}
 }
 
@@ -166,6 +294,7 @@ func (m *Manager) startDispatchActorPoller(ctx context.Context) {
 			}
 			for _, id := range m.dispatchActorTargetIDs() {
 				m.syncDispatchActor(ctx, id, rows)
+				m.sendDispatchEvent(id, DispatchTimer{At: time.Now().UTC()})
 				inflightMu.Lock()
 				if inflight[id] {
 					inflightMu.Unlock()
@@ -237,7 +366,11 @@ func (m *Manager) dispatchAdmissionTargets(targets []Target, model, forcedTarget
 			}
 			continue
 		}
-		if !m.dispatchActorOwnsTarget(target, model) {
+		m.mu.RLock()
+		actorOwnsRoute := m.dispatchActorConfig.Enabled && m.dispatchActors[target.ID] != nil
+		committed := m.dispatchSwitchCommitted[target.ID]
+		m.mu.RUnlock()
+		if !actorOwnsRoute && !committed {
 			filtered = append(filtered, target)
 		}
 	}

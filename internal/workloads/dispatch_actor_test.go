@@ -3,6 +3,7 @@ package workloads
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -86,7 +87,7 @@ func TestDispatchActorRebuildRestoresResidentQueueAndLeaseState(t *testing.T) {
 	}
 }
 
-func TestDispatchRouteAdmissionBypassIsOptInAndResidentScoped(t *testing.T) {
+func TestDispatchRouteAdmissionBypassIsOptInAndActorOwnsWholeAllowlistedRoute(t *testing.T) {
 	backing := store.NewMemoryStore()
 	target := Target{ID: "route-a", Adapter: "llamacpp", AcceleratorID: "gpu-a", ResidentModels: []string{"resident"}}
 	routes := []Target{target, {ID: "route-b", Adapter: "llamacpp", AcceleratorID: "gpu-b", ResidentModels: []string{"resident"}}}
@@ -103,11 +104,30 @@ func TestDispatchRouteAdmissionBypassIsOptInAndResidentScoped(t *testing.T) {
 	if got := enabled.dispatchAdmissionTargets(append([]Target(nil), routes...), "resident", ""); len(got) != 1 || got[0].ID != "route-b" {
 		t.Fatalf("resident actor route bypass mismatch: %+v", got)
 	}
-	if got := enabled.dispatchAdmissionTargets(append([]Target(nil), routes...), "other-model", ""); len(got) != 2 {
-		t.Fatalf("nonresident request was removed from legacy path: %+v", got)
+	if got := enabled.dispatchAdmissionTargets(append([]Target(nil), routes...), "other-model", ""); len(got) != 1 || got[0].ID != "route-b" {
+		t.Fatalf("nonresident request bypassed actor ownership on enabled route: %+v", got)
 	}
 	if got := enabled.dispatchAdmissionTargets(append([]Target(nil), routes...), "resident", "route-a"); len(got) != 1 || got[0].ID != "route-a" {
 		t.Fatalf("actor admission was not restricted to its route: %+v", got)
+	}
+}
+
+func TestDispatchActorLeaseWindowIsForcedAndAllowlisted(t *testing.T) {
+	backing := store.NewMemoryStore()
+	m := NewManager(nil, backing, time.Minute)
+	forced := context.WithValue(context.Background(), dispatchTargetContextKey{}, "route-a")
+	if got := m.dispatchLeaseLimit(forced, "route-a", 2); got != 2 {
+		t.Fatalf("flag-off forced path changed legacy cap: %d", got)
+	}
+	m.SetDispatchActorV1(DispatchActorConfig{Enabled: true, Routes: []string{"route-a"}, EngineQueueFactor: 1})
+	if got := m.dispatchLeaseLimit(context.Background(), "route-a", 2); got != 2 {
+		t.Fatalf("unforced reconciliation got actor queue leases: %d", got)
+	}
+	if got := m.dispatchLeaseLimit(forced, "route-b", 2); got != 2 {
+		t.Fatalf("non-allowlisted target got actor queue leases: %d", got)
+	}
+	if got := m.dispatchLeaseLimit(forced, "route-a", 2); got != 4 {
+		t.Fatalf("actor route lease window=%d, want 2 slots plus 2 queued", got)
 	}
 }
 
@@ -162,6 +182,83 @@ func TestDispatchActorRebuildsFromMemoryStoreAndActiveLease(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("actor did not dispatch rebuilt resident queue")
+	}
+}
+
+func TestDispatchActorCommitsAgeBoundSwitchAfterDrainAndFeedsBatch(t *testing.T) {
+	clock := &fakeDispatchClock{now: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	admitted := make(chan []string, 8)
+	switched := make(chan [2]string, 4)
+	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{EngineQueueFactor: 1, MaxWaitSeconds: 120}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, func(ids []string) { admitted <- ids })
+	a.onSwitch = func(model, id string) { switched <- [2]string{model, id} }
+	defer a.close()
+	a.send(DispatchRebuild{Resident: "qwen", Waiting: []JobArrived{{ID: "resident-1", Model: "qwen"}}})
+	a.send(MetricsSample{At: clock.read(), Model: "qwen", Slots: 1})
+	first := receiveDispatch(t, admitted)
+	if len(first) != 1 || first[0] != "resident-1" {
+		t.Fatalf("resident feed=%v, want resident-1", first)
+	}
+	challengers := make([]JobArrived, 50)
+	for i := range challengers {
+		challengers[i] = JobArrived{ID: fmt.Sprintf("gemma-%02d", i+1), Model: "gemma", EnqueuedAt: clock.read()}
+	}
+	for _, job := range challengers {
+		a.send(job)
+	}
+	clock.advance(120 * time.Second)
+	a.send(DispatchTimer{At: clock.read()})
+	barrierDispatch(t, a)
+	select {
+	case got := <-admitted:
+		t.Fatalf("resident model admitted after challenger reached age bound: %v", got)
+	default:
+	}
+	a.send(JobCompleted{ID: "resident-1"})
+	select {
+	case got := <-switched:
+		if got != [2]string{"gemma", "gemma-01"} {
+			t.Fatalf("switch selected %v, want oldest gemma job", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("switch did not begin after the resident drained")
+	}
+	barrierDispatch(t, a)
+	select {
+	case got := <-switched:
+		t.Fatalf("switch was issued more than once before completion: %v", got)
+	default:
+	}
+	a.send(DispatchSwitchDone{Model: "gemma", OK: true})
+	got := receiveDispatch(t, admitted)
+	if len(got) != 2 || got[0] != "gemma-01" || got[1] != "gemma-02" {
+		t.Fatalf("challenger batch after switch=%v, want first two gemma jobs", got)
+	}
+}
+
+func TestDispatchActorSwitchEconomicsAvoidsSingleJobAndSwitchesBatch(t *testing.T) {
+	clock := &fakeDispatchClock{now: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{MaxWaitSeconds: 120, SwitchCostSeconds: 10}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, nil)
+	defer a.close()
+	got := make(chan [2]string, 2)
+	a.onSwitch = func(model, id string) { got <- [2]string{model, id} }
+	a.send(DispatchRebuild{Resident: "qwen", Waiting: []JobArrived{{ID: "challenger-01", Model: "gemma"}}})
+	a.send(MetricsSample{At: clock.read(), Model: "qwen", Slots: 1})
+	barrierDispatch(t, a)
+	select {
+	case v := <-got:
+		t.Fatalf("single challenger switched economically: %v", v)
+	default:
+	}
+	for i := 2; i <= 50; i++ {
+		a.send(JobArrived{ID: fmt.Sprintf("challenger-%02d", i), Model: "gemma"})
+	}
+	select {
+	case v := <-got:
+		if v != [2]string{"gemma", "challenger-01"} {
+			t.Fatalf("economic winner=%v", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("economic batch did not commit a switch")
 	}
 }
 

@@ -15,6 +15,16 @@ import (
 	"vram-governor/internal/store"
 )
 
+func TestRouteStallObserverIgnoresRequestsAbsentFromSlots(t *testing.T) {
+	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	defer m.Close()
+	target := Target{ID: "route-a", Adapter: "llamacpp", ModelPools: map[string]ModelPool{"gemma": {PromptTPS: 100}}}
+	base := time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
+	if stall := m.observeRouteSlots(target, "gemma", nil, base); stall != nil {
+		t.Fatalf("request waiting outside /slots was treated as stalled: %+v", stall)
+	}
+}
+
 func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
 	backing := store.NewMemoryStore()
 	var loaded atomic.Bool

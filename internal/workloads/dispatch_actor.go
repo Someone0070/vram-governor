@@ -14,6 +14,8 @@ type DispatchActorConfig struct {
 	Routes            []string
 	EngineQueueFactor float64
 	MetricsStaleAfter time.Duration
+	MaxWaitSeconds    int
+	SwitchCostSeconds float64
 }
 
 func (c DispatchActorConfig) normalized() DispatchActorConfig {
@@ -26,14 +28,21 @@ func (c DispatchActorConfig) normalized() DispatchActorConfig {
 	if c.MetricsStaleAfter <= 0 {
 		c.MetricsStaleAfter = 1500 * time.Millisecond
 	}
+	if c.MaxWaitSeconds <= 0 {
+		c.MaxWaitSeconds = 120
+	}
+	if c.SwitchCostSeconds <= 0 {
+		c.SwitchCostSeconds = 30
+	}
 	return c
 }
 
 type DispatchEvent interface{ dispatchEvent() }
 
 type JobArrived struct {
-	ID, Model  string
-	EnqueuedAt time.Time
+	ID, Model        string
+	EnqueuedAt       time.Time
+	EstimatedSeconds float64
 }
 
 func (JobArrived) dispatchEvent() {}
@@ -47,9 +56,10 @@ type JobAdmissionRejected struct{ ID string }
 func (JobAdmissionRejected) dispatchEvent() {}
 
 type DispatchRebuild struct {
-	Resident string
-	Waiting  []JobArrived
-	InFlight []JobArrived
+	Resident  string
+	Waiting   []JobArrived
+	InFlight  []JobArrived
+	LoadCosts map[string]float64
 }
 
 func (DispatchRebuild) dispatchEvent() {}
@@ -84,35 +94,57 @@ type DispatchTimer struct{ At time.Time }
 
 func (DispatchTimer) dispatchEvent() {}
 
+type DispatchSwitchDone struct {
+	Model string
+	OK    bool
+}
+
+func (DispatchSwitchDone) dispatchEvent() {}
+
+type DispatchTransitionStarted struct{ Model string }
+
+func (DispatchTransitionStarted) dispatchEvent() {}
+
 type dispatchBarrier struct{ done chan struct{} }
 
 func (dispatchBarrier) dispatchEvent() {}
 
 type dispatchJob struct {
-	model    string
-	enqueued time.Time
+	model            string
+	enqueued         time.Time
+	estimatedSeconds float64
 }
 
 type dispatchActorState struct {
-	jobs        map[string]dispatchJob
-	queues      map[string][]string
-	inflight    map[string]bool
-	resident    string
-	slots, busy int
-	metricsAt   time.Time
+	jobs          map[string]dispatchJob
+	queues        map[string][]string
+	inflight      map[string]bool
+	resident      string
+	slots, busy   int
+	metricsAt     time.Time
+	startedAt     map[string]time.Time
+	meanSeconds   map[string]float64
+	switching     string
+	switchSince   time.Time
+	switchIssued  bool
+	switchCost    map[string]float64
+	modelLoadCost map[string]float64
+	failedUntil   map[string]time.Time
 }
 
 type acceleratorDispatcher struct {
-	lastDecision string // only touched by the actor goroutine
-	target       string
-	config       DispatchActorConfig
-	log          *slog.Logger
-	events       chan DispatchEvent
-	done         chan struct{}
-	onAdmit      func([]string)
-	now          func() time.Time
-	mu           sync.Mutex
-	closed       bool
+	lastDecision    string // only touched by the actor goroutine
+	target          string
+	config          DispatchActorConfig
+	log             *slog.Logger
+	events          chan DispatchEvent
+	done            chan struct{}
+	onAdmit         func([]string)
+	onSwitch        func(string, string)
+	onSwitchSettled func()
+	now             func() time.Time
+	mu              sync.Mutex
+	closed          bool
 }
 
 func newAcceleratorDispatcher(target string, cfg DispatchActorConfig, log *slog.Logger, now func() time.Time, admit func([]string)) *acceleratorDispatcher {
@@ -153,7 +185,7 @@ func (a *acceleratorDispatcher) close() {
 
 func (a *acceleratorDispatcher) run() {
 	defer close(a.done)
-	s := dispatchActorState{jobs: map[string]dispatchJob{}, queues: map[string][]string{}, inflight: map[string]bool{}}
+	s := dispatchActorState{jobs: map[string]dispatchJob{}, queues: map[string][]string{}, inflight: map[string]bool{}, startedAt: map[string]time.Time{}, meanSeconds: map[string]float64{}, switchCost: map[string]float64{}, modelLoadCost: map[string]float64{}, failedUntil: map[string]time.Time{}}
 	for event := range a.events {
 		now := a.now()
 		shouldPlan := true
@@ -168,7 +200,7 @@ func (a *acceleratorDispatcher) run() {
 			if e.EnqueuedAt.IsZero() {
 				e.EnqueuedAt = now
 			}
-			s.jobs[e.ID] = dispatchJob{model: e.Model, enqueued: e.EnqueuedAt}
+			s.jobs[e.ID] = dispatchJob{model: e.Model, enqueued: e.EnqueuedAt, estimatedSeconds: e.EstimatedSeconds}
 			s.queues[e.Model] = append(s.queues[e.Model], e.ID)
 		case JobCancelled:
 			dispatchForget(&s, e.ID)
@@ -185,13 +217,59 @@ func (a *acceleratorDispatcher) run() {
 			}
 			if _, ok := s.jobs[id]; ok {
 				s.inflight[id] = true
+				if _, exists := s.startedAt[id]; !exists {
+					s.startedAt[id] = now
+				}
 				j := s.jobs[id]
 				s.queues[j.model] = removeDispatchID(s.queues[j.model], id)
 			}
 		case JobCompleted:
+			if j, ok := s.jobs[e.ID]; ok {
+				if started := s.startedAt[e.ID]; !started.IsZero() && now.After(started) {
+					seconds := now.Sub(started).Seconds()
+					old := s.meanSeconds[j.model]
+					if old <= 0 {
+						old = seconds
+					}
+					s.meanSeconds[j.model] = old*.8 + seconds*.2
+				}
+			}
 			dispatchForget(&s, e.ID)
 		case JobFailed:
 			dispatchForget(&s, e.ID)
+		case DispatchSwitchDone:
+			if e.Model == s.switching {
+				s.switchIssued = false
+				if e.OK {
+					if !s.switchSince.IsZero() && now.After(s.switchSince) {
+						seconds := now.Sub(s.switchSince).Seconds()
+						key := s.resident + "\x00" + e.Model
+						old := s.switchCost[key]
+						if old <= 0 {
+							old = seconds
+						}
+						s.switchCost[key] = old*.8 + seconds*.2
+					}
+					s.resident = e.Model
+					// The completed load invalidates the prior model's sample. The
+					// route's slot count remains the only usable warm start so the
+					// winning batch can be fed immediately on swap completion.
+					s.metricsAt = now
+					s.switching = ""
+					s.switchSince = time.Time{}
+				} else {
+					s.failedUntil[e.Model] = now.Add(30 * time.Second)
+					s.switching = ""
+					s.switchSince = time.Time{}
+				}
+				if a.onSwitchSettled != nil {
+					a.onSwitchSettled()
+				}
+			}
+		case DispatchTransitionStarted:
+			if e.Model == s.switching {
+				s.switchSince = now
+			}
 		case MetricsSample:
 			if (s.resident == "" || e.Model == s.resident) && e.At.After(s.metricsAt) {
 				s.metricsAt = e.At
@@ -200,10 +278,14 @@ func (a *acceleratorDispatcher) run() {
 			}
 		case DispatchRebuild:
 			pending := s.inflight
+			pendingStarted := s.startedAt
 			s.jobs = map[string]dispatchJob{}
 			s.queues = map[string][]string{}
 			s.inflight = map[string]bool{}
+			s.startedAt = map[string]time.Time{}
 			s.resident = e.Resident
+			s.switching = ""
+			s.modelLoadCost = e.LoadCosts
 			for _, job := range e.Waiting {
 				if job.ID == "" || job.Model == "" {
 					continue
@@ -211,7 +293,7 @@ func (a *acceleratorDispatcher) run() {
 				if job.EnqueuedAt.IsZero() {
 					job.EnqueuedAt = now
 				}
-				s.jobs[job.ID] = dispatchJob{model: job.Model, enqueued: job.EnqueuedAt}
+				s.jobs[job.ID] = dispatchJob{model: job.Model, enqueued: job.EnqueuedAt, estimatedSeconds: job.EstimatedSeconds}
 				s.queues[job.Model] = append(s.queues[job.Model], job.ID)
 			}
 			for _, id := range e.InFlight {
@@ -221,12 +303,19 @@ func (a *acceleratorDispatcher) run() {
 					}
 					s.jobs[id.ID] = dispatchJob{model: id.Model, enqueued: id.EnqueuedAt}
 					s.inflight[id.ID] = true
+					if started := pendingStarted[id.ID]; !started.IsZero() {
+						s.startedAt[id.ID] = started
+					} else {
+						s.startedAt[id.ID] = now
+					}
 					s.queues[id.Model] = removeDispatchID(s.queues[id.Model], id.ID)
 				}
 			}
 			for id := range pending {
 				if _, ok := s.jobs[id]; ok && !s.inflight[id] {
 					s.inflight[id] = true
+					j := s.jobs[id]
+					s.queues[j.model] = removeDispatchID(s.queues[j.model], id)
 				}
 			}
 		case DispatchTimer:
@@ -249,6 +338,7 @@ func dispatchForget(s *dispatchActorState, id string) {
 		s.queues[j.model] = removeDispatchID(s.queues[j.model], id)
 	}
 	delete(s.inflight, id)
+	delete(s.startedAt, id)
 }
 
 func removeDispatchID(ids []string, id string) []string {
@@ -261,6 +351,63 @@ func removeDispatchID(ids []string, id string) []string {
 }
 
 func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
+	if s.switching != "" {
+		if len(s.inflight) == 0 && a.onSwitch != nil && !s.switchIssued {
+			oldest := oldestDispatchID(s.queues[s.switching], s.jobs)
+			if oldest != "" {
+				s.switchIssued = true
+				a.onSwitch(s.switching, oldest)
+			}
+		}
+		return
+	}
+	challenger, queuedWork, ageSeconds := "", 0.0, 0.0
+	for model, queue := range s.queues {
+		if model == s.resident || len(queue) == 0 {
+			continue
+		}
+		if s.failedUntil[model].After(now) {
+			continue
+		}
+		oldest := oldestDispatchTime(queue, s.jobs)
+		age := now.Sub(oldest).Seconds()
+		mean := s.meanSeconds[model]
+		if mean <= 0 {
+			mean = 30
+		}
+		work := 0.0
+		for _, id := range queue {
+			if job, ok := s.jobs[id]; ok && job.estimatedSeconds > 0 {
+				work += job.estimatedSeconds
+			} else {
+				work += mean
+			}
+		}
+		cost := s.switchCost[s.resident+"\x00"+model]
+		if cost <= 0 {
+			cost = s.modelLoadCost[model]
+		}
+		if cost <= 0 {
+			cost = a.config.SwitchCostSeconds
+		}
+		wins := len(queue) > 1 && work >= 2*cost
+		aged := age >= float64(a.config.MaxWaitSeconds)
+		a.log.Info("dispatch switch decision", "route", a.target, "resident", s.resident, "challenger", model, "queued_work_seconds", work, "switch_cost_seconds", cost, "oldest_age_seconds", age, "age_limit_seconds", a.config.MaxWaitSeconds, "economic_win", wins, "age_override", aged)
+		if (wins || aged) && (challenger == "" || age > ageSeconds) {
+			challenger, queuedWork, ageSeconds = model, work, age
+		}
+	}
+	if challenger != "" {
+		s.switching, s.switchSince, s.switchIssued = challenger, now, false
+		if len(s.inflight) == 0 && a.onSwitch != nil {
+			oldest := oldestDispatchID(s.queues[challenger], s.jobs)
+			if oldest != "" {
+				s.switchIssued = true
+				a.onSwitch(challenger, oldest)
+			}
+		}
+		return
+	}
 	waiting := len(s.queues[s.resident])
 	age := -1
 	if !s.metricsAt.IsZero() {
@@ -301,6 +448,7 @@ func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
 			}
 		}
 	}
+	_ = queuedWork
 	// Log decisions that change something; an idle route re-decides on every
 	// 250 ms sample and logged ~345k identical lines a day.
 	if key := fmt.Sprint(s.resident, waiting, inflight, budget, reason, s.slots, s.busy); len(ids) > 0 || key != a.lastDecision {
@@ -310,4 +458,25 @@ func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
 	if len(ids) > 0 && a.onAdmit != nil {
 		a.onAdmit(ids)
 	}
+}
+
+func oldestDispatchID(ids []string, jobs map[string]dispatchJob) string {
+	oldest := ""
+	for _, id := range ids {
+		if _, ok := jobs[id]; !ok {
+			continue
+		}
+		if oldest == "" || jobs[id].enqueued.Before(jobs[oldest].enqueued) || jobs[id].enqueued.Equal(jobs[oldest].enqueued) && id < oldest {
+			oldest = id
+		}
+	}
+	return oldest
+}
+
+func oldestDispatchTime(ids []string, jobs map[string]dispatchJob) time.Time {
+	id := oldestDispatchID(ids, jobs)
+	if id == "" {
+		return time.Time{}
+	}
+	return jobs[id].enqueued
 }
