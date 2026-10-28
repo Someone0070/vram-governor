@@ -467,3 +467,31 @@ func barrierDispatch(t *testing.T, a *acceleratorDispatcher) {
 		t.Fatal("actor barrier timed out")
 	}
 }
+
+func TestDispatchActorWildcardCoversEveryRouterRouteButNotInstances(t *testing.T) {
+	m := NewManager(nil, store.NewMemoryStore(), time.Minute)
+	m.SetDispatchActorV1(DispatchActorConfig{Enabled: true, Routes: []string{"*"}, EngineQueueFactor: 1})
+	defer m.stopDispatchActors()
+	for _, target := range []Target{
+		{ID: "cmp170-node-cmp170-llm-gpu4", Adapter: "llamacpp"},
+		{ID: "780m-node-qwen-8095", Adapter: "llamacpp"},
+		{ID: "cmp170-node-inst-abc-24", Adapter: "llamacpp"},
+		{ID: "cmp170-speech", Adapter: "speech"},
+		{ID: "cmp170-comfy-ui", Adapter: "comfy"},
+	} {
+		m.mu.Lock()
+		m.targets[target.ID] = target
+		m.mu.Unlock()
+		m.ensureDispatchActor(target)
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for id, want := range map[string]bool{
+		"cmp170-node-cmp170-llm-gpu4": true, "780m-node-qwen-8095": true,
+		"cmp170-node-inst-abc-24": false, "cmp170-speech": false, "cmp170-comfy-ui": false,
+	} {
+		if got := m.dispatchActors[id] != nil; got != want {
+			t.Errorf("%s: actor=%v, want %v", id, got, want)
+		}
+	}
+}

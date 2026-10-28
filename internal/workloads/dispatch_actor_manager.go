@@ -203,7 +203,7 @@ func (m *Manager) dispatchLeaseLimit(ctx context.Context, targetID string, slots
 	}
 	m.mu.RLock()
 	enabled := m.dispatchActorConfig.Enabled
-	_, allowed := m.dispatchActorRoutes[targetID]
+	allowed := m.dispatchRouteIDAllowedLocked(targetID)
 	factor := m.dispatchActorConfig.normalized().EngineQueueFactor
 	m.mu.RUnlock()
 	if enabled && allowed && slots > 0 {
@@ -218,7 +218,7 @@ func (m *Manager) ensureDispatchActor(target Target) {
 		m.mu.Unlock()
 		return
 	}
-	if _, ok := m.dispatchActorRoutes[target.ID]; !ok {
+	if !m.dispatchRouteAllowedLocked(target) {
 		m.mu.Unlock()
 		return
 	}
@@ -648,7 +648,7 @@ func (m *Manager) stopDispatchActors() {
 func (m *Manager) dispatchActorOwnsTarget(target Target, model string) bool {
 	m.mu.RLock()
 	enabled := m.dispatchActorConfig.Enabled
-	_, configured := m.dispatchActorRoutes[target.ID]
+	configured := m.dispatchRouteAllowedLocked(target)
 	actor := m.dispatchActors[target.ID]
 	m.mu.RUnlock()
 	if !enabled || !configured || actor == nil {
@@ -675,4 +675,31 @@ func (m *Manager) dispatchAdmissionTargets(targets []Target, model, forcedTarget
 		}
 	}
 	return filtered
+}
+
+// dispatchRouteAllowedLocked reports whether the dispatch actor owns a route:
+// listed by ID, or "*" for every llama.cpp router route on every node.
+// Dedicated instances ("<node>-inst-...") serve one fixed model and stay on
+// the legacy path. Callers hold m.mu.
+func (m *Manager) dispatchRouteAllowedLocked(target Target) bool {
+	if target.ID == "" {
+		return false
+	}
+	if _, listed := m.dispatchActorRoutes[target.ID]; listed {
+		return true
+	}
+	if _, all := m.dispatchActorRoutes["*"]; !all {
+		return false
+	}
+	return target.Adapter == "llamacpp" && !strings.Contains(target.ID, "-inst-")
+}
+
+// dispatchRouteIDAllowedLocked is dispatchRouteAllowedLocked for a route known
+// only by ID (it may not be registered yet). Callers hold m.mu.
+func (m *Manager) dispatchRouteIDAllowedLocked(id string) bool {
+	target := m.targets[id]
+	if target.ID == "" {
+		target = Target{ID: id}
+	}
+	return m.dispatchRouteAllowedLocked(target)
 }

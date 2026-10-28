@@ -153,7 +153,7 @@ func (m *Manager) persistResidencyTransition(ctx context.Context, transition *do
 		m.signal()
 		m.mu.RLock()
 		actorOwned := m.dispatchActorConfig.Enabled && m.dispatchActors[transition.TargetID] != nil
-		_, allowlisted := m.dispatchActorRoutes[transition.TargetID]
+		allowlisted := m.dispatchRouteIDAllowedLocked(transition.TargetID)
 		m.mu.RUnlock()
 		if actorOwned && allowlisted {
 			m.sendDispatchEvent(transition.TargetID, DispatchResidencySettled{
