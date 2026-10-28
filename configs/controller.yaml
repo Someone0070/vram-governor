@@ -85,6 +85,13 @@ notifications:
 smart_plugs: []
 
 workloads:
+  # Canary only: enable one llama target at a time. Keep disabled until the
+  # route target ID and its /slots endpoint have been confirmed.
+  dispatch_actor_v1:
+    enabled: false
+    routes: [] # e.g. ["gpu-node-01-llama"]
+    engine_queue_factor: 1.0
+    metrics_stale_ms: 1500
   retention:
     payload_days: 30
     planner_decision_days: 14
