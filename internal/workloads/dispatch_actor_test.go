@@ -298,6 +298,69 @@ func TestDispatchActorIgnoresLateGenerationAndAppliesExponentialBackoff(t *testi
 	}
 }
 
+func TestDispatchActorRebuildRestoresUnfitBackoff(t *testing.T) {
+	clock := &fakeDispatchClock{now: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	switched := make(chan uint64, 2)
+	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{MaxWaitSeconds: 1}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, nil)
+	a.onSwitch = func(_, _ string, generation uint64) { switched <- generation }
+	defer a.close()
+	a.send(DispatchRebuild{Resident: "resident", Waiting: []JobArrived{{ID: "challenger", Model: "model"}}, FailedUntil: map[string]time.Time{"model": clock.read().Add(30 * time.Second)}, FailedReason: map[string]string{"model": "out of memory"}, FailureCount: map[string]int{"model": 1}})
+	clock.advance(2 * time.Second)
+	a.send(DispatchTimer{At: clock.read()})
+	barrierDispatch(t, a)
+	select {
+	case <-switched:
+		t.Fatal("rebuild retried a model before persisted backoff elapsed")
+	default:
+	}
+	clock.advance(29 * time.Second)
+	a.send(DispatchTimer{At: clock.read()})
+	if receiveGeneration(t, switched) == 0 {
+		t.Fatal("actor did not retry once persisted backoff elapsed")
+	}
+}
+
+func TestDispatchLoadFailurePersistsFingerprintScopedBackoff(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	target := Target{ID: "route-a", Adapter: "llamacpp", AcceleratorID: "gpu-a", RuntimeIdentity: "runtime-a", ModelFingerprint: "model-rev-1"}
+	m := NewManager(nil, backing, time.Minute)
+	m.mu.Lock()
+	m.targets[target.ID] = target
+	m.mu.Unlock()
+	if _, err := backing.UpsertModelResidency(ctx, &domain.ModelResidency{TargetID: target.ID, Model: "model", TargetGeneration: 1, ExecutionFingerprint: targetExecutionFingerprint(target), DesiredTier: domain.ResidencyHotVRAM, ObservedTier: domain.ResidencyColdDisk, Policy: domain.ResidencyAuto, UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	retryAt := time.Now().UTC().Add(time.Minute)
+	m.persistDispatchUnfit(target.ID, "model", retryAt, "out of memory")
+	stored, err := backing.GetModelResidency(ctx, target.ID, "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.DispatchUnfitUntil == nil || !stored.DispatchUnfitUntil.Equal(retryAt) || stored.DispatchUnfitFingerprint != targetExecutionFingerprint(target) || stored.DispatchUnfitCount != 1 || stored.DispatchUnfitError != "out of memory" {
+		t.Fatalf("durable unfit state mismatch: %+v", stored)
+	}
+	// A replacement manager reads the same row, so the retry fence survives
+	// controller memory being discarded.
+	restarted := NewManager(nil, backing, time.Minute)
+	restarted.mu.Lock()
+	restarted.targets[target.ID] = target
+	restarted.mu.Unlock()
+	reloaded, err := backing.GetModelResidency(ctx, target.ID, "model")
+	if err != nil || reloaded.DispatchUnfitUntil == nil || !reloaded.DispatchUnfitUntil.Equal(retryAt) {
+		t.Fatalf("restart lost unfit state: row=%+v err=%v", reloaded, err)
+	}
+	target.ModelFingerprint = "model-rev-2"
+	restarted.mu.Lock()
+	restarted.targets[target.ID] = target
+	restarted.mu.Unlock()
+	restarted.clearDispatchLoadFailure(target.ID, "model")
+	reloaded, err = backing.GetModelResidency(ctx, target.ID, "model")
+	if err != nil || reloaded.DispatchUnfitUntil != nil || reloaded.DispatchUnfitFingerprint != "" {
+		t.Fatalf("fingerprint change did not clear unfit state: row=%+v err=%v", reloaded, err)
+	}
+}
+
 func receiveGeneration(t *testing.T, ch <-chan uint64) uint64 {
 	t.Helper()
 	select {

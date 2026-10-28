@@ -80,10 +80,13 @@ type JobAdmissionRejected struct{ ID string }
 func (JobAdmissionRejected) dispatchEvent() {}
 
 type DispatchRebuild struct {
-	Resident  string
-	Waiting   []JobArrived
-	InFlight  []JobArrived
-	LoadCosts map[string]float64
+	Resident     string
+	Waiting      []JobArrived
+	InFlight     []JobArrived
+	LoadCosts    map[string]float64
+	FailedUntil  map[string]time.Time
+	FailedReason map[string]string
+	FailureCount map[string]int
 }
 
 func (DispatchRebuild) dispatchEvent() {}
@@ -180,6 +183,7 @@ type acceleratorDispatcher struct {
 	onAdmit         func([]string)
 	onSwitch        func(string, string, uint64)
 	onSwitchFailure func(string, time.Time, string)
+	onSwitchSuccess func(string)
 	onSwitchSettled func()
 	now             func() time.Time
 	mu              sync.Mutex
@@ -290,6 +294,9 @@ func (a *acceleratorDispatcher) run() {
 						s.switchCost[key] = old*.8 + seconds*.2
 					}
 					s.resident = e.Model
+					if a.onSwitchSuccess != nil {
+						a.onSwitchSuccess(e.Model)
+					}
 					// The completed load invalidates the prior model's sample. The
 					// route's slot count remains the only usable warm start so the
 					// winning batch can be fed immediately on swap completion.
@@ -352,6 +359,18 @@ func (a *acceleratorDispatcher) run() {
 			s.resident = e.Resident
 			s.switching = ""
 			s.modelLoadCost = e.LoadCosts
+			s.failedUntil = e.FailedUntil
+			if s.failedUntil == nil {
+				s.failedUntil = map[string]time.Time{}
+			}
+			s.failedReason = e.FailedReason
+			if s.failedReason == nil {
+				s.failedReason = map[string]string{}
+			}
+			s.failureCount = e.FailureCount
+			if s.failureCount == nil {
+				s.failureCount = map[string]int{}
+			}
 			for _, job := range e.Waiting {
 				if job.ID == "" || job.Model == "" {
 					continue

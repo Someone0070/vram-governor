@@ -98,6 +98,13 @@ func (m *Manager) ensureDispatchActor(target Target) {
 			m.recordDispatchLoadFailure(target.ID, model, retry, cause)
 		}()
 	}
+	a.onSwitchSuccess = func(model string) {
+		m.asyncWG.Add(1)
+		go func() {
+			defer m.asyncWG.Done()
+			m.clearDispatchLoadFailure(target.ID, model)
+		}()
+	}
 	a.onSwitchSettled = func() {
 		m.mu.Lock()
 		delete(m.dispatchSwitchCommitted, target.ID)
@@ -111,6 +118,7 @@ func (m *Manager) recordDispatchLoadFailure(targetID, model string, retry time.T
 	if cause == "" {
 		cause = "load command failed"
 	}
+	m.persistDispatchUnfit(targetID, model, retry, cause)
 	rows, err := m.listWorkloads(m.withWorkloadSnapshot(m.lifecycleContext()))
 	if err != nil {
 		return
@@ -132,6 +140,55 @@ func (m *Manager) recordDispatchLoadFailure(targetID, model string, retry time.T
 		row.Decision = domain.AdmissionDecision{Admitted: false, Blocker: text, BlockerCode: domain.BlockerModelLoadFailed, RetryAfter: &retry, Confidence: 1}
 		row.UpdatedAt = now
 		_, _ = m.replaceWorkloadCAS(m.lifecycleContext(), row, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting), "")
+	}
+}
+
+func (m *Manager) persistDispatchUnfit(targetID, model string, until time.Time, cause string) {
+	target := m.targetByID(targetID)
+	if target.ID == "" || model == "" {
+		return
+	}
+	ctx := m.lifecycleContext()
+	fingerprint := targetExecutionFingerprint(target)
+	for attempt := 0; attempt < 4; attempt++ {
+		row, err := m.store.GetModelResidency(ctx, targetID, model)
+		if err != nil || row == nil {
+			return
+		}
+		count := 1
+		if row.DispatchUnfitFingerprint == fingerprint {
+			count = row.DispatchUnfitCount + 1
+		}
+		row.DispatchUnfitFingerprint = fingerprint
+		row.DispatchUnfitCount = count
+		row.DispatchUnfitUntil = &until
+		row.DispatchUnfitError = cause
+		row.UpdatedAt = time.Now().UTC()
+		if _, err = m.store.CompareAndSwapModelResidency(ctx, row, row.Revision); err == nil {
+			return
+		}
+	}
+}
+
+func (m *Manager) clearDispatchLoadFailure(targetID, model string) {
+	target := m.targetByID(targetID)
+	if target.ID == "" || model == "" {
+		return
+	}
+	ctx := m.lifecycleContext()
+	for attempt := 0; attempt < 4; attempt++ {
+		row, err := m.store.GetModelResidency(ctx, targetID, model)
+		if err != nil || row == nil || row.DispatchUnfitUntil == nil && row.DispatchUnfitFingerprint == "" {
+			return
+		}
+		row.DispatchUnfitUntil = nil
+		row.DispatchUnfitFingerprint = ""
+		row.DispatchUnfitCount = 0
+		row.DispatchUnfitError = ""
+		row.UpdatedAt = time.Now().UTC()
+		if _, err = m.store.CompareAndSwapModelResidency(ctx, row, row.Revision); err == nil {
+			return
+		}
 	}
 }
 
@@ -292,6 +349,9 @@ func (m *Manager) syncDispatchActor(ctx context.Context, targetID string, rows [
 		return inflight[i].EnqueuedAt.Before(inflight[j].EnqueuedAt)
 	})
 	loadCosts := map[string]float64{}
+	failedUntil := map[string]time.Time{}
+	failedReason := map[string]string{}
+	failureCount := map[string]int{}
 	for _, job := range waiting {
 		if _, done := loadCosts[job.Model]; done {
 			continue
@@ -312,12 +372,23 @@ func (m *Manager) syncDispatchActor(ctx context.Context, targetID string, rows [
 			}
 		}
 		loadCosts[job.Model] = seconds
+		if residency, residencyErr := m.store.GetModelResidency(ctx, targetID, job.Model); residencyErr == nil && residency != nil {
+			if residency.DispatchUnfitFingerprint == targetExecutionFingerprint(target) {
+				failureCount[job.Model] = residency.DispatchUnfitCount
+				failedReason[job.Model] = residency.DispatchUnfitError
+				if residency.DispatchUnfitUntil != nil && residency.DispatchUnfitUntil.After(time.Now()) {
+					failedUntil[job.Model] = *residency.DispatchUnfitUntil
+				}
+			} else if residency.DispatchUnfitFingerprint != "" && residency.DispatchUnfitFingerprint != targetExecutionFingerprint(target) {
+				m.clearDispatchLoadFailure(targetID, job.Model)
+			}
+		}
 	}
 	m.mu.RLock()
 	actor := m.dispatchActors[targetID]
 	m.mu.RUnlock()
 	if actor != nil {
-		actor.send(DispatchRebuild{Resident: resident, Waiting: waiting, InFlight: inflight, LoadCosts: loadCosts})
+		actor.send(DispatchRebuild{Resident: resident, Waiting: waiting, InFlight: inflight, LoadCosts: loadCosts, FailedUntil: failedUntil, FailedReason: failedReason, FailureCount: failureCount})
 	}
 }
 
