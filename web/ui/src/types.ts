@@ -14,7 +14,7 @@ export type FleetNode = {
   accelerators:Accelerator[]; registered_at:string; updated_at:string; setup_status?:string;
 };
 export type Target = {
-  id:string;adapter:string;endpoint?:string;accelerator_id?:string;models?:string[];resident_models?:string[];cloud:boolean;
+  id:string;adapter:string;endpoint?:string;accelerator_id?:string;capability_error?:string;models?:string[];resident_models?:string[];cloud:boolean;
   enabled:boolean;quarantined:boolean;context_limit?:number;slots:number;active?:number;capacity_source?:string;
   capacity_verified:boolean;supports_model_lifecycle:boolean;supports_accelerator_reclaim?:boolean;supports_runtime_profile_switch?:boolean;sharing_enabled:boolean;guarded_exploration:boolean;
   standalone_vram_mb?:number;standalone_vram_source?:string;standalone_vram_verified?:boolean;accelerator_vram_mb?:number;vram_reserve_mb?:number;predicted_slowdown?:number;

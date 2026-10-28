@@ -49,10 +49,10 @@ ASR_PYTHON = os.environ.get("VG_ASR_PYTHON", "/opt/vg-asr-venv/bin/python")
 # requests under /gpuN/ use Vulkan device N's index in VG_VULKAN_DEVICES.
 WHISPER_CPP = os.environ.get("VG_WHISPER_CPP", "/root/whisper.cpp/build/bin/whisper-cli")
 WHISPER_GGML = os.environ.get("VG_WHISPER_GGML", "/models/asr/whisper-ggml/ggml-large-v3.bin")
-VULKAN_DEVICES = dict(item.split("=") for item in os.environ.get("VG_VULKAN_DEVICES", "gpu1=1").split(",") if "=" in item)
+VULKAN_DEVICES = dict(item.split("=") for item in os.environ.get("VG_VULKAN_DEVICES", "").split(",") if "=" in item)
 # CUDA workers exit after the last job for a card to release its context.
 # Unprefixed Whisper and Cohere requests use CUDA index 0.
-CUDA_DEVICES = dict(item.split("=") for item in os.environ.get("VG_CUDA_DEVICES", "gpu0=0").split(",") if "=" in item)
+CUDA_DEVICES = dict(item.split("=") for item in os.environ.get("VG_CUDA_DEVICES", "").split(",") if "=" in item)
 OCR_PYTHON = os.environ.get("VG_OCR_PYTHON", "/opt/vg-ocr-venv/bin/python")
 
 # Public model ids -> engine. OpenAI names map to Whisper.

@@ -39,3 +39,15 @@ func TestTelemetrySamplingPreservesLastInventoryAfterDriverFailure(t *testing.T)
 		t.Fatal("telemetry loop did not publish after a transient driver failure")
 	}
 }
+
+func TestDiscoverAdaptersAddsStableAcceleratorIDsToLegacyIndexRoutes(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &Config{NodeID: "cmp170-node", RuntimePackTargets: []wsproto.AdapterAdvertisement{{
+		ID: "speech-gpu4", Adapter: "speech", Endpoint: "http://127.0.0.1:9449/gpu4",
+		AcceleratorIndex: 4, CompanionAcceleratorIndexes: []int{2, 5},
+	}}}
+	got := discoverAdaptersForSession(context.Background(), cfg, log, nil, false)
+	if len(got) != 1 || got[0].AcceleratorID != "cmp170-node-gpu4" || len(got[0].CompanionAcceleratorIDs) != 2 || got[0].CompanionAcceleratorIDs[0] != "cmp170-node-gpu2" || got[0].CompanionAcceleratorIDs[1] != "cmp170-node-gpu5" {
+		t.Fatalf("stable accelerator identities = %+v", got)
+	}
+}

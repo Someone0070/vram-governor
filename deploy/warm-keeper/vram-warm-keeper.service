@@ -1,7 +1,6 @@
 [Unit]
 Description=VRAM Governor warm-RAM keeper (pins recently used model files in RAM)
-After=llama-server.service
-Wants=llama-server.service
+After=network.target
 
 [Service]
 Type=simple

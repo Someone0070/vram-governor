@@ -23,6 +23,55 @@ def selected_module(filename, names, namespace=None):
 
 
 class StableRoleTests(unittest.TestCase):
+    def test_speech_device_maps_follow_stable_pci_identity(self):
+        onboard = selected_module("vram-gpu-onboard", {"speech_device_maps", "speech_device_dropin"}, {
+            "normalize_pci": lambda value: value.lower(),
+            "cuda_pci": lambda: [], "vulkan_pci": lambda: [],
+        })
+        gpus = [("0000:01:00.0", "nvidia", "Card A"), ("0000:02:00.0", "amd", "Card B")]
+        table = {"0000:01:00.0": 4, "0000:02:00.0": 1}
+        maps = onboard.speech_device_maps(
+            gpus, table, ["0000:02:00.0", "0000:01:00.0"],
+            [("0000:02:00.0", "B"), ("0000:01:00.0", "A")])
+        self.assertEqual(maps, ("gpu1=0,gpu4=1", "gpu1=0,gpu4=1"))
+        self.assertEqual(onboard.speech_device_maps(gpus[:1], table, ["0000:01:00.0"], [])[0], "gpu4=0")
+        dropin = onboard.speech_device_dropin(gpus[:1], table, ["0000:01:00.0"], [])
+        self.assertIn("Environment=VG_CUDA_DEVICES=gpu4=0", dropin)
+        self.assertIn("Environment=VG_VULKAN_DEVICES=\n", dropin)
+
+    def test_agent_speech_and_comfy_bindings_follow_present_stable_identity(self):
+        onboard = selected_module("vram-gpu-onboard", {"update_agent_gpu_bindings"}, {"re": __import__("re")})
+        source = (
+            "node_id: cmp170-node\n"
+            "comfyui:\n  accelerator_index: 0\n"
+            "runtime_targets:\n"
+            "  - {target_id: cmp170-speech, unit: speech.service, accelerator_id: cmp170-node-gpu0}\n"
+            "  - {target_id: cmp170-speech-gpu1, unit: speech.service, accelerator_id: cmp170-node-gpu1}\n"
+            "  - {target_id: cmp170-video-managed, unit: comfy.service}\n"
+            "next_key: unchanged\n")
+        agent = {"node_id": "cmp170-node", "comfyui": {"accelerator_index": 0}}
+        updated, changed = onboard.update_agent_gpu_bindings(source, agent, {"gpu4"})
+        self.assertTrue(changed)
+        self.assertIn("accelerator_index: 4", updated)
+        self.assertIn("target_id: cmp170-speech, unit: speech.service, accelerator_id: cmp170-node-gpu4", updated)
+        self.assertIn("target_id: cmp170-speech-gpu1, unit: speech.service, accelerator_id: cmp170-node-gpu1", updated)
+        self.assertIn("target_id: cmp170-video-managed, unit: comfy.service, accelerator_id: cmp170-node-gpu4", updated)
+        self.assertIn("next_key: unchanged", updated)
+
+    def test_persisted_speech_routes_are_disabled_and_reenabled_without_deletion(self):
+        onboard = selected_module("vram-gpu-onboard", {"sync_speech_runtime_state"}, {"json": __import__("json")})
+        raw = '{"targets":[{"id":"node-speech-gpu1","adapter":"speech","accelerator_index":1},{"id":"node-speech-gpu4","adapter":"speech","accelerator_index":4}]}'
+        absent, changed = onboard.sync_speech_runtime_state(raw, "node", {"gpu4"})
+        self.assertTrue(changed)
+        state = __import__("json").loads(absent)
+        self.assertEqual(len(state["targets"]), 2)
+        self.assertTrue(state["targets"][0]["disabled"])
+        self.assertEqual(state["targets"][0]["accelerator_id"], "node-gpu1")
+        self.assertFalse(state["targets"][1].get("disabled", False))
+        returned, changed = onboard.sync_speech_runtime_state(absent, "node", {"gpu1", "gpu4"})
+        self.assertTrue(changed)
+        self.assertFalse(__import__("json").loads(returned)["targets"][0]["disabled"])
+
     def test_calibration_key_uses_stable_identity_like_quickcal(self):
         # 2026-10-27: quickcal saved "gpu3:20480" records but placement looked up
         # "Vulkan0:20480" (map read backwards), so the new card got no models.

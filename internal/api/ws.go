@@ -904,6 +904,7 @@ func cloneAdapterAdvertisement(advertised wsproto.AdapterAdvertisement) wsproto.
 	advertised.ResidentModels = append([]string(nil), advertised.ResidentModels...)
 	advertised.CustomNodes = append([]string(nil), advertised.CustomNodes...)
 	advertised.RuntimeArgs = append([]string(nil), advertised.RuntimeArgs...)
+	advertised.CompanionAcceleratorIDs = append([]string(nil), advertised.CompanionAcceleratorIDs...)
 	advertised.RuntimeProfiles = append([]wsproto.RuntimeProfileAdvertisement(nil), advertised.RuntimeProfiles...)
 	advertised.ModelCapacityObservations = append([]wsproto.ModelCapacityObservationAdvertisement(nil), advertised.ModelCapacityObservations...)
 	return advertised
@@ -920,7 +921,10 @@ func validateModelCapacityObservations(nodeID string, advertised wsproto.Adapter
 	if !strings.HasPrefix(targetID, nodeID+"-") {
 		targetID = nodeID + "-" + targetID
 	}
-	acceleratorID := fmt.Sprintf("%s-gpu%d", nodeID, advertised.AcceleratorIndex)
+	acceleratorID := advertised.AcceleratorID
+	if acceleratorID == "" {
+		acceleratorID = fmt.Sprintf("%s-gpu%d", nodeID, advertised.AcceleratorIndex)
+	}
 	expectedRuntime := strings.Join([]string{targetID, advertised.Adapter, "", runtimeIdentity, advertised.ModelFingerprint}, "|")
 	now := time.Now().UTC()
 	seen := make(map[string]struct{}, len(advertised.ModelCapacityObservations))
@@ -967,6 +971,13 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 		return nil
 	}
 	registered := make(map[string]struct{}, len(plans))
+	liveAccelerators := map[string]struct{}{}
+	if node != nil {
+		liveAccelerators = make(map[string]struct{}, len(node.Accelerators))
+		for _, accelerator := range node.Accelerators {
+			liveAccelerators[accelerator.ID] = struct{}{}
+		}
+	}
 	for _, plan := range plans {
 		advertised := plan.advertised
 		targetID := advertised.ID
@@ -978,11 +989,46 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 			s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, plan.validationError)
 			continue
 		}
-		acceleratorID := fmt.Sprintf("%s-gpu%d", nodeID, advertised.AcceleratorIndex)
+		if advertised.Disabled {
+			s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, "runtime target is disabled because its configured accelerator is absent")
+			continue
+		}
+		acceleratorID := advertised.AcceleratorID
+		if acceleratorID == "" {
+			acceleratorID = fmt.Sprintf("%s-gpu%d", nodeID, advertised.AcceleratorIndex)
+		} else if !strings.HasPrefix(acceleratorID, nodeID+"-") {
+			s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, "advertised accelerator_id is outside this node's namespace")
+			continue
+		} else if _, exists := liveAccelerators[acceleratorID]; !exists {
+			s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, fmt.Sprintf("advertised accelerator %s is absent from live node inventory", acceleratorID))
+			continue
+		}
 		var companions []string
-		for _, index := range advertised.CompanionAcceleratorIndexes {
-			if index != advertised.AcceleratorIndex {
-				companions = append(companions, fmt.Sprintf("%s-gpu%d", nodeID, index))
+		if len(advertised.CompanionAcceleratorIDs) > 0 {
+			invalidCompanion := false
+			for _, id := range advertised.CompanionAcceleratorIDs {
+				if !strings.HasPrefix(id, nodeID+"-") {
+					s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, "advertised companion accelerator_id is outside this node's namespace")
+					invalidCompanion = true
+					break
+				}
+				if _, exists := liveAccelerators[id]; !exists {
+					s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, fmt.Sprintf("advertised companion accelerator %s is absent from live node inventory", id))
+					invalidCompanion = true
+					break
+				}
+				if id != acceleratorID {
+					companions = append(companions, id)
+				}
+			}
+			if invalidCompanion {
+				continue
+			}
+		} else {
+			for _, index := range advertised.CompanionAcceleratorIndexes {
+				if index != advertised.AcceleratorIndex {
+					companions = append(companions, fmt.Sprintf("%s-gpu%d", nodeID, index))
+				}
 			}
 		}
 		var acceleratorVRAMMB int64
@@ -994,7 +1040,9 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 				}
 			}
 		}
-		if advertised.AcceleratorVRAMMB > 0 {
+		// The node inventory is authoritative for physical card capacity. Runtime
+		// values are only a compatibility fallback when inventory has no reading.
+		if acceleratorVRAMMB <= 0 && advertised.AcceleratorVRAMMB > 0 {
 			acceleratorVRAMMB = advertised.AcceleratorVRAMMB
 		}
 		var idleUnloadAfter time.Duration
@@ -1059,6 +1107,21 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 		}
 	}
 	s.workloads.ReconcileNodeTargets(nodeID, registered)
+	// Keep stale static routes visible as explicit health blockers. Runtime
+	// advertisements with a new ID remain schedulable on their present card.
+	for _, configured := range s.cfg.Workloads.Targets {
+		if configured.AcceleratorID == "" || !strings.HasPrefix(configured.AcceleratorID, nodeID+"-") {
+			continue
+		}
+		if _, isAdvertised := registered[configured.ID]; isAdvertised {
+			continue
+		}
+		if _, present := liveAccelerators[configured.AcceleratorID]; present {
+			continue
+		}
+		s.workloads.MarkTargetCapabilityUnavailable(configured.ID, nodeID,
+			fmt.Sprintf("configured accelerator %s is absent from live node inventory", configured.AcceleratorID))
+	}
 	s.nodeConnMu.Lock()
 	delete(s.modelReconnectDeadlines, nodeID)
 	s.nodeConnMu.Unlock()

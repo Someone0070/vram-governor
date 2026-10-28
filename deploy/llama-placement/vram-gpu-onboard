@@ -49,6 +49,8 @@ AGENT = "/etc/vram-governor/node-agent.yaml"
 TUNNEL = "/etc/systemd/system/vram-governor-runtime-tunnel.service"
 SERVER = os.environ.get("VG_LLAMA_SERVER", "/root/llama.cpp-mixed/build/bin/llama-server")
 UNIT_DIR = "/etc/systemd/system"
+# zz- sorts last: an older routes.conf drop-in kept stale device maps winning
+SPEECH_DROPIN = "/etc/systemd/system/vram-governor-speech.service.d/zz-gpu-devices.conf"
 MARK = "created by vram-gpu-onboard"
 BASE_SLOTS = 60  # legacy minimum; allocation grows with discovered routes
 DRY = "--dry-run" in sys.argv
@@ -410,6 +412,103 @@ def device_for(pci, vendor, name, devices, taken):
     return None
 
 
+def speech_device_maps(gpus, table, cuda_devices=None, vulkan_devices=None):
+    """Return speech's stable-id to driver-index maps, joined by PCI address."""
+    indexes = {normalize_pci(pci): f"gpu{table[pci]}" for pci, _, _ in gpus if pci in table}
+    cuda_devices = cuda_pci() if cuda_devices is None else cuda_devices
+    vulkan_devices = vulkan_pci() if vulkan_devices is None else vulkan_devices
+    cuda = [f"{indexes[normalize_pci(pci)]}={index}" for index, pci in enumerate(cuda_devices)
+            if normalize_pci(pci) in indexes]
+    vulkan = [f"{indexes[normalize_pci(pci)]}={index}" for index, (pci, _) in enumerate(vulkan_devices)
+              if pci and normalize_pci(pci) in indexes]
+    return ",".join(cuda), ",".join(vulkan)
+
+
+def speech_device_dropin(gpus, table, cuda_devices=None, vulkan_devices=None):
+    cuda, vulkan = speech_device_maps(gpus, table, cuda_devices, vulkan_devices)
+    return ("[Service]\n"
+            f"Environment=VG_CUDA_DEVICES={cuda}\n"
+            f"Environment=VG_VULKAN_DEVICES={vulkan}\n")
+
+
+def update_agent_gpu_bindings(agent_text, agent, present_ids):
+    """Move legacy single-card Comfy/speech process bindings onto a present stable ID."""
+    if not present_ids:
+        return agent_text, False
+    present_indexes = sorted(int(card[3:]) for card in present_ids)
+    preferred = present_indexes[0]
+    changed = False
+    comfy = agent.get("comfyui") or {}
+    current_comfy = comfy.get("accelerator_index")
+    if current_comfy not in present_indexes:
+        pattern = r"(?m)^(comfyui:\s*\n(?:(?:[ \t]+|#).*(?:\n|$))*)"
+        match = re.search(pattern, agent_text)
+        if match:
+            block = match.group(1)
+            new_block, count = re.subn(r"(?m)^([ \t]+accelerator_index:[ \t]*)\d+[ \t]*$", rf"\g<1>{preferred}", block, count=1)
+            if count:
+                agent_text = agent_text[:match.start(1)] + new_block + agent_text[match.end(1):]
+                changed = True
+
+    lines = agent_text.splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines) if line.startswith("runtime_targets:")), None)
+    if start is None:
+        return agent_text, changed
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip() and not lines[i].startswith((" ", "\t", "#"))), len(lines))
+    starts = [i for i in range(start + 1, end) if re.match(r"\s+-\s", lines[i])]
+    if not starts:
+        return agent_text, changed
+    chunks = []
+    cursor = start + 1
+    for block_start in starts:
+        chunks.append("".join(lines[cursor:block_start]))
+        next_start = next((candidate for candidate in starts if candidate > block_start), end)
+        chunk = "".join(lines[block_start:next_start])
+        target = re.search(r"target_id:\s*[\"']?([^,}\s\"']+)", chunk)
+        if target and any(name in target.group(1).lower() for name in ("speech", "comfy", "video-managed")):
+            target_card = re.search(r"-gpu(\d+)$", target.group(1))
+            current = re.search(r"accelerator_id:\s*[\"']?([^,}\s\"']+)", chunk)
+            current_id = current.group(1).strip("\"'") if current else ""
+            desired = f"{agent.get('node_id', '')}-gpu{preferred}"
+            suffix = current_id.rsplit("-gpu", 1)[-1] if "-gpu" in current_id else ""
+            # A per-card target keeps its stable identity while absent. Generic
+            # legacy routes follow the currently selected present card.
+            if not (target_card and int(target_card.group(1)) not in present_indexes) and (not suffix.isdigit() or int(suffix) not in present_indexes):
+                if current:
+                    chunk = chunk[:current.start(1)] + desired + chunk[current.end(1):]
+                elif chunk.rstrip().endswith("}"):
+                    chunk = chunk.rstrip()[:-1] + f", accelerator_id: {desired}}}" + ("\n" if chunk.endswith("\n") else "")
+                else:
+                    indent = re.match(r"\s*", lines[block_start]).group(0) + "  "
+                    chunk = chunk + f"{indent}accelerator_id: {desired}\n"
+                changed = True
+        chunks.append(chunk)
+        cursor = next_start
+    chunks.append("".join(lines[cursor:end]))
+    lines[start + 1:end] = chunks
+    return "".join(lines), changed
+
+
+def sync_speech_runtime_state(raw, node_id, present_ids):
+    """Disable persisted speech routes for absent stable IDs without removing them."""
+    state = json.loads(raw)
+    targets = state.get("targets", [])
+    changed = False
+    for target in targets:
+        if target.get("adapter") != "speech":
+            continue
+        identity = f"{node_id}-gpu{target.get('accelerator_index', -1)}"
+        if target.get("accelerator_id") != identity:
+            target["accelerator_id"] = identity
+            changed = True
+        stable_id = identity[len(node_id) + 1:] if identity.startswith(node_id + "-") else identity
+        disabled = stable_id not in present_ids
+        if target.get("disabled", False) != disabled:
+            target["disabled"] = disabled
+            changed = True
+    return json.dumps(state, indent=2) + "\n", changed
+
+
 def units_by_role():
     """{role: (unit name, port, created here)} of the router units present."""
     found = {}
@@ -536,10 +635,35 @@ def main():
     import yaml
     agent_text = open(AGENT).read()
     agent = yaml.safe_load(agent_text)
+    speech_dropin = speech_device_dropin(gpus, table)
+    try:
+        with open(SPEECH_DROPIN, encoding="utf-8") as current:
+            restart_speech = current.read() != speech_dropin
+    except OSError:
+        restart_speech = True
+    if restart_speech:
+        if not DRY:
+            os.makedirs(os.path.dirname(SPEECH_DROPIN), exist_ok=True)
+        write(SPEECH_DROPIN, speech_dropin)
     servers = (agent.get("llamacpp") or {}).get("servers") or []
     prefix = servers[0]["id"] if servers else agent.get("node_name", "node") + "-llm"
     tunnel_text = open(TUNNEL).read() if os.path.exists(TUNNEL) else ""
-    restart_agent = restart_tunnel = False
+    agent_text, agent_gpu_bindings_changed = update_agent_gpu_bindings(agent_text, agent, set(index_of))
+    if agent_gpu_bindings_changed:
+        agent = yaml.safe_load(agent_text)
+    restart_agent, restart_tunnel = agent_gpu_bindings_changed, False
+    command_state_path = agent.get("command_state_path", "")
+    runtime_state_path = command_state_path + ".runtime-targets.json" if os.path.isabs(command_state_path) else ""
+    runtime_state_changed = False
+    if runtime_state_path and os.path.exists(runtime_state_path):
+        try:
+            with open(runtime_state_path, encoding="utf-8") as source:
+                runtime_state_text, runtime_state_changed = sync_speech_runtime_state(source.read(), agent.get("node_id", ""), set(index_of))
+            if runtime_state_changed:
+                write(runtime_state_path, runtime_state_text, 0o600)
+                restart_agent = True
+        except (OSError, ValueError, TypeError) as error:
+            log(f"WARNING: could not synchronize persisted speech targets ({error}); leaving runtime state unchanged")
     new_units, removed_units = [], []
     units = units_by_role()
     agent_ports = {s.get("endpoint", "").rsplit(":", 1)[-1] for s in servers}
@@ -655,7 +779,7 @@ def main():
         write(AGENT, agent_text, 0o640)
     if restart_tunnel:
         write(TUNNEL, tunnel_text)
-    if DRY or not (new_units or removed_units or enabled_units or disabled_units or restart_agent or restart_tunnel or changed_roles):
+    if DRY or not (new_units or removed_units or enabled_units or disabled_units or restart_agent or restart_tunnel or restart_speech or changed_roles):
         log("nothing to change" if not DRY else "dry run done")
         return
     subprocess.run(["systemctl", "daemon-reload"], check=False)
@@ -667,6 +791,8 @@ def main():
         subprocess.run(["systemctl", "restart", "vram-governor-runtime-tunnel"], check=False)
     if restart_agent:
         subprocess.run(["systemctl", "restart", "vram-governor-node-agent"], check=False)
+    if restart_speech:
+        subprocess.run(["systemctl", "restart", "vram-governor-speech"], check=False)
     if new_cards and not recheck:
         # Measure the new card (and the card sets it makes possible) when the
         # routers are idle; quickcal adds the multi-GPU routes worth keeping.

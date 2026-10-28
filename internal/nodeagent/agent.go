@@ -515,6 +515,19 @@ func discoverAdaptersForSession(ctx context.Context, cfg *Config, log *slog.Logg
 			applyIdleUnloadConfig(cfg, nil, &advertisements[index])
 		}
 	}
+	for index := range advertisements {
+		advertisement := &advertisements[index]
+		if advertisement.AcceleratorID == "" {
+			advertisement.AcceleratorID = fmt.Sprintf("%s-gpu%d", cfg.NodeID, advertisement.AcceleratorIndex)
+		}
+		if len(advertisement.CompanionAcceleratorIDs) == 0 {
+			for _, companion := range advertisement.CompanionAcceleratorIndexes {
+				if companion != advertisement.AcceleratorIndex {
+					advertisement.CompanionAcceleratorIDs = append(advertisement.CompanionAcceleratorIDs, fmt.Sprintf("%s-gpu%d", cfg.NodeID, companion))
+				}
+			}
+		}
+	}
 	return advertisements
 }
 

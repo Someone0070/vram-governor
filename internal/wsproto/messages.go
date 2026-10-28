@@ -604,7 +604,7 @@ func validateRuntimeProfileJSON(raw []byte) error {
 
 func validateAdapterAdvertisementJSON(raw []byte) error {
 	fields, err := strictObjectFields(raw, "adapter advertisement", map[string]struct{}{
-		"id": {}, "adapter": {}, "endpoint": {}, "accelerator_index": {}, "models": {},
+		"id": {}, "adapter": {}, "endpoint": {}, "accelerator_index": {}, "accelerator_id": {}, "companion_accelerator_ids": {}, "disabled": {}, "models": {},
 		"resident_models": {}, "custom_nodes": {}, "version": {}, "model_fingerprint": {},
 		"context_limit": {}, "slots": {}, "workload_class": {}, "vram_reserve_mb": {}, "accelerator_vram_mb": {}, "capacity_source": {}, "capabilities_verified": {},
 		"runtime_args": {}, "supports_model_lifecycle": {}, "supports_accelerator_reclaim": {},
@@ -885,6 +885,13 @@ type AdapterAdvertisement struct {
 	Adapter          string `json:"adapter"`
 	Endpoint         string `json:"endpoint"`
 	AcceleratorIndex int    `json:"accelerator_index"`
+	// Stable identities accompany legacy indexes so controller targets follow
+	// the node's PCI-backed inventory even when driver enumeration changes.
+	AcceleratorID           string   `json:"accelerator_id,omitempty"`
+	CompanionAcceleratorIDs []string `json:"companion_accelerator_ids,omitempty"`
+	// Disabled retains a known route in node state while preventing admission
+	// when its stable physical accelerator is absent.
+	Disabled bool `json:"disabled,omitempty"`
 	// CompanionAcceleratorIndexes are further GPUs the runtime uses (a router
 	// splitting models across cards); the controller holds their leases too.
 	CompanionAcceleratorIndexes  []int                                   `json:"companion_accelerator_indexes,omitempty"`

@@ -1303,6 +1303,50 @@ func TestAdapterRegistrationRejectsCapacityAboveInheritedHardCaps(t *testing.T) 
 	}
 }
 
+func TestRuntimeRegistrationUsesLiveCardCapacityAndFlagsMissingStaticCard(t *testing.T) {
+	srv, manager, cancel := testServer(t)
+	defer cancel()
+	srv.cfg.Workloads.Targets = []WorkloadTargetConfig{
+		{ID: "node-runtime-stale", AcceleratorID: "node-runtime-gpu0"},
+		{ID: "node-runtime-runtime", AcceleratorID: "node-runtime-gpu0"},
+	}
+	manager.RegisterTarget(workloads.Target{ID: "node-runtime-stale", NodeID: "node-runtime", Adapter: "speech", AcceleratorID: "node-runtime-gpu0", Enabled: true})
+	node := &domain.Node{ID: "node-runtime", Accelerators: []domain.Accelerator{{ID: "node-runtime-gpu1", NodeID: "node-runtime", VRAMTotalMB: 32768}}}
+	plan := registrationAdapterPlan{advertised: wsproto.AdapterAdvertisement{
+		ID: "runtime", Adapter: "speech", Endpoint: "http://node.invalid", AcceleratorIndex: 1,
+		AcceleratorID: "node-runtime-gpu1", AcceleratorVRAMMB: 16384,
+	}}
+	disabled := registrationAdapterPlan{advertised: wsproto.AdapterAdvertisement{
+		ID: "speech-gpu0", Adapter: "speech", Endpoint: "http://node.invalid/gpu0",
+		AcceleratorIndex: 0, AcceleratorID: "node-runtime-gpu0", Disabled: true,
+	}}
+	if err := srv.applyAdapterPlans(node.ID, []registrationAdapterPlan{plan, disabled}, node); err != nil {
+		t.Fatal(err)
+	}
+	var registered, stale, disabledTarget *workloads.Target
+	for _, target := range manager.Targets() {
+		copy := target
+		if target.ID == "node-runtime-runtime" {
+			registered = &copy
+		}
+		if target.ID == "node-runtime-stale" {
+			stale = &copy
+		}
+		if target.ID == "node-runtime-speech-gpu0" {
+			disabledTarget = &copy
+		}
+	}
+	if registered == nil || registered.AcceleratorID != "node-runtime-gpu1" || registered.AcceleratorVRAMMB != 32768 {
+		t.Fatalf("runtime registration did not use live accelerator identity/capacity: %+v", registered)
+	}
+	if stale == nil || stale.Enabled || !strings.Contains(stale.CapabilityError, "absent from live node inventory") {
+		t.Fatalf("stale static target was not exposed as an unavailable blocker: %+v", stale)
+	}
+	if disabledTarget == nil || disabledTarget.Enabled || !strings.Contains(disabledTarget.CapabilityError, "runtime target is disabled") {
+		t.Fatalf("persisted disabled runtime target was not retained as a blocker: %+v", disabledTarget)
+	}
+}
+
 func TestNodeEnvelopePlacementCeilingRejectsNegativeAndContradictoryValues(t *testing.T) {
 	if _, err := validateNodeCapabilityEnvelope(domain.CapabilityContractVersion, domain.ResidencyCapabilities{}, domain.CapacityBudget{}, -1); err == nil {
 		t.Fatal("negative register/refresh placement ceiling was accepted")

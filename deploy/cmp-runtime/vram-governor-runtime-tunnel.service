@@ -1,9 +1,9 @@
 [Unit]
 Description=Encrypted CMP runtime tunnels to the VRAM Governor controller
-After=network-online.target comfy-harness.service llama-server.service
-Wants=network-online.target comfy-harness.service llama-server.service
-# Wants, not Requires: a llama-server or harness restart must not take the
-# tunnels down (the whole node dropped off the controller until a manual start).
+After=network-online.target comfy-harness.service
+Wants=network-online.target comfy-harness.service
+# Keep the tunnel independent of llama router units so route changes cannot
+# pull an old card-specific server into the active dependency graph.
 
 [Service]
 Type=simple
