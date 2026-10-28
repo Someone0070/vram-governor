@@ -1347,6 +1347,44 @@ func TestRuntimeRegistrationUsesLiveCardCapacityAndFlagsMissingStaticCard(t *tes
 	}
 }
 
+func TestStaticTargetAbsenceWaitsForInventoryAndClearsWhenCardAppears(t *testing.T) {
+	// 2026-10-28: CMP registered before its accelerator telemetry arrived; the
+	// empty inventory marked the RTX 5090's speech/Comfy targets absent forever.
+	srv, manager, cancel := testServer(t)
+	defer cancel()
+	srv.cfg.Workloads.Targets = []WorkloadTargetConfig{{ID: "static-speech", AcceleratorID: "node-x-gpu4"}}
+	manager.RegisterTarget(workloads.Target{ID: "static-speech", NodeID: "node-x", Adapter: "speech", AcceleratorID: "node-x-gpu4", Enabled: true})
+	find := func() workloads.Target {
+		for _, target := range manager.Targets() {
+			if target.ID == "static-speech" {
+				return target
+			}
+		}
+		t.Fatal("target missing")
+		return workloads.Target{}
+	}
+	if err := srv.applyAdapterPlans("node-x", nil, &domain.Node{ID: "node-x"}); err != nil {
+		t.Fatal(err)
+	}
+	if target := find(); !target.Enabled || target.CapabilityError != "" {
+		t.Fatalf("empty inventory disabled a static target: %+v", target)
+	}
+	other := &domain.Node{ID: "node-x", Accelerators: []domain.Accelerator{{ID: "node-x-gpu9", NodeID: "node-x"}}}
+	if err := srv.applyAdapterPlans("node-x", nil, other); err != nil {
+		t.Fatal(err)
+	}
+	if target := find(); target.Enabled {
+		t.Fatalf("target on a card missing from a known inventory stayed enabled: %+v", target)
+	}
+	back := &domain.Node{ID: "node-x", Accelerators: []domain.Accelerator{{ID: "node-x-gpu4", NodeID: "node-x"}}}
+	if err := srv.applyAdapterPlans("node-x", nil, back); err != nil {
+		t.Fatal(err)
+	}
+	if target := find(); !target.Enabled || target.CapabilityError != "" {
+		t.Fatalf("target was not restored when its card appeared: %+v", target)
+	}
+}
+
 func TestNodeEnvelopePlacementCeilingRejectsNegativeAndContradictoryValues(t *testing.T) {
 	if _, err := validateNodeCapabilityEnvelope(domain.CapabilityContractVersion, domain.ResidencyCapabilities{}, domain.CapacityBudget{}, -1); err == nil {
 		t.Fatal("negative register/refresh placement ceiling was accepted")

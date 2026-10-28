@@ -966,6 +966,8 @@ func (s *Server) applyRegistrationTargets(plan *registrationPlan, node *domain.N
 	return s.applyAdapterPlans(plan.reg.NodeID, plan.adapters, node)
 }
 
+const absentAcceleratorPrefix = "configured accelerator "
+
 func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPlan, node *domain.Node) error {
 	if s.workloads == nil {
 		return nil
@@ -1109,18 +1111,25 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 	s.workloads.ReconcileNodeTargets(nodeID, registered)
 	// Keep stale static routes visible as explicit health blockers. Runtime
 	// advertisements with a new ID remain schedulable on their present card.
-	for _, configured := range s.cfg.Workloads.Targets {
-		if configured.AcceleratorID == "" || !strings.HasPrefix(configured.AcceleratorID, nodeID+"-") {
-			continue
+	// A node registers before its accelerator telemetry arrives: with no
+	// inventory yet nothing is known to be absent. Judging an empty list
+	// disabled every static CMP target on 2026-10-28 (the RTX 5090 "absent").
+	if len(liveAccelerators) > 0 {
+		for _, configured := range s.cfg.Workloads.Targets {
+			if configured.AcceleratorID == "" || !strings.HasPrefix(configured.AcceleratorID, nodeID+"-") {
+				continue
+			}
+			if _, isAdvertised := registered[configured.ID]; isAdvertised {
+				continue
+			}
+			if _, present := liveAccelerators[configured.AcceleratorID]; present {
+				// the card is (back) in inventory: lift only our own absent mark
+				s.workloads.ClearTargetCapabilityError(configured.ID, absentAcceleratorPrefix, configured.Enabled == nil || *configured.Enabled)
+				continue
+			}
+			s.workloads.MarkTargetCapabilityUnavailable(configured.ID, nodeID,
+				fmt.Sprintf("%s%s is absent from live node inventory", absentAcceleratorPrefix, configured.AcceleratorID))
 		}
-		if _, isAdvertised := registered[configured.ID]; isAdvertised {
-			continue
-		}
-		if _, present := liveAccelerators[configured.AcceleratorID]; present {
-			continue
-		}
-		s.workloads.MarkTargetCapabilityUnavailable(configured.ID, nodeID,
-			fmt.Sprintf("configured accelerator %s is absent from live node inventory", configured.AcceleratorID))
 	}
 	s.nodeConnMu.Lock()
 	delete(s.modelReconnectDeadlines, nodeID)
