@@ -126,6 +126,8 @@ func TestDispatchActorRebuildsFromMemoryStoreAndActiveLease(t *testing.T) {
 	active := makeRow("active", domain.WorkloadRunning, "route-a", true)
 	queuedA := makeRow("queued-a", domain.WorkloadQueued, "", false)
 	queuedB := makeRow("queued-b", domain.WorkloadQueued, "", false)
+	// equal enqueue times left FIFO order to the store's listing order (flaky)
+	queuedB.CreatedAt = now.Add(time.Second)
 	for _, row := range []*domain.Workload{active, queuedA, queuedB} {
 		if _, _, err := backing.CreateWorkload(ctx, row); err != nil {
 			t.Fatal(err)

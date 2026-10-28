@@ -1,6 +1,7 @@
 package workloads
 
 import (
+	"fmt"
 	"log/slog"
 	"math"
 	"sync"
@@ -102,15 +103,16 @@ type dispatchActorState struct {
 }
 
 type acceleratorDispatcher struct {
-	target  string
-	config  DispatchActorConfig
-	log     *slog.Logger
-	events  chan DispatchEvent
-	done    chan struct{}
-	onAdmit func([]string)
-	now     func() time.Time
-	mu      sync.Mutex
-	closed  bool
+	lastDecision string // only touched by the actor goroutine
+	target       string
+	config       DispatchActorConfig
+	log          *slog.Logger
+	events       chan DispatchEvent
+	done         chan struct{}
+	onAdmit      func([]string)
+	now          func() time.Time
+	mu           sync.Mutex
+	closed       bool
 }
 
 func newAcceleratorDispatcher(target string, cfg DispatchActorConfig, log *slog.Logger, now func() time.Time, admit func([]string)) *acceleratorDispatcher {
@@ -299,7 +301,12 @@ func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
 			}
 		}
 	}
-	a.log.Info("dispatch decision", "route", a.target, "model", s.resident, "waiting", waiting, "inflight", inflight, "budget", budget, "sample_age_ms", age, "reason", reason, "slots", s.slots, "busy", s.busy)
+	// Log decisions that change something; an idle route re-decides on every
+	// 250 ms sample and logged ~345k identical lines a day.
+	if key := fmt.Sprint(s.resident, waiting, inflight, budget, reason, s.slots, s.busy); len(ids) > 0 || key != a.lastDecision {
+		a.lastDecision = key
+		a.log.Info("dispatch decision", "route", a.target, "model", s.resident, "waiting", waiting, "inflight", inflight, "budget", budget, "sample_age_ms", age, "reason", reason, "slots", s.slots, "busy", s.busy)
+	}
 	if len(ids) > 0 && a.onAdmit != nil {
 		a.onAdmit(ids)
 	}
