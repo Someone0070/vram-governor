@@ -19,7 +19,6 @@ stopped. After every stop the card's clock locks are also reset to driver
 defaults (nvidia-smi -rgc/-rmc), so LB work never runs on a mining profile
 even if FILLER_ON_STOP fails or is missing.
 """
-import fcntl
 import json
 import os
 import re
@@ -31,7 +30,7 @@ import time
 import urllib.request
 
 ENV = os.environ.get("FILLER_ENV", "/etc/vram-governor/gpu-filler.env")
-LOCK = "/run/vram-llama-autocal.lock"
+MAINTENANCE = os.environ.get("VRAM_LLAMA_MAINTENANCE_FILE", "/run/vram-llama-maintenance")
 
 
 def load_env(path):
@@ -50,16 +49,40 @@ def log(message):
 
 
 def calibrating():
+    """True only while calibration actually benchmarks on the GPU: the
+    controller acknowledged autocal's maintenance fence (ack == marker token),
+    or a quickcal run that loads models is alive. Holding the autocal lock is
+    not enough: the hourly autocal takes it, runs a dry `quickcal --check`
+    and gives up on the fence, and that stopped the miner every hour.
+    """
     try:
-        with open(LOCK, "a") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+        with open(MAINTENANCE) as marker, open(MAINTENANCE + ".ack") as ack:
+            token = marker.read().strip()
+            if token and ack.read().strip() == token:
                 return True
-            fcntl.flock(f, fcntl.LOCK_UN)
     except OSError:
         pass
-    return subprocess.run(["pgrep", "-f", "[v]ram-llama-quickcal"], capture_output=True).returncode == 0
+    return quickcal_benchmarking()
+
+
+def quickcal_benchmarking(proc="/proc"):
+    """A vram-llama-quickcal process that loads models (not --check,
+    --dry-run or --slot-costs, which never touch the GPU)."""
+    try:
+        entries = os.listdir(proc)
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, entry, "cmdline"), "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            continue
+        if any(arg.endswith(b"vram-llama-quickcal") for arg in args[:2]) and                 not any(arg in (b"--check", b"--dry-run", b"--slot-costs") for arg in args):
+            return True
+    return False
 
 
 def card_llama_pids(pci):
