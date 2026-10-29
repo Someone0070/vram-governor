@@ -43,6 +43,7 @@ import sys
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 INDEX = os.environ.get("VG_GPU_INDEX_TABLE", "/var/lib/vram-governor/gpu-index.json")
+RESERVED = os.environ.get("VG_GPU_RESERVED_FILE", "/etc/vram-governor/gpu-reserved.json")
 PORTS = "/var/lib/vram-governor/route-ports.json"
 ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
 AGENT = "/etc/vram-governor/node-agent.yaml"
@@ -64,6 +65,9 @@ RequiresMountsFor=/mnt/models
 Type=simple
 WorkingDirectory=/root/llama.cpp-mixed
 Environment=LD_LIBRARY_PATH=/root/llama.cpp-mixed/build/bin
+# placement numbers CUDA devices in PCI bus order; llama-server must too
+# (default is fastest first, which differs once cards are mixed)
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
 Environment=VG_LLAMA_ROLE={role}
 Environment=VG_LLAMA_ROLE_MODELS_DIR=/etc/vram-governor/llama-models-{role}
 Environment=VG_LLAMA_PRESETS=/etc/vram-governor/llama-presets-{role}.ini
@@ -108,16 +112,22 @@ def normalize_pci(value):
     return f"{domain}:{rest}"
 
 
+def uuid_key(value):
+    value = value.strip()
+    return value if not value or value.startswith("GPU-") else "GPU-" + value
+
+
 def physical_gpus():
     """[(pci, vendor, name)] in the order the node agent reports them."""
     gpus = []
     try:
-        result = subprocess.run(["nvidia-smi", "--query-gpu=pci.bus_id,name", "--format=csv,noheader"], capture_output=True, text=True, timeout=30, check=True)
+        result = subprocess.run(["nvidia-smi", "--query-gpu=pci.bus_id,name,uuid", "--format=csv,noheader"], capture_output=True, text=True, timeout=30, check=True)
         out = result.stdout
         for line in out.splitlines():
-            pci, _, name = line.partition(",")
+            fields = [part.strip() for part in line.split(",", 2)]
+            pci, name, uuid = (fields + [""] * 3)[:3]
             if pci.strip():
-                gpus.append((normalize_pci(pci), "nvidia", name.strip()))
+                gpus.append((normalize_pci(pci), "nvidia", name.strip(), uuid))
     except (OSError, subprocess.SubprocessError) as error:
         nvidia_error = error
     else:
@@ -152,7 +162,7 @@ def physical_gpus():
             except OSError:
                 pci_id = ""
             name = amd_pci_ids_name(pci_id)
-        gpus.append((pci, "amd", name or "AMD GPU"))
+        gpus.append((pci, "amd", name or "AMD GPU", ""))
     # nvidia-smi also fails when no NVIDIA card is installed (driver loaded,
     # nothing to manage). That is a complete discovery with zero NVIDIA cards;
     # only an NVIDIA display device on the bus makes the failure "incomplete".
@@ -188,21 +198,51 @@ def read_index():
 
 
 def stable_indexes(gpus):
-    """{pci: index}, assigning new cards the lowest free index."""
+    """Shared UUID-first table; PCI migration prevents the 2026-10-28 5090/2080 Ti slot swap."""
     table = read_index()
     used = set(table.values())
     changed = False
-    for pci, _, _ in gpus:
-        if pci in table:
+    claimed = {index for key, index in table.items() if key.startswith("GPU-")}
+    for pci, vendor, _, uuid in gpus:
+        key = uuid_key(uuid) if vendor == "nvidia" and uuid else pci
+        if key in table:
+            continue
+        if pci in table and table[pci] not in claimed:
+            index = table[pci]
+            if key != pci:
+                table[key], changed = index, True
+                claimed.add(index)
             continue
         index = 0
         while index in used:
             index += 1
-        table[pci], changed = index, True
+        table[key], changed = index, True
         used.add(index)
+        if key.startswith("GPU-"):
+            claimed.add(index)
     if changed:
         write(INDEX, json.dumps(table, indent=2) + "\n")
     return table
+
+
+def reserved_entries():
+    try:
+        with open(RESERVED, encoding="utf-8") as source:
+            entries = json.load(source)
+    except FileNotFoundError:
+        return []
+    if not isinstance(entries, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not re.fullmatch(r"(?:GPU-[^\s]+|[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])", row["id"]) or not isinstance(row.get("use"), str) or not row["use"].strip() for row in entries):
+        raise ValueError(f"invalid GPU reservation file: {RESERVED}")
+    for row in entries:
+        if not row["id"].startswith("GPU-"):
+            row["id"] = normalize_pci(row["id"])
+    return entries
+
+
+def is_reserved(gpu, table, entries):
+    pci, _, _, uuid = gpu
+    index = table.get(uuid_key(uuid), table.get(pci))
+    return any(row["id"] in (pci, uuid_key(uuid)) or (index is not None and row["id"] == f"gpu{index}") for row in entries)
 
 
 def llama_devices():
@@ -414,7 +454,13 @@ def device_for(pci, vendor, name, devices, taken):
 
 def speech_device_maps(gpus, table, cuda_devices=None, vulkan_devices=None):
     """Return speech's stable-id to driver-index maps, joined by PCI address."""
-    indexes = {normalize_pci(pci): f"gpu{table[pci]}" for pci, _, _ in gpus if pci in table}
+    indexes = {}
+    for gpu in gpus:
+        pci, _, _ = gpu[:3]
+        uuid = gpu[3] if len(gpu) > 3 else ""
+        index = table.get(uuid_key(uuid), table.get(pci))
+        if index is not None:
+            indexes[normalize_pci(pci)] = f"gpu{index}"
     cuda_devices = cuda_pci() if cuda_devices is None else cuda_devices
     vulkan_devices = vulkan_pci() if vulkan_devices is None else vulkan_devices
     cuda = [f"{indexes[normalize_pci(pci)]}={index}" for index, pci in enumerate(cuda_devices)
@@ -591,16 +637,18 @@ def agent_blocks(lines):
 def main():
     recheck = "--recheck" in sys.argv
     try:
+        reservations = reserved_entries()
         table = read_index()
         gpus = physical_gpus()
         validate_discovery(gpus, table)
-        if recheck and any(pci not in table for pci, _, _ in gpus):
+        if recheck and any(pci not in table and (vendor != "nvidia" or uuid_key(uuid) not in table) for pci, vendor, _, uuid in gpus):
             raise RuntimeError("recheck found a PCI address missing from gpu-index.json")
     except Exception as error:
         log(f"ERROR: discovery incomplete ({error}); leaving routes and role state unchanged")
         return 1
     table = stable_indexes(gpus)
-    index_of = {f"gpu{table[pci]}": table[pci] for pci, _, _ in gpus}
+    available_gpus = [gpu for gpu in gpus if not is_reserved(gpu, table, reservations)]
+    index_of = {f"gpu{table.get(uuid_key(uuid), table.get(pci))}": table.get(uuid_key(uuid), table.get(pci)) for pci, vendor, _, uuid in available_gpus}
     devices = llama_devices()
     try:
         roles = json.load(open(ROLES))
@@ -610,8 +658,8 @@ def main():
     # Role definitions contain stable gpuN identities. Convert old device-name
     # entries once, only when a device maps to exactly one physical card.
     gpu_to_device, legacy_device_to_gpu = {}, {}
-    for pci, vendor, name in sorted(gpus, key=lambda g: table[g[0]]):
-        identity = f"gpu{table[pci]}"
+    for pci, vendor, name, uuid in sorted(available_gpus, key=lambda g: table.get(uuid_key(g[3]), table.get(g[0], 1 << 30))):
+        identity = f"gpu{table.get(uuid_key(uuid), table.get(pci))}"
         device = device_for(pci, vendor, name, devices, set())
         if device:
             gpu_to_device[identity] = device
@@ -623,8 +671,8 @@ def main():
         for card in cards:
             if card not in index_of:
                 log(f"{role}: cannot resolve card {card!r}; keeping role absent")
-    for pci, vendor, name in sorted(gpus, key=lambda g: table[g[0]]):
-        identity = f"gpu{table[pci]}"
+    for pci, vendor, name, uuid in sorted(available_gpus, key=lambda g: table.get(uuid_key(g[3]), table.get(g[0], 1 << 30))):
+        identity = f"gpu{table.get(uuid_key(uuid), table.get(pci))}"
         role = identity
         if role in roles or recheck:
             continue
@@ -635,7 +683,7 @@ def main():
     import yaml
     agent_text = open(AGENT).read()
     agent = yaml.safe_load(agent_text)
-    speech_dropin = speech_device_dropin(gpus, table)
+    speech_dropin = speech_device_dropin(available_gpus, table)
     try:
         with open(SPEECH_DROPIN, encoding="utf-8") as current:
             restart_speech = current.read() != speech_dropin
@@ -693,7 +741,7 @@ def main():
         log(f"removed route {role} ({unit})")
         del units[role]
 
-    pci_present = {f"gpu{table[pci]}" for pci, _, _ in gpus}
+    pci_present = set(index_of)
     absent, unresolved_roles = classify_role_cards(roles, pci_present, gpu_to_device)
     enabled_units, disabled_units = [], []
     for role, cards_of_role in sorted(roles.items()):
@@ -730,7 +778,7 @@ def main():
             port, public = 8200 + slot, 9470 + slot
             unit = f"llama-{role}.service"
             vulkan_only = all(d.startswith("Vulkan") for d in devices_of_role)
-            names = [next((n for p, v, n in gpus if table.get(p) == i), f"gpu{i}") for i in indexes]
+            names = [next((n for p, v, n, u in available_gpus if table.get(uuid_key(u), table.get(p)) == i), f"gpu{i}") for i in indexes]
             label = (names[0] + " only") if len(names) == 1 else " + ".join(names) + " (models split across cards)"
             write(os.path.join(UNIT_DIR, unit), UNIT.format(label=label, role=role, port=port, env="/usr/bin/env CUDA_VISIBLE_DEVICES= " if vulkan_only else ""))
             units[role] = (unit, port, True)

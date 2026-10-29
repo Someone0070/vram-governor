@@ -1,0 +1,23 @@
+[Unit]
+# Always-on miner for one GPU reserved for mining (listed in
+# /etc/vram-governor/gpu-reserved.json, so the LB never schedules on it).
+# Cards shared with the LB use vram-gpu-filler instead, which yields to jobs.
+# /etc/vram-governor/gpu-miner-%i.env:
+#   MINER_GPU=GPU-<uuid>    the card, by UUID (slot moves do not change it)
+#   MINER_CMD=...           miner command; worker name and API port per card
+Description=GPU miner %i (reserved card, not LB capacity)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/vram-governor/gpu-miner-%i.env
+
+[Service]
+EnvironmentFile=/etc/vram-governor/gpu-miner-%i.env
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+ExecStart=/bin/bash -c 'exec env CUDA_VISIBLE_DEVICES="$MINER_GPU" $MINER_CMD'
+Restart=always
+RestartSec=30
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

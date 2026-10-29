@@ -18,6 +18,13 @@ put its share in system RAM (0.5 tok/s instead of 20).
 
 ## Context pools
 
+Cards reserved for other work can be listed in `/etc/vram-governor/gpu-reserved.json`:
+`[{"id":"GPU-<nvidia-smi UUID>","use":"mining"}]` (PCI addresses such as
+`0000:04:00.0` are also accepted for AMD or UUID-less cards). Set
+`VG_GPU_RESERVED_FILE` to use another path. Reserved cards keep their stable
+number but are omitted from LB capacity, routes and calibration; an invalid
+file disables GPU advertisement until it is corrected.
+
 Each model also gets one shared context pool (llama.cpp's unified KV cache)
 instead of fixed slots: `ctx-size` is the pool, `parallel` the number of
 concurrent requests, `kv-unified = 1`. Requests draw tokens from the pool, so

@@ -26,6 +26,7 @@ class StableRoleTests(unittest.TestCase):
     def test_speech_device_maps_follow_stable_pci_identity(self):
         onboard = selected_module("vram-gpu-onboard", {"speech_device_maps", "speech_device_dropin"}, {
             "normalize_pci": lambda value: value.lower(),
+            "uuid_key": lambda value: value if not value or value.startswith("GPU-") else "GPU-" + value,
             "cuda_pci": lambda: [], "vulkan_pci": lambda: [],
         })
         gpus = [("0000:01:00.0", "nvidia", "Card A"), ("0000:02:00.0", "amd", "Card B")]

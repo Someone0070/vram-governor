@@ -23,7 +23,7 @@ func QueryGPUTelemetry(ctx context.Context) ([]wsproto.AcceleratorTelemetry, err
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "nvidia-smi",
-		"--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,driver_version,power.draw,power.limit,fan.speed,clocks.gr,clocks.mem,pcie.link.gen.current,pcie.link.width.current,pstate,pci.bus_id",
+		"--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,driver_version,power.draw,power.limit,fan.speed,clocks.gr,clocks.mem,pcie.link.gen.current,pcie.link.width.current,pstate,pci.bus_id,uuid",
 		"--format=csv,noheader,nounits",
 	)
 	var out, errBuf bytes.Buffer
@@ -71,7 +71,7 @@ func parseNvidiaSMICSV(csv string) ([]wsproto.AcceleratorTelemetry, error) {
 			continue
 		}
 		fields := strings.Split(line, ",")
-		if len(fields) != 7 && len(fields) != 16 && len(fields) != 17 {
+		if len(fields) != 7 && len(fields) != 16 && len(fields) != 17 && len(fields) != 18 {
 			return result, fmt.Errorf("unexpected nvidia-smi csv row (%d fields): %q", len(fields), line)
 		}
 		for i := range fields {
@@ -123,8 +123,11 @@ func parseNvidiaSMICSV(csv string) ([]wsproto.AcceleratorTelemetry, error) {
 			row.PCIeWidth = int(optionalFloat(fields[14]))
 			row.PerformanceState = fields[15]
 		}
-		if len(fields) == 17 {
+		if len(fields) >= 17 {
 			row.PCIBusID = normalizePCIBusID(fields[16])
+		}
+		if len(fields) == 18 {
+			row.GPUUUID = fields[17]
 		}
 		result = append(result, row)
 	}

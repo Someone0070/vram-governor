@@ -951,6 +951,7 @@ type RuntimeProfileAdvertisement struct {
 type AcceleratorTelemetry struct {
 	Index            int     `json:"index"`
 	PCIBusID         string  `json:"pci_bus_id,omitempty"` // 0000:07:00.0; keys the stable index
+	GPUUUID          string  `json:"-"`                    // Internal stable identity; never sent to the controller.
 	Name             string  `json:"name"`
 	Vendor           string  `json:"vendor,omitempty"`
 	MemoryKind       string  `json:"memory_kind,omitempty"`

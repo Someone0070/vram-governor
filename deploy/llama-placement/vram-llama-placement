@@ -80,6 +80,7 @@ CALIBRATION = os.environ.get("VG_LLAMA_CALIBRATION", "/var/lib/vram-governor/lla
 # Without it: gpu0 = first card, gpu1 = second, split = both.
 ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
 GPU_INDEX = os.environ.get("VG_GPU_INDEX_TABLE", "/var/lib/vram-governor/gpu-index.json")
+GPU_RESERVED = os.environ.get("VG_GPU_RESERVED_FILE", "/etc/vram-governor/gpu-reserved.json")
 CACHE_BYTES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32, "q4_1": 20 / 32, "q4_0": 18 / 32, "iq4_nl": 18 / 32}
 GIB = 1 << 30
 # This tool's own keys; llama-server would reject them.
@@ -212,7 +213,39 @@ def devices():
             shadowed[card] -= 1
             continue
         cards.append((name, card, total))
-    return [(name, total) for name, _, total in cards]
+    return filter_reserved_devices([(name, total) for name, _, total in cards])
+
+
+def filter_reserved_devices(cards):
+    """Drop reserved physical cards before placement or any calibration work."""
+    if not os.path.lexists(GPU_RESERVED):
+        return cards
+    try:
+        with open(GPU_RESERVED, encoding="utf-8") as source:
+            entries = json.load(source)
+        if not isinstance(entries, list) or any(not isinstance(e, dict) or not isinstance(e.get("id"), str) or not re.fullmatch(r"(?:GPU-[^\s]+|[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])", e["id"]) or not isinstance(e.get("use"), str) or not e["use"].strip() for e in entries):
+            raise ValueError("expected [{\"id\": ..., \"use\": ...}]")
+        path = os.path.join(os.path.dirname(__file__), "vram-gpu-onboard")
+        loader = importlib.machinery.SourceFileLoader("llama_onboard_reserved", path)
+        spec = importlib.util.spec_from_loader("llama_onboard_reserved", loader)
+        onboard = importlib.util.module_from_spec(spec)
+        loader.exec_module(onboard)
+        reserved = {entry["id"] if entry["id"].startswith("GPU-") else onboard.normalize_pci(entry["id"]) for entry in entries}
+        with open(GPU_INDEX, encoding="utf-8") as source:
+            table = json.load(source)
+        physical = onboard.physical_gpus()
+        labels = onboard.llama_devices()
+        hidden = set()
+        for pci, vendor, name, uuid in physical:
+            key = onboard.uuid_key(uuid)
+            index = table.get(key, table.get(pci))
+            if pci in reserved or (uuid and key in reserved) or (index is not None and f"gpu{index}" in reserved):
+                device = onboard.device_for(pci, vendor, name, labels, set())
+                if device:
+                    hidden.add(device)
+        return [card for card in cards if card[0] not in hidden]
+    except Exception as error:
+        raise RuntimeError(f"invalid or unreadable GPU reservation state: {error}") from error
 
 
 def models():
@@ -386,10 +419,11 @@ def _discover_device_identities(cards):
             raise ValueError("physical GPU discovery returned zero cards")
         devices = onboard.llama_devices()
         mapping, present, unresolved = {}, set(), set()
-        for pci, vendor, name in physical:
-            if pci not in table:
-                raise ValueError(f"PCI address {pci} is missing from the GPU index table")
-            identity = f"gpu{table[pci]}"
+        for pci, vendor, name, uuid in physical:
+            stable_index = table.get(onboard.uuid_key(uuid), table.get(pci))
+            if stable_index is None:
+                raise ValueError(f"GPU identity {uuid or pci} is missing from the GPU index table")
+            identity = f"gpu{stable_index}"
             present.add(identity)
             device = onboard.device_for(pci, vendor, name, devices, set())
             if device and any(d == device for d, _ in cards):

@@ -613,6 +613,7 @@ func telemetrySamplingLoop(ctx context.Context, cfg *Config, log *slog.Logger, s
 	}
 	var previousSample time.Time
 	var lastAccelerators []wsproto.AcceleratorTelemetry
+	lastReservedState := ""
 	for {
 		queryTimeout := 5 * time.Second
 		if interval > queryTimeout {
@@ -624,9 +625,21 @@ func telemetrySamplingLoop(ctx context.Context, cfg *Config, log *slog.Logger, s
 		if err != nil {
 			log.Warn("gpu telemetry query failed (preserving last inventory)")
 			accelerators = append([]wsproto.AcceleratorTelemetry(nil), lastAccelerators...)
-		} else {
-			lastAccelerators = append(lastAccelerators[:0], accelerators...)
 		}
+		var state string
+		var reserveErr error
+		accelerators, state, reserveErr = filterReservedAccelerators(accelerators, envOr("VG_GPU_RESERVED_FILE", "/etc/vram-governor/gpu-reserved.json"))
+		if state != lastReservedState {
+			if reserveErr != nil {
+				log.Error("GPU reservation file invalid; advertising no accelerators", "error", reserveErr)
+			} else if state != "" {
+				log.Info("reserved GPUs", "cards", state)
+			} else if lastReservedState != "" {
+				log.Info("GPU reservations cleared")
+			}
+			lastReservedState = state
+		}
+		lastAccelerators = append(lastAccelerators[:0], accelerators...)
 		now := time.Now()
 		cadence := interval
 		if !previousSample.IsZero() {
