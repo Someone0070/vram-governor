@@ -472,7 +472,10 @@ def speech_device_maps(gpus, table, cuda_devices=None, vulkan_devices=None):
 
 def speech_device_dropin(gpus, table, cuda_devices=None, vulkan_devices=None):
     cuda, vulkan = speech_device_maps(gpus, table, cuda_devices, vulkan_devices)
+    # the CUDA map is in PCI bus order (cuda_pci); without this the speech
+    # process numbers cards fastest first and gpu4=2 picks another card
     return ("[Service]\n"
+            "Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID\n"
             f"Environment=VG_CUDA_DEVICES={cuda}\n"
             f"Environment=VG_VULKAN_DEVICES={vulkan}\n")
 
