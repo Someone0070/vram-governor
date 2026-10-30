@@ -495,6 +495,13 @@ def tick(nvml, store, state, pending, own_applies, shared, now, log=print):
     return json.dumps(store, sort_keys=True) != before
 
 
+def store_mtime():
+    try:
+        return os.stat(STORE).st_mtime_ns
+    except OSError:
+        return None
+
+
 def main_loop():
     nvml = nvml_module()
     store = load_json(STORE, {})
@@ -505,9 +512,15 @@ def main_loop():
     pending, own_applies = {}, {}
     shared = resolve_shared_uuid(nvml, FILLER_ENV)
     last_state = ""
+    written = store_mtime()
     while True:
+        # the CLI (save/forget) writes the same file; take its version first,
+        # or the next daemon write would put the old copy back
+        if store_mtime() != written:
+            store = load_json(STORE, {})
         if tick(nvml, store, state, pending, own_applies, shared, time.time()):
             atomic_json(STORE, store)
+        written = store_mtime()
         snapshot = json.dumps(state, sort_keys=True)
         if snapshot != last_state:
             atomic_json(STATE, state)
