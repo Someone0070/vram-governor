@@ -1,5 +1,28 @@
 # Multi-GPU placement for the llama.cpp router
 
+## Per-GPU tuning presets
+
+Install `vram-gpu-presets` as `/usr/local/sbin/vram-gpu-presets`, its service
+file in `/etc/systemd/system/`, the `.pth` hook and
+`vram_gpu_preset_hook.py` in Python's system `dist-packages`, and
+`nvidia-smi-preset-shim` as `/usr/local/bin/nvidia-smi` (ahead of
+`/usr/bin`). Install the two scripts with mode `0755`. Enable
+`vram-gpu-presets.service`. The service stores presets by
+GPU UUID in `/etc/vram-governor/gpu-presets.json` (`VG_GPU_PRESETS`); its
+append-only history, recorder events, and restore state are
+`/var/lib/vram-governor/gpu-presets-history.jsonl`,
+`/var/lib/vram-governor/gpu-preset-events.jsonl` (`VG_GPU_PRESET_EVENTS`), and
+`/var/lib/vram-governor/gpu-presets-state.json`.
+
+Use `vram-gpu-presets show`, `save <uuid|all>`, `apply <uuid|all>`,
+`forget <uuid>`, and `history <uuid>` to inspect and manage presets. A preset
+starts empty. Set tuning with any tool: the NVML hook and nvidia-smi shim record
+successful setters immediately, and stable readable changes are saved after
+30 seconds. `forget <uuid>` removes that card's saved preset while retaining a
+history record. The daemon restores known cards at boot and when they return.
+For the LB-shared card selected by `FILLER_GPU` (or legacy `FILLER_PCI`), only
+the power limit is managed; LB jobs switch its clock profile independently.
+
 `vram-llama-placement` decides, before every llama-server start, whether each
 router model runs on the primary GPU or is split across all GPUs on the node.
 It reads the cards from llama.cpp itself (`llama-server --list-devices`), the

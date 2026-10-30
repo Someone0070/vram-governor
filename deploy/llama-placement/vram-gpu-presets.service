@@ -1,0 +1,12 @@
+[Unit]
+Description=Persist and restore per-GPU NVML presets
+After=nvidia-persistenced.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/vram-gpu-presets run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
