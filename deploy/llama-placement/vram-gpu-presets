@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""Keep NVIDIA tuning with its GPU UUID across resets and re-enumeration.
+
+The 2026-10-29 reboot reset the driver's tuning and the boot cap replaced the
+hand-tuned 3080 Ti limit. Setters are recorded as they happen; readable values
+also get captured after a stable interval so changes made by other tools persist.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+
+STORE = os.environ.get("VG_GPU_PRESETS", "/etc/vram-governor/gpu-presets.json")
+HISTORY = os.environ.get("VG_GPU_PRESETS_HISTORY", "/var/lib/vram-governor/gpu-presets-history.jsonl")
+EVENTS = os.environ.get("VG_GPU_PRESET_EVENTS", "/var/lib/vram-governor/gpu-preset-events.jsonl")
+STATE = os.environ.get("VG_GPU_PRESETS_STATE", "/var/lib/vram-governor/gpu-presets-state.json")
+FILLER_ENV = os.environ.get("FILLER_ENV", "/etc/vram-governor/gpu-filler.env")
+INTERVAL = 5
+STABLE_SECONDS = 30
+READ_FIELDS = ("power_limit_w", "core_offset_mhz", "mem_offset_mhz")
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError):
+        return default
+
+
+def atomic_json(path, value):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp = "%s.%d.%d.swap" % (path, os.getpid(), int(time.time() * 1000000))
+    try:
+        with open(tmp, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            previous = os.stat(path)
+            os.chmod(tmp, previous.st_mode & 0o7777)
+            if os.name != "nt":
+                try:
+                    os.chown(tmp, previous.st_uid, previous.st_gid)
+                except (AttributeError, OSError):
+                    pass
+        except OSError:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if os.name != "nt":
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass  # Directory fsync is unavailable on some supported platforms.
+
+
+def append_jsonl(path, value):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def record_change(store, history_path, uuid, field, value, source, now=None):
+    """Update one field and retain every actual change in append-only history."""
+    now = now or utc_now()
+    old_entry = store.get(uuid, {})
+    old = old_entry.get(field)
+    has_old = field in old_entry
+    if field.startswith("fans."):
+        fan = field.split(".", 1)[1]
+        fans_old = old_entry.get("fans") or {}
+        has_old = fan in fans_old
+        old = fans_old.get(fan)
+    if has_old and old == value:
+        return False
+    entry = dict(old_entry)
+    entry.setdefault("name", "")
+    if field.startswith("fans."):
+        fans = dict(entry.get("fans") or {})
+        fans[field.split(".", 1)[1]] = value
+        entry["fans"] = fans
+    else:
+        entry[field] = value
+    entry["saved_at"] = now
+    entry["source"] = source
+    store[uuid] = entry
+    append_jsonl(history_path, {"utc": now, "uuid": uuid, "field": field,
+                                "old": old, "new": value, "source": source})
+    return True
+
+
+def fold_events(store, history_path, events_path, offset, skip=None, folded=None):
+    """Fold complete recorder lines, persisting byte offset only after each line.
+    skip(uuid, field) drops an event (the LB-shared card's clock churn);
+    folded collects (uuid, field, value) of the events taken."""
+    try:
+        with open(events_path, "rb") as stream:
+            stream.seek(offset)
+            while True:
+                start = stream.tell()
+                line = stream.readline()
+                if not line or not line.endswith(b"\n"):
+                    break
+                try:
+                    event = json.loads(line.decode("utf-8"))
+                    uuid, field, value = event["uuid"], event["field"], event["value"]
+                    if not isinstance(uuid, str) or not uuid.startswith("GPU-"):
+                        raise ValueError("invalid GPU UUID")
+                except (ValueError, KeyError, TypeError, UnicodeError):
+                    offset = stream.tell()
+                    continue
+                if skip is None or not skip(uuid, field):
+                    record_change(store, history_path, uuid, field, value,
+                                  event.get("source", "recorder"), event.get("utc") or utc_now())
+                    if folded is not None:
+                        folded.append((uuid, field, value))
+                offset = stream.tell()
+            if stream.tell() < start:
+                return 0
+    except OSError:
+        pass
+    return offset
+
+
+def filler_uuid(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            values = {}
+            for line in stream:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    values[key.strip()] = value.strip().strip('"\'')
+        return values.get("FILLER_GPU") or values.get("FILLER_PCI", "")
+    except OSError:
+        return ""
+
+
+def is_shared(uuid, shared):
+    return bool(shared and (uuid == shared or (not shared.startswith("GPU-") and uuid.endswith(shared))))
+
+
+def is_first_sight(uuid, previous_present):
+    """A missing-to-present edge covers reboot, driver reload and bus dropouts."""
+    return uuid not in previous_present
+
+
+def should_restore(uuid, previous_present, store):
+    return is_first_sight(uuid, previous_present) and uuid in store
+
+
+def capture_stable(store, history_path, pending, uuid, values, baseline, now,
+                   own_until=0, stable_seconds=STABLE_SECONDS):
+    """Save changed readbacks only after the value remained stable long enough."""
+    for field, value in values.items():
+        saved_value = baseline.get(field)
+        key = (uuid, field)
+        if saved_value == value:
+            pending.pop(key, None)
+            continue
+        if key not in pending:
+            pending[key] = (now, value)
+            continue
+        since, previous = pending[key]
+        if previous != value:
+            pending[key] = (now, value)
+        elif now - since >= stable_seconds and now >= own_until:
+            record_change(store, history_path, uuid, field, value, "readback")
+            baseline[field] = value
+            pending.pop(key, None)
+    return pending
+
+
+def nvml_module():
+    import pynvml
+    pynvml.nvmlInit()
+    return pynvml
+
+
+def devices(nvml):
+    result = []
+    for index in range(nvml.nvmlDeviceGetCount()):
+        handle = nvml.nvmlDeviceGetHandleByIndex(index)
+        uuid = nvml.nvmlDeviceGetUUID(handle)
+        if isinstance(uuid, bytes):
+            uuid = uuid.decode()
+        name = nvml.nvmlDeviceGetName(handle)
+        if isinstance(name, bytes):
+            name = name.decode(errors="replace")
+        result.append({"uuid": uuid, "handle": handle, "name": name})
+    return result
+
+
+def readable_values(nvml, device, shared=False):
+    h, values = device["handle"], {}
+    try:
+        values["power_limit_w"] = nvml.nvmlDeviceGetPowerManagementLimit(h) / 1000.0
+    except Exception:
+        pass
+    if shared:
+        return values
+    for field, getter in (("core_offset_mhz", "nvmlDeviceGetGpcClkVfOffset"),
+                          ("mem_offset_mhz", "nvmlDeviceGetMemClkVfOffset")):
+        try:
+            values[field] = getattr(nvml, getter)(h)
+        except Exception:
+            pass
+    try:
+        count = nvml.nvmlDeviceGetNumFans(h)
+    except Exception:
+        count = 0
+    if count:
+        fans = {}
+        for fan in range(count):
+            try:
+                policy = nvml.nvmlDeviceGetFanControlPolicy_v2(h, fan)
+                manual = getattr(nvml, "NVML_FAN_POLICY_MANUAL", 1)
+                fans[str(fan)] = nvml.nvmlDeviceGetTargetFanSpeed(h, fan) if policy == manual else None
+            except Exception:
+                continue
+        values["fans"] = fans
+    return values
+
+
+def get_power_ceiling(nvml, h):
+    try:
+        current = nvml.nvmlDeviceGetPowerManagementLimit(h) / 1000.0
+        minimum, maximum = nvml.nvmlDeviceGetPowerManagementLimitConstraints(h)
+        return current, (minimum / 1000.0, maximum / 1000.0)
+    except Exception:
+        return None, (None, None)
+
+
+def apply_entry(nvml, device, entry, ceiling, shared=False, log=print):
+    """Apply in safety order. Every set failure is isolated and non-fatal."""
+    h, uuid = device["handle"], device["uuid"]
+    fields = ["power_limit_w"] if shared else ["power_limit_w", "core_offset_mhz", "mem_offset_mhz",
+        "graphics_lock_mhz", "memory_lock_mhz", "fans"]
+    for field in fields:
+        if field not in entry:
+            continue
+        value = entry[field]
+        try:
+            if field == "power_limit_w":
+                if value is None:
+                    continue
+                minimum, maximum = nvml.nvmlDeviceGetPowerManagementLimitConstraints(h)
+                safe_ceiling = ceiling
+                if safe_ceiling is None:
+                    safe_ceiling = nvml.nvmlDeviceGetPowerManagementLimit(h) / 1000.0
+                power = min(float(value), safe_ceiling, maximum / 1000.0)
+                if power < minimum / 1000.0:
+                    raise ValueError("minimum power constraint exceeds the boot ceiling")
+                if power != float(value):
+                    log("%s power_limit_w clamped %.3f -> %.3f W" % (uuid, value, power))
+                nvml.nvmlDeviceSetPowerManagementLimit(h, int(round(power * 1000)))
+                value = power
+            elif field == "core_offset_mhz":
+                nvml.nvmlDeviceSetGpcClkVfOffset(h, int(value))
+            elif field == "mem_offset_mhz":
+                nvml.nvmlDeviceSetMemClkVfOffset(h, int(value))
+            elif field == "graphics_lock_mhz" and value is not None:
+                nvml.nvmlDeviceSetGpuLockedClocks(h, int(value[0]), int(value[1]))
+            elif field == "memory_lock_mhz":
+                if value is None:
+                    nvml.nvmlDeviceResetMemoryLockedClocks(h)
+                else:
+                    nvml.nvmlDeviceSetMemoryLockedClocks(h, int(value[0]), int(value[1]))
+            elif field == "graphics_lock_mhz" and value is None:
+                nvml.nvmlDeviceResetGpuLockedClocks(h)
+            elif field == "fans" and value is not None:
+                for fan, speed in value.items():
+                    if speed is None:
+                        nvml.nvmlDeviceSetDefaultFanSpeed_v2(h, int(fan))
+                    else:
+                        try:
+                            nvml.nvmlDeviceSetFanControlPolicy_v2(h, int(fan), nvml.NVML_FAN_POLICY_MANUAL)
+                        except Exception:
+                            pass
+                        nvml.nvmlDeviceSetFanSpeed_v2(h, int(fan), int(speed))
+            elif field == "fans" and value is None:
+                try:
+                    count = nvml.nvmlDeviceGetNumFans(h)
+                except Exception:
+                    count = 0
+                for fan in range(count):
+                    nvml.nvmlDeviceSetDefaultFanSpeed_v2(h, fan)
+            log("%s applied %s=%s" % (uuid, field, value))
+        except Exception as error:
+            log("%s failed setting %s: %s" % (uuid, field, error))
+
+
+def verify_readback(nvml, device, entry, ceiling=None, shared=False, log=print):
+    """Report readable post-restore values; locked clocks cannot be queried here."""
+    values = readable_values(nvml, device, shared)
+    for field in READ_FIELDS + (("fans",) if not shared else ()):
+        if field in entry and field in values:
+            try:
+                expected = entry[field]
+                if field == "power_limit_w" and expected is not None:
+                    minimum, maximum = nvml.nvmlDeviceGetPowerManagementLimitConstraints(device["handle"])
+                    expected = min(float(expected),
+                        ceiling if ceiling is not None else float(expected), maximum / 1000.0)
+                    if expected < minimum / 1000.0:
+                        raise ValueError("minimum power constraint exceeds the boot ceiling")
+                    matches = abs(float(values[field]) - expected) < 0.001
+                else:
+                    matches = values[field] == expected
+                log("%s verify %s=%s expected=%s %s" %
+                    (device["uuid"], field, values[field], expected, "OK" if matches else "MISMATCH"))
+            except Exception as error:
+                log("%s verify %s failed: %s" % (device["uuid"], field, error))
+    return values
+
+
+def parse_smi_events(argv):
+    """Return (fields, id selector) for only tuning nvidia-smi invocations."""
+    field_flags = {"-pl": "power_limit_w", "--power-limit": "power_limit_w",
+        "-lgc": "graphics_lock_mhz", "--lock-gpu-clocks": "graphics_lock_mhz",
+        "-lmc": "memory_lock_mhz", "--lock-memory-clocks": "memory_lock_mhz",
+        "-rgc": "graphics_lock_mhz", "--reset-gpu-clocks": "graphics_lock_mhz",
+        "-rmc": "memory_lock_mhz", "--reset-memory-clocks": "memory_lock_mhz"}
+    fields, selector, i = [], None, 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg.startswith("--") and "=" in arg:
+            flag, inline = arg.split("=", 1)
+            if flag in field_flags:
+                fields.append((field_flags[flag], None if flag in ("--reset-gpu-clocks", "--reset-memory-clocks") else inline))
+                i += 1
+                continue
+        if arg in ("-i", "--id") and i + 1 < len(argv):
+            selector = argv[i + 1]
+            i += 2
+            continue
+        if arg in field_flags:
+            fields.append((field_flags[arg], None if arg in ("-rgc", "--reset-gpu-clocks", "-rmc", "--reset-memory-clocks") else (argv[i + 1] if i + 1 < len(argv) else None)))
+            if arg not in ("-rgc", "--reset-gpu-clocks", "-rmc", "--reset-memory-clocks") and i + 1 < len(argv):
+                i += 1
+        i += 1
+    return fields, selector
+
+
+def normalize_pci(value):
+    value = str(value).strip().lower()
+    if value.count(":") == 1:
+        value = "0000:" + value
+    domain, sep, rest = value.partition(":")
+    if not sep:
+        return value
+    try:
+        domain = "%04x" % int(domain, 16)
+    except ValueError:
+        pass
+    return domain + ":" + rest
+
+
+def resolve_shared_uuid(nvml, path):
+    configured = filler_uuid(path)
+    if not configured or configured.startswith("GPU-"):
+        return configured
+    try:
+        for device in devices(nvml):
+            pci = nvml.nvmlDeviceGetPciInfo(device["handle"]).busId
+            if isinstance(pci, bytes):
+                pci = pci.decode()
+            if normalize_pci(pci) == normalize_pci(configured):
+                return device["uuid"]
+    except Exception:
+        pass
+    return configured
+
+
+def event_targets(nvml, selector):
+    found = devices(nvml)
+    if selector is None:
+        return found
+    selectors = selector.split(",")
+    if len(selectors) > 1:
+        selected = []
+        for item in selectors:
+            selected.extend(event_targets(nvml, item.strip()))
+        return list({d["uuid"]: d for d in selected}.values())
+    if selector.startswith("GPU-"):
+        return [d for d in found if d["uuid"] == selector]
+    for d in found:
+        h = d["handle"]
+        try:
+            pci = nvml.nvmlDeviceGetPciInfo(h).busId
+            if isinstance(pci, bytes):
+                pci = pci.decode()
+            if normalize_pci(selector) == normalize_pci(pci) or selector == str(found.index(d)):
+                return [d]
+        except Exception:
+            if selector == str(found.index(d)):
+                return [d]
+    return []
+
+
+def nvidia_smi_record(argv, source="nvidia-smi"):
+    fields, selector = parse_smi_events(argv)
+    if not fields or os.environ.get("VG_GPU_PRESETS_INTERNAL"):
+        return
+    try:
+        nvml = nvml_module()
+        for device in event_targets(nvml, selector):
+            for field, raw in fields:
+                value = None
+                if raw is not None:
+                    if field == "power_limit_w":
+                        value = float(raw)  # nvidia-smi accepts watts
+                    else:
+                        import re
+                        nums = re.findall(r"-?\d+", raw)
+                        value = ([int(nums[0]), int(nums[1])] if len(nums) >= 2 else
+                                 [int(nums[0]), int(nums[0])] if nums else None)
+                append_jsonl(EVENTS, {"utc": utc_now(), "uuid": device["uuid"], "field": field,
+                                      "value": value, "source": source})
+    except Exception:
+        pass
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
+            return stream.read().strip()
+    except OSError:
+        return "windows-test"
+
+
+def tick(nvml, store, state, pending, own_applies, shared, now, log=print):
+    """One pass: fold recorded setters, restore cards seen for the first time,
+    capture stable readback changes. Returns True when the store changed.
+
+    The baseline is what the card last read back, never the stored preset:
+    after a restore that clamped the power or failed a set, the card differs
+    from the preset, and comparing against the store would save the driver
+    default over the preset 30 s later, the very loss this daemon prevents."""
+    before = json.dumps(store, sort_keys=True)
+    baselines = state.setdefault("baseline", {})
+    folded = []
+    state["event_offset"] = fold_events(
+        store, HISTORY, EVENTS, state.get("event_offset", 0),
+        skip=lambda uuid, field: is_shared(uuid, shared) and field != "power_limit_w",
+        folded=folded)
+    for uuid, field, value in folded:
+        base = baselines.setdefault(uuid, {})
+        if field.startswith("fans."):
+            fans = dict(base.get("fans") or {})
+            fans[field.split(".", 1)[1]] = value
+            base["fans"] = fans
+        elif field in READ_FIELDS:
+            base[field] = value
+    current = devices(nvml)
+    was_present = set(state.get("present", []))
+    for d in current:
+        uuid = d["uuid"]
+        shared_card = is_shared(uuid, shared)
+        if uuid not in state["ceilings"]:
+            ceiling, limits = get_power_ceiling(nvml, d["handle"])
+            state["ceilings"][uuid] = {"observed": ceiling, "constraints": limits}
+        if is_first_sight(uuid, was_present):
+            if uuid in store:
+                apply_entry(nvml, d, store[uuid], state["ceilings"][uuid]["observed"], shared_card, log)
+                own_applies[uuid] = now + STABLE_SECONDS
+                verify_readback(nvml, d, store[uuid], state["ceilings"][uuid]["observed"], shared_card, log)
+            baselines[uuid] = readable_values(nvml, d, shared_card)
+            continue
+        values = readable_values(nvml, d, shared_card)
+        capture_stable(store, HISTORY, pending, uuid, values,
+                       baselines.setdefault(uuid, dict(values)), now, own_applies.get(uuid, 0))
+        if uuid in store:
+            store[uuid]["name"] = d["name"]
+    state["present"] = sorted(d["uuid"] for d in current)
+    return json.dumps(store, sort_keys=True) != before
+
+
+def main_loop():
+    nvml = nvml_module()
+    store = load_json(STORE, {})
+    state = load_json(STATE, {})
+    if state.get("boot_id") != boot_id():
+        state = {"boot_id": boot_id(), "present": [], "event_offset": state.get("event_offset", 0), "ceilings": {}}
+    state.setdefault("ceilings", {})
+    pending, own_applies = {}, {}
+    shared = resolve_shared_uuid(nvml, FILLER_ENV)
+    last_state = ""
+    while True:
+        if tick(nvml, store, state, pending, own_applies, shared, time.time()):
+            atomic_json(STORE, store)
+        snapshot = json.dumps(state, sort_keys=True)
+        if snapshot != last_state:
+            atomic_json(STATE, state)
+            last_state = snapshot
+        time.sleep(INTERVAL)
+
+
+def select_devices(nvml, selector):
+    all_devices = devices(nvml)
+    if selector == "all":
+        return all_devices
+    return [d for d in all_devices if d["uuid"] == selector]
+
+
+def capture_one(nvml, device, store, source="manual"):
+    uuid = device["uuid"]
+    shared = is_shared(uuid, resolve_shared_uuid(nvml, FILLER_ENV))
+    values = readable_values(nvml, device, shared)
+    for field, value in values.items():
+        record_change(store, HISTORY, uuid, field, value, source)
+    if uuid in store:
+        store[uuid]["name"] = device["name"]
+    return values
+
+
+def cli(argv=None):
+    parser = argparse.ArgumentParser(prog="vram-gpu-presets")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("run")
+    sub.add_parser("show")
+    save = sub.add_parser("save"); save.add_argument("target")
+    forget = sub.add_parser("forget"); forget.add_argument("uuid")
+    apply = sub.add_parser("apply"); apply.add_argument("target")
+    history = sub.add_parser("history"); history.add_argument("uuid")
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        main_loop(); return 0
+    store = load_json(STORE, {})
+    if args.command == "show":
+        print(json.dumps(store, indent=2, sort_keys=True)); return 0
+    if args.command == "history":
+        try:
+            with open(HISTORY, encoding="utf-8") as stream:
+                rows = []
+                for line in stream:
+                    if line.strip():
+                        row = json.loads(line)
+                        if row.get("uuid") == args.uuid:
+                            rows.append(row)
+            print(json.dumps(rows, indent=2))
+        except OSError:
+            print("[]")
+        return 0
+    if args.command == "forget":
+        old = store.pop(args.uuid, None)
+        if old is not None:
+            append_jsonl(HISTORY, {"utc": utc_now(), "uuid": args.uuid, "field": "*", "old": old,
+                                  "new": None, "source": "forget"})
+            atomic_json(STORE, store)
+        return 0
+    nvml = nvml_module()
+    selected = select_devices(nvml, args.target)
+    if not selected:
+        print("No matching GPU UUID", file=sys.stderr); return 2
+    if args.command == "save":
+        for d in selected:
+            capture_one(nvml, d, store)
+        atomic_json(STORE, store)
+        return 0
+    state = load_json(STATE, {})
+    for d in selected:
+        ceiling = state.get("ceilings", {}).get(d["uuid"], {}).get("observed")
+        if ceiling is None:
+            ceiling, _ = get_power_ceiling(nvml, d["handle"])
+        apply_entry(nvml, d, store.get(d["uuid"], {}), ceiling,
+                    is_shared(d["uuid"], resolve_shared_uuid(nvml, FILLER_ENV)))
+    return 0
+
+
+if __name__ == "__main__":
+    if "--shim-record" in sys.argv:
+        nvidia_smi_record(sys.argv[sys.argv.index("--shim-record") + 1:])
+    else:
+        raise SystemExit(cli())
