@@ -242,7 +242,9 @@ def main():
     finally:
         if os.path.exists(archive):
             os.remove(archive)
-    units = miners()
+    # only miners hashing now: a miner whose card is gone (the 2080 Ti left
+    # the bus on 2026-10-29) restarts forever and would fail every canary
+    units = [(unit, env) for unit, env in miners() if active(unit) and api_port(env["MINER_CMD"]) and hashrate(api_port(env["MINER_CMD"])) > 0]
     if units:
         if not canary(directory, *units[0]):
             log(f"keeping {os.path.basename(current_dir)}; {os.path.basename(directory)} failed the canary")

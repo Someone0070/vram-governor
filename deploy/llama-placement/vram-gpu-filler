@@ -2,7 +2,7 @@
 """Run a background GPU job (a miner) on a card only while the LB leaves it idle.
 
 The filler command comes from /etc/vram-governor/gpu-filler.env (FILLER_CMD,
-FILLER_PCI, FILLER_RESUME_S). Twice a second:
+FILLER_GPU = the card's UUID (or legacy FILLER_PCI), FILLER_RESUME_S). Twice a second:
   - calibration running (autocal lock held, or quickcal alive): filler stopped,
     so measurements see the whole card;
   - a new llama-server child on this card (a model is loading): filler killed
@@ -90,14 +90,17 @@ def quickcal_benchmarking(proc="/proc"):
     return False
 
 
-def card_llama_pids(pci):
-    """PIDs of llama-server processes holding memory on this card."""
-    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_bus_id", "--format=csv,noheader"],
+def card_llama_pids(card):
+    """PIDs of llama-server processes holding memory on this card (a GPU
+    UUID, or a PCI address for old env files). The UUID stays with the card:
+    the 5090 moved 04:00.0 -> 05:00.0 -> 04:00.0 as cards came and went
+    (2026-10-28/29), and a stale FILLER_PCI made LB requests invisible."""
+    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_bus_id,gpu_uuid", "--format=csv,noheader"],
                          capture_output=True, text=True).stdout
     pids = set()
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) == 2 and parts[1].lower().endswith(pci.lower()):
+        if len(parts) == 3 and (parts[2] == card if card.startswith("GPU-") else parts[1].lower().endswith(card.lower())):
             try:
                 with open(f"/proc/{parts[0]}/comm") as f:
                     if "llama" in f.read():
@@ -160,9 +163,9 @@ def run_hook(command, what):
         log(f"{what} hook failed: {error}")
 
 
-def restore_stock_clocks(pci):
+def restore_stock_clocks(card):
     """Driver default clocks for LB work, whatever the mining profile did."""
-    target = ["-i", f"00000000:{pci}"] if pci else []
+    target = ["-i", card if card.startswith("GPU-") else f"00000000:{card}"] if card else []
     for flag in ("-rgc", "-rmc"):
         subprocess.run(["nvidia-smi", *target, flag], capture_output=True, timeout=15)
 
@@ -171,7 +174,7 @@ def main():
     cfg = load_env(ENV)
     cmd = shlex.split(cfg["FILLER_CMD"])
     on_start, on_stop = cfg.get("FILLER_ON_START", ""), cfg.get("FILLER_ON_STOP", "")
-    pci = cfg.get("FILLER_PCI", "")
+    pci = cfg.get("FILLER_GPU") or cfg.get("FILLER_PCI", "")  # FILLER_GPU=GPU-<uuid> preferred
     resume_s = float(cfg.get("FILLER_RESUME_S", "30"))
     proc, frozen, idle_since, known = None, False, time.time(), set()
 
