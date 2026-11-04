@@ -39,6 +39,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.request
 
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
@@ -52,6 +53,7 @@ SERVER = os.environ.get("VG_LLAMA_SERVER", "/root/llama.cpp-mixed/build/bin/llam
 UNIT_DIR = "/etc/systemd/system"
 # zz- sorts last: an older routes.conf drop-in kept stale device maps winning
 SPEECH_DROPIN = "/etc/systemd/system/vram-governor-speech.service.d/zz-gpu-devices.conf"
+COMFY_DROPIN = "/etc/systemd/system/comfyui.service.d/zz-gpu-device.conf"
 MARK = "created by vram-gpu-onboard"
 BASE_SLOTS = 60  # legacy minimum; allocation grows with discovered routes
 DRY = "--dry-run" in sys.argv
@@ -68,6 +70,11 @@ Environment=LD_LIBRARY_PATH=/root/llama.cpp-mixed/build/bin
 # placement numbers CUDA devices in PCI bus order; llama-server must too
 # (default is fastest first, which differs once cards are mixed)
 Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+# 2026-10-28: CPU sampling and RAM prompt-cache thrash were measured bottlenecks.
+Environment=LLAMA_ARG_BACKEND_SAMPLING=1
+Environment=LLAMA_ARG_CACHE_RAM=0
+# Keep PTX JIT artifacts across router restarts; populated only for CUDA routes.
+{cuda_cache_env}
 Environment=VG_LLAMA_ROLE={role}
 Environment=VG_LLAMA_ROLE_MODELS_DIR=/etc/vram-governor/llama-models-{role}
 Environment=VG_LLAMA_PRESETS=/etc/vram-governor/llama-presets-{role}.ini
@@ -480,6 +487,87 @@ def speech_device_dropin(gpus, table, cuda_devices=None, vulkan_devices=None):
             f"Environment=VG_VULKAN_DEVICES={vulkan}\n")
 
 
+def comfy_device_dropin(agent, available_gpus, table):
+    """Bind ComfyUI to its stable card; 2026-10-28 showed shared visibility was unsafe."""
+    comfy = agent.get("comfyui") or {}
+    index = comfy.get("accelerator_index")
+    for pci, vendor, _, uuid in available_gpus:
+        stable_index = table.get(uuid_key(uuid), table.get(pci))
+        if stable_index == index:
+            if vendor != "nvidia" or not uuid:
+                return None, f"ComfyUI card gpu{index} is not a CUDA device; leaving its drop-in unchanged"
+            return ("[Service]\n"
+                    f"Environment=CUDA_VISIBLE_DEVICES={uuid_key(uuid)}\n"), None
+    return None, f"ComfyUI card gpu{index} is absent or reserved; leaving its drop-in unchanged"
+
+
+def comfy_queue_empty(url="http://127.0.0.1:8188/queue"):
+    """Unknown Comfy queue state is busy: do not interrupt submitted work."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            queue = json.load(response)
+        return not queue.get("queue_running") and not queue.get("queue_pending")
+    except Exception:
+        return False
+
+
+def update_device_accelerator_indexes(agent_text, devices_to_indexes):
+    """Refresh only the legacy device-name map used by capability placement."""
+    lines = agent_text.splitlines(keepends=True)
+    blocks, _ = agent_blocks([line.rstrip("\n") for line in lines])
+    mapping = "{" + ", ".join(f"{name}: {index}" for name, index in sorted(devices_to_indexes.items())) + "}"
+    changed = False
+    for start, end, _ in reversed(blocks):
+        existing = next((i for i in range(start + 1, end)
+                         if re.match(r"\s+device_accelerator_indexes:", lines[i])), None)
+        if not devices_to_indexes:
+            if existing is not None:
+                del lines[existing]
+                changed = True
+            continue
+        indent = re.match(r"\s*", lines[start]).group(0) + "  "
+        desired = f"{indent}device_accelerator_indexes: {mapping}\n"
+        if existing is not None:
+            if lines[existing] != desired:
+                lines[existing] = desired
+                changed = True
+        else:
+            lines.insert(start + 1, desired)
+            changed = True
+    return "".join(lines), changed
+
+
+def remove_llama_tunnel_dependencies(text):
+    """Keep disabled routers out of the tunnel service's boot dependency graph."""
+    changed = False
+    output = []
+    for line in text.splitlines(keepends=True):
+        match = re.match(r"^(\s*(?:Wants|After)=)(.*?)(\r?\n)?$", line)
+        if not match:
+            output.append(line)
+            continue
+        units = match.group(2).split()
+        retained = [unit for unit in units if not re.match(r"llama-.*\.service$", unit)]
+        if len(retained) != len(units):
+            changed = True
+            if retained:
+                output.append(match.group(1) + " ".join(retained) + (match.group(3) or ""))
+            elif match.group(3):
+                output.append(match.group(1).rstrip() + match.group(3))
+        else:
+            output.append(line)
+    return "".join(output), changed
+
+
+def router_device_environment(devices):
+    vulkan_only = all(device.startswith("Vulkan") for device in devices)
+    env = "/usr/bin/env CUDA_VISIBLE_DEVICES= " if vulkan_only else ""
+    cuda_cache_env = ("Environment=CUDA_CACHE_MAXSIZE=4294967296\n"
+                      "Environment=CUDA_CACHE_PATH=/var/cache/cuda-jit") if any(
+                          device.startswith("CUDA") for device in devices) else ""
+    return env, cuda_cache_env
+
+
 def update_agent_gpu_bindings(agent_text, agent, present_ids):
     """Move legacy single-card Comfy/speech process bindings onto a present stable ID."""
     if not present_ids:
@@ -623,7 +711,7 @@ def agent_blocks(lines):
     end = next((i for i in range(start + 1, len(lines)) if lines[i] and not lines[i].startswith((" ", "-", "#"))), len(lines))
     blocks, current = [], None
     for i in range(start + 1, end):
-        if lines[i].startswith("  - id:"):
+        if re.match(r"^(?: {2}| {4})- id:", lines[i]):
             if current is not None:
                 blocks.append(current)
             current = [i, i + 1, None]
@@ -686,6 +774,15 @@ def main():
     import yaml
     agent_text = open(AGENT).read()
     agent = yaml.safe_load(agent_text)
+    speech_targets = agent.get("process_vram_targets") or []
+    if isinstance(speech_targets, dict):
+        speech_targets = speech_targets.values()
+    for target in speech_targets:
+        if isinstance(target, dict) and str(target.get("unit", "")).endswith("vram-governor-speech.service"):
+            accelerator_id = target.get("accelerator_id", "")
+            match = re.search(r"-gpu(\d+)$", accelerator_id)
+            if match and f"gpu{match.group(1)}" not in set(index_of):
+                log(f"WARNING: speech target card {accelerator_id} is absent or reserved; speech will not be bound to it")
     speech_dropin = speech_device_dropin(available_gpus, table)
     try:
         with open(SPEECH_DROPIN, encoding="utf-8") as current:
@@ -699,10 +796,33 @@ def main():
     servers = (agent.get("llamacpp") or {}).get("servers") or []
     prefix = servers[0]["id"] if servers else agent.get("node_name", "node") + "-llm"
     tunnel_text = open(TUNNEL).read() if os.path.exists(TUNNEL) else ""
+    tunnel_text, tunnel_dependencies_changed = remove_llama_tunnel_dependencies(tunnel_text)
     agent_text, agent_gpu_bindings_changed = update_agent_gpu_bindings(agent_text, agent, set(index_of))
     if agent_gpu_bindings_changed:
         agent = yaml.safe_load(agent_text)
-    restart_agent, restart_tunnel = agent_gpu_bindings_changed, False
+    restart_agent, restart_tunnel = agent_gpu_bindings_changed, tunnel_dependencies_changed
+    comfy_text, comfy_error = comfy_device_dropin(agent, available_gpus, table)
+    restart_comfy, comfy_dropin_changed = False, False
+    if comfy_error:
+        log("WARNING: " + comfy_error)
+    elif comfy_text is not None:
+        try:
+            with open(COMFY_DROPIN, encoding="utf-8") as current:
+                comfy_changed = current.read() != comfy_text
+        except OSError:
+            comfy_changed = True
+        if comfy_changed:
+            comfy_dropin_changed = True
+            if not DRY:
+                os.makedirs(os.path.dirname(COMFY_DROPIN), exist_ok=True)
+            write(COMFY_DROPIN, comfy_text)
+            if DRY:
+                restart_comfy = True
+                log("--- would restart comfyui.service only when queue_running and queue_pending are empty")
+            elif comfy_queue_empty():
+                restart_comfy = True
+            else:
+                log("ComfyUI queue is non-empty or unavailable; drop-in updated for next start without restarting")
     command_state_path = agent.get("command_state_path", "")
     runtime_state_path = command_state_path + ".runtime-targets.json" if os.path.isabs(command_state_path) else ""
     runtime_state_changed = False
@@ -747,6 +867,7 @@ def main():
     pci_present = set(index_of)
     absent, unresolved_roles = classify_role_cards(roles, pci_present, gpu_to_device)
     enabled_units, disabled_units = [], []
+    router_templates_changed = False
     for role, cards_of_role in sorted(roles.items()):
         if role in absent:
             if role in units:
@@ -771,6 +892,30 @@ def main():
             public = None
             if not recheck or role in old_absent:
                 enabled_units.append(unit)
+            if units[role][2]:
+                router_env, cuda_cache_env = router_device_environment(devices_of_role)
+                if cuda_cache_env:
+                    if DRY and not os.path.isdir("/var/cache/cuda-jit"):
+                        log("--- would create /var/cache/cuda-jit")
+                    elif not DRY:
+                        os.makedirs("/var/cache/cuda-jit", exist_ok=True)
+                names = [next((n for p, v, n, u in available_gpus if table.get(uuid_key(u), table.get(p)) == i), f"gpu{i}") for i in indexes]
+                label = (names[0] + " only") if len(names) == 1 else " + ".join(names) + " (models split across cards)"
+                desired_unit = UNIT.format(label=label, role=role, port=port,
+                                            env=router_env,
+                                            cuda_cache_env=cuda_cache_env)
+                try:
+                    with open(os.path.join(UNIT_DIR, unit), encoding="utf-8") as current:
+                        unit_changed = current.read() != desired_unit
+                except OSError:
+                    unit_changed = True
+                if unit_changed:
+                    # Applies at the router's next start, never by restarting it
+                    # here: a new llama-server process makes the GPU filler stop
+                    # the node's miner (2026-11-04: "dont disturb the mining").
+                    write(os.path.join(UNIT_DIR, unit), desired_unit)
+                    router_templates_changed = True
+                    log(f"{unit}: template updated; takes effect at its next start")
         else:
             if recheck:
                 continue
@@ -780,10 +925,17 @@ def main():
                 continue
             port, public = 8200 + slot, 9470 + slot
             unit = f"llama-{role}.service"
-            vulkan_only = all(d.startswith("Vulkan") for d in devices_of_role)
+            router_env, cuda_cache_env = router_device_environment(devices_of_role)
+            if cuda_cache_env:
+                if DRY:
+                    log("--- would create /var/cache/cuda-jit")
+                else:
+                    os.makedirs("/var/cache/cuda-jit", exist_ok=True)
             names = [next((n for p, v, n, u in available_gpus if table.get(uuid_key(u), table.get(p)) == i), f"gpu{i}") for i in indexes]
             label = (names[0] + " only") if len(names) == 1 else " + ".join(names) + " (models split across cards)"
-            write(os.path.join(UNIT_DIR, unit), UNIT.format(label=label, role=role, port=port, env="/usr/bin/env CUDA_VISIBLE_DEVICES= " if vulkan_only else ""))
+            write(os.path.join(UNIT_DIR, unit), UNIT.format(label=label, role=role, port=port,
+                                                            env=router_env,
+                                                            cuda_cache_env=cuda_cache_env))
             units[role] = (unit, port, True)
             new_units.append(unit)
         if str(port) not in agent_ports and public is not None:
@@ -820,6 +972,11 @@ def main():
                 tunnel_text = re.sub(r"(\S+@\S+)\s*$", forward + r" \1", tunnel_text.rstrip("\n"), count=1, flags=re.M) + "\n"
                 restart_tunnel = True
     roles["_absent_cards"] = absent
+    devices_to_indexes = {device: index_of[identity] for identity, device in gpu_to_device.items()}
+    agent_text, device_maps_changed = update_device_accelerator_indexes(agent_text, devices_to_indexes)
+    if device_maps_changed:
+        log("refreshed llamacpp device_accelerator_indexes from current PCI matched devices")
+        restart_agent = True
     if (changed_roles and not recheck) or absent != old_absent:
         if changed_roles and os.path.exists(ROLES) and not DRY and not os.path.exists(ROLES + ".bak"):
             import shutil
@@ -830,7 +987,7 @@ def main():
         write(AGENT, agent_text, 0o640)
     if restart_tunnel:
         write(TUNNEL, tunnel_text)
-    if DRY or not (new_units or removed_units or enabled_units or disabled_units or restart_agent or restart_tunnel or restart_speech or changed_roles):
+    if DRY or not (new_units or removed_units or enabled_units or disabled_units or router_templates_changed or restart_agent or restart_tunnel or restart_speech or comfy_dropin_changed or changed_roles):
         log("nothing to change" if not DRY else "dry run done")
         return
     subprocess.run(["systemctl", "daemon-reload"], check=False)
@@ -844,6 +1001,8 @@ def main():
         subprocess.run(["systemctl", "restart", "vram-governor-node-agent"], check=False)
     if restart_speech:
         subprocess.run(["systemctl", "restart", "vram-governor-speech"], check=False)
+    if restart_comfy:
+        subprocess.run(["systemctl", "restart", "comfyui.service"], check=False)
     if new_cards and not recheck:
         # Measure the new card (and the card sets it makes possible) when the
         # routers are idle; quickcal adds the multi-GPU routes worth keeping.
