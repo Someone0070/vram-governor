@@ -633,7 +633,7 @@ def confirmed_flash_attn_record(on, off, needed):
     return record
 
 
-def confirm_flash_attn_probe(path, preset, options, port, capacities):
+def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=False):
     """Validate and time a confirmed preset with its requested attention mode.
 
     P.loads_on_gpus enforces the normal buffer/headroom check. The live server
@@ -685,6 +685,18 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities):
             return {"fits": False, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]), "reason": "server not healthy"}
         timings = _post(port, "/completion", {"prompt": _prompt(512, 99), "n_predict": 8, "cache_prompt": False}, timeout=600)["timings"]
         short = _post(port, "/completion", {"prompt": _prompt(128, 128), "n_predict": 128, "cache_prompt": False}, timeout=600)["timings"]
+        outputs = []
+        served_tps = 0.0
+        if speckv:
+            prompts = [_prompt(96 + i * 7, 41 + i) for i in range(int(preset["parallel"]))]
+            def request(prompt):
+                return _post(port, "/completion", {"prompt": prompt, "n_predict": 24, "temperature": 0,
+                                                    "cache_prompt": False}, timeout=600)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(prompts)) as executor:
+                replies = list(executor.map(request, prompts))
+            served_tps = sum(reply.get("timings", {}).get("predicted_per_second", 0.0) for reply in replies)
+            quality_prompts = [_prompt(96 + i * 7, 41 + i) for i in range(4)]
+            outputs = [request(prompt).get("content", "") for prompt in quality_prompts]
         gtt_after, vram_full = amd_memory()
         spilled = gtt_after - gtt_before
         time.sleep(0.5)  # allow the stderr reader to collect buffer-size lines
@@ -696,7 +708,8 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities):
         return {"fits": True, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]),
                 "prompt_per_second": timings.get("prompt_per_second", 0.0),
                 "predicted_per_second": timings.get("predicted_per_second", 0.0),
-                "probe": timings, "short_probe": short}
+                "probe": timings, "short_probe": short,
+                **({"served_tps": served_tps, "greedy_outputs": outputs} if speckv else {})}
     except Exception as error:
         return {"fits": False, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]),
                 "reason": f"request probe failed: {error}"}
@@ -1243,7 +1256,136 @@ def calibration_record_current(record, build, pool_version):
             (not record.get("skip") or "pool" in record or record.get("pool_version") == pool_version))
 
 
-def plan(missing_only, only):
+def speckv_enabled(argv=None, environ=None):
+    argv = sys.argv if argv is None else argv
+    environ = os.environ if environ is None else environ
+    return environ.get("QUICKCAL_SPECKV") == "1" or "--speckv" in argv
+
+
+def speckv_record_current(record):
+    """New opt-in work is pending until cache and draft decisions are recorded."""
+    return all(key in record for key in ("cache-type-k", "cache-type-v", "speckv_probe", "draft_probe"))
+
+
+def tokenizer_signature(meta):
+    """Use GGUF tokenizer identity, never the human-readable model name."""
+    keys = ("tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens")
+    signature = []
+    for key in keys:
+        value = meta.get(key)
+        if isinstance(value, list):
+            value = tuple(value)
+        signature.append(value)
+    return tuple(signature) if any(value is not None for value in signature) else None
+
+
+def tokenizer_compatible(target_meta, draft_meta):
+    target, draft = tokenizer_signature(target_meta), tokenizer_signature(draft_meta)
+    return target is not None and draft is not None and target == draft
+
+
+def choose_speckv_candidate(candidates, baseline="f16"):
+    """Choose by aggregate served throughput; failed quality/load probes lose."""
+    eligible = [item for item in candidates if item.get("fits") and item.get("quality_ok", True)]
+    if not eligible:
+        return next((item for item in candidates if item.get("cache_type") == baseline), None)
+    return max(eligible, key=lambda item: item.get("served_tps", item.get("jobs_per_min", 0)))
+
+
+def choose_draft_probe(without, with_draft):
+    if with_draft and with_draft.get("fits") and with_draft.get("served_tps", 0) > (without or {}).get("served_tps", 0):
+        return with_draft
+    return without
+
+
+def publish_speckv_probe(model, probe):
+    document, path = PROGRESS.get("document"), PROGRESS.get("path")
+    if not document or not path:
+        return
+    row = next((item for item in document.get("models", []) if item.get("model") == model), None)
+    if row is None:
+        return
+    lock = globals().get("progress_lock")
+    if lock:
+        with lock:
+            row.setdefault("result", {})["speckv_probe"] = probe
+            write_progress_document(path, document)
+    else:
+        row.setdefault("result", {})["speckv_probe"] = probe
+        write_progress_document(path, document)
+
+
+def measure_speckv(path, model, preset, options, port, capacities, measured, pool, slots, needed, models):
+    """Confirm cache candidates at the pool/slot count each cache type supports,
+    then compare an external draft on the winning cache preset."""
+    meta = P.read_gguf_metadata(path)
+    curve = measured.get("curve", [])
+    f16_kv = P.kv_cache_bytes(meta, max(needed, pool), "f16", "f16")
+    probes = []
+    for cache_type in ("f16", "q8_0"):
+        kv = P.kv_cache_bytes(meta, max(needed, pool), cache_type, cache_type)
+        candidate_pool = int(pool * (f16_kv / max(1, kv))) if pool else 0
+        candidate_pool = max(min(needed, pool), candidate_pool)
+        candidate_slots = max(1, choose_slots(curve, candidate_pool) if curve else slots)
+        candidate = dict(preset, **{"cache-type-k": cache_type, "cache-type-v": cache_type,
+                                    "ctx-size": str(candidate_pool), "parallel": str(candidate_slots)})
+        result = confirm_flash_attn_probe(path, candidate, options, port, capacities, speckv=True) if candidate_pool else {"fits": False}
+        item = {"cache_type": cache_type, "fits": result.get("fits", False), "pool": candidate_pool,
+                "slots": candidate_slots, "served_tps": result.get("served_tps", 0), "probe": result}
+        probes.append(item)
+        publish_speckv_probe(model, {"candidates": probes, "current": cache_type})
+        print(f"  speckv {model} cache {cache_type}: {item['served_tps']:.1f} aggregate tok/s, "
+              f"pool {candidate_pool} x{candidate_slots}, {'fit' if item['fits'] else result.get('reason', 'failed')}", flush=True)
+    winner = choose_speckv_candidate(probes)
+    if winner and winner["cache_type"] == "q8_0" and winner.get("fits"):
+        q4_kv = P.kv_cache_bytes(meta, max(needed, pool), "q4_0", "q4_0")
+        q4_pool = max(min(needed, pool), int(pool * (f16_kv / max(1, q4_kv))))
+        q4 = dict(preset, **{"cache-type-k": "q4_0", "cache-type-v": "q4_0",
+                             "ctx-size": str(q4_pool),
+                             "parallel": str(max(1, choose_slots(curve, q4_pool) if curve else slots))})
+        result = confirm_flash_attn_probe(path, q4, options, port, capacities, speckv=True)
+        baseline_outputs = next((p["probe"].get("greedy_outputs", []) for p in probes if p["cache_type"] == "f16"), [])
+        quality_ok = bool(result.get("greedy_outputs")) and result.get("greedy_outputs") == baseline_outputs
+        item = {"cache_type": "q4_0", "fits": result.get("fits", False), "quality_ok": quality_ok,
+                "pool": int(q4["ctx-size"]), "slots": int(q4["parallel"]),
+                "served_tps": result.get("served_tps", 0), "probe": result}
+        probes.append(item)
+        publish_speckv_probe(model, {"candidates": probes, "current": "q4_0"})
+        print(f"  speckv {model} cache q4_0: {item['served_tps']:.1f} aggregate tok/s, quality "
+              f"{'pass' if quality_ok else 'reject'}, {'fit' if item['fits'] else 'failed'}", flush=True)
+        winner = choose_speckv_candidate(probes)
+    winner = winner or next((p for p in probes if p["cache_type"] == "f16"), {})
+    cache_preset = dict(preset, **{"cache-type-k": winner.get("cache_type", "f16"),
+                                  "cache-type-v": winner.get("cache_type", "f16"),
+                                  "ctx-size": str(winner.get("pool", pool)),
+                                  "parallel": str(winner.get("slots", slots))})
+    draft_probe = {"skipped": True, "reason": "no tokenizer-compatible draft"}
+    for draft_name, draft_path in models.items():
+        if draft_path == path or os.path.getsize(draft_path) >= os.path.getsize(path):
+            continue
+        try:
+            draft_meta = P.read_gguf_metadata(draft_path)
+        except Exception:
+            continue
+        if not tokenizer_compatible(meta, draft_meta):
+            continue
+        without = confirm_flash_attn_probe(path, cache_preset, options, port, capacities, speckv=True)
+        with_preset = dict(cache_preset, **{"model-draft": draft_path, "draft-max": "4", "draft-min": "1", "draft-p-min": "0.8"})
+        with_draft = confirm_flash_attn_probe(path, with_preset, options, port, capacities, speckv=True)
+        winner_draft = choose_draft_probe(without, with_draft)
+        draft_probe = {"draft": draft_path, "params": {"draft-max": "4", "draft-min": "1", "draft-p-min": "0.8"},
+                       "without": without, "with": with_draft, "kept": winner_draft is with_draft}
+        publish_speckv_probe(model, {"cache_candidates": probes, "draft_probe": draft_probe})
+        print(f"  speckv {model} draft {draft_name}: {with_draft.get('served_tps', 0):.1f} vs "
+              f"{without.get('served_tps', 0):.1f} aggregate tok/s; {'kept' if draft_probe['kept'] else 'rejected'}", flush=True)
+        break
+    chosen = dict(cache_preset)
+    if draft_probe.get("kept"):
+        chosen.update({"model-draft": draft_probe["draft"], **draft_probe["params"]})
+    return chosen, {"candidates": probes, "winner": winner.get("cache_type", "f16")}, draft_probe
+
+
+def plan(missing_only, only, require_speckv=False):
     """(work, cards, roles, routes): the runs each model needs on each route;
     routes maps every multi-GPU role measured to its cards."""
     base = configparser.ConfigParser(interpolation=None, strict=False)
@@ -1315,7 +1457,7 @@ def plan(missing_only, only):
             # A route judged and refused keeps a {"skip": true} record.
             def current(role):
                 record = existing.get(P.role_key(role, model, path, cards, sets.get(role))) or {}
-                return calibration_record_current(record, build, POOL_VERSION)
+                return calibration_record_current(record, build, POOL_VERSION) and (not require_speckv or speckv_record_current(record))
             single = [c for c in single if c["device"] not in single_roles or not current(single_roles[c["device"]])]
             multi = {role: configs for role, configs in multi.items() if not current(role)}
             if not single and not multi:
@@ -1407,7 +1549,8 @@ def main():
             sys.exit("no readable model files in the configured model list")
         print_simulated_timeline(sizes)
         return
-    work, cards, roles, routes = plan(missing_only, only)
+    speckv = speckv_enabled()
+    work, cards, roles, routes = plan(missing_only, only, speckv)
     progress["cards"] = sorted(device for device, _ in cards)
     progress["routes"] = [{"route": role, "devices": devices} for role, devices in routes.items()]
     progress["models"] = [{"model": model, "placement": sorted(set([c["device"] for c in single] + [d for group in multi.values() for c in group for d in c["device"].split(",")])), "devices": sorted(set([d for d in [c["device"] for c in single] + [c["device"] for group in multi.values() for c in group] for d in d.split(",")])), "phase": "queued", "progress": 0} for model, _, _, _, single, multi in work]
@@ -1715,13 +1858,47 @@ def main():
                 flash_record = confirmed_flash_attn_record(flash_on, flash_off, needed)
                 selected_flash_attn = flash_record.get("flash-attn")
                 chosen_probe = {"on": flash_on, "off": flash_off}.get(selected_flash_attn) or {}
+                speckv_fields = {}
+                prior_speckv = results.get(key, {})
+                if not speckv:
+                    speckv_fields = {field: prior_speckv[field] for field in
+                                     ("cache-type-k", "cache-type-v", "speckv_probe", "draft_probe", "model-draft", "draft-max", "draft-min", "draft-p-min")
+                                     if field in prior_speckv}
+                if speckv and pool:
+                    speckv_preset = dict(flash_on_preset)
+                    if selected_flash_attn:
+                        speckv_preset["flash-attn"] = selected_flash_attn
+                    speckv_preset.update({"ctx-size": str(chosen_probe.get("pool", pool)),
+                                          "parallel": str(chosen_probe.get("slots", score["slots"]))})
+                    chosen_speckv, cache_probe, draft_probe = measure_speckv(
+                        path, model, speckv_preset, options, port, capacities, measured,
+                        chosen_probe.get("pool", pool), chosen_probe.get("slots", score["slots"]), needed, P.models())
+                    pool = int(chosen_speckv.get("ctx-size", pool))
+                    speckv_fields = {"cache-type-k": chosen_speckv.get("cache-type-k", "f16"),
+                                     "cache-type-v": chosen_speckv.get("cache-type-v", "f16"),
+                                     "speckv_probe": cache_probe, "draft_probe": draft_probe}
+                    selected_slots = max(1, int(chosen_speckv.get("parallel", score["slots"])))
+                    # the winner's measured aggregate rate; the chosen preset itself
+                    # carries no measurement
+                    if draft_probe.get("kept"):
+                        selected_tgn = draft_probe["with"].get("served_tps") or score["tgN"]
+                    else:
+                        selected_tgn = next((c.get("served_tps") for c in cache_probe["candidates"]
+                                             if c.get("cache_type") == cache_probe["winner"]), 0) or score["tgN"]
+                    selected_per_stream = selected_tgn / selected_slots if selected_tgn else 0
+                    selected_seconds = selected_slots * 1024 / measured["pp"] + 192 / selected_per_stream if measured["pp"] and selected_per_stream else 0
+                    # per second, like jobs=score["jobs_per_min"] / 60 below
+                    selected_jobs = selected_slots / selected_seconds if selected_seconds else 0.0
+                    for draft_key in ("model-draft", "draft-max", "draft-min", "draft-p-min"):
+                        if draft_key in chosen_speckv:
+                            speckv_fields[draft_key] = chosen_speckv[draft_key]
                 confirmed[key] = dict(config, build=build, projector=bool(P.mmproj_path(path)), projector_device=projector_device(config) if P.mmproj_path(path) else "",
-                                      pool=chosen_probe.get("pool", pool), slots=chosen_probe.get("slots", score["slots"]), tg1=measured["tg1"], pp=measured["pp"], tgN=score["tgN"], curve=measured.get("curve", []),
+                                      pool=pool if speckv else chosen_probe.get("pool", pool), slots=int(chosen_speckv.get("parallel", score["slots"])) if speckv and pool else chosen_probe.get("slots", score["slots"]), tg1=measured["tg1"], pp=measured["pp"], tgN=selected_tgn if speckv and pool else score["tgN"], curve=measured.get("curve", []), **speckv_fields,
                                       **flash_record,
                                       sweep_limit=measured.get("sweep_limit", 1), stream_limit=measured.get("stream_limit", SERVER_SLOTS),
                                       stream_cap=measured.get("stream_cap", SERVER_SLOTS),
                                       reason=measured.get("reason", ""), stop=measured.get("stop", "server error"),
-                                      jobs=score["jobs_per_min"] / 60, run_s=measured.get("run_s")) if pool else None
+                                      jobs=selected_jobs if speckv and pool else score["jobs_per_min"] / 60, run_s=measured.get("run_s")) if pool else None
             record = confirmed[key]
             label = config["device"] + (" " + config["tensor-split"] if config.get("tensor-split") else "")
             print(f"| {model} | {route} | {label} | {record['pool'] if record else ''} | {record['slots'] if record else ''} | {measured['tg1']:.1f} | {measured['pp']:.0f} | {record['jobs'] * 60 if record else 0:.1f} | {'✅' if record and record['pool'] >= needed else '❌'} |", flush=True)

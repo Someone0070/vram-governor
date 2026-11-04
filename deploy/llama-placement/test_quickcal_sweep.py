@@ -15,7 +15,8 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
          "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory", "log_memory", "overcommitted",
          "choose_flash_attn", "prefetch_room", "served_jobs_per_min", "select_confirm_flash_attn", "confirmed_flash_attn_record",
-         "flash_attn_curve_point", "calibration_record_current"}
+         "flash_attn_curve_point", "calibration_record_current", "speckv_enabled", "speckv_record_current",
+         "tokenizer_signature", "tokenizer_compatible", "choose_speckv_candidate", "choose_draft_probe"}
 patterns = {"_BUFFER", "_CLIP", "_KV_HEADER", "_N_SWA"}
 module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
                           or isinstance(node, ast.Assign) and any(getattr(t, "id", None) in patterns for t in node.targets)], type_ignores=[])
@@ -101,6 +102,43 @@ class SweepTests(unittest.TestCase):
             {"predicted_per_second": 10, "prompt_per_second": 100},
             {"predicted_per_second": 11, "prompt_per_second": 110},
         ], "off"), {"concurrency": 2, "flash-attn": "off", "tg": 21, "pp": 210})
+
+    def test_speckv_is_opt_in_and_pending_only_when_enabled(self):
+        record = {"build": "same", "curve": [{}]}
+        self.assertFalse(quickcal.speckv_enabled([], {}))
+        self.assertTrue(quickcal.speckv_enabled(["quickcal", "--speckv"], {}))
+        self.assertTrue(quickcal.speckv_enabled([], {"QUICKCAL_SPECKV": "1"}))
+        self.assertFalse(quickcal.speckv_record_current(record))
+        current = {**record, "cache-type-k": "f16", "cache-type-v": "f16", "speckv_probe": [], "draft_probe": {"skipped": True}}
+        self.assertTrue(quickcal.speckv_record_current(current))
+
+    def test_speckv_winner_uses_throughput_and_rejects_quality_failure(self):
+        candidates = [
+            {"cache_type": "f16", "fits": True, "served_tps": 100},
+            {"cache_type": "q8_0", "fits": True, "served_tps": 120},
+            {"cache_type": "q4_0", "fits": True, "quality_ok": False, "served_tps": 160},
+        ]
+        self.assertEqual(quickcal.choose_speckv_candidate(candidates)["cache_type"], "q8_0")
+        self.assertEqual(quickcal.choose_draft_probe({"fits": True, "served_tps": 100},
+                         {"fits": True, "served_tps": 110})["served_tps"], 110)
+        self.assertEqual(quickcal.choose_draft_probe({"fits": True, "served_tps": 100},
+                         {"fits": True, "served_tps": 99})["served_tps"], 100)
+
+    def test_draft_requires_matching_gguf_tokenizer_metadata(self):
+        base = {"tokenizer.ggml.model": "llama", "tokenizer.ggml.pre": "default",
+                "tokenizer.ggml.tokens": ["a", "b", "c"]}
+        self.assertTrue(quickcal.tokenizer_compatible(base, dict(base)))
+        self.assertFalse(quickcal.tokenizer_compatible(base, {**base, "tokenizer.ggml.pre": "other"}))
+        self.assertFalse(quickcal.tokenizer_compatible(base, {"tokenizer.ggml.model": "llama"}))
+
+    def test_preset_carries_measured_cache_and_external_draft_keys(self):
+        record = {"device": "CUDA0", "cache-type-k": "q8_0", "cache-type-v": "q8_0",
+                  "model-draft": "/models/draft.gguf", "draft-max": "4"}
+        preset = placement.sweep_placed(record)
+        self.assertEqual(preset["cache-type-k"], "q8_0")
+        self.assertEqual(preset["cache-type-v"], "q8_0")
+        self.assertEqual(preset["model-draft"], "/models/draft.gguf")
+        self.assertEqual(preset["draft-max"], "4")
 
     def test_amd_spill_needs_full_vram(self):
         # 2026-10-27: RADV put 9.7 GB of a 64-stream Gemma 4 26B in system RAM
