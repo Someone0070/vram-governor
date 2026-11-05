@@ -124,7 +124,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 				prompt = math.Ceil(float64(r.Shape.PromptBytes) * capability.Measure(bytesSamples[r.Model]).Mean)
 			}
 		}
-		j := planner.Job{OutputSize: capability.Measure(outputSamples[r.Model]), PromptSize: capability.Measure(bytesSamples[r.Model]).Scale(float64(r.Shape.PromptBytes)), WorkUnknown: prompt == 0 && r.Shape.PromptBytes > 0, ID: r.ID, Model: r.Model, PromptTokens: prompt, OutputTokens: output, Context: int(math.Ceil(prompt + output)), Priority: r.Priority, Running: w.Status == domain.WorkloadRunning, PlacementID: r.TargetID}
+		j := planner.Job{OutputSize: capability.Measure(outputSamples[r.Model]), PromptSize: capability.Measure(bytesSamples[r.Model]).Scale(float64(r.Shape.PromptBytes)), WorkUnknown: prompt == 0 && r.Shape.PromptBytes > 0, ID: r.ID, Model: r.Model, PromptTokens: prompt, OutputTokens: output, Context: int(math.Ceil(prompt + output)), Priority: r.Priority, Running: w.Status == domain.WorkloadRunning, PlacementID: r.TargetID, QueuedAt: w.CreatedAt}
 		if j.Running {
 			live, ok := m.LiveProgress(r.ID)
 			if !ok {
@@ -491,7 +491,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 			if found {
 				continue
 			}
-			p := planner.Placement{ID: instance.TargetID, NodeID: instance.NodeID, Model: instance.Spec.ModelID, Cards: append([]string(nil), instance.Spec.Cards...), Slots: instance.Spec.Slots, Context: instance.Spec.Context, MaxContext: instance.Spec.Context, Efficiency: 1}
+			p := plannerPlacementFromInstance(instance)
 			p = m.plannerEstimates(p, views, records, "disk")
 			var pooled []float64
 			for _, samples := range unloads {
@@ -589,6 +589,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	}
 	m.planner.mu.Unlock()
 	s = planner.Canonical(s)
+	s = filterPlannerDemand(s)
 	m.planner.mu.Lock()
 	if cachedOnly, _ := ctx.Value(plannerCachedHistoryKey{}).(bool); !cachedOnly {
 		m.planner.snapshotCache = s

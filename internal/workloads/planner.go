@@ -261,6 +261,11 @@ func (m *Manager) plannerPass(ctx context.Context) (passErr error) {
 	if err != nil {
 		return err
 	}
+	if retired, err := m.retirePlannerDeadlocks(ctx, backing, snapshot); err != nil {
+		return err
+	} else if retired {
+		return nil
+	}
 	snapshot = m.plannerEligibleSnapshot(snapshot)
 	if len(snapshot.Jobs) == 0 {
 		m.plannerNoSearch("snapshot has no jobs")
