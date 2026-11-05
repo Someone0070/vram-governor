@@ -71,7 +71,7 @@ function SpeedChart({pts,hi,mini}:{pts:Point[];hi:number;mini?:boolean}){
   const step=Math.ceil(pts.length/(mini?1e9:10)),hp=pts[hi];
   const label=hp?`${tps(hp.tg)} tok/s · ${parallel(hp.n)}`:"";
   const anchor=pts.length<2?"middle":hi===0?"start":hi===pts.length-1?"end":"middle";
-  return <svg className={`c-chart${mini?" mini":""}`} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Output speed by parallel requests${label?`, highlighted ${label}`:""}`}>
+  return <svg className={`c-curvechart${mini?" mini":""}`} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Output speed by parallel requests${label?`, highlighted ${label}`:""}`}>
     <line className="ax" x1={L} x2={W-R} y1={T+h} y2={T+h}/>
     {!mini&&<><line className="ax" x1={L} x2={W-R} y1={y(max/1.08)} y2={y(max/1.08)} strokeDasharray="3 4"/>
       <text x={L-6} y={y(max/1.08)+3} textAnchor="end">{tps(max/1.08)}</text><text x={L-6} y={T+h+3} textAnchor="end">0</text>
