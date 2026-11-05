@@ -467,6 +467,17 @@ func discoverAdaptersForSession(ctx context.Context, cfg *Config, log *slog.Logg
 	advertisements := make([]wsproto.AdapterAdvertisement, 0, len(cfg.LlamaCPP.Servers)+1+len(cfg.RuntimePackTargets))
 	advertisements = append(advertisements, cfg.RuntimePackTargets...)
 	for serverIndex, server := range cfg.LlamaCPP.Servers {
+		if server.JournalUnit != "" {
+			state, err := observeLlamaUnit(ctx, server.JournalUnit)
+			if err == nil && !state.active { // a hand-started router that is not enabled still serves
+				logLlamaUnitState(log, serverIndex, server.JournalUnit, state.name())
+				advertisements = append(advertisements, disabledLlamaAdvertisement(cfg.NodeID, server))
+				continue
+			}
+			if err != nil {
+				logLlamaUnitState(log, serverIndex, server.JournalUnit, "unknown")
+			}
+		}
 		discoveryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		advertisement, err := DiscoverLlamaCPP(discoveryCtx, cfg.NodeID, server)
 		cancel()

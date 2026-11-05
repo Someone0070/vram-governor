@@ -72,6 +72,7 @@ func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
 	if _, _, err := backing.CreateWorkload(context.Background(), work); err != nil {
 		t.Fatal(err)
 	}
+	m.streamSessions["stuck"] = newStreamSession(func([]byte) error { return nil })
 
 	slots, err := m.readRouteSlots(context.Background(), target, "gemma")
 	if err != nil || len(slots) != 1 {
@@ -99,6 +100,23 @@ func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
 	}
 	if unloads.Load() != 1 || loaded.Load() {
 		t.Fatalf("unload calls=%d loaded=%t", unloads.Load(), loaded.Load())
+	}
+}
+
+func TestRouteStallDrainIgnoresWatchdogDeclaredJob(t *testing.T) {
+	backing := store.NewMemoryStore()
+	m := NewManager(quietLogger(), backing, time.Second)
+	defer m.Close()
+	start := time.Now().UTC()
+	work := &domain.Workload{Request: domain.WorkloadRequest{ID: "declared-stalled"}, Status: domain.WorkloadRunning,
+		CreatedAt: start, UpdatedAt: start, StartedAt: &start,
+		Plan: &domain.ExecutionPlan{ID: "plan", WorkloadID: "declared-stalled", TargetID: "router", Model: "gemma"}}
+	if _, _, err := backing.CreateWorkload(context.Background(), work); err != nil {
+		t.Fatal(err)
+	}
+	m.routeStallWatch.stalledJobs = map[string]bool{"declared-stalled": true}
+	if err := m.waitRouteModelDrained(context.Background(), "router", "gemma"); err != nil {
+		t.Fatalf("drain waited on watchdog-declared stalled workload: %v", err)
 	}
 }
 

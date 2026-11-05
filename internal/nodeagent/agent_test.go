@@ -51,3 +51,22 @@ func TestDiscoverAdaptersAddsStableAcceleratorIDsToLegacyIndexRoutes(t *testing.
 		t.Fatalf("stable accelerator identities = %+v", got)
 	}
 }
+
+func TestLlamaUnitStateAndDisabledAdvertisement(t *testing.T) {
+	state := parseLlamaUnitState("LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n")
+	if state.name() != "disabled" {
+		t.Fatalf("unit state = %q", state.name())
+	}
+	absent := parseLlamaUnitState("LoadState=not-found\nUnitFileState=\nActiveState=inactive\n")
+	if absent.name() != "absent" {
+		t.Fatalf("absent unit state = %q", absent.name())
+	}
+	advertisement := disabledLlamaAdvertisement("node-a", LlamaCPPServerConfig{
+		ID: "router-a", Endpoint: "http://127.0.0.1:8000", AcceleratorIndex: 2,
+		CompanionAcceleratorIndexes: []int{3}, ModelPaths: map[string]string{"model-b": "/models/b", "model-a": "/models/a"},
+	})
+	if !advertisement.Disabled || advertisement.ID != "router-a" || advertisement.Endpoint != "http://127.0.0.1:8000" ||
+		len(advertisement.Models) != 2 || advertisement.Models[0] != "model-a" || advertisement.Models[1] != "model-b" {
+		t.Fatalf("disabled route advertisement = %+v", advertisement)
+	}
+}

@@ -15,7 +15,7 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
          "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory", "log_memory", "overcommitted",
          "choose_flash_attn", "prefetch_room", "served_jobs_per_min", "select_confirm_flash_attn", "confirmed_flash_attn_record",
-         "flash_attn_curve_point", "calibration_record_current", "speckv_enabled", "speckv_record_current",
+         "flash_attn_curve_point", "calibration_record_current", "speckv_enabled", "speckv_record_current", "unfit_progress_row",
          "tokenizer_signature", "tokenizer_compatible", "choose_speckv_candidate", "choose_draft_probe"}
 patterns = {"_BUFFER", "_CLIP", "_KV_HEADER", "_N_SWA"}
 module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
@@ -199,7 +199,7 @@ class SweepTests(unittest.TestCase):
             path = os.path.join(directory, "calibration.json")
             document = {"run_id": "r", "outcome": "running",
                         "models": [{"model": "a", "phase": "benchmark"}, {"model": "b", "phase": "done"},
-                                   {"model": "c", "phase": "does not fit"}]}
+                                   {"model": "c", "phase": "does_not_fit"}]}
             quickcal.PROGRESS.update(document=document, path=path, published=False)
             quickcal.finish_progress("interrupted")
             self.assertFalse(os.path.exists(path))  # never published: --check, nothing to do
@@ -208,7 +208,7 @@ class SweepTests(unittest.TestCase):
             with open(path, encoding="utf-8") as stream:
                 saved = json.load(stream)
             self.assertEqual(saved["outcome"], "interrupted")
-            self.assertEqual([m["phase"] for m in saved["models"]], ["interrupted", "done", "does not fit"])
+            self.assertEqual([m["phase"] for m in saved["models"]], ["interrupted", "done", "does_not_fit"])
             self.assertIn("finished_at", saved)
 
     def test_calibration_progress_document_round_trip(self):
@@ -221,6 +221,14 @@ class SweepTests(unittest.TestCase):
             with open(path, encoding="utf-8") as stream:
                 self.assertEqual(json.load(stream), document)
             self.assertFalse(os.path.exists(path + ".tmp"))
+
+    def test_unfit_model_is_visible_without_becoming_pending_work(self):
+        row = quickcal.unfit_progress_row({"model": "large", "needs_gib": 33.26, "largest_gib": 31.75,
+                                           "cards": 2, "weights_bytes": 30, "projector_bytes": 2,
+                                           "minimum_kv_bytes": 4})
+        self.assertEqual(row["phase"], "does_not_fit")
+        self.assertEqual(row["result"]["needs_gib"], 33.3)
+        self.assertEqual(row["result"]["largest_usable_set_gib"], 31.8)
 
     def test_slot_cost_cache_identity_and_import(self):
         import tempfile

@@ -101,7 +101,7 @@ def finish_progress(outcome, error=None):
     if error:
         document["error"] = error
     for row in document.get("models", []):
-        if row.get("phase") not in ("done", "failed", "skipped", "does not fit"):
+        if row.get("phase") not in ("done", "failed", "skipped", "does not fit", "does_not_fit"):
             row["phase"] = outcome
     write_progress_document(PROGRESS["path"], document)
 
@@ -951,6 +951,14 @@ def candidate_sets(path, devices, capacities, fits_single, allow_larger=False):
     return candidate_sets_weight(weights_mib(path), devices, capacities, fits_single, allow_larger)
 
 
+def unfit_progress_row(row):
+    return {"model": row["model"], "placement": [], "devices": [], "phase": "does_not_fit", "progress": 0,
+            "result": {"fits": False, "needs_gib": round(row["needs_gib"], 1),
+                       "largest_usable_set_gib": round(row["largest_gib"], 1), "cards": row["cards"],
+                       "weights_bytes": row["weights_bytes"], "projector_bytes": row["projector_bytes"],
+                       "minimum_kv_bytes": row["minimum_kv_bytes"]}}
+
+
 def candidate_sets_weight(weights, devices, capacities, fits_single, allow_larger=False, alternative_set=True):
     """Weight-only form used by CPU-only capacity simulations."""
     devices = [device for device in devices if device in capacities]
@@ -1411,6 +1419,7 @@ def plan(missing_only, only, require_speckv=False):
             roles.setdefault(role, [identity])
             single_roles[device] = role
     capacities = capacity_mib(cards)
+    UNFIT.clear()
     build = build_id()
     existing = P.load_calibration()
     routes = {}
@@ -1444,12 +1453,19 @@ def plan(missing_only, only, require_speckv=False):
         multi = {role: configs for role, configs in multi.items() if configs}
         routes.update((role, sets[role]) for role in multi)
         if not single and not multi:
-            size_mib = os.path.getsize(path) // (1 << 20)
-            largest = max(capacities.values(), default=0)
-            UNFIT.append({"model": model, "weights_mib": size_mib, "largest_card_mib": largest,
-                          "cards": len(cards)})
-            print(f"{model}: does not fit on any card or card set ({size_mib} MiB weights; "
-                  f"largest card {largest} MiB, {len(cards)} card(s))", file=sys.stderr, flush=True)
+            metadata = P.read_gguf_metadata(path)
+            projector_bytes = P.mmproj_bytes(path)
+            weights_bytes = os.path.getsize(path)
+            minimum_kv_bytes = P.kv_cache_bytes(metadata, P.MIN_CONTEXT,
+                options.get("cache-type-k", "f16"), options.get("cache-type-v", "f16"))
+            required_gib = (weights_bytes + projector_bytes + minimum_kv_bytes) / (1 << 30)
+            largest_devices = sorted(capacities, key=capacities.get, reverse=True)[:getattr(P, "MAX_SET_CARDS", len(capacities))]
+            largest_gib = sum(capacities[device] for device in largest_devices) / 1024
+            UNFIT.append({"model": model, "needs_gib": required_gib, "largest_gib": largest_gib,
+                          "cards": len(largest_devices), "weights_bytes": weights_bytes,
+                          "projector_bytes": projector_bytes, "minimum_kv_bytes": minimum_kv_bytes})
+            print(f"{model}: does not fit: needs {required_gib:.1f} GiB (weights + projector + minimum KV), "
+                  f"largest usable set {largest_gib:.1f} GiB ({len(largest_devices)} cards)", flush=True)
             continue
         if missing_only:
             # Only what has no record for this build: a newly added card or
@@ -1554,8 +1570,7 @@ def main():
     progress["cards"] = sorted(device for device, _ in cards)
     progress["routes"] = [{"route": role, "devices": devices} for role, devices in routes.items()]
     progress["models"] = [{"model": model, "placement": sorted(set([c["device"] for c in single] + [d for group in multi.values() for c in group for d in c["device"].split(",")])), "devices": sorted(set([d for d in [c["device"] for c in single] + [c["device"] for group in multi.values() for c in group] for d in d.split(",")])), "phase": "queued", "progress": 0} for model, _, _, _, single, multi in work]
-    progress["models"] += [{"model": row["model"], "placement": [], "devices": [], "phase": "does not fit", "progress": 0,
-                            "result": {"fits": False, "error": f"{row['weights_mib']} MiB of weights; largest card {row['largest_card_mib']} MiB"}}
+    progress["models"] += [unfit_progress_row(row)
                            for row in UNFIT]
     if "--check" in sys.argv:
         # what --missing would run, without touching a GPU

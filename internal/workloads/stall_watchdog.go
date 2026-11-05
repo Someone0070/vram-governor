@@ -52,6 +52,7 @@ type routeStallWatchdog struct {
 	counts      map[string]routeStallCount
 	inflight    map[string]bool
 	unreachable map[string]bool
+	stalledJobs map[string]bool
 	running     atomic.Bool // one background sweep at a time
 }
 
@@ -319,6 +320,7 @@ func (m *Manager) handleRouteStall(ctx context.Context, stall routeStall, now ti
 	defer func() { w.mu.Lock(); delete(w.inflight, key); w.mu.Unlock() }()
 
 	var failure error = &BackendError{TargetID: stall.target.ID, Retryable: true, Message: reason}
+	var stalledIDs []string
 	rows, err := m.listWorkloads(m.withWorkloadSnapshot(ctx))
 	if err == nil {
 		for _, row := range rows {
@@ -351,8 +353,16 @@ func (m *Manager) handleRouteStall(ctx context.Context, stall routeStall, now ti
 					continue
 				}
 				m.confirmReservationBackendStopped(reservation)
+				m.markRouteStallJobStopped(row.Request.ID)
+				stalledIDs = append(stalledIDs, row.Request.ID)
 				if cancel != nil {
 					cancel()
+				}
+				if session.isDisconnected() && row.Request.EdgeRequestID == "" {
+					if err := m.cancelDisconnectedStream(context.WithoutCancel(ctx), row); err != nil {
+						m.log.Warn("disconnected stalled stream cancellation remains pending", "workload_id", row.Request.ID, "error", err)
+					}
+					continue
 				}
 				if beforeDelivery {
 					reset := !m.streamBytesForwarded(row)
@@ -365,6 +375,14 @@ func (m *Manager) handleRouteStall(ctx context.Context, stall routeStall, now ti
 						session.transcript = nil
 						session.partial = newStreamAggregate(row.Request.WorkloadType == WorkloadTypeCompletion)
 						session.mu.Unlock()
+						if !session.isDisconnected() {
+							if m.retryProviderFailure(context.WithoutCancel(ctx), row, stall.target, workloadFailure) {
+								if err := m.releaseTarget(context.WithoutCancel(ctx), reservation); err != nil {
+									m.log.Warn("stalled stream route release remains pending", "workload_id", row.Request.ID, "error", err)
+								}
+								continue
+							}
+						}
 					} else {
 						workloadFailure = fmt.Errorf("route stalled after stream output was forwarded; retry would duplicate content: %s", failure)
 						session.mu.Lock()
@@ -386,16 +404,27 @@ func (m *Manager) handleRouteStall(ctx context.Context, stall routeStall, now ti
 					continue
 				}
 				m.confirmReservationBackendStopped(reservation)
+				m.markRouteStallJobStopped(row.Request.ID)
+				stalledIDs = append(stalledIDs, row.Request.ID)
 				workloadFailure := m.routeStallWorkloadFailure(row, stall, failure)
 				m.retryProviderFailureAfterReservation(ctx, row, stall.target, reservation, workloadFailure)
 			} else {
 				workloadFailure := m.routeStallWorkloadFailure(row, stall, failure)
+				m.markRouteStallJobStopped(row.Request.ID)
+				stalledIDs = append(stalledIDs, row.Request.ID)
 				if !m.retryProviderFailure(ctx, row, stall.target, workloadFailure) {
 					m.fail(ctx, row, workloadFailure.Error())
 				}
 			}
 		}
 	}
+	defer func() {
+		w.mu.Lock()
+		for _, id := range stalledIDs {
+			delete(w.stalledJobs, id)
+		}
+		w.mu.Unlock()
+	}()
 	w.mu.Lock()
 	if w.unreachable == nil {
 		w.unreachable = map[string]bool{}
@@ -433,6 +462,16 @@ func (m *Manager) handleRouteStall(ctx context.Context, stall routeStall, now ti
 	}
 }
 
+func (m *Manager) markRouteStallJobStopped(id string) {
+	w := &m.routeStallWatch
+	w.mu.Lock()
+	if w.stalledJobs == nil {
+		w.stalledJobs = map[string]bool{}
+	}
+	w.stalledJobs[id] = true
+	w.mu.Unlock()
+}
+
 func (m *Manager) routeStallWorkloadFailure(row *domain.Workload, stall routeStall, failure error) error {
 	if row.Request.InteractiveStream {
 		if stall.position == 0 && !m.streamBytesForwarded(row) {
@@ -457,6 +496,12 @@ func (m *Manager) waitRouteModelDrained(ctx context.Context, targetID, model str
 		busy := false
 		for _, row := range rows {
 			if row.Status == domain.WorkloadRunning && row.Plan != nil && row.Plan.TargetID == targetID && row.Plan.Model == model {
+				m.routeStallWatch.mu.Lock()
+				stalled := m.routeStallWatch.stalledJobs[row.Request.ID]
+				m.routeStallWatch.mu.Unlock()
+				if stalled {
+					continue
+				}
 				busy = true
 				break
 			}
