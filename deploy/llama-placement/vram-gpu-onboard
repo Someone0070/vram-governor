@@ -568,6 +568,27 @@ def router_device_environment(devices):
     return env, cuda_cache_env
 
 
+def ensure_journal_units(agent_text, port_units):
+    """Name the systemd unit of each owned router entry: the agent skips
+    discovery for a stopped unit only when it knows the unit (entries made
+    before 2026-11-05 had none and logged "discovery failed" every pass)."""
+    lines = agent_text.splitlines(keepends=True)
+    blocks, _ = agent_blocks([line.rstrip("\n") for line in lines])
+    changed = False
+    for start, end, _ in reversed(blocks):
+        body = "".join(lines[start:end])
+        if re.search(r"^\s+journal_unit:", body, re.M):
+            continue
+        port = re.search(r"^\s+endpoint:\s*http://127\.0\.0\.1:(\d+)", body, re.M)
+        unit = port and port_units.get(port.group(1))
+        if not unit:
+            continue
+        indent = re.match(r"\s*", lines[start]).group(0) + "  "
+        lines.insert(start + 1, f"{indent}journal_unit: {unit}\n")
+        changed = True
+    return "".join(lines), changed
+
+
 def update_agent_gpu_bindings(agent_text, agent, present_ids):
     """Move legacy single-card Comfy/speech process bindings onto a present stable ID."""
     if not present_ids:
@@ -945,6 +966,7 @@ def main():
                 f"    endpoint: http://127.0.0.1:{port}",
                 f"    public_endpoint: http://127.0.0.1:{public}",
                 f"    accelerator_index: {primary}",
+                f"    journal_unit: {unit}",
             ]
             others = [i for i in indexes if i != primary]
             if others:
@@ -974,6 +996,18 @@ def main():
     roles["_absent_cards"] = absent
     devices_to_indexes = {device: index_of[identity] for identity, device in gpu_to_device.items()}
     agent_text, device_maps_changed = update_device_accelerator_indexes(agent_text, devices_to_indexes)
+    # every route this tool numbered (also roles whose unit is gone, e.g. an
+    # absent card's route); real unit files win over the table
+    try:
+        port_table = json.load(open(PORTS))
+    except (OSError, ValueError):
+        port_table = {}
+    port_units = {str(8200 + slot): f"llama-{role}.service" for role, slot in port_table.items() if isinstance(slot, int)}
+    port_units.update({str(port): unit for unit, port, owned in units.values() if owned})
+    agent_text, journal_units_changed = ensure_journal_units(agent_text, port_units)
+    if journal_units_changed:
+        log("named systemd units for llamacpp entries")
+        device_maps_changed = True
     if device_maps_changed:
         log("refreshed llamacpp device_accelerator_indexes from current PCI matched devices")
         restart_agent = True

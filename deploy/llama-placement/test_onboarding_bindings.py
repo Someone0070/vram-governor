@@ -37,6 +37,22 @@ class OnboardingBindingTests(unittest.TestCase):
         self.assertIsNone(dropin)
         self.assertIn("absent or reserved", error)
 
+    def test_owned_entries_get_their_systemd_unit_once(self):
+        # without journal_unit the agent cannot see a stopped router and
+        # logged "discovery failed" every pass (2026-11-05)
+        onboard = selected_module("vram-gpu-onboard", {"ensure_journal_units", "agent_blocks"}, {"re": __import__("re")})
+        config = (
+            "llamacpp:\n  servers:\n  - id: legacy\n    journal_unit: llama-server.service\n"
+            "    endpoint: http://127.0.0.1:8080\n  - id: gpu8\n    endpoint: http://127.0.0.1:8202\n"
+            "comfyui:\n  accelerator_index: 4\n")
+        units = {"8080": "llama-other.service", "8202": "llama-gpu8.service"}
+        updated, changed = onboard.ensure_journal_units(config, units)
+        self.assertTrue(changed)
+        self.assertIn("  - id: gpu8\n    journal_unit: llama-gpu8.service\n", updated)
+        self.assertIn("journal_unit: llama-server.service", updated)  # existing kept
+        self.assertNotIn("llama-other.service", updated)
+        self.assertEqual(onboard.ensure_journal_units(updated, units), (updated, False))
+
     def test_device_maps_are_refreshed_and_tunnel_has_no_router_dependencies(self):
         onboard = selected_module("vram-gpu-onboard", {
             "update_device_accelerator_indexes", "agent_blocks", "remove_llama_tunnel_dependencies",
