@@ -96,7 +96,7 @@ func (m *Manager) reconcileDispatchRouteQuarantines() {
 		m.mu.RLock()
 		state := m.dispatchRouteQuarantines[key]
 		m.mu.RUnlock()
-		m.recoverResidencyTransitionsForTarget(m.lifecycleContext(), strings.SplitN(key, "\x00", 2)[0])
+		m.recoverActorManagedResidencyTransitionsForTarget(m.lifecycleContext(), strings.SplitN(key, "\x00", 2)[0])
 		rows, err := m.store.ListRecoverableResidencyTransitions(m.lifecycleContext(), strings.SplitN(key, "\x00", 2)[0])
 		stillPending := false
 		if err != nil {
@@ -117,7 +117,8 @@ func (m *Manager) reconcileDispatchRouteQuarantines() {
 		}
 		if !stillPending {
 			terminal, getErr := m.store.GetResidencyTransition(m.lifecycleContext(), state.transitionID)
-			if getErr == nil && terminal != nil && terminal.Status == domain.ResidencyTransitionSucceeded && terminal.ObservedFence > 0 {
+			resolved := getErr == nil && terminal != nil && terminal.ObservedFence > 0 && (terminal.Status == domain.ResidencyTransitionSucceeded || terminal.Status == domain.ResidencyTransitionFailed && terminal.ObservedTier != "")
+			if resolved && m.dispatchActorOwnsDemandLoad(terminal) {
 				m.clearDispatchRouteQuarantine(strings.SplitN(key, "\x00", 2)[0], state.model)
 				continue
 			}
@@ -135,9 +136,6 @@ func (m *Manager) reconcileDispatchRouteQuarantines() {
 		m.mu.Unlock()
 		if quarantined {
 			parts := strings.SplitN(key, "\x00", 2)
-			m.mu.Lock()
-			delete(m.recoveryTransitions, current.transitionID)
-			m.mu.Unlock()
 			m.sendDispatchEvent(parts[0], DispatchRouteQuarantined{Quarantined: true})
 			m.clearControllerResidencyPending(parts[0])
 		}
@@ -250,7 +248,7 @@ func (m *Manager) ensureDispatchActor(target Target) {
 		go func() {
 			defer m.asyncWG.Done()
 			ctx := context.WithValue(m.lifecycleContext(), dispatchTargetContextKey{}, target.ID)
-			ctx = context.WithValue(ctx, dispatchAttemptContextKey{}, fmt.Sprintf("actor-%s-%d", target.ID, generation))
+			ctx = context.WithValue(ctx, dispatchAttemptContextKey{}, m.dispatchLoadAttemptID(target, model, generation))
 			row, err := m.store.GetWorkload(ctx, id)
 			ok := err == nil && row != nil && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting)
 			if ok {
@@ -295,6 +293,17 @@ func (m *Manager) ensureDispatchActor(target Target) {
 	}
 	m.dispatchActors[target.ID] = a
 	m.mu.Unlock()
+}
+
+func (m *Manager) dispatchLoadAttemptID(target Target, model string, generation uint64) string {
+	attempt := generation
+	if row, err := m.store.GetModelResidency(m.lifecycleContext(), target.ID, model); err == nil && row != nil && row.DispatchUnfitFingerprint == targetExecutionFingerprint(target) {
+		persisted := uint64(row.DispatchUnfitCount + 1)
+		if persisted > attempt {
+			attempt = persisted
+		}
+	}
+	return fmt.Sprintf("actor-%s-%d", target.ID, attempt)
 }
 
 func (m *Manager) recordDispatchLoadFailure(targetID, model string, retry time.Time, cause string) {
@@ -655,6 +664,17 @@ func (m *Manager) dispatchActorOwnsTarget(target Target, model string) bool {
 		return false
 	}
 	return m.dispatchResidentModel(m.lifecycleContext(), target) == model && model != ""
+}
+
+func (m *Manager) dispatchActorOwnsDemandLoad(transition *domain.ResidencyTransition) bool {
+	if transition == nil || transition.ToTier != domain.ResidencyHotVRAM || transition.WorkloadID == "" || !strings.HasPrefix(transition.Reason, "workload_demand runtime=") {
+		return false
+	}
+	target := m.targetByID(transition.TargetID)
+	m.mu.RLock()
+	managed := m.dispatchActorConfig.Enabled && m.dispatchRouteAllowedLocked(target)
+	m.mu.RUnlock()
+	return managed
 }
 
 func (m *Manager) dispatchAdmissionTargets(targets []Target, model, forcedTarget string) []Target {
