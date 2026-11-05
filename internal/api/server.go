@@ -809,6 +809,10 @@ func (s *Server) serveAppHTML(w http.ResponseWriter, r *http.Request, appFS fs.F
 		http.Error(w, "interface unavailable", http.StatusInternalServerError)
 		return
 	}
+	// The page names hashed asset files; a heuristically cached copy kept
+	// loading the previous build's CSS/JS after a deploy (2026-11-05: the
+	// graphs fix was live but the browser still showed squeezed graphs).
+	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }
 
