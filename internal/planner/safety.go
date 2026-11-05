@@ -39,7 +39,7 @@ func unknownResidentPlan(s Snapshot) (Plan, bool) {
 	for _, p := range s.Placements {
 		var jobs []Job
 		for _, j := range s.Jobs {
-			if j.Model == p.Model && (!j.Running || j.PlacementID == p.ID) {
+			if j.Model == p.Model && ((!j.Running && jobFitsTokens(p, j)) || (j.Running && j.PlacementID == p.ID)) {
 				jobs = append(jobs, j)
 			}
 		}

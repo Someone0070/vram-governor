@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"time"
 	"vram-governor/internal/capability"
 )
 
@@ -36,17 +37,18 @@ type Job struct {
 	PromptByPlacement map[string]float64      `json:"prompt_by_placement,omitempty"`
 	Service           capability.Distribution `json:"service_distribution"`
 	// Runtime jobs use wall time from finished work, rather than token rates.
-	EligibleTargets []string `json:"eligible_targets,omitempty"`
-	ServiceSeconds  float64  `json:"service_seconds,omitempty"`
-	TargetID        string   `json:"target_id,omitempty"`
-	ID              string   `json:"id"`
-	Model           string   `json:"model"`
-	PromptTokens    float64  `json:"prompt_tokens"`
-	OutputTokens    float64  `json:"output_tokens"`
-	Context         int      `json:"context"`
-	Priority        int      `json:"priority"`
-	Running         bool     `json:"running"`
-	PlacementID     string   `json:"placement_id,omitempty"`
+	EligibleTargets []string  `json:"eligible_targets,omitempty"`
+	ServiceSeconds  float64   `json:"service_seconds,omitempty"`
+	TargetID        string    `json:"target_id,omitempty"`
+	ID              string    `json:"id"`
+	Model           string    `json:"model"`
+	PromptTokens    float64   `json:"prompt_tokens"`
+	OutputTokens    float64   `json:"output_tokens"`
+	Context         int       `json:"context"`
+	QueuedAt        time.Time `json:"queued_at,omitempty"`
+	Priority        int       `json:"priority"`
+	Running         bool      `json:"running"`
+	PlacementID     string    `json:"placement_id,omitempty"`
 }
 type Speed struct {
 	Concurrency int     `json:"concurrency"`

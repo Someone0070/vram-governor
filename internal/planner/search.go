@@ -118,12 +118,16 @@ func valid(s Snapshot, p Placement, jobs []Job) bool {
 			}
 			continue
 		}
-		need := max(j.Context, int(math.Ceil(j.PromptTokens+j.OutputTokens)))
-		if need > p.Context || (p.MaxContext > 0 && need > p.MaxContext) || (j.PromptTokens > 0 && p.PromptTPS <= 0) {
+		if !jobFitsTokens(p, j) || (j.PromptTokens > 0 && p.PromptTPS <= 0) {
 			return false
 		}
 	}
 	return true
+}
+
+func jobFitsTokens(p Placement, j Job) bool {
+	need := max(j.Context, int(math.Ceil(j.PromptTokens+j.OutputTokens)))
+	return need <= p.Context && (p.MaxContext <= 0 || need <= p.MaxContext)
 }
 func overlap(a, b Placement) bool {
 	if a.NodeID != b.NodeID {
@@ -357,6 +361,7 @@ func Keep(s Snapshot) Plan {
 		return p
 	}
 	s = Canonical(s)
+	s.Placements = demandEligibleResidents(s)
 	if p, ok := keepColdQueue(s); ok {
 		return p
 	}
@@ -512,6 +517,27 @@ func Keep(s Snapshot) Plan {
 		}
 	}
 	return annotateEvidence(s, evaluate(s, gs, chosen))
+}
+
+func demandEligibleResidents(s Snapshot) []Placement {
+	out := make([]Placement, 0, len(s.Placements))
+	for _, p := range s.Placements {
+		hasDemand, servesDemand := false, false
+		for _, j := range s.Jobs {
+			if j.Model != p.Model {
+				continue
+			}
+			hasDemand = true
+			if j.Running && j.PlacementID == p.ID || !j.Running && jobFitsTokens(p, j) {
+				servesDemand = true
+				break
+			}
+		}
+		if !hasDemand || servesDemand {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func selectedCurrentChosen(p Placement, chosen []Placement) bool {
