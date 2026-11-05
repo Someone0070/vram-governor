@@ -3,6 +3,7 @@ package workloads
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,6 +35,157 @@ func TestDispatchActorCompletionRefillsWithinEventAndEnforcesBudget(t *testing.T
 	next := receiveDispatch(t, admitted)
 	if len(next) != 1 || next[0] != "e" {
 		t.Fatalf("completion did not refill next waiter immediately: %v", next)
+	}
+}
+
+func TestDispatchActorRecoveryEndToEndAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	_, err := backing.UpsertNode(ctx, &domain.Node{ID: "node-dispatch", SchedulingState: domain.SchedulingEnabled, Desired: domain.Desired{SchedulingEnabled: true}, Observed: domain.Observed{Connectivity: domain.ConnectivityConnected, Ready: true}, Accelerators: []domain.Accelerator{{ID: "node-dispatch-gpu0", VRAMTotalMB: 16_000, VRAMFreeMB: 16_000}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := Target{ID: "node-dispatch-ollama", NodeID: "node-dispatch", Adapter: "llamacpp", AcceleratorID: "node-dispatch-gpu0", Models: []string{"resident", "challenger"}, RuntimeIdentity: "node-dispatch-ollama|llamacpp||runtime-v1|", CapabilityVersion: "runtime-v1", CapabilityRevision: domain.CapabilityContractVersion, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true, MaxAcceleratorsPerWorkload: 1}, SupportsModelLifecycle: true, Enabled: true}
+	if _, err := backing.UpsertModelResidency(ctx, &domain.ModelResidency{TargetID: target.ID, Model: "challenger", AcceleratorID: target.AcceleratorID, DesiredTier: domain.ResidencyColdDisk, ObservedTier: domain.ResidencyColdDisk, Policy: domain.ResidencyAuto, UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	uncertain := true
+	queryLoaded := false
+	var loadAttempts, successfulLoads int
+	var loadKeys []string
+	control := func(_ context.Context, _ string, command string, args map[string]any, key string) (map[string]any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if command == "load_model" {
+			loadAttempts++
+			loadKeys = append(loadKeys, key+"/"+fmt.Sprint(args["model"]))
+			if uncertain {
+				return nil, errors.New("unresolved node command")
+			}
+			successfulLoads++
+			return map[string]any{"target_id": target.ID, "model": "challenger", "runtime_identity": target.RuntimeIdentity, "fencing_token": args["fencing_token"], "tier": "hot_vram", "resident": true, "warm_ram": false}, nil
+		}
+		if command == "query_model_state" {
+			if queryLoaded {
+				return map[string]any{"target_id": target.ID, "model": "challenger", "runtime_identity": target.RuntimeIdentity, "fencing_token": args["expected_fence"], "observed_after_fence": args["observed_after_fence"], "tier": "hot_vram", "resident": true, "warm_ram": false, "changed": false}, nil
+			}
+			return nil, errors.New("unresolved observation")
+		}
+		return nil, fmt.Errorf("unexpected command %s (%s)", command, key)
+	}
+
+	first := NewManager(quietLogger(), backing, time.Second)
+	first.SetNodeStore(backing)
+	first.SetGPUPerformanceControl(nil)
+	first.SetResidencyOptions(ResidencyOptions{Enabled: true, DefaultMinResidency: 0, TransitionTimeout: 50 * time.Millisecond})
+	first.RegisterTarget(target)
+	first.SetNodeControl(control)
+	first.mu.RLock()
+	lifecycle := first.controllerResidency
+	first.mu.RUnlock()
+	if lifecycle == nil {
+		t.Fatal("controller lifecycle adapter was not installed")
+	}
+	transition, err := first.transitionModel(ctx, lifecycle, first.targetByID(target.ID), "challenger", domain.ResidencyHotVRAM, "workload_demand", "owner", "queued-job", "queued-job-load-key", nil)
+	if err == nil || transition == nil || transition.Status != domain.ResidencyTransitionRunning {
+		t.Fatalf("uncertain load did not stay running: transition=%+v err=%v", transition, err)
+	}
+	if _, _, err := backing.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: "queued-job", OwnerID: "owner", Adapter: "llamacpp", Payload: json.RawMessage(`{"model":"challenger"}`)}, Status: domain.WorkloadQueued, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	first.stopDispatchActors()
+
+	// Rebuild the controller over the same durable store while the node command
+	// and its residency transition are still uncertain.
+	restarted := NewManager(quietLogger(), backing, time.Second)
+	restarted.SetNodeStore(backing)
+	restarted.SetGPUPerformanceControl(nil)
+	restarted.SetResidencyOptions(ResidencyOptions{Enabled: true, DefaultMinResidency: 0, TransitionTimeout: 50 * time.Millisecond})
+	restarted.RegisterTarget(target)
+	restarted.SetNodeControl(control)
+	restarted.SetDispatchActorV1(DispatchActorConfig{Enabled: true, Routes: []string{target.ID}, EngineQueueFactor: 1})
+	defer restarted.stopDispatchActors()
+	restarted.initializeResidencyRecovery(ctx)
+	if got, err := backing.GetResidencyTransition(ctx, transition.ID); err != nil || got.Status != domain.ResidencyTransitionRunning {
+		t.Fatalf("restart lost pending transition: row=%+v err=%v", got, err)
+	} else if !restarted.dispatchActorOwnsDemandLoad(got) {
+		t.Fatalf("actor route did not claim demand transition: row=%+v target=%+v", got, restarted.targetByID(target.ID))
+	}
+	mu.Lock()
+	initialLoads := loadAttempts
+	mu.Unlock()
+	restarted.recoverResidencyTransitionRows(ctx, target.ID, []*domain.ResidencyTransition{transition})
+	mu.Lock()
+	if loadAttempts != initialLoads {
+		t.Fatalf("general recovery retried actor-managed load after restart: attempts=%d want=%d keys=%v", loadAttempts, initialLoads, loadKeys)
+	}
+	mu.Unlock()
+	// the general pass hands the pending actor load to dispatcher recovery;
+	// nothing else registers it after a restart
+	restarted.mu.RLock()
+	_, handed := restarted.dispatchRouteQuarantines[target.ID+"\x00challenger"]
+	restarted.mu.RUnlock()
+	if !handed {
+		t.Fatal("general recovery skipped the actor load without registering it for dispatcher recovery")
+	}
+
+	clock := &fakeDispatchClock{now: time.Now().UTC().Add(dispatchReconcileEvery)}
+	restarted.SetDispatchClock(clock.read)
+	for i := 0; i < dispatchReconcileLimit; i++ {
+		clock.advance(dispatchReconcileEvery)
+		restarted.reconcileDispatchRouteQuarantines()
+	}
+	restarted.mu.RLock()
+	state := restarted.dispatchRouteQuarantines[target.ID+"\x00challenger"]
+	restarted.mu.RUnlock()
+	if state.blocker == "" || state.attempts != dispatchReconcileLimit {
+		t.Fatalf("unanswered actor reconciles did not quarantine route: %+v", state)
+	}
+
+	admitted := make(chan []string, 1)
+	restarted.mu.RLock()
+	actor := restarted.dispatchActors[target.ID]
+	restarted.mu.RUnlock()
+	actor.onAdmit = func(ids []string) { admitted <- ids }
+	actor.send(DispatchRouteQuarantined{Quarantined: true})
+	actor.send(DispatchRebuild{Resident: "challenger", Waiting: []JobArrived{{ID: "queued-job", Model: "challenger"}}})
+	actor.send(MetricsSample{At: clock.read(), Model: "challenger", Slots: 1})
+	barrierDispatch(t, actor)
+	select {
+	case ids := <-admitted:
+		t.Fatalf("quarantined route dispatched queued job: %v", ids)
+	default:
+	}
+
+	mu.Lock()
+	queryLoaded = true // the router's correlated query authoritatively says loaded
+	mu.Unlock()
+	restarted.recoverActorManagedResidencyTransitionsForTarget(ctx, target.ID)
+	mu.Lock()
+	if successfulLoads != 0 {
+		row, _ := backing.GetResidencyTransition(ctx, transition.ID)
+		t.Fatalf("authoritative query caused %d duplicate successful loads, want none (attempts=%d transition=%+v)", successfulLoads, loadAttempts, row)
+	}
+	mu.Unlock()
+	if got, err := backing.GetResidencyTransition(ctx, transition.ID); err != nil || got.Status != domain.ResidencyTransitionSucceeded || got.ObservedFence == 0 {
+		t.Fatalf("authoritative load did not settle durable transition: row=%+v err=%v", got, err)
+	}
+	restarted.mu.RLock()
+	_, quarantined := restarted.dispatchRouteQuarantines[target.ID+"\x00challenger"]
+	restarted.mu.RUnlock()
+	if quarantined {
+		t.Fatal("authoritative loaded observation left route quarantined")
+	}
+	actor.send(MetricsSample{At: clock.read(), Model: "challenger", Slots: 1})
+	barrierDispatch(t, actor)
+	select {
+	case ids := <-admitted:
+		if len(ids) != 1 || ids[0] != "queued-job" {
+			t.Fatalf("queued work resumed incorrectly: %v", ids)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("authoritative recovery did not resume queued dispatch")
 	}
 }
 
@@ -409,6 +561,9 @@ func TestDispatchLoadFailurePersistsFingerprintScopedBackoff(t *testing.T) {
 	reloaded, err := backing.GetModelResidency(ctx, target.ID, "model")
 	if err != nil || reloaded.DispatchUnfitUntil == nil || !reloaded.DispatchUnfitUntil.Equal(retryAt) {
 		t.Fatalf("restart lost unfit state: row=%+v err=%v", reloaded, err)
+	}
+	if got := restarted.dispatchLoadAttemptID(target, "model", 1); got != "actor-route-a-2" {
+		t.Fatalf("restart reused a prior actor load key: %q", got)
 	}
 	target.ModelFingerprint = "model-rev-2"
 	restarted.mu.Lock()

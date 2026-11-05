@@ -162,6 +162,9 @@ func (m *Manager) persistResidencyTransition(ctx context.Context, transition *do
 				Err: transition.Error,
 			})
 		}
+		if transition.Status == domain.ResidencyTransitionSucceeded && transition.ObservedFence > 0 && m.dispatchActorOwnsDemandLoad(transition) {
+			m.clearDispatchRouteQuarantine(transition.TargetID, transition.Model)
+		}
 	}
 	return true
 }
@@ -2869,15 +2872,30 @@ func (m *Manager) recoverPendingResidencyObservations(ctx context.Context) {
 }
 
 func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targetID string) {
+	m.recoverResidencyTransitionsForTargetMode(ctx, targetID, false)
+}
+
+// Actor-owned demand loads are reconciled on the dispatcher route's cadence,
+// where their retries share the actor's backoff and quarantine bound. The
+// general recovery worker must not independently retry those same commands.
+func (m *Manager) recoverActorManagedResidencyTransitionsForTarget(ctx context.Context, targetID string) {
+	m.recoverResidencyTransitionsForTargetMode(ctx, targetID, true)
+}
+
+func (m *Manager) recoverResidencyTransitionsForTargetMode(ctx context.Context, targetID string, actorRecovery bool) {
 	rows, err := m.store.ListRecoverableResidencyTransitions(ctx, targetID)
 	if err != nil {
 		return
 	}
-	m.recoverResidencyTransitionRows(ctx, targetID, rows)
+	m.recoverResidencyTransitionRowsMode(ctx, targetID, rows, actorRecovery)
 }
 
 // A recovery pass shares one filtered inventory across all registered targets.
 func (m *Manager) recoverResidencyTransitionRows(ctx context.Context, targetID string, rows []*domain.ResidencyTransition) {
+	m.recoverResidencyTransitionRowsMode(ctx, targetID, rows, false)
+}
+
+func (m *Manager) recoverResidencyTransitionRowsMode(ctx context.Context, targetID string, rows []*domain.ResidencyTransition, actorRecovery bool) {
 	if len(rows) == 0 {
 		return
 	}
@@ -2897,6 +2915,13 @@ func (m *Manager) recoverResidencyTransitionRows(ctx context.Context, targetID s
 		defer release()
 	}
 	for _, transition := range rows {
+		if !actorRecovery && m.dispatchActorOwnsDemandLoad(transition) {
+			// hand it to the dispatcher's recovery instead of retrying here:
+			// after a controller restart nothing else registers a pending
+			// actor load, and it would stay "running" until new demand
+			m.startDispatchTransitionReconcile(transition.TargetID, transition.Model)
+			continue
+		}
 		m.mu.RLock()
 		_, recovering := m.recoveryTransitions[transition.ID]
 		m.mu.RUnlock()

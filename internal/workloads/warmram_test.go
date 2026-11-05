@@ -161,6 +161,13 @@ func TestControllerAdapterAllResidencyActionsCurrentEnvelope(t *testing.T) {
 	if _, err := observeResidencyQueryResult(queryChanged, target, "model", identity, domain.ResidencyHotVRAM, "load_model", 7, "query-key"); err == nil {
 		t.Fatal("correlated query with changed=true was accepted")
 	}
+	queryCold := map[string]any{"target_id": target.ID, "model": "model", "runtime_identity": identity, "fencing_token": int64(7), "observed_after_fence": int64(7), "tier": "cold_disk", "resident": false, "warm_ram": false, "changed": false}
+	if _, err := observeResidencyQueryResult(queryCold, target, "model", identity, domain.ResidencyHotVRAM, "load_model", 7, "query-key"); err == nil {
+		t.Fatal("inverse query proof was accepted as successful load evidence")
+	}
+	if observed, err := observeResidencyQueryResultAllowInverse(queryCold, target, "model", identity, domain.ResidencyHotVRAM, "load_model", 7, "query-key"); err != nil || observed.Tier != domain.ResidencyColdDisk {
+		t.Fatalf("authoritative inverse state was not retained for failed-transition recovery: observation=%+v err=%v", observed, err)
+	}
 }
 
 // TestControllerAdapterAllResidencyActionsDispatchesThroughTransition proves

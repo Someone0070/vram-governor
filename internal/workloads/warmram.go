@@ -367,15 +367,26 @@ func (a *ControllerResidencyAdapter) transitionWithFrom(ctx context.Context, tar
 			queryResult, queryErr := a.invokeNodeCommand(queryCtx, nodeID, "query_model_state", queryArgs, "controller-residency-query:"+idempotency+":"+newID("read"))
 			queryCancel()
 			if queryErr == nil {
-				if observed, queryObserveErr := observeResidencyQueryResult(queryResult, target, model, identity, tier, command, fence, idempotency); queryObserveErr == nil {
-					if durableTransition != nil {
-						if persistErr := a.persistTransitionObservation(context.Background(), durableTransition, observed); persistErr == nil {
+				if observed, queryObserveErr := observeResidencyQueryResultAllowInverse(queryResult, target, model, identity, tier, command, fence, idempotency); queryObserveErr == nil {
+					if observed.Tier == fromTier {
+						failure := adapterError(ResidencyBlockerCommandFailed, command, target, model, identity, fence, "authoritative observation confirms the requested residency change did not occur", true, nil)
+						failure.IdempotencyKey = idempotency
+						if durableTransition != nil {
+							a.persistTransitionInverseObservation(context.Background(), durableTransition, observed, failure)
+						}
+						a.clearPending(commandKey)
+						return ResidencyObservation{}, failure
+					}
+					if observed.Tier == tier {
+						if durableTransition != nil {
+							if persistErr := a.persistTransitionObservation(context.Background(), durableTransition, observed); persistErr == nil {
+								a.clearPending(commandKey)
+								return observed, nil
+							}
+						} else {
 							a.clearPending(commandKey)
 							return observed, nil
 						}
-					} else {
-						a.clearPending(commandKey)
-						return observed, nil
 					}
 				}
 			}
@@ -829,6 +840,24 @@ func (a *ControllerResidencyAdapter) persistTransitionFailure(ctx context.Contex
 	})
 }
 
+func (a *ControllerResidencyAdapter) persistTransitionInverseObservation(ctx context.Context, transition *domain.ResidencyTransition, observation ResidencyObservation, failure *ResidencyAdapterError) {
+	if a.store == nil || transition == nil || failure == nil {
+		return
+	}
+	_ = a.casTransition(ctx, transition, func(current *domain.ResidencyTransition) {
+		if current.Status == domain.ResidencyTransitionSucceeded {
+			return
+		}
+		current.ObservedTier = observation.Tier
+		current.RuntimeIdentity = observation.RuntimeIdentity
+		current.ObservedFence = int64(observation.FencingToken)
+		current.Status = domain.ResidencyTransitionFailed
+		current.Error = failure.Error()
+		finished := time.Now().UTC()
+		current.FinishedAt = &finished
+	})
+}
+
 func (a *ControllerResidencyAdapter) casTransition(ctx context.Context, transition *domain.ResidencyTransition, mutate func(*domain.ResidencyTransition)) error {
 	if a.store == nil || transition == nil {
 		return nil
@@ -1179,6 +1208,14 @@ func validateObservedResidencySchema(result map[string]any, tier domain.Residenc
 }
 
 func observeResidencyQueryResult(result map[string]any, target Target, model, identity string, tier domain.ResidencyTier, expectedAction string, referenceFence uint64, idempotency string) (ResidencyObservation, *ResidencyAdapterError) {
+	return observeResidencyQueryResultMode(result, target, model, identity, tier, expectedAction, referenceFence, idempotency, false)
+}
+
+func observeResidencyQueryResultAllowInverse(result map[string]any, target Target, model, identity string, tier domain.ResidencyTier, expectedAction string, referenceFence uint64, idempotency string) (ResidencyObservation, *ResidencyAdapterError) {
+	return observeResidencyQueryResultMode(result, target, model, identity, tier, expectedAction, referenceFence, idempotency, true)
+}
+
+func observeResidencyQueryResultMode(result map[string]any, target Target, model, identity string, tier domain.ResidencyTier, expectedAction string, referenceFence uint64, idempotency string, allowInverse bool) (ResidencyObservation, *ResidencyAdapterError) {
 	if result == nil {
 		return ResidencyObservation{}, adapterError(ResidencyBlockerCommandFailed, "query", target, model, identity, referenceFence, "node returned no authoritative state", true, nil)
 	}
@@ -1205,7 +1242,7 @@ func observeResidencyQueryResult(result map[string]any, target Target, model, id
 	// mutation then settles as a failed/rolled-back command), but it may never
 	// prove the unrelated third canonical tier.  Keep that distinction explicit
 	// instead of treating every valid state proof as success for the request.
-	if domain.ResidencyTier(observedTier) != tier {
+	if domain.ResidencyTier(observedTier) != tier && !allowInverse {
 		return ResidencyObservation{}, adapterError(ResidencyBlockerCommandFailed, "query", target, model, identity, referenceFence, fmt.Sprintf("authoritative query observed tier %s for requested %s", observedTier, tier), true, nil)
 	}
 	// The durable transition remains fenced at the original mutation. Keep
