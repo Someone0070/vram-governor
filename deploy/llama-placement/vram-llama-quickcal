@@ -78,7 +78,20 @@ def prefetch_room(size, available, pinned, cap=None, reserve=PREFETCH_RESERVE):
     return available - size >= reserve
 
 
-PREFETCH_CAP = int(float(os.environ["QUICKCAL_PREFETCH_GIB"]) * (1 << 30)) if os.environ.get("QUICKCAL_PREFETCH_GIB") else None
+def default_prefetch_cap(meminfo="/proc/meminfo"):
+    """A quarter of RAM. The free-RAM check alone let a 64 GB node lock 31 GB
+    of model files, then the llama-server loading the next model ran it out of
+    memory and the OOM killer took the calibration (USB worker, 2026-11-09);
+    126 GB CMP ends up near the 32 GiB that suited it."""
+    try:
+        with open(meminfo) as f:
+            total_kb = next(int(line.split()[1]) for line in f if line.startswith("MemTotal:"))
+        return total_kb * 1024 // 4
+    except (OSError, StopIteration, ValueError):
+        return None
+
+
+PREFETCH_CAP = int(float(os.environ["QUICKCAL_PREFETCH_GIB"]) * (1 << 30)) if os.environ.get("QUICKCAL_PREFETCH_GIB") else default_prefetch_cap()
 GIB = 1 << 30
 POOL_VERSION = 3  # 2: curve-less records re-measured; 3: SWA/recurrent-state pools and 256 MiB confirm headroom (skips from older formulas are stale)
 # Per-model run bound: N eligible single-card runs plus at most three runs

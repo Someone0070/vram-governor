@@ -14,7 +14,7 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
          "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory", "log_memory", "overcommitted",
-         "choose_flash_attn", "prefetch_room", "served_jobs_per_min", "select_confirm_flash_attn", "confirmed_flash_attn_record",
+         "choose_flash_attn", "prefetch_room", "default_prefetch_cap", "served_jobs_per_min", "select_confirm_flash_attn", "confirmed_flash_attn_record",
          "flash_attn_curve_point", "calibration_record_current", "speckv_enabled", "speckv_record_current", "unfit_progress_row",
          "tokenizer_signature", "tokenizer_compatible", "choose_speckv_candidate", "choose_draft_probe"}
 patterns = {"_BUFFER", "_CLIP", "_KV_HEADER", "_N_SWA"}
@@ -180,6 +180,17 @@ class SweepTests(unittest.TestCase):
         self.assertFalse(quickcal.prefetch_room(22 * gib, 20 * gib, 60 * gib, None, 8 * gib))
         self.assertFalse(quickcal.prefetch_room(22 * gib, 93 * gib, 20 * gib, 32 * gib, 8 * gib))  # cap
         self.assertTrue(quickcal.prefetch_room(4 * gib, None, 20 * gib, None, 8 * gib))  # unknown RAM: old 32 GiB rule
+
+    def test_default_prefetch_cap_is_a_quarter_of_ram(self):
+        # 64 GB worker locked 31 GB and was OOM-killed (2026-11-09)
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".meminfo", delete=False) as f:
+            f.write("MemTotal:       65687592 kB\nMemFree:        1000 kB\n")
+        try:
+            self.assertEqual(quickcal.default_prefetch_cap(f.name), 65687592 * 1024 // 4)
+        finally:
+            os.unlink(f.name)
+        self.assertIsNone(quickcal.default_prefetch_cap(f.name + ".missing"))
 
     def test_served_jobs_per_min_prefers_more_slots_when_curve_scales(self):
         curve = [{"concurrency": 1, "tg": 117}, {"concurrency": 8, "tg": 230}, {"concurrency": 12, "tg": 278}]
