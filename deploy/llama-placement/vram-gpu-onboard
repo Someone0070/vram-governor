@@ -1080,18 +1080,21 @@ def main():
         log("nothing to change" if not DRY else "dry run done")
         return
     subprocess.run(["systemctl", "daemon-reload"], check=False)
+    # --no-block: these units start after this one (the agent is ordered
+    # After it), so waiting for them here deadlocked boot until the 300 s
+    # start timeout killed onboarding (USB worker, 2026-11-09)
     for unit in new_units:
-        subprocess.run(["systemctl", "enable", "--now", unit], check=False)
+        subprocess.run(["systemctl", "enable", "--now", "--no-block", unit], check=False)
     for unit in enabled_units:
-        subprocess.run(["systemctl", "enable", "--now", unit], check=False)
+        subprocess.run(["systemctl", "enable", "--now", "--no-block", unit], check=False)
     if restart_tunnel:
-        subprocess.run(["systemctl", "restart", "vram-governor-runtime-tunnel"], check=False)
+        subprocess.run(["systemctl", "restart", "--no-block", "vram-governor-runtime-tunnel"], check=False)
     if restart_agent:
-        subprocess.run(["systemctl", "restart", "vram-governor-node-agent"], check=False)
+        subprocess.run(["systemctl", "restart", "--no-block", "vram-governor-node-agent"], check=False)
     if restart_speech:
-        subprocess.run(["systemctl", "restart", "vram-governor-speech"], check=False)
+        subprocess.run(["systemctl", "restart", "--no-block", "vram-governor-speech"], check=False)
     if restart_comfy:
-        subprocess.run(["systemctl", "restart", "comfyui.service"], check=False)
+        subprocess.run(["systemctl", "restart", "--no-block", "comfyui.service"], check=False)
     if new_cards and not recheck:
         # Measure the new card (and the card sets it makes possible) when the
         # routers are idle; quickcal adds the multi-GPU routes worth keeping.
