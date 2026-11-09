@@ -257,49 +257,69 @@ func (s *Server) handleJoinNode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "node command signing is not configured"})
 		return
 	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if ip == "" {
-		ip = r.RemoteAddr
+	// A fleet enrollment credential (plane "enrollment", scope node:enroll)
+	// stands in for the one-time code, so a pre-built worker drive can join
+	// unattended on its first boot (2026-11-08). The node still gets the full
+	// join package: token, command secret, tunnel range and authorized key.
+	// Without a bearer the one-time code path below is unchanged.
+	fleet := r.Header.Get("Authorization") != ""
+	if fleet {
+		principal, ok := s.requirePrincipal(w, r, "node:enroll")
+		if !ok {
+			return
+		}
+		if principal.Plane != "enrollment" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "enrollment credential required"})
+			return
+		}
 	}
-	s.joinCodeMu.Lock()
-	now := time.Now()
-	lockedIP, lockErr := s.joinStore.NodeJoinLocked(r.Context(), ip, now)
-	if lockErr == nil {
-		var lockedGlobal bool
-		lockedGlobal, lockErr = s.joinStore.NodeJoinLocked(r.Context(), "*", now)
-		lockedIP = lockedIP || lockedGlobal
-	}
-	if lockErr != nil {
-		s.joinCodeMu.Unlock()
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "join code store unavailable"})
-		return
-	}
-	if lockedIP {
-		s.joinCodeMu.Unlock()
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "join redemption temporarily locked"})
-		return
-	}
-	h := sha256.Sum256([]byte(code))
-	key := hex.EncodeToString(h[:])
-	rec, codeErr := s.joinStore.ConsumeNodeJoinCode(r.Context(), key, id, now.UTC())
-	if codeErr != nil && codeErr != store.ErrNotFound {
-		s.joinCodeMu.Unlock()
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "join code store unavailable"})
-		return
-	}
-	if codeErr != nil || rec == nil || !joinCodeMatchesCertificate(code, rec.CertSHA256) {
-		_, ipErr := s.joinStore.RecordNodeJoinFailure(r.Context(), ip, 5, now, now.Add(15*time.Minute))
-		_, globalErr := s.joinStore.RecordNodeJoinFailure(r.Context(), "*", 25, now, now.Add(15*time.Minute))
-		if ipErr != nil || globalErr != nil {
+	expectedCert := ""
+	if !fleet {
+		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if ip == "" {
+			ip = r.RemoteAddr
+		}
+		s.joinCodeMu.Lock()
+		now := time.Now()
+		lockedIP, lockErr := s.joinStore.NodeJoinLocked(r.Context(), ip, now)
+		if lockErr == nil {
+			var lockedGlobal bool
+			lockedGlobal, lockErr = s.joinStore.NodeJoinLocked(r.Context(), "*", now)
+			lockedIP = lockedIP || lockedGlobal
+		}
+		if lockErr != nil {
 			s.joinCodeMu.Unlock()
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "join code store unavailable"})
 			return
 		}
+		if lockedIP {
+			s.joinCodeMu.Unlock()
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "join redemption temporarily locked"})
+			return
+		}
+		h := sha256.Sum256([]byte(code))
+		key := hex.EncodeToString(h[:])
+		rec, codeErr := s.joinStore.ConsumeNodeJoinCode(r.Context(), key, id, now.UTC())
+		if codeErr != nil && codeErr != store.ErrNotFound {
+			s.joinCodeMu.Unlock()
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "join code store unavailable"})
+			return
+		}
+		if codeErr != nil || rec == nil || !joinCodeMatchesCertificate(code, rec.CertSHA256) {
+			_, ipErr := s.joinStore.RecordNodeJoinFailure(r.Context(), ip, 5, now, now.Add(15*time.Minute))
+			_, globalErr := s.joinStore.RecordNodeJoinFailure(r.Context(), "*", 25, now, now.Add(15*time.Minute))
+			if ipErr != nil || globalErr != nil {
+				s.joinCodeMu.Unlock()
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "join code store unavailable"})
+				return
+			}
+			s.joinCodeMu.Unlock()
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired join code"})
+			return
+		}
 		s.joinCodeMu.Unlock()
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired join code"})
-		return
+		expectedCert = rec.CertSHA256
 	}
-	s.joinCodeMu.Unlock()
 	if err := validateRuntimeTunnelPublicKey(body.RuntimeTunnelPublicKey); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid runtime_tunnel_public_key is required"})
 		return
@@ -318,7 +338,7 @@ func (s *Server) handleJoinNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cert, digest, e := s.controllerCertificate()
-	if e != nil || digest != rec.CertSHA256 {
+	if e != nil || !fleet && digest != expectedCert {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "controller certificate changed"})
 		return
 	}

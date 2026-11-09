@@ -154,6 +154,45 @@ func TestNodeJoinCreateAdminOnlyAndRedeemSingleUse(t *testing.T) {
 	}
 }
 
+func TestNodeJoinWithFleetEnrollmentCredential(t *testing.T) {
+	srv, cancel := setupJoinServer(t)
+	defer cancel()
+	srv.cfg.Auth.Credentials = append(srv.cfg.Auth.Credentials, CredentialConfig{ID: "fleet", Token: "fleet-secret", OwnerID: "system", Plane: "enrollment", Scopes: []string{"node:enroll"}})
+	srv.buildCredentials()
+	fleetJoin := func(token, name string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"node_name": name, "runtime_tunnel_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/nodes/join", strings.NewReader(string(body)))
+		req.RemoteAddr = "127.0.0.1:3210"
+		req.Header.Set("Authorization", "Bearer "+token)
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		return rr
+	}
+	for _, token := range []string{"wrong-secret", "alice-token", "node-a-token"} {
+		if rr := fleetJoin(token, "usb-worker-x"); rr.Code != http.StatusUnauthorized && rr.Code != http.StatusForbidden {
+			t.Fatalf("non-enrollment bearer %q joined: %d %s", token, rr.Code, rr.Body.String())
+		}
+	}
+	joined := fleetJoin("fleet-secret", "usb-worker-1")
+	if joined.Code != http.StatusCreated {
+		t.Fatalf("fleet join: %d %s", joined.Code, joined.Body.String())
+	}
+	var result map[string]any
+	if err := json.Unmarshal(joined.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	tunnel, _ := result["runtime_tunnel"].(map[string]any)
+	if result["node_id"] != "usb-worker-1" || len(result["node_token"].(string)) != 64 || result["node_command_secret"] == "" || tunnel == nil || tunnel["port_range_start"] == nil {
+		t.Fatalf("fleet join returned an incomplete package: %#v", result)
+	}
+	if keys, err := os.ReadFile(srv.cfg.RuntimeTunnelAuthorizedKeysFile); err != nil || !strings.Contains(string(keys), "permitlisten=") {
+		t.Fatalf("fleet join did not authorize the tunnel key: %s err=%v", keys, err)
+	}
+	if again := fleetJoin("fleet-secret", "usb-worker-1"); again.Code != http.StatusConflict {
+		t.Fatalf("second join of the same node: %d %s", again.Code, again.Body.String())
+	}
+}
+
 func TestNodeJoinExpiredCodeAndCertificateBinding(t *testing.T) {
 	srv, cancel := setupJoinServer(t)
 	defer cancel()
