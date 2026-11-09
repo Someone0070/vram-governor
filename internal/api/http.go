@@ -1,8 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"time"
 
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
@@ -164,6 +167,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	// Healthy means the store answers: Postgres died on a full disk
+	// (2026-11-06) and this kept saying ok for ~3 days. A lookup of an ID
+	// that never exists is cheap; not-found proves the database replied.
+	if s.nodes != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		_, err := s.nodes.GetNode(ctx, "__healthz__")
+		cancel()
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "degraded", "store": "unavailable"})
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
