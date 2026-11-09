@@ -862,7 +862,10 @@ def main():
             os.makedirs(os.path.dirname(SPEECH_DROPIN), exist_ok=True)
         write(SPEECH_DROPIN, speech_dropin)
     servers = (agent.get("llamacpp") or {}).get("servers") or []
-    prefix = servers[0]["id"] if servers else agent.get("node_name", "node") + "-llm"
+    # <node_name>-llm: the first entry's id was only the bare prefix on CMP
+    # ("cmp170-llm"); a fresh node's first entry is "<name>-llm-gpu0", which
+    # named its second route "...-llm-gpu0-gpu1" (USB worker, 2026-11-09)
+    prefix = agent["node_name"] + "-llm" if agent.get("node_name") else (servers[0]["id"] if servers else "node-llm")
     tunnel_text = open(TUNNEL).read() if os.path.exists(TUNNEL) else ""
     tunnel_text, tunnel_dependencies_changed = remove_llama_tunnel_dependencies(tunnel_text)
     agent_text, agent_gpu_bindings_changed = update_agent_gpu_bindings(agent_text, agent, set(index_of))
