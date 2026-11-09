@@ -11,6 +11,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -461,6 +462,18 @@ type Node struct {
 
 	RegisteredAt time.Time `json:"registered_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// MarshalJSON always writes accelerators as a list: a node that never
+// reported GPUs went out as null and the admin UI crashed on it (a fresh USB
+// worker whose only telemetry row failed to parse, 2026-11-09).
+func (n Node) MarshalJSON() ([]byte, error) {
+	type plain Node
+	out := plain(n)
+	if out.Accelerators == nil {
+		out.Accelerators = []Accelerator{}
+	}
+	return json.Marshal(out)
 }
 
 // RuntimeCapabilities per §6 — reported explicitly by a runtime driver.

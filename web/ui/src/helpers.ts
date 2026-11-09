@@ -27,6 +27,9 @@ export function gpuName(model:string){return model.replace(/^NVIDIA\s+(GeForce\s
 export function gpuChip(model:string){const name=gpuName(model).replace(/^(RTX|GTX|RX|Radeon|Arc)\s+/i,"");return name.replace(/\s+SUPER$/i,"S").replace(/\s+Ti$/i,"Ti").replace(/\s+XT$/i,"XT").replace(/\s+/g,"")}
 export function gpuIndex(gpu:Accelerator){const match=gpu.id.match(/gpu(\d+)$/);return match?Number(match[1]):0}
 
+// A node that never reported GPUs (e.g. a fresh worker whose only card needs
+// a reset) arrives with accelerators null; everything here maps over it.
+export const normalizeNodes=(nodes:FleetNode[]|null|undefined)=>(nodes||[]).map(node=>node.accelerators?node:{...node,accelerators:[]});
 export const nodeOf=(nodes:FleetNode[],acceleratorID?:string)=>nodes.find(node=>node.accelerators.some(gpu=>gpu.id===acceleratorID));
 export const targetGPUs=(target:Target)=>[target.accelerator_id,...(target.companion_accelerator_ids||[])].filter((id):id is string=>Boolean(id));
 export const nodeTargets=(node:FleetNode,targets:Target[])=>targets.filter(target=>targetGPUs(target).some(id=>node.accelerators.some(gpu=>gpu.id===id)));

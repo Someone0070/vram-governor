@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vram-governor/internal/wsproto"
@@ -62,76 +64,112 @@ func QueryGPUTelemetry(ctx context.Context) ([]wsproto.AcceleratorTelemetry, err
 	return amd, amdErr
 }
 
+// parseNvidiaSMICSV keeps every card whose row parses. One card in a bad
+// state (a Quadro RTX 6000 whose GSP firmware failed to boot answered
+// "[GPU requires reset]" for temperature) made the whole query fail, so the
+// node advertised no GPUs at all and onboarding could not start (2026-11-09).
+// It fails only when no row is usable.
 func parseNvidiaSMICSV(csv string) ([]wsproto.AcceleratorTelemetry, error) {
 	lines := strings.Split(strings.TrimSpace(csv), "\n")
 	result := make([]wsproto.AcceleratorTelemetry, 0, len(lines))
+	var skipped []string
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		fields := strings.Split(line, ",")
-		if len(fields) != 7 && len(fields) != 16 && len(fields) != 17 && len(fields) != 18 {
-			return result, fmt.Errorf("unexpected nvidia-smi csv row (%d fields): %q", len(fields), line)
-		}
-		for i := range fields {
-			fields[i] = strings.TrimSpace(fields[i])
-		}
-		idx, err := strconv.Atoi(fields[0])
+		row, err := parseNvidiaSMIRow(line)
 		if err != nil {
-			return result, fmt.Errorf("parse index: %w", err)
-		}
-		total, err := strconv.ParseInt(fields[2], 10, 64)
-		if err != nil {
-			return result, fmt.Errorf("parse memory.total: %w", err)
-		}
-		used, err := strconv.ParseInt(fields[3], 10, 64)
-		if err != nil {
-			return result, fmt.Errorf("parse memory.used: %w", err)
-		}
-		free, err := strconv.ParseInt(fields[4], 10, 64)
-		if err != nil {
-			return result, fmt.Errorf("parse memory.free: %w", err)
-		}
-		util, err := strconv.ParseFloat(fields[5], 64)
-		if err != nil {
-			return result, fmt.Errorf("parse utilization.gpu: %w", err)
-		}
-		temp, err := strconv.ParseFloat(fields[6], 64)
-		if err != nil {
-			return result, fmt.Errorf("parse temperature.gpu: %w", err)
-		}
-		row := wsproto.AcceleratorTelemetry{
-			Index:          idx,
-			Name:           fields[1],
-			Vendor:         "nvidia",
-			MemoryKind:     "dedicated",
-			VRAMTotalMB:    total,
-			VRAMUsedMB:     used,
-			VRAMFreeMB:     free,
-			UtilizationPct: util,
-			TemperatureC:   temp,
-		}
-		if len(fields) >= 16 {
-			row.Driver = fields[7]
-			row.PowerDrawW = optionalFloat(fields[8])
-			row.PowerLimitW = optionalFloat(fields[9])
-			row.FanSpeedPct = optionalFloat(fields[10])
-			row.GraphicsClockMHz = optionalFloat(fields[11])
-			row.MemoryClockMHz = optionalFloat(fields[12])
-			row.PCIeGeneration = int(optionalFloat(fields[13]))
-			row.PCIeWidth = int(optionalFloat(fields[14]))
-			row.PerformanceState = fields[15]
-		}
-		if len(fields) >= 17 {
-			row.PCIBusID = normalizePCIBusID(fields[16])
-		}
-		if len(fields) == 18 {
-			row.GPUUUID = fields[17]
+			skipped = append(skipped, err.Error())
+			continue
 		}
 		result = append(result, row)
 	}
+	noteSkippedGPURows(skipped)
+	if len(result) == 0 && len(skipped) > 0 {
+		return result, fmt.Errorf("no usable nvidia-smi row: %s", strings.Join(skipped, "; "))
+	}
 	return result, nil
+}
+
+// noteSkippedGPURows logs unusable cards once per change, not every sample.
+var skippedGPURows struct {
+	sync.Mutex
+	last string
+}
+
+func noteSkippedGPURows(skipped []string) {
+	text := strings.Join(skipped, "; ")
+	skippedGPURows.Lock()
+	changed := text != skippedGPURows.last
+	skippedGPURows.last = text
+	skippedGPURows.Unlock()
+	if changed && text != "" {
+		slog.Warn("gpu left out of telemetry (unusable nvidia-smi row)", "rows", text)
+	}
+}
+
+func parseNvidiaSMIRow(line string) (wsproto.AcceleratorTelemetry, error) {
+	fields := strings.Split(line, ",")
+	if len(fields) != 7 && len(fields) != 16 && len(fields) != 17 && len(fields) != 18 {
+		return wsproto.AcceleratorTelemetry{}, fmt.Errorf("unexpected nvidia-smi csv row (%d fields): %q", len(fields), line)
+	}
+	for i := range fields {
+		fields[i] = strings.TrimSpace(fields[i])
+	}
+	idx, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return wsproto.AcceleratorTelemetry{}, fmt.Errorf("parse index: %w", err)
+	}
+	total, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil {
+		return wsproto.AcceleratorTelemetry{}, fmt.Errorf("parse memory.total: %w", err)
+	}
+	used, err := strconv.ParseInt(fields[3], 10, 64)
+	if err != nil {
+		return wsproto.AcceleratorTelemetry{}, fmt.Errorf("parse memory.used: %w", err)
+	}
+	free, err := strconv.ParseInt(fields[4], 10, 64)
+	if err != nil {
+		return wsproto.AcceleratorTelemetry{}, fmt.Errorf("parse memory.free: %w", err)
+	}
+	util, err := strconv.ParseFloat(fields[5], 64)
+	if err != nil {
+		return wsproto.AcceleratorTelemetry{}, fmt.Errorf("parse utilization.gpu: %w", err)
+	}
+	temp, err := strconv.ParseFloat(fields[6], 64)
+	if err != nil {
+		return wsproto.AcceleratorTelemetry{}, fmt.Errorf("parse temperature.gpu: %w", err)
+	}
+	row := wsproto.AcceleratorTelemetry{
+		Index:          idx,
+		Name:           fields[1],
+		Vendor:         "nvidia",
+		MemoryKind:     "dedicated",
+		VRAMTotalMB:    total,
+		VRAMUsedMB:     used,
+		VRAMFreeMB:     free,
+		UtilizationPct: util,
+		TemperatureC:   temp,
+	}
+	if len(fields) >= 16 {
+		row.Driver = fields[7]
+		row.PowerDrawW = optionalFloat(fields[8])
+		row.PowerLimitW = optionalFloat(fields[9])
+		row.FanSpeedPct = optionalFloat(fields[10])
+		row.GraphicsClockMHz = optionalFloat(fields[11])
+		row.MemoryClockMHz = optionalFloat(fields[12])
+		row.PCIeGeneration = int(optionalFloat(fields[13]))
+		row.PCIeWidth = int(optionalFloat(fields[14]))
+		row.PerformanceState = fields[15]
+	}
+	if len(fields) >= 17 {
+		row.PCIBusID = normalizePCIBusID(fields[16])
+	}
+	if len(fields) == 18 {
+		row.GPUUUID = fields[17]
+	}
+	return row, nil
 }
 
 func optionalFloat(value string) float64 {

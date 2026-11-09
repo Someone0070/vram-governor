@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"vram-governor/internal/wsproto"
@@ -94,5 +95,18 @@ func TestReservedAcceleratorsFailClosedAndFilterByUUID(t *testing.T) {
 	got, _, err = filterReservedAccelerators(rows, path)
 	if err == nil || len(got) != 0 {
 		t.Fatalf("invalid reservations must fail closed: rows=%+v err=%v", got, err)
+	}
+}
+
+func TestParseNvidiaSMIKeepsHealthyCardsWhenOneNeedsReset(t *testing.T) {
+	// USB worker, 2026-11-09: GPU 0's GSP firmware failed to boot
+	out := "0, Quadro RTX 6000, 24576, 1, 24021, [N/A], [GPU requires reset], 580.178.04, [N/A], [N/A], [GPU requires reset], [N/A], [N/A], [N/A], [N/A], [GPU requires reset], 00000000:01:00.0, GPU-82e80ec2-7ec9-2648-fbaa-083655071ab0\n" +
+		"1, Quadro RTX 6000, 24576, 1, 24021, 0, 23, 580.178.04, 17.94, 260.00, 33, 300, 405, 1, 8, P8, 00000000:02:00.0, GPU-b4f8bf42-0c69-d158-8301-c568ee5c8e25\n"
+	rows, err := parseNvidiaSMICSV(out)
+	if err != nil || len(rows) != 1 || rows[0].GPUUUID != "GPU-b4f8bf42-0c69-d158-8301-c568ee5c8e25" || rows[0].PCIBusID != "0000:02:00.0" {
+		t.Fatalf("healthy card lost: rows=%+v err=%v", rows, err)
+	}
+	if rows, err := parseNvidiaSMICSV(strings.SplitN(out, "\n", 2)[0]); err == nil || len(rows) != 0 {
+		t.Fatalf("all rows unusable must fail: rows=%+v err=%v", rows, err)
 	}
 }

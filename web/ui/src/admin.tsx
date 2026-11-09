@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, Login, Status, usePoll } from "./common";
 import { IncidentDesk, ResidencyRow, TargetPolicyCard, TransitionRow } from "./controls";
-import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTargets, routeName, sum, targetGPUs, tps, waitingStatuses, when } from "./helpers";
+import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTargets, normalizeNodes, routeName, sum, targetGPUs, tps, waitingStatuses, when } from "./helpers";
 import { describeJob, interrupted, JobTable, plainBlocker, typicalByModel } from "./jobs";
 import { CalibrationActivity, type ActiveCalibrations } from "./calibration";
 import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
@@ -171,7 +171,7 @@ function Admin(){
   const {data:integrations}=usePoll<Integrations>(ready?"/admin/api/integrations":null,{integrations:[],residency:{enabled:false,idle_unload_seconds:0,min_residency_seconds:0},restart_required_fields:[]},15000);
   const {data:plugData,refresh:refreshPlugs}=usePoll<{smart_plugs:SmartPlug[]}>(ready?"/admin/api/smart-plugs":null,{smart_plugs:[]},5000);
   const {data:enrollmentData,refresh:refreshEnrollments}=usePoll<{nodes:NodeEnrollment[]}>(ready?"/admin/api/node-enrollments":null,{nodes:[]},15000);
-  const data=useMemo<Overview>(()=>({...emptyOverview,...raw,nodes:raw.nodes||[],targets:raw.targets||[],workloads:raw.workloads||[],events:raw.events||[],model_residencies:raw.model_residencies||[],residency_transitions:raw.residency_transitions||[],budget_reservations:raw.budget_reservations||[],scheduler_learning_samples:raw.scheduler_learning_samples||[],interference_profiles:raw.interference_profiles||[],performance_profiles:raw.performance_profiles||[],transition_plans:raw.transition_plans||[],node_commands:raw.node_commands||[],incidents:raw.incidents||[],notifications:raw.notifications||[]}),[raw]);
+  const data=useMemo<Overview>(()=>({...emptyOverview,...raw,nodes:normalizeNodes(raw.nodes),targets:raw.targets||[],workloads:raw.workloads||[],events:raw.events||[],model_residencies:raw.model_residencies||[],residency_transitions:raw.residency_transitions||[],budget_reservations:raw.budget_reservations||[],scheduler_learning_samples:raw.scheduler_learning_samples||[],interference_profiles:raw.interference_profiles||[],performance_profiles:raw.performance_profiles||[],transition_plans:raw.transition_plans||[],node_commands:raw.node_commands||[],incidents:raw.incidents||[],notifications:raw.notifications||[]}),[raw]);
   const typical=useMemo(()=>typicalByModel(data.workloads),[data.workloads]);
   // Active calibrations ride on the fleet report; poll faster while one runs.
   const [calibrating,setCalibrating]=useState(false);
