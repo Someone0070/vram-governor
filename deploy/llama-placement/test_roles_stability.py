@@ -190,7 +190,7 @@ class StableRoleTests(unittest.TestCase):
         with open(os.path.join(HERE, "vram-gpu-onboard"), encoding="utf-8") as f:
             source = f.read()
         self.assertIn('["systemctl", "disable", "--now", unit]', source)
-        self.assertIn('["systemctl", "enable", "--now", unit]', source)
+        self.assertIn('["systemctl", "enable", "--now", "--no-block", unit]', source)
         self.assertIn('roles["_absent_cards"] = absent', source)
 
     def test_renumbered_route_resolves_all_cards_or_none(self):
