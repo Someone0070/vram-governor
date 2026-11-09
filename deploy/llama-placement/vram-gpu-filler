@@ -30,7 +30,7 @@ import time
 import urllib.request
 
 ENV = os.environ.get("FILLER_ENV", "/etc/vram-governor/gpu-filler.env")
-MAINTENANCE = os.environ.get("VRAM_LLAMA_MAINTENANCE_FILE", "/run/vram-llama-maintenance")
+MAINTENANCE = os.environ.get("VRAM_LLAMA_MAINTENANCE_FILE", "/var/lib/vram-governor/calibration/fence")
 
 
 def load_env(path):

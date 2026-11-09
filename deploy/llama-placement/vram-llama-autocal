@@ -17,7 +17,7 @@ if [ -z "${ROUTERS:-}" ]; then
         [ -n "$port" ] && ROUTERS="$ROUTERS $(basename "$file" .service):$port"
     done
 fi
-MAINTENANCE=${VRAM_LLAMA_MAINTENANCE_FILE:-/run/vram-llama-maintenance}
+MAINTENANCE=${VRAM_LLAMA_MAINTENANCE_FILE:-/var/lib/vram-governor/calibration/fence}
 ACK_WAIT=${MAINTENANCE_ACK_SECONDS:-15}
 BUDGET_SECONDS=${QUICKCAL_BUDGET_SECONDS:-900}
 # Quiet time the controller requires on the node before it acknowledges the
@@ -193,12 +193,23 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 rm -f "$MAINTENANCE.ack"
+# The agent (user vram-governor, writable only /var/lib/vram-governor) reads
+# the marker and writes the ack next to it: its directory belongs to that user
+# and the marker is group-readable. A root-only marker in /run was never
+# acknowledged on bare metal (USB worker, 2026-11-09).
+FENCE_DIR=$(dirname "$MAINTENANCE")
+install -d -m 0750 "$FENCE_DIR"
+getent group vram-governor >/dev/null && chown vram-governor:vram-governor "$FENCE_DIR"
 token=$(python3 - "$MAINTENANCE" "$IDLE_SECONDS" <<'PY'
-import json, os, sys, uuid
+import grp, json, os, sys, uuid
 token = str(uuid.uuid4())
 with open(sys.argv[1], "x") as marker:
     json.dump({"token": token, "idle_seconds": int(sys.argv[2])}, marker)
-os.chmod(sys.argv[1], 0o600)
+try:
+    os.chown(sys.argv[1], 0, grp.getgrnam("vram-governor").gr_gid)
+    os.chmod(sys.argv[1], 0o640)
+except KeyError:
+    os.chmod(sys.argv[1], 0o600)
 print(token)
 PY
 ) || { echo "maintenance marker already exists; leaving it alone"; trap - EXIT; exit 0; }

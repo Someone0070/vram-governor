@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"strings"
 
@@ -11,12 +12,16 @@ import (
 )
 
 // The controller acknowledges the exact marker token after closing admission
-// and checking recent and queued work. Both files live in /run.
+// and checking recent and queued work. Both files live in a directory the
+// agent's user owns: the systemd unit (ProtectSystem=strict, writable only
+// /var/lib/vram-governor) made /run read-only, and a root-only marker was
+// unreadable, so on bare metal no fence was ever acknowledged (USB worker,
+// 2026-11-09). Containers ignore that sandbox, which hid it on CT200.
 func calibrationMarker() string {
 	if path := os.Getenv("VRAM_LLAMA_MAINTENANCE_FILE"); path != "" {
 		return path
 	}
-	return "/run/vram-llama-maintenance"
+	return "/var/lib/vram-governor/calibration/fence"
 }
 
 type calibrationHeartbeat struct {
@@ -85,5 +90,8 @@ func recordCalibrationAck(payload []byte) {
 	if json.Unmarshal(data, &marker) != nil || marker.Token != token {
 		return
 	}
-	_ = os.WriteFile(calibrationMarker()+".ack", []byte(token), 0600)
+	// 0640: autocal (root) and the GPU filler read it
+	if err := os.WriteFile(calibrationMarker()+".ack", []byte(token), 0640); err != nil {
+		slog.Warn("calibration fence acknowledgement could not be written", "path", calibrationMarker()+".ack", "error", err)
+	}
 }
