@@ -37,6 +37,29 @@ class OnboardingBindingTests(unittest.TestCase):
         self.assertIsNone(dropin)
         self.assertIn("absent or reserved", error)
 
+    def test_public_ports_use_the_node_range_and_skip_other_tunnels(self):
+        # 2026-11-09: a joined node may only listen in its own range (9500+),
+        # and CT200's instance tunnel already forwarded 9478
+        import json, tempfile
+        onboard = selected_module("vram-gpu-onboard", {"public_port", "foreign_tunnel_ports", "hold_port_slot"},
+                                  {"os": os, "re": __import__("re"), "json": json})
+        self.assertEqual(onboard.public_port({"runtime_tunnel": {"port_range_start": 9500, "port_range_end": 9519}}, 0), 9500)
+        self.assertIsNone(onboard.public_port({"runtime_tunnel": {"port_range_start": 9500, "port_range_end": 9519}}, 20))
+        self.assertEqual(onboard.public_port({"node_id": "cmp"}, 8), 9478)  # legacy numbering
+        with tempfile.TemporaryDirectory() as units:
+            tunnel = os.path.join(units, "vram-governor-runtime-tunnel.service")
+            open(tunnel, "w").write("ExecStart=/usr/bin/ssh -NT -R 127.0.0.1:9470:127.0.0.1:8200 x@lb\n")
+            open(os.path.join(units, "vram-governor-instance-tunnel.service"), "w").write("ExecStart=/usr/bin/ssh -NT -R 127.0.0.1:9478:127.0.0.1:8290 x@lb\n")
+            open(os.path.join(units, "llama-gpu0.service"), "w").write("ExecStart=/x/llama-server --port 8200\n")
+            onboard.TUNNEL = tunnel
+            self.assertEqual(onboard.foreign_tunnel_ports(units), {9478})
+            ports = os.path.join(units, "route-ports.json")
+            open(ports, "w").write(json.dumps({"gpu4": 1, "gpu11": 8}))
+            onboard.PORTS = ports
+            onboard.write = lambda path, text, *a: open(path, "w").write(text)
+            onboard.hold_port_slot("gpu11", 8, "held:9478")
+            self.assertEqual(json.load(open(ports)), {"gpu4": 1, "held:9478": 8})
+
     def test_owned_entries_get_their_systemd_unit_once(self):
         # without journal_unit the agent cannot see a stopped router and
         # logged "discovery failed" every pass (2026-11-05)

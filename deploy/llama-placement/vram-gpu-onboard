@@ -491,6 +491,8 @@ def comfy_device_dropin(agent, available_gpus, table):
     """Bind ComfyUI to its stable card; 2026-10-28 showed shared visibility was unsafe."""
     comfy = agent.get("comfyui") or {}
     index = comfy.get("accelerator_index")
+    if index is None:
+        return None, None  # no ComfyUI on this node
     for pci, vendor, _, uuid in available_gpus:
         stable_index = table.get(uuid_key(uuid), table.get(pci))
         if stable_index == index:
@@ -697,6 +699,51 @@ def units_by_role():
 def route_slot_limit(card_count, route_count):
     """Keep one stable port per route as the node grows beyond legacy range."""
     return max(BASE_SLOTS, card_count + route_count + 1)
+
+
+def public_port(agent, slot):
+    """LB-side port of a route: inside the node's joined tunnel range when it
+    has one (a node joined after 2026-11 may only listen there; the USB
+    worker's 9470 was refused), else CMP's legacy 9470+n."""
+    tunnel = (agent or {}).get("runtime_tunnel") or {}
+    start, end = tunnel.get("port_range_start"), tunnel.get("port_range_end")
+    if isinstance(start, int):
+        port = start + slot
+        return port if not isinstance(end, int) or port <= end else None
+    return 9470 + slot
+
+
+def foreign_tunnel_ports(unit_dir=None):
+    """LB-side ports forwarded by tunnel units other than the runtime tunnel."""
+    unit_dir = unit_dir or UNIT_DIR
+    ports = set()
+    try:
+        names = os.listdir(unit_dir)
+    except OSError:
+        return ports
+    for name in names:
+        path = os.path.join(unit_dir, name)
+        if not name.endswith(".service") or path == TUNNEL:
+            continue
+        try:
+            text = open(path, encoding="utf-8").read()
+        except OSError:
+            continue
+        if "ssh" in text:
+            ports.update(int(p) for p in re.findall(r"-R\s+127\.0\.0\.1:(\d+):", text))
+    return ports
+
+
+def hold_port_slot(role, slot, marker):
+    """Keep `slot` out of use under `marker` and drop `role`'s claim on it."""
+    try:
+        table = json.load(open(PORTS))
+    except (OSError, ValueError):
+        table = {}
+    if table.get(role) == slot:
+        del table[role]
+    table[marker] = slot
+    write(PORTS, json.dumps(table, indent=2) + "\n")
 
 
 def port_slot(role, units, card_count=0, route_count=0):
@@ -941,10 +988,18 @@ def main():
             if recheck:
                 continue
             slot = port_slot(role, units, len(index_of), len(roles))
-            if slot is None:
+            foreign = foreign_tunnel_ports()
+            while slot is not None and public_port(agent, slot) in foreign:
+                # another tunnel on this node already forwards that port: CT200's
+                # instance tunnel held 9478, so the runtime tunnel exited on every
+                # start and CMP was unreachable for two days (2026-11-09)
+                log(f"{role}: public port {public_port(agent, slot)} is forwarded by another tunnel; slot {slot} held")
+                hold_port_slot(role, slot, f"held:{public_port(agent, slot)}")
+                slot = port_slot(role, units, len(index_of), len(roles))
+            if slot is None or public_port(agent, slot) is None:
                 log(f"{role}: no free route port")
                 continue
-            port, public = 8200 + slot, 9470 + slot
+            port, public = 8200 + slot, public_port(agent, slot)
             unit = f"llama-{role}.service"
             router_env, cuda_cache_env = router_device_environment(devices_of_role)
             if cuda_cache_env:
