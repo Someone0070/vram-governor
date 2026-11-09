@@ -7,7 +7,10 @@
 set -euo pipefail
 DB=${VRAM_BACKUP_DB:-vram_governor}
 DIR=${VRAM_BACKUP_DIR:-/var/backups/vram-governor/daily}
-KEEP=${VRAM_BACKUP_KEEP:-14}
+# 14 dumps of ~1.8 GB plus the restore check filled the LB's 50 GB disk and
+# Postgres died on a full WAL write (2026-11-06 03:33, down ~3 days); the
+# NAS keeps every upload, so the local copies are only a short buffer.
+KEEP=${VRAM_BACKUP_KEEP:-7}
 SHARE=${VRAM_BACKUP_SHARE:-//10.0.0.28/models}
 DEST=${VRAM_BACKUP_DEST:-Backups/vram-governor-lb}
 CRED=${VRAM_BACKUP_CREDENTIALS:-/etc/samba/model-sync.cred}
@@ -15,6 +18,23 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 DAY=$(date -u +%F)
 mkdir -p "$DIR"
 chmod 700 "$DIR"
+
+free_bytes() { df --output=avail -B1 "$1" | tail -1 | tr -d ' '; }
+
+# Make room first: keep KEEP-1 old dumps, so the new one makes KEEP.
+ls -1t "$DIR"/"$DB"-*.dump 2>/dev/null | tail -n +"$KEEP" | xargs -r rm -f
+rm -f "$DIR"/*.dump.partial
+
+# Never fill the disk Postgres writes to: a dump needs 1.5x the last one
+# plus 1 GiB left over for the database itself.
+last=$(ls -1t "$DIR"/"$DB"-*.dump 2>/dev/null | head -1)
+last_size=$( [ -n "$last" ] && stat -c %s "$last" || echo $((2 << 30)) )
+need=$((last_size * 3 / 2 + (1 << 30)))
+have=$(free_bytes "$DIR")
+if [ "$have" -lt "$need" ]; then
+	echo "backup SKIPPED: $((have >> 20)) MiB free on $DIR, need $((need >> 20)) MiB" >&2
+	exit 1
+fi
 
 dump="$DIR/$DB-$STAMP.dump"
 runuser -u postgres -- pg_dump -Fc -d "$DB" > "$dump.partial"
@@ -24,8 +44,22 @@ tar -czf "$conf" -C / etc/vram-governor $(cd / && ls -d etc/systemd/system/vram-
 chmod 600 "$dump" "$conf"
 
 # Verify: restore into a scratch database and compare per-table row counts.
+# The restore needs about the live database's size again; without that much
+# room (plus 1 GiB) only the dump's table list is compared, never risking
+# the disk Postgres runs on.
 check=${DB}_restore_check
 runuser -u postgres -- dropdb --if-exists "$check"
+db_bytes=$(cd / && runuser -u postgres -- psql -d "$DB" -Atc "select pg_database_size(current_database())")
+pgdata=$(cd / && runuser -u postgres -- psql -d "$DB" -Atc "show data_directory")
+if [ "$(free_bytes "$pgdata")" -lt $((db_bytes * 13 / 10 + (1 << 30))) ]; then
+	dumped=$(pg_restore --list "$dump" | grep -c ' TABLE DATA public ' || true)
+	live_tables=$(cd / && runuser -u postgres -- psql -d "$DB" -Atc "select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind = 'r' and n.nspname = 'public'")
+	if [ "$dumped" -eq 0 ] || [ "$dumped" -ne "$live_tables" ]; then
+		echo "backup verify FAILED: dump lists $dumped tables, live database has $live_tables" >&2
+		exit 1
+	fi
+	echo "verified table list only (no room for a restore check): $dumped tables"
+else
 runuser -u postgres -- createdb "$check"
 runuser -u postgres -- pg_restore --no-owner -d "$check" < "$dump"
 counts() {
@@ -43,6 +77,7 @@ if [ "$tables" -eq 0 ] || [ "$tables" -ne "$live_tables" ]; then
 fi
 rows=$(echo "$restored" | tr ',' '\n' | cut -d= -f2 | paste -sd+ | bc)
 echo "verified restore: $tables tables, $rows rows"
+fi
 
 smb() { smbclient "$SHARE" -A "$CRED" -m SMB3 -c "$1" >/dev/null 2>&1; }
 smb "mkdir ${DEST%%/*}" || true
