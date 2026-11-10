@@ -103,9 +103,9 @@ func (m *Manager) plannerBackgroundSnapshot(s planner.Snapshot) planner.Snapshot
 				if p.NodeID != n.ID || !containsString(p.Cards, c.ID) || !m.plannerPlacementLiveLocked(p) {
 					continue
 				}
-				allocation := measured[p.ID][c.ID]
+				allocation := measured.ByTarget[p.ID][c.ID]
 				// Exact measured buffers are a fallback when process telemetry is absent.
-				if _, known := measured[p.ID]; !known {
+				if _, known := measured.ByTarget[p.ID]; !known {
 					allocation = p.VRAMMiB[c.ID]
 					if d, ok := p.Memory[c.ID]; ok {
 						allocation = max(allocation, d.Mean)
@@ -119,8 +119,9 @@ func (m *Manager) plannerBackgroundSnapshot(s planner.Snapshot) planner.Snapshot
 			}
 			idleMeasured := 0.0
 			for id := range idleIDs {
-				idleMeasured += measured[id][c.ID]
+				idleMeasured += measured.ByTarget[id][c.ID]
 			}
+			reclaimable += measured.Yielding[c.ID]
 			c.ReservedMiB = min(c.TotalMiB, max(c.ReservedMiB, idleMeasured, max(0, c.TotalMiB-c.FreeMiB-reclaimable)))
 			// The synthetic holder added for the removed installation is not a lease.
 			for _, old := range s.Placements {
@@ -241,8 +242,13 @@ func (m *Manager) filterPlannerCandidates(s planner.Snapshot) planner.Snapshot {
 // plannerProcessMemory uses the same freshness and reclaim fence as residency
 // proof, but counts even a small idle process allocation. It is not proof that
 // a complete model is resident.
-func (m *Manager) plannerProcessMemory() map[string]map[string]float64 {
-	out := map[string]map[string]float64{}
+type plannerProcessMemorySnapshot struct {
+	ByTarget map[string]map[string]float64
+	Yielding map[string]float64
+}
+
+func (m *Manager) plannerProcessMemory() plannerProcessMemorySnapshot {
+	out := plannerProcessMemorySnapshot{ByTarget: map[string]map[string]float64{}, Yielding: map[string]float64{}}
 	now := time.Now()
 	m.progress.runtimeVRAM.Range(func(_, value any) bool {
 		snapshot := value.(runtimeVRAMSnapshot)
@@ -267,14 +273,26 @@ func (m *Manager) plannerProcessMemory() map[string]map[string]float64 {
 				continue
 			}
 			seen[key] = true
-			if out[p.TargetID] == nil {
-				out[p.TargetID] = map[string]float64{}
+			if p.Yielding {
+				out.Yielding[p.AcceleratorID] += float64(p.VRAMUsedMB)
+				continue
 			}
-			out[p.TargetID][p.AcceleratorID] += float64(p.VRAMUsedMB)
+			if out.ByTarget[p.TargetID] == nil {
+				out.ByTarget[p.TargetID] = map[string]float64{}
+			}
+			out.ByTarget[p.TargetID][p.AcceleratorID] += float64(p.VRAMUsedMB)
 		}
 		return true
 	})
 	return out
+}
+
+func availableVRAMMiB(total, free, yielding float64) float64 {
+	available := free + max(0, yielding)
+	if total > 0 {
+		available = min(total, available)
+	}
+	return available
 }
 
 // A load may coexist with an idle installed runtime only after checking fresh
@@ -340,12 +358,13 @@ func (m *Manager) plannerBackgroundLoadReady(ctx context.Context, p planner.Plac
 		return false, err
 	}
 	available := map[string]float64{}
+	yielding := m.plannerProcessMemory().Yielding
 	for _, n := range inventory {
 		if n.ID != p.NodeID {
 			continue
 		}
 		for _, c := range n.Accelerators {
-			available[c.ID] = float64(c.VRAMFreeMB)
+			available[c.ID] = availableVRAMMiB(float64(c.VRAMTotalMB), float64(c.VRAMFreeMB), yielding[c.ID])
 		}
 	}
 	for _, card := range p.Cards {

@@ -59,9 +59,12 @@ type Config struct {
 	// CommandRecoveryEpoch is an administrator/controller supplied epoch.  It
 	// is intentionally separate from command fences so a recovery can never
 	// be authorized by a stale command stream.
-	CommandRecoveryEpoch      string `yaml:"command_recovery_epoch"`
-	CommandRecoveryGeneration uint64 `yaml:"command_recovery_generation"`
-	CommandStatePath          string `yaml:"command_state_path"`
+	CommandRecoveryEpoch      string   `yaml:"command_recovery_epoch"`
+	CommandRecoveryGeneration uint64   `yaml:"command_recovery_generation"`
+	CommandStatePath          string   `yaml:"command_state_path"`
+	AIModeCommand             string   `yaml:"ai_mode_command"`
+	AIModeStatePath           string   `yaml:"ai_mode_state_path"`
+	YieldingGPUUnits          []string `yaml:"yielding_gpu_units"`
 	// WarmHintPath receives the controller's list of models with queued work
 	// (vram-warm-keeper pins them in RAM first). Default: next to the
 	// command state, warm-hint.json.
@@ -437,6 +440,15 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.CommandStatePath == "" {
 		c.CommandStatePath = "data/node-command-state.json"
+	}
+	if c.AIModeCommand == "" {
+		c.AIModeCommand = "/usr/local/sbin/ai-mode"
+	}
+	if c.AIModeStatePath == "" {
+		c.AIModeStatePath = "/run/ai-mode"
+	}
+	if c.YieldingGPUUnits == nil {
+		c.YieldingGPUUnits = []string{"vram-gpu-filler.service", "vram-gpu-filler@*.service"}
 	}
 	if c.RuntimeTunnel.Unit == "" {
 		c.RuntimeTunnel.Unit = "/etc/systemd/system/vram-governor-runtime-tunnel.service"

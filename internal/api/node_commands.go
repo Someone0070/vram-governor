@@ -265,6 +265,28 @@ func validateNodeCommand(command string, args map[string]any) error {
 			return fmt.Errorf("target_id is required")
 		}
 		return nil
+	case "set_ai_mode":
+		for key := range args {
+			if key != "enabled" && key != "minutes" {
+				return fmt.Errorf("unknown set_ai_mode argument %q", key)
+			}
+		}
+		enabled, ok := args["enabled"].(bool)
+		if !ok {
+			return fmt.Errorf("enabled must be a boolean")
+		}
+		minutes, hasMinutes := args["minutes"]
+		if !hasMinutes {
+			if enabled {
+				return fmt.Errorf("minutes is required when enabled is true")
+			}
+			return nil
+		}
+		value, err := observationFence(minutes)
+		if err != nil || value < 1 || value > 720 {
+			return fmt.Errorf("minutes must be an integer from 1 to 720")
+		}
+		return nil
 	case "set_gpu_performance_profile":
 		if accelerator, _ := args["accelerator_id"].(string); accelerator == "" {
 			return fmt.Errorf("accelerator_id is required")

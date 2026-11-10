@@ -9,7 +9,7 @@ import (
 
 func TestTelemetryProcessVRAMWireContract(t *testing.T) {
 	at := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
-	payload := TelemetryPayload{NodeID: "cmp170", Processes: []RuntimeVRAMObservation{{TargetID: "cmp170-video-managed", AcceleratorID: "cmp170-gpu0", Model: "", PID: 42, VRAMUsedMB: 128, SampledAt: at}}}
+	payload := TelemetryPayload{NodeID: "cmp170", Processes: []RuntimeVRAMObservation{{TargetID: "cmp170-video-managed", AcceleratorID: "cmp170-gpu0", Model: "", PID: 42, VRAMUsedMB: 128, Yielding: true, SampledAt: at}}}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -18,7 +18,7 @@ func TestTelemetryProcessVRAMWireContract(t *testing.T) {
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]any{"target_id": "cmp170-video-managed", "accelerator_id": "cmp170-gpu0", "model": "", "pid": float64(42), "vram_used_mb": float64(128), "sampled_at": "2026-10-22T12:00:00Z"}
+	want := map[string]any{"target_id": "cmp170-video-managed", "accelerator_id": "cmp170-gpu0", "model": "", "pid": float64(42), "vram_used_mb": float64(128), "yielding": true, "sampled_at": "2026-10-22T12:00:00Z"}
 	if len(wire.Processes) != 1 || !reflect.DeepEqual(wire.Processes[0], want) {
 		t.Fatalf("%s", raw)
 	}

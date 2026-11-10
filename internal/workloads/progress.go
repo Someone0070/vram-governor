@@ -892,6 +892,7 @@ func (m *Manager) progressFreeMemory(ctx context.Context, t Target, model string
 	if err != nil {
 		return err
 	}
+	yielding := m.plannerProcessMemory().Yielding
 	for _, card := range targetAccelerators(t) {
 		needed := required
 		unknownCard := unknownFootprint
@@ -909,11 +910,15 @@ func (m *Manager) progressFreeMemory(ctx context.Context, t Target, model string
 				continue
 			}
 			found = true
-			free, err := checkedMiBToBytes(a.VRAMFreeMB, "measured free VRAM")
+			if a.VRAMTotalMB <= 0 {
+				return fmt.Errorf("%w on %s", errProgressVRAM, card)
+			}
+			freeMiB := int64(availableVRAMMiB(float64(a.VRAMTotalMB), float64(a.VRAMFreeMB), yielding[card]))
+			free, err := checkedMiBToBytes(freeMiB, "measured free VRAM")
 			if err != nil {
 				return err
 			}
-			if a.VRAMTotalMB <= 0 || free < needed || unknownCard && free <= needed {
+			if free < needed || unknownCard && free <= needed {
 				return fmt.Errorf("%w on %s", errProgressVRAM, card)
 			}
 		}

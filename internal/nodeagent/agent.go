@@ -658,7 +658,7 @@ func telemetrySamplingLoop(ctx context.Context, cfg *Config, log *slog.Logger, s
 		}
 		previousSample = now
 		processes := processSampler.sample(ctx, cadence, accelerators)
-		telemetry := wsproto.TelemetryPayload{Processes: processes, NodeID: cfg.NodeID, Accelerators: accelerators, System: sampler.Sample(), RAM: readWarmStatus(cfg.WarmStatusPath)}
+		telemetry := wsproto.TelemetryPayload{Processes: processes, NodeID: cfg.NodeID, Accelerators: accelerators, System: sampler.Sample(), RAM: readWarmStatus(cfg.WarmStatusPath), AIMode: readAIModeStatus(cfg.AIModeCommand, cfg.AIModeStatePath, time.Now())}
 		if logs != nil {
 			for _, entry := range logs() {
 				telemetry.AgentLogs = append(telemetry.AgentLogs, wsproto.LogEntry{Timestamp: entry.Timestamp, Level: entry.Level, Message: entry.Message, Attributes: entry.Attributes})

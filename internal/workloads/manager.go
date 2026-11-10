@@ -8118,6 +8118,7 @@ func (m *Manager) inventoryBlocker(ctx context.Context, target Target, requireme
 	if err != nil {
 		return "inventory unavailable"
 	}
+	yielding := m.plannerProcessMemory().Yielding
 	for _, node := range nodes {
 		for _, accelerator := range node.Accelerators {
 			if accelerator.ID != target.AcceleratorID {
@@ -8129,7 +8130,8 @@ func (m *Manager) inventoryBlocker(ctx context.Context, target Target, requireme
 			if node.SchedulingState != domain.SchedulingEnabled || !node.Desired.SchedulingEnabled {
 				return "node scheduling disabled"
 			}
-			if requirements.EstimatedVRAMMB > 0 && accelerator.VRAMFreeMB < requirements.EstimatedVRAMMB {
+			available := availableVRAMMiB(float64(accelerator.VRAMTotalMB), float64(accelerator.VRAMFreeMB), yielding[accelerator.ID])
+			if requirements.EstimatedVRAMMB > 0 && available < float64(requirements.EstimatedVRAMMB) {
 				return inventoryInsufficientVRAM
 			}
 			return ""

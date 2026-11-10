@@ -247,7 +247,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		}
 		key = plannerFactDigest(struct {
 			WorkloadRevisions map[string]uint64
-			Processes         map[string]map[string]float64
+			Processes         plannerProcessMemorySnapshot
 			Unavailable       map[string]bool
 			Nodes             []planner.Node
 			Jobs              []planner.Job

@@ -113,7 +113,9 @@ func (p *commandProcessor) TargetReady(targetID string) bool {
 
 func (p *commandProcessor) commandTargetBlocked(command wsproto.CommandPayload) bool {
 	target, _ := command.Args["target_id"].(string)
-	if !strings.HasPrefix(target, p.cfg.NodeID+"-") {
+	if command.Command == "set_ai_mode" {
+		target = p.cfg.NodeID
+	} else if !strings.HasPrefix(target, p.cfg.NodeID+"-") {
 		target = p.cfg.NodeID + "-" + target
 	}
 	// Also fence command identities so a changed target cannot bypass a pending intent.

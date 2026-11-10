@@ -1607,6 +1607,11 @@ func (s *Server) handleTelemetry(ctx context.Context, nodeID string, tel wsproto
 	err := s.nodes.UpdateObserved(ctx, nodeID, func(o *domain.Observed, out *[]domain.Accelerator) {
 		*out = accels
 		o.System = systemTelemetryFromWire(tel.System)
+		if tel.AIMode == nil {
+			o.AIMode = nil
+		} else {
+			o.AIMode = &domain.AIModeStatus{Supported: tel.AIMode.Supported, Enabled: tel.AIMode.Enabled, Until: tel.AIMode.Until}
+		}
 		o.AgentLogs = make([]domain.LogEntry, 0, len(tel.AgentLogs))
 		for _, entry := range tel.AgentLogs {
 			o.AgentLogs = append(o.AgentLogs, domain.LogEntry{Timestamp: entry.Timestamp, Level: entry.Level, Message: entry.Message, Attributes: entry.Attributes})

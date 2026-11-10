@@ -14,6 +14,7 @@ type RuntimeVRAMObservation struct {
 	Model         string    `json:"model"`
 	PID           int       `json:"pid"`
 	VRAMUsedMB    int64     `json:"vram_used_mb"`
+	Yielding      bool      `json:"yielding,omitempty"`
 	SampledAt     time.Time `json:"sampled_at"`
 }
 type runtimeVRAMSnapshot struct {
