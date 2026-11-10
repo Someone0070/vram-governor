@@ -84,6 +84,8 @@ type commandProcessor struct {
 	warmRAM                 *WarmRAMManager
 	persistedWarm           []WarmRAMManifest
 	runProfileCommand       func(context.Context, []string) error
+	runAIModeCommand        func(context.Context, string, ...string) (string, error)
+	aiModeTimeout           time.Duration
 	syncDir                 func(string) error
 	readState               func(string) ([]byte, error)
 	renameState             func(string, string) error
@@ -695,7 +697,7 @@ func newCommandProcessor(cfg *Config, log *slog.Logger, strict ...bool) *command
 	// The configured generation is a proposed startup transition, not the
 	// persisted high-water mark. Load durable state first so a higher config
 	// generation can be compared against the actual prior generation.
-	processor := &commandProcessor{cfg: cfg, log: log, strictResidencyEnvelope: len(strict) > 0 && strict[0], usedRecoveryEpochs: make(map[string]struct{}), results: make(map[string]wsproto.CommandResultPayload), commandFingerprints: make(map[string]string), fences: make(map[string]int64), pending: make(map[string]pendingCommand), inflight: make(map[string]bool, 1), checkpointSlots: make(map[string]string), checkpointDrivers: make(map[string]checkpointRuntime.SlotCheckpointDriver), checkpointPhases: make(map[string]checkpointPhaseState), ownedStopOperations: make(map[string]ownedStopOperationState), planRelaunchOperations: make(map[string]checkpointPlanRelaunchOperation), warmRAM: NewWarmRAMManager(policy), runProfileCommand: executeFixedProfileCommand, syncDir: syncCommandStateDir, readState: os.ReadFile, renameState: os.Rename, mkdirAll: os.MkdirAll, createTemp: func(dir, pattern string) (commandStateFile, error) { return os.CreateTemp(dir, pattern) }, removeState: os.Remove, markerMkdirAll: os.MkdirAll, markerCreateTemp: func(dir, pattern string) (commandStateFile, error) { return os.CreateTemp(dir, pattern) }, markerRename: os.Rename, markerSyncDir: syncCommandStateDir}
+	processor := &commandProcessor{cfg: cfg, log: log, strictResidencyEnvelope: len(strict) > 0 && strict[0], usedRecoveryEpochs: make(map[string]struct{}), results: make(map[string]wsproto.CommandResultPayload), commandFingerprints: make(map[string]string), fences: make(map[string]int64), pending: make(map[string]pendingCommand), inflight: make(map[string]bool, 1), checkpointSlots: make(map[string]string), checkpointDrivers: make(map[string]checkpointRuntime.SlotCheckpointDriver), checkpointPhases: make(map[string]checkpointPhaseState), ownedStopOperations: make(map[string]ownedStopOperationState), planRelaunchOperations: make(map[string]checkpointPlanRelaunchOperation), warmRAM: NewWarmRAMManager(policy), runProfileCommand: executeFixedProfileCommand, runAIModeCommand: executeAIModeCommand, aiModeTimeout: aiModeCommandTimeout, syncDir: syncCommandStateDir, readState: os.ReadFile, renameState: os.Rename, mkdirAll: os.MkdirAll, createTemp: func(dir, pattern string) (commandStateFile, error) { return os.CreateTemp(dir, pattern) }, removeState: os.Remove, markerMkdirAll: os.MkdirAll, markerCreateTemp: func(dir, pattern string) (commandStateFile, error) { return os.CreateTemp(dir, pattern) }, markerRename: os.Rename, markerSyncDir: syncCommandStateDir}
 	for _, server := range cfg.LlamaCPP.Servers {
 		processor.checkpointDrivers[server.ID] = llamacpp.NewEndpointDriver(server.Endpoint, cfg.Checkpoint.Root)
 	}
@@ -1156,6 +1158,10 @@ func (p *commandProcessor) Handle(ctx context.Context, command wsproto.CommandPa
 				fenceErr = p.checkOwnedStopTransition(command)
 			} else if command.Command == checkpointPlanRelaunchUrgentCommand || command.Command == checkpointPlanRelaunchVictimCommand {
 				fenceErr = p.checkPlanRelaunchTransition(command)
+			} else if command.Command == "set_ai_mode" {
+				fenceCommand := command
+				fenceCommand.Args = map[string]any{"fencing_token": intent.Token}
+				fenceErr = p.checkFence(fenceCommand, intent.TargetID, intent.Model)
 			} else if !isCheckpointCommand(command.Command) {
 				fenceErr = p.checkFence(command, intent.TargetID, intent.Model)
 			}
@@ -2936,7 +2942,7 @@ func commandHasExternalSideEffect(command wsproto.CommandPayload) bool {
 		return true
 	case "llm_displacement_stop_query", checkpointPlanRelaunchQueryCommand:
 		return false
-	case "reclaim_accelerator", "drain_runtimes", "switch_runtime_profile", "set_gpu_performance_profile",
+	case "reclaim_accelerator", "drain_runtimes", "switch_runtime_profile", "set_gpu_performance_profile", "set_ai_mode",
 		"load_model", "unload_model", "warm_model", "offload_model", "demote_model",
 		"protect_warm_model", "cleanup_warm_model", "reverify_warm_model", "refresh_capabilities":
 		return true
@@ -3026,7 +3032,7 @@ func pendingManifestFor(command wsproto.CommandPayload, normalized map[string]an
 
 func isResourceCommand(command string) bool {
 	switch command {
-	case "reclaim_accelerator", "drain_runtimes", "switch_runtime_profile", "set_gpu_performance_profile":
+	case "reclaim_accelerator", "drain_runtimes", "switch_runtime_profile", "set_gpu_performance_profile", "set_ai_mode":
 		return true
 	default:
 		return false
@@ -3438,7 +3444,7 @@ func (p *commandProcessor) commandIntentAfterOwnedStop(command wsproto.CommandPa
 		intent.ManifestJSON = string(manifest)
 		return intent, true, nil
 	}
-	resourceMutation := command.Command == "reclaim_accelerator" || command.Command == "drain_runtimes" || command.Command == "switch_runtime_profile" || command.Command == "set_gpu_performance_profile"
+	resourceMutation := command.Command == "reclaim_accelerator" || command.Command == "drain_runtimes" || command.Command == "switch_runtime_profile" || command.Command == "set_gpu_performance_profile" || command.Command == "set_ai_mode"
 	if !resourceMutation && command.Command != "load_model" && command.Command != "unload_model" && command.Command != "warm_model" && command.Command != "offload_model" && command.Command != "demote_model" && command.Command != "protect_warm_model" && command.Command != "cleanup_warm_model" && command.Command != "reverify_warm_model" {
 		return pendingCommand{}, false, nil
 	}
@@ -3494,8 +3500,16 @@ func (p *commandProcessor) commandIntentAfterOwnedStop(command wsproto.CommandPa
 				return pendingCommand{}, true, errors.New("accelerator is not owned by this node")
 			}
 			target, resourceKey = accelerator, "gpu_profile"
+		case "set_ai_mode":
+			if _, _, err := validateAIModeArgs(command.Args); err != nil {
+				return pendingCommand{}, true, err
+			}
+			target, resourceKey = p.cfg.NodeID, "ai_mode"
 		}
 		token, err := exactFenceToken(command.Args["fencing_token"])
+		if command.Command == "set_ai_mode" {
+			token, err = command.IssuedAt.UnixNano(), nil
+		}
 		if err != nil || token < 0 {
 			return pendingCommand{}, true, errors.New("fencing_token must be a nonnegative integer")
 		}
@@ -3504,6 +3518,9 @@ func (p *commandProcessor) commandIntentAfterOwnedStop(command wsproto.CommandPa
 			normalized[key] = value
 		}
 		normalized["target_id"], normalized["resource"] = target, resourceKey
+		if command.Command == "set_ai_mode" {
+			normalized["fencing_token"] = token
+		}
 		normalizedCommand := command
 		normalizedCommand.Args = normalized
 		fingerprint := commandFingerprint(normalizedCommand)
@@ -4444,6 +4461,8 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 		return p.switchRuntimeProfile(ctx, command.Args, markSideEffect)
 	case "set_gpu_performance_profile":
 		return p.setGPUPerformanceProfile(ctx, command.Args, markSideEffect)
+	case "set_ai_mode":
+		return p.setAIMode(ctx, command.Args, markSideEffect)
 	default:
 		return nil, "command is not allowlisted"
 	}
@@ -5561,7 +5580,7 @@ func (p *commandProcessor) validatePendingManifest(intent pendingCommand) (pendi
 	if manifest.Args == nil {
 		return manifest, errors.New("pending transition manifest arguments are missing")
 	}
-	allowedArgs := map[string]bool{"target_kind": true, "target_id": true, "model": true, "runtime_identity": true, "capability_version": true, "capability_revision": true, "expected_tier": true, "fencing_token": true, "expected_fence": true, "observed_after_fence": true, "model_path": true, "path": true, "active_references": true, "protected": true, "resource": true, "profile_id": true, "accelerator_id": true, "original_command_id": true, "original_idempotency_key": true}
+	allowedArgs := map[string]bool{"target_kind": true, "target_id": true, "model": true, "runtime_identity": true, "capability_version": true, "capability_revision": true, "expected_tier": true, "fencing_token": true, "expected_fence": true, "observed_after_fence": true, "model_path": true, "path": true, "active_references": true, "protected": true, "resource": true, "profile_id": true, "accelerator_id": true, "enabled": true, "minutes": true, "original_command_id": true, "original_idempotency_key": true}
 	for key := range manifest.Args {
 		if !allowedArgs[key] {
 			return manifest, errors.New("pending transition manifest arguments contain an unknown field")
@@ -5969,7 +5988,7 @@ func (p *commandProcessor) ReconcilePending(ctx context.Context) error {
 				// reconciliation, which has no owned-stop completion authority.
 				return errors.New("pending owned stop requires an exact signed root receipt query")
 			}
-			if intent.Command == "reclaim_accelerator" || intent.Command == "drain_runtimes" || intent.Command == "switch_runtime_profile" || intent.Command == "set_gpu_performance_profile" {
+			if intent.Command == "reclaim_accelerator" || intent.Command == "drain_runtimes" || intent.Command == "switch_runtime_profile" || intent.Command == "set_gpu_performance_profile" || intent.Command == "set_ai_mode" {
 				p.log.Warn("pending command requires operator reconciliation", "command", intent.Command, "target", intent.TargetID)
 				return fmt.Errorf("pending %s on target %s requires explicit operator reconciliation", intent.Command, intent.TargetID)
 			}

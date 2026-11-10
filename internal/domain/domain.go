@@ -405,6 +405,13 @@ type Observed struct {
 	AgentVersion  string            `json:"agent_version,omitempty"`
 	System        SystemTelemetry   `json:"system"`
 	AgentLogs     []LogEntry        `json:"agent_logs,omitempty"`
+	AIMode        *AIModeStatus     `json:"ai_mode,omitempty"`
+}
+
+type AIModeStatus struct {
+	Supported bool   `json:"supported"`
+	Enabled   bool   `json:"enabled"`
+	Until     string `json:"until"`
 }
 
 // SystemTelemetry is measured by the node agent from the host operating

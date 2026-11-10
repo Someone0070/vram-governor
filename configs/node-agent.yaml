@@ -7,6 +7,11 @@ token_env: ""
 command_signing_secret: ""
 command_signing_secret_env: "VRAM_NODE_COMMAND_SECRET"
 command_state_path: "data/node-command-state.json"
+# GPU process cgroup unit-name patterns whose memory is expected to yield as
+# soon as LB work reaches the card. Always-on gpu-miner@ units are excluded.
+yielding_gpu_units:
+  - "vram-gpu-filler.service"
+  - "vram-gpu-filler@*.service"
 
 node_id: "gpu-node-01"
 node_name: "rtx3080-workstation"

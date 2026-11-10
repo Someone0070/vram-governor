@@ -2,14 +2,15 @@ package nodeagent
 
 import (
 	"context"
-	"encoding/json"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -131,6 +132,7 @@ func (c *processVRAMCollector) collect(ctx context.Context, cards []wsproto.Acce
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		rows[i].Yielding = c.yielding(rows[i].PID)
 		owner := c.owner(rows[i].PID, rows[i].AcceleratorID, units, owners)
 		rows[i].TargetID, rows[i].Model = owner.target, owner.model
 	}
@@ -141,6 +143,30 @@ func (c *processVRAMCollector) collect(ctx context.Context, cards []wsproto.Acce
 		return rows[i].AcceleratorID < rows[j].AcceleratorID
 	})
 	return rows, ctx.Err()
+}
+
+func (c *processVRAMCollector) yielding(pid int) bool {
+	if c.cfg == nil || pid <= 0 || len(c.cfg.YieldingGPUUnits) == 0 {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(c.procRoot, strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.SplitN(line, ":", 3)
+		if len(fields) != 3 {
+			continue
+		}
+		for _, unit := range strings.Split(fields[2], "/") {
+			for _, pattern := range c.cfg.YieldingGPUUnits {
+				if matched, err := path.Match(pattern, unit); err == nil && matched {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 func processGPUUUIDs(raw string, pci map[string]string) (map[string]string, error) {
 	rows, err := csv.NewReader(strings.NewReader(raw)).ReadAll()

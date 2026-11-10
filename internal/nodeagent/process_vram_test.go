@@ -115,7 +115,7 @@ func TestProcessVRAMAMDRenderNodeFallback(t *testing.T) {
 func TestProcessVRAMCollectAndUnitAttribution(t *testing.T) {
 	root := t.TempDir()
 	var cfg Config
-	if err := yaml.Unmarshal([]byte("node_id: cmp170\nllamacpp:\n  servers:\n    - id: router\n      journal_unit: llama-router.service\n      model_paths:\n        model-a: /models/a.gguf\nruntime_targets:\n  - target_id: cmp170-speech\n    unit: vram-governor-speech.service\n  - target_id: cmp170-video-managed\n    unit: comfy-managed.service\n  - target_id: cmp170-comfy\n    unit: comfy.service\n"), &cfg); err != nil {
+	if err := yaml.Unmarshal([]byte("node_id: cmp170\nyielding_gpu_units:\n  - vram-gpu-filler.service\n  - vram-gpu-filler@*.service\nllamacpp:\n  servers:\n    - id: router\n      journal_unit: llama-router.service\n      model_paths:\n        model-a: /models/a.gguf\nruntime_targets:\n  - target_id: cmp170-speech\n    unit: vram-governor-speech.service\n  - target_id: cmp170-video-managed\n    unit: comfy-managed.service\n  - target_id: cmp170-comfy\n    unit: comfy.service\n"), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	processFixture(t, root, "101/cgroup", "0::/system.slice/child.scope\n")
@@ -128,12 +128,13 @@ func TestProcessVRAMCollectAndUnitAttribution(t *testing.T) {
 	processFixture(t, root, "103/cgroup", "0::/system.slice/comfy-managed.service\n")
 	processFixture(t, root, "104/cgroup", "0::/system.slice/comfy.service\n")
 	processFixture(t, root, "105/cgroup", "0::/unconfigured.service\n")
+	processFixture(t, root, "106/cgroup", "0::/system.slice/vram-gpu-filler@night.service/miner.scope\n")
 	c := processVRAMCollector{cfg: &cfg, procRoot: root, command: func(ctx context.Context, args ...string) ([]byte, error) {
 		switch args[0] {
 		case "--query-gpu=uuid,pci.bus_id":
 			return []byte("GPU-A,00000000:07:00.0\n"), nil
 		case "--query-compute-apps=gpu_uuid,pid,used_memory":
-			return []byte("GPU-A,101,2048\nGPU-A,102,500\nGPU-A,103,128\nGPU-A,104,64\nGPU-A,105,32\n"), nil
+			return []byte("GPU-A,101,2048\nGPU-A,102,500\nGPU-A,103,128\nGPU-A,104,64\nGPU-A,105,32\nGPU-A,106,1026\n"), nil
 		default:
 			t.Errorf("unexpected command %v", args)
 			return nil, errors.New("unexpected")
@@ -143,17 +144,39 @@ func TestProcessVRAMCollectAndUnitAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"cmp170-router", "cmp170-speech", "cmp170-video-managed", "cmp170-comfy", ""}
+	want := []string{"cmp170-router", "cmp170-speech", "cmp170-video-managed", "cmp170-comfy", "", ""}
 	if len(rows) != len(want) {
 		t.Fatalf("%+v", rows)
 	}
 	for i, r := range rows {
-		if r.TargetID != want[i] || r.SampledAt.IsZero() {
+		if r.TargetID != want[i] || r.SampledAt.IsZero() || r.Yielding != (r.PID == 106) {
 			t.Fatalf("%+v", rows)
 		}
 	}
 	if rows[0].Model != "model-a" || rows[1].Model != "" {
 		t.Fatalf("%+v", rows)
+	}
+}
+
+func TestProcessVRAMYieldingUnitCgroups(t *testing.T) {
+	root := t.TempDir()
+	processFixture(t, root, "200/cgroup", "0::/system.slice/vram-gpu-filler@night.service\n")
+	processFixture(t, root, "200/status", "PPid:\t1\n")
+	processFixture(t, root, "201/cgroup", "0::/system.slice/vram-gpu-filler@night.service/miner.scope\n")
+	processFixture(t, root, "201/status", "PPid:\t200\n")
+	processFixture(t, root, "202/cgroup", "0::/system.slice/vram-gpu-filler.service\n")
+	processFixture(t, root, "203/cgroup", "0::/system.slice/gpu-miner@reserved.service\n")
+	processFixture(t, root, "204/cgroup", "0::/system.slice/other.service\n")
+	c := processVRAMCollector{cfg: &Config{YieldingGPUUnits: []string{"vram-gpu-filler.service", "vram-gpu-filler@*.service"}}, procRoot: root}
+	for _, pid := range []int{200, 201, 202} {
+		if !c.yielding(pid) {
+			t.Fatalf("filler process %d was not classified as yielding", pid)
+		}
+	}
+	for _, pid := range []int{203, 204, 999} {
+		if c.yielding(pid) {
+			t.Fatalf("non-filler process %d was classified as yielding", pid)
+		}
 	}
 }
 

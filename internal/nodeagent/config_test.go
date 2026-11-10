@@ -119,6 +119,12 @@ capacity:
 	if cfg.MaxAcceleratorsPerWorkload != 1 || cfg.Capacity.VRAMHardCapBytes != 1000 {
 		t.Fatalf("unexpected safe defaults: ceiling=%d budget=%+v", cfg.MaxAcceleratorsPerWorkload, cfg.Capacity)
 	}
+	if cfg.AIModeCommand != "/usr/local/sbin/ai-mode" || cfg.AIModeStatePath != "/run/ai-mode" {
+		t.Fatalf("unexpected AI mode defaults: command=%q state=%q", cfg.AIModeCommand, cfg.AIModeStatePath)
+	}
+	if len(cfg.YieldingGPUUnits) != 2 || cfg.YieldingGPUUnits[0] != "vram-gpu-filler.service" || cfg.YieldingGPUUnits[1] != "vram-gpu-filler@*.service" {
+		t.Fatalf("unexpected yielding GPU unit defaults: %v", cfg.YieldingGPUUnits)
+	}
 }
 
 func TestNodeConfigRejectsUnsafeByteBudgetsAndCapabilityProofs(t *testing.T) {

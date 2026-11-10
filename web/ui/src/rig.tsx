@@ -166,18 +166,35 @@ function HardwareTab({node}:{node:FleetNode}){
   </div>;
 }
 
-function PowerTab({node,data,plug,refresh}:{node:FleetNode;data:Overview;plug?:SmartPlug;refresh:()=>void}){
+const aiDurations=[[30,"30 min"],[60,"1 h"],[120,"2 h"],[240,"4 h"]] as const;
+/** AI mode countdown, derived fresh each render from `now` so it ticks without its own timer. */
+function aiModeState(node:FleetNode,now:number){
+  const m=node.observed.ai_mode;
+  const on=Boolean(m?.enabled&&m.until&&new Date(m.until).getTime()>now);
+  const minsLeft=on?Math.max(0,Math.round((new Date(m!.until).getTime()-now)/60000)):0;
+  return {supported:Boolean(m?.supported),on,until:m?.until||"",minsLeft};
+}
+
+function PowerTab({node,data,plug,now,refresh}:{node:FleetNode;data:Overview;plug?:SmartPlug;now:number;refresh:()=>void}){
   const {data:power,refresh:refreshPower}=usePoll<NodePower>(powerPath(node.id),emptyPower(node),2000);
   const [busy,setBusy]=useState(""),[message,setMessage]=useState<{ok:boolean;text:string}|null>(null);
   const running=nodeJobs(node,data.workloads).filter(j=>j.status==="running").length;
   const accepts=node.scheduling_state==="enabled";
+  const connected=node.observed.connectivity==="connected";
+  const ai=aiModeState(node,now);
   async function run(label:string,fn:()=>Promise<string>){setBusy(label);setMessage(null);try{setMessage({ok:true,text:await fn()});refresh()}catch(e){setMessage({ok:false,text:(e as Error).message})}finally{setBusy("")}}
   const post=(path:string,body:unknown)=>api<any>(path,{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(body)});
+  const setAIMode=(args:{enabled:boolean;minutes?:number})=>post(`/admin/api/nodes/${node.id}/commands`,{command:"set_ai_mode",args,ttl_seconds:120});
   const kv=(label:string,value?:number,unit="")=><><span>{label}</span><b>{value===undefined?"not reported":`${value}${unit}`}</b></>;
   return <div className="c-two">
     <PowerCard node={node} power={power} refresh={()=>{refreshPower();refresh()}}/>
     <section className="c-card"><div className="c-card-h"><h2>Control</h2></div>
       <div className="c-ctl-row"><div><b>Use for work</b><p>Off stops new jobs from landing here. Running jobs finish.</p></div><button className={`c-toggle ${accepts?"":"off"}`} disabled={Boolean(busy)} onClick={()=>run("schedule",async()=>{await post(`/admin/api/nodes/${node.id}/scheduling`,{state:accepts?"disabled":"enabled"});return accepts?"Stopped taking new work":"Taking work again"})}>{accepts?"On":"Off"}<i/></button></div>
+      {ai.supported&&<div className="c-ctl-row"><div><b>AI mode</b><p>{ai.on?`Mining paused, models stay loaded · on until ${timeOf(ai.until)} (${ai.minsLeft} min left)`:"Pause mining on the AI card and keep models loaded. Turns itself off."}</p></div>
+        <div className="c-actions">{ai.on
+          ?<button className="c-btn ghost" disabled={Boolean(busy)||!connected} onClick={()=>run("aioff",async()=>{const r=await setAIMode({enabled:false});return `AI mode off · ${r.status}`})}>{busy==="aioff"?"Turning off…":"Turn off"}</button>
+          :aiDurations.map(([m,label])=><button className="c-btn ghost" disabled={Boolean(busy)||!connected} onClick={()=>run(`ai${m}`,async()=>{const r=await setAIMode({enabled:true,minutes:m});return `AI mode on · ${r.status}`})} key={m}>{busy===`ai${m}`?"Setting…":label}</button>)}
+        </div></div>}
       <div className="c-ctl-row"><div><b>Unload all models</b><p>Frees VRAM without stopping new work.{running?" Blocked while jobs run.":""}</p></div><button className="c-btn ghost" disabled={Boolean(busy)||running>0} onClick={()=>run("drain",async()=>{const r=await post(`/admin/api/nodes/${node.id}/drain`,{});return `Unloading · ${r.transition_ids?.length||0} transitions`})}>{busy==="drain"?"Unloading…":"Unload all"}</button></div>
       <div className="c-ctl-row"><div><b>Refresh agent</b><p>Re-reads GPUs, models, ComfyUI nodes and runtimes on this rig.</p></div><button className="c-btn ghost" disabled={Boolean(busy)||node.observed.connectivity!=="connected"} onClick={()=>run("refresh",async()=>{const r=await post(`/admin/api/nodes/${node.id}/commands`,{command:"refresh_capabilities",ttl_seconds:120});return `Agent refresh ${r.status}`})}>{busy==="refresh"?"Contacting…":"Refresh"}</button></div>
       {message&&<p className={`${message.ok?"c-good":"c-bad"} c-pad`}>{message.text}</p>}
@@ -200,9 +217,10 @@ export function RigPage({node,data,plug,tab,typical,calibration,now,refresh,go}:
   const problems=(node.observed.agent_logs||[]).filter(l=>!["INFO","DEBUG"].includes(l.level.toUpperCase())).length;
   const counts:Partial<Record<RigTab,[number,boolean]>>={jobs:[jobs.filter(j=>j.status==="running").length+waitingHere.length,waitingHere.length>0],logs:[problems,true],calibration:[calibration?1:0,false],setup:[node.setup_status==="needs_setup"?1:0,true]};
   const accepts=node.scheduling_state==="enabled";
+  const ai=aiModeState(node,now);
   return <>
     <div className="c-head"><div><button className="c-back" onClick={()=>go("#farm")}>← Farm</button><h1>{node.name}</h1><div className="c-sub">{node.observed.system?.hostname||node.id} · {node.location_class} · up {duration(node.observed.system?.uptime_seconds)}</div></div>
-      <div className="c-actions"><span className={`c-pill ${state.tone}`}>{state.label}</span><span className={`c-toggle static ${accepts?"":"off"}`} title="Change under Power & control">Use for work <i/></span></div></div>
+      <div className="c-actions"><span className={`c-pill ${state.tone}`}>{state.label}</span>{ai.on&&<span className="c-pill p-run">AI mode · {ai.minsLeft} min</span>}<span className={`c-toggle static ${accepts?"":"off"}`} title="Change under Power & control">Use for work <i/></span></div></div>
     <div className="c-tabs">{rigTabs.map(([key,label])=><button className={tab===key?"on":""} onClick={()=>go(`#rig/${node.id}/${key}`)} key={key}>{label}{counts[key]&&counts[key]![0]>0&&<span className={`n ${counts[key]![1]?"warn":""}`}>{counts[key]![0]}</span>}</button>)}</div>
     {tab==="stats"&&<>{calibrating}<StatsTab node={node} data={data} plug={plug} typical={typical} now={now}/></>}
     {tab==="models"&&<ModelsTab node={node} data={data} refresh={refresh}/>}
@@ -210,7 +228,7 @@ export function RigPage({node,data,plug,tab,typical,calibration,now,refresh,go}:
     {tab==="jobs"&&<section className="c-card"><div className="c-card-h"><h2>Jobs on {node.name}</h2><span className="c-sub">running here, waiting for this rig, and recent</span></div><JobTable views={rigJobs.map(j=>describeJob(j,data,typical,now))} now={now} rigCol={false} empty="No work has run on this rig yet."/></section>}
     {tab==="logs"&&<LogsTab node={node} data={data}/>}
     {tab==="hardware"&&<HardwareTab node={node}/>}
-    {tab==="power"&&<PowerTab node={node} data={data} plug={plug} refresh={refresh}/>}
+    {tab==="power"&&<PowerTab node={node} data={data} plug={plug} now={now} refresh={refresh}/>}
     {tab==="calibration"&&<CalibrationTab node={node} now={now} key={node.id}/>}
     {tab==="setup"&&<SetupTab node={node} data={data} key={node.id}/>}
   </>;

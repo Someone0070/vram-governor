@@ -536,6 +536,10 @@ func (m *MemoryStore) DeleteBrowserSession(_ context.Context, idHash string) err
 
 func cloneNode(n *domain.Node) *domain.Node {
 	cp := *n
+	if n.Observed.AIMode != nil {
+		aiMode := *n.Observed.AIMode
+		cp.Observed.AIMode = &aiMode
+	}
 	cp.Observed.System.NetworkAddresses = append([]string(nil), n.Observed.System.NetworkAddresses...)
 	cp.Observed.AgentLogs = append([]domain.LogEntry(nil), n.Observed.AgentLogs...)
 	for index := range cp.Observed.AgentLogs {

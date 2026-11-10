@@ -828,6 +828,38 @@ func TestValidateNodeCommandCheckpointEnvelope(t *testing.T) {
 	}
 }
 
+func TestValidateNodeCommandAIMode(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args map[string]any
+		ok   bool
+	}{
+		{name: "enable", args: map[string]any{"enabled": true, "minutes": float64(60)}, ok: true},
+		{name: "enable minimum", args: map[string]any{"enabled": true, "minutes": 1}, ok: true},
+		{name: "enable maximum", args: map[string]any{"enabled": true, "minutes": 720}, ok: true},
+		{name: "disable", args: map[string]any{"enabled": false}, ok: true},
+		{name: "disable with minutes", args: map[string]any{"enabled": false, "minutes": 30}, ok: true},
+		{name: "missing enabled", args: map[string]any{"minutes": 30}},
+		{name: "enabled wrong type", args: map[string]any{"enabled": "true", "minutes": 30}},
+		{name: "missing minutes", args: map[string]any{"enabled": true}},
+		{name: "minutes zero", args: map[string]any{"enabled": true, "minutes": 0}},
+		{name: "minutes too high", args: map[string]any{"enabled": true, "minutes": 721}},
+		{name: "minutes fractional", args: map[string]any{"enabled": true, "minutes": 1.5}},
+		{name: "minutes wrong type", args: map[string]any{"enabled": true, "minutes": "60"}},
+		{name: "unknown argument", args: map[string]any{"enabled": false, "extra": true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateNodeCommand("set_ai_mode", test.args)
+			if test.ok && err != nil {
+				t.Fatalf("valid arguments rejected: %v", err)
+			}
+			if !test.ok && err == nil {
+				t.Fatal("invalid arguments accepted")
+			}
+		})
+	}
+}
+
 func TestUnresolvedRuntimeProfileCommandGuardBlocksRepeatSwitch(t *testing.T) {
 	for _, test := range []struct {
 		name     string
