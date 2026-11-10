@@ -7,8 +7,9 @@ FILLER_GPU = the card's UUID (or legacy FILLER_PCI), FILLER_RESUME_S). Twice a s
     so measurements see the whole card;
   - a new llama-server child on this card (a model is loading): filler killed
     at once - CUDA does not spill, a load that meets the filler's memory fails;
-  - a llama slot on this card is processing, ComfyUI runs or queues a
-    prompt, or the speech server has a request open: filler stopped. Never SIGSTOP:
+  - a llama slot on this card is processing, or ComfyUI / the speech server
+    has work open and is pinned to this card (or not pinned by UUID at all):
+    filler stopped. Never SIGSTOP:
     a frozen process keeps its CUDA context, and the GPU then ran none of
     llama's work (RTX 5090, 2026-10-27: 4 jobs at 0 tokens, 0% load);
   - otherwise, after FILLER_RESUME_S idle seconds: filler started again.
@@ -27,6 +28,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 ENV = os.environ.get("FILLER_ENV", "/etc/vram-governor/gpu-filler.env")
@@ -125,16 +127,44 @@ COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 SPEECH_PORT = int(os.environ.get("SPEECH_PORT", "8091"))
 
 
-def other_gpu_work():
-    """True while ComfyUI runs or queues a prompt, or the speech server has a
-    request open: they share the card, and the miner ran at 400 W beside a
-    ComfyUI video job (2026-10-28) because only llama slots were watched."""
+def listener_cards(port):
+    """GPU UUIDs the service listening on this localhost port is pinned to
+    (its CUDA_VISIBLE_DEVICES), or None when unknown or not pinned by UUID:
+    then it may use any card."""
+    out = subprocess.run(["ss", "-Hltnp", f"( sport = :{port} )"], capture_output=True, text=True).stdout
+    m = re.search(r"pid=(\d+)", out)
+    if not m:
+        return None
     try:
-        queue = json.load(urllib.request.urlopen(COMFY_URL + "/queue", timeout=1))
-        if queue.get("queue_running") or queue.get("queue_pending"):
-            return True
-    except Exception:
-        pass  # ComfyUI not running: nothing of its own to protect
+        with open(f"/proc/{m.group(1)}/environ", "rb") as f:
+            env = dict(item.split(b"=", 1) for item in f.read().split(b"\0") if b"=" in item)
+    except OSError:
+        return None
+    cards = [c.strip() for c in env.get(b"CUDA_VISIBLE_DEVICES", b"").decode().split(",") if c.strip()]
+    return set(cards) if cards and all(c.startswith("GPU-") for c in cards) else None
+
+
+def shares_card(port, card):
+    """Whether work on this port can land on the filler's card."""
+    cards = listener_cards(port)
+    return cards is None or not card.startswith("GPU-") or card in cards
+
+
+def other_gpu_work(card):
+    """True while ComfyUI runs or queues a prompt, or the speech server has a
+    request open, on this card: the miner ran at 400 W beside a ComfyUI video
+    job (2026-10-28) because only llama slots were watched. Only the card the
+    service is pinned to counts: a Comfy job on an A4500 stopped every
+    filler on the node, 5090 and 3080s included (2026-11-10)."""
+    if shares_card(urllib.parse.urlparse(COMFY_URL).port or 80, card):
+        try:
+            queue = json.load(urllib.request.urlopen(COMFY_URL + "/queue", timeout=1))
+            if queue.get("queue_running") or queue.get("queue_pending"):
+                return True
+        except Exception:
+            pass  # ComfyUI not running: nothing of its own to protect
+    if not shares_card(SPEECH_PORT, card):
+        return False
     out = subprocess.run(["ss", "-Htn", "state", "established", f"( sport = :{SPEECH_PORT} )"],
                          capture_output=True, text=True).stdout
     return any(line.strip() for line in out.splitlines())
@@ -212,7 +242,7 @@ def main():
             # a model is loading somewhere; it may need this card's memory
             stop("model loading")
             idle_since = now
-        elif processing(card_ports) or other_gpu_work():
+        elif processing(card_ports) or other_gpu_work(pci):
             if proc:
                 stop("LB job running")
             idle_since = now
