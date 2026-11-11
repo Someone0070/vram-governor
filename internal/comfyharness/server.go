@@ -898,9 +898,10 @@ func (s *Server) comfyHistory(ctx context.Context, promptID string) (historyObse
 	}
 	if strings.EqualFold(status.Status.StatusStr, "error") {
 		// Comfy reports a prompt that failed in execution as status "error"
-		// with completed=false; the execution_error message is what marks it
-		// as finished. Either signal means nothing is still running.
-		if *status.Status.Completed || comfyHistoryHasExecutionError(history) {
+		// with completed=false; an execution_error or execution_interrupted
+		// message is what marks it as finished. Either signal means nothing is
+		// still running.
+		if *status.Status.Completed || comfyHistoryHasTerminalError(history) {
 			observation.Terminal = true
 			return observation, &comfyChunkFailure{Message: comfyExecutionErrorMessage(history, promptID)}
 		}
@@ -927,7 +928,7 @@ type comfyChunkFailure struct {
 
 func (f *comfyChunkFailure) Error() string { return f.Message }
 
-func comfyHistoryHasExecutionError(history json.RawMessage) bool {
+func comfyHistoryHasTerminalError(history json.RawMessage) bool {
 	var record struct {
 		Status struct {
 			Messages []json.RawMessage `json:"messages"`
@@ -939,7 +940,7 @@ func comfyHistoryHasExecutionError(history json.RawMessage) bool {
 	for _, raw := range record.Status.Messages {
 		var message []json.RawMessage
 		var kind string
-		if json.Unmarshal(raw, &message) == nil && len(message) == 2 && json.Unmarshal(message[0], &kind) == nil && kind == "execution_error" {
+		if json.Unmarshal(raw, &message) == nil && len(message) == 2 && json.Unmarshal(message[0], &kind) == nil && (kind == "execution_error" || kind == "execution_interrupted") {
 			return true
 		}
 	}
@@ -1030,15 +1031,30 @@ func (s *Server) stopComfyPrompt(ctx context.Context, promptID string) error {
 	if err != nil {
 		return fmt.Errorf("observe exact Comfy prompt before cancellation: %w", err)
 	}
-	if running {
-		return errors.New("exact prompt is running; this Comfy backend has no selective running-prompt cancellation")
-	}
-	if !queued {
+	if !queued && !running {
+		observation, historyErr := s.comfyHistory(stopCtx, promptID)
+		if observation.Present && observation.Terminal {
+			return nil
+		}
+		if historyErr != nil {
+			return fmt.Errorf("observe exact Comfy prompt history before cancellation: %w", historyErr)
+		}
+		if observation.Present {
+			return errors.New("exact prompt still has a nonterminal Comfy history record")
+		}
 		return errors.New("exact prompt is absent from the queue; cancellation cannot distinguish completion from an external removal")
 	}
-	body, _ := json.Marshal(map[string][]string{"delete": {promptID}})
-	if err := s.comfyControl(stopCtx, "/queue", body); err != nil {
-		return fmt.Errorf("delete exact queued prompt: %w", err)
+	cancelRunning := running
+	if cancelRunning {
+		path := "/api/jobs/" + url.PathEscape(promptID) + "/cancel"
+		if err := s.comfyControl(stopCtx, path, nil); err != nil {
+			return fmt.Errorf("cancel exact running prompt: %w", err)
+		}
+	} else {
+		body, _ := json.Marshal(map[string][]string{"delete": {promptID}})
+		if err := s.comfyControl(stopCtx, "/queue", body); err != nil {
+			return fmt.Errorf("delete exact queued prompt: %w", err)
+		}
 	}
 	ticker := time.NewTicker(s.options.PollInterval)
 	defer ticker.Stop()
@@ -1047,21 +1063,23 @@ func (s *Server) stopComfyPrompt(ctx context.Context, promptID string) error {
 		if err != nil {
 			return fmt.Errorf("confirm exact prompt queue state: %w", err)
 		}
-		if running {
+		if running && !cancelRunning {
 			return errors.New("exact prompt started before queued deletion was confirmed")
 		}
-		if !queued {
+		if !queued && !running {
 			observation, historyErr := s.comfyHistory(stopCtx, promptID)
-			if historyErr != nil {
-				return fmt.Errorf("confirm exact prompt history after deletion: %w", historyErr)
+			if observation.Present && observation.Terminal {
+				return nil
 			}
-			if observation.Present && !observation.Terminal {
+			if historyErr != nil {
+				return fmt.Errorf("confirm exact prompt history after cancellation: %w", historyErr)
+			}
+			if observation.Present && !cancelRunning {
 				return errors.New("exact prompt still has a nonterminal Comfy history record")
 			}
-			if observation.Present {
-				return errors.New("exact prompt completed before cancellation was confirmed")
+			if !cancelRunning {
+				return nil
 			}
-			return nil
 		}
 		select {
 		case <-stopCtx.Done():
