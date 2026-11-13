@@ -28,7 +28,8 @@ type Manager struct {
 	dispatchActorConfig         DispatchActorConfig
 	dispatchActorRoutes         map[string]struct{}
 	dispatchActors              map[string]*acceleratorDispatcher
-	dispatchSwitchCommitted     map[string]bool
+	dispatchSwitchCommitted     map[string]uint64
+	dispatchJobRoutes           map[string]string
 	dispatchSwitchLoadCosts     map[string]float64
 	dispatchRouteQuarantines    map[string]dispatchRouteQuarantine
 	dispatchNow                 func() time.Time
@@ -334,6 +335,7 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 		gpuPowerGeneration:       make(map[string]uint64),
 		gpuCommandFences:         make(map[string]uint64),
 		gpuAppliedProfile:        make(map[string]string),
+		dispatchJobRoutes:        make(map[string]string),
 		modelLoadFailures:        make(map[string]modelLoadFailure),
 		residency:                DefaultResidencyOptions(), residencyObservationLocks: make(map[string]*sync.Mutex), residencyAdmissionLocks: make(map[string]*sync.RWMutex), residencyTransitions: make(map[string]struct{}), recoveryTransitions: make(map[string]struct{}), pendingResidencyObservations: make(map[string]pendingResidencyObservation),
 		pendingLeaseFinalizations: make(map[string]pendingLeaseFinalization),

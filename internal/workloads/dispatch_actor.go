@@ -190,7 +190,7 @@ type acceleratorDispatcher struct {
 	onSwitch        func(string, string, uint64)
 	onSwitchFailure func(string, time.Time, string)
 	onSwitchSuccess func(string)
-	onSwitchSettled func()
+	onSwitchSettled func(uint64)
 	now             func() time.Time
 	mu              sync.Mutex
 	closed          bool
@@ -331,7 +331,12 @@ func (a *acceleratorDispatcher) run() {
 					s.switchSince = time.Time{}
 				}
 				if a.onSwitchSettled != nil {
-					a.onSwitchSettled()
+					a.onSwitchSettled(e.Generation)
+				}
+			} else {
+				a.log.Warn("dispatch switch result ignored", "route", a.target, "model", e.Model, "generation", e.Generation, "expected_model", s.switching, "expected_generation", s.switchGeneration, "reason", "switch correlation mismatch")
+				if a.onSwitchSettled != nil {
+					a.onSwitchSettled(e.Generation)
 				}
 			}
 		case DispatchTransitionStarted:
@@ -352,9 +357,11 @@ func (a *acceleratorDispatcher) run() {
 				}
 				s.metricsAt = time.Time{}
 			} else {
-				s.failureCount[e.Model]++
-				s.failedUntil[e.Model] = now.Add(dispatchFailureBackoff(a.target, e.Model, s.failureCount[e.Model]))
-				s.failedReason[e.Model] = e.Err
+				// Uncorrelated residency failures include unloads, command-envelope
+				// mismatches, offline nodes, and capacity/policy refusals. None prove
+				// that load_model failed for this route/model, so they must not open
+				// the dispatch load circuit breaker.
+				a.log.Info("dispatch residency transition failed without load backoff", "route", a.target, "model", e.Model, "tier", e.Tier, "reason", e.Err)
 			}
 		case MetricsSample:
 			if (s.resident == "" || e.Model == s.resident) && e.At.After(s.metricsAt) {
@@ -365,12 +372,13 @@ func (a *acceleratorDispatcher) run() {
 		case DispatchRebuild:
 			pending := s.inflight
 			pendingStarted := s.startedAt
+			switching, switchSince, switchIssued := s.switching, s.switchSince, s.switchIssued
 			s.jobs = map[string]dispatchJob{}
 			s.queues = map[string][]string{}
 			s.inflight = map[string]bool{}
 			s.startedAt = map[string]time.Time{}
 			s.resident = e.Resident
-			s.switching = ""
+			s.switching, s.switchSince, s.switchIssued = switching, switchSince, switchIssued
 			s.modelLoadCost = e.LoadCosts
 			s.failedUntil = e.FailedUntil
 			if s.failedUntil == nil {
@@ -495,10 +503,14 @@ func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
 		if cost <= 0 {
 			cost = a.config.SwitchCostSeconds
 		}
+		idleRoute := len(s.inflight) == 0 && len(s.queues[s.resident]) == 0
 		wins := len(queue) > 1 && work >= 2*cost
 		aged := age >= float64(a.config.MaxWaitSeconds)
-		a.log.Info("dispatch switch decision", "route", a.target, "resident", s.resident, "challenger", model, "queued_work_seconds", work, "switch_cost_seconds", cost, "oldest_age_seconds", age, "age_limit_seconds", a.config.MaxWaitSeconds, "economic_win", wins, "age_override", aged)
-		if (wins || aged) && (challenger == "" || age > ageSeconds) {
+		if idleRoute {
+			cost = 0
+		}
+		a.log.Info("dispatch switch decision", "route", a.target, "resident", s.resident, "challenger", model, "queued_work_seconds", work, "switch_cost_seconds", cost, "oldest_age_seconds", age, "age_limit_seconds", a.config.MaxWaitSeconds, "idle_route", idleRoute, "economic_win", wins, "age_override", aged)
+		if (idleRoute || wins || aged) && (challenger == "" || age > ageSeconds) {
 			challenger, queuedWork, ageSeconds = model, work, age
 		}
 	}

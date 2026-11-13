@@ -15,6 +15,7 @@ import (
 const (
 	dispatchReconcileLimit = 5
 	dispatchReconcileEvery = 10 * time.Second
+	dispatchUnfitLoadKind  = "load_model"
 )
 
 type dispatchRouteQuarantine struct {
@@ -224,7 +225,7 @@ func (m *Manager) ensureDispatchActor(target Target) {
 		m.dispatchActors = make(map[string]*acceleratorDispatcher)
 	}
 	if m.dispatchSwitchCommitted == nil {
-		m.dispatchSwitchCommitted = make(map[string]bool)
+		m.dispatchSwitchCommitted = make(map[string]uint64)
 	}
 	if m.dispatchActors[target.ID] != nil {
 		m.mu.Unlock()
@@ -237,13 +238,20 @@ func (m *Manager) ensureDispatchActor(target Target) {
 	})
 	a.onSwitch = func(model, id string, generation uint64) {
 		m.mu.Lock()
-		if m.dispatchSwitchCommitted[target.ID] {
+		if committedGeneration := m.dispatchSwitchCommitted[target.ID]; committedGeneration != 0 {
 			m.mu.Unlock()
+			m.log.Warn("dispatch switch dropped because route already has a committed switch", "route", target.ID, "model", model, "workload_id", id, "generation", generation, "committed_generation", committedGeneration)
+			m.sendDispatchEvent(target.ID, JobCancelled{ID: id})
+			if !m.sendDispatchEvent(target.ID, DispatchSwitchDone{Model: model, Generation: generation, Err: "route already has a committed switch"}) {
+				m.log.Warn("dispatch switch rejection event dropped", "route", target.ID, "model", model, "workload_id", id, "generation", generation, "reason", "actor unavailable")
+			}
 			return
 		}
-		m.dispatchSwitchCommitted[target.ID] = true
+		m.dispatchSwitchCommitted[target.ID] = generation
 		m.mu.Unlock()
-		m.sendDispatchEvent(target.ID, DispatchTransitionStarted{Model: model})
+		if !m.sendDispatchEvent(target.ID, DispatchTransitionStarted{Model: model}) {
+			m.log.Warn("dispatch switch transition event dropped", "route", target.ID, "model", model, "workload_id", id, "generation", generation, "reason", "actor unavailable")
+		}
 		m.asyncWG.Add(1)
 		go func() {
 			defer m.asyncWG.Done()
@@ -251,14 +259,33 @@ func (m *Manager) ensureDispatchActor(target Target) {
 			ctx = context.WithValue(ctx, dispatchAttemptContextKey{}, m.dispatchLoadAttemptID(target, model, generation))
 			row, err := m.store.GetWorkload(ctx, id)
 			ok := err == nil && row != nil && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting)
+			if !ok {
+				reason := "workload unavailable"
+				switch {
+				case err != nil:
+					reason = "workload lookup failed: " + err.Error()
+				case row == nil:
+					reason = "workload lookup returned no row"
+				default:
+					reason = "workload is no longer waiting: status=" + string(row.Status)
+				}
+				m.log.Info("dispatch switch admission skipped", "route", target.ID, "model", model, "workload_id", id, "generation", generation, "reason", reason)
+			}
 			if ok {
-				m.tryAdmit(ctx, row)
-				row, err = m.store.GetWorkload(ctx, id)
-				ok = err == nil && row != nil && row.Decision.Admitted && row.Decision.TargetID == target.ID
+				for attempt := 0; attempt < 2; attempt++ {
+					m.tryAdmit(ctx, row)
+					row, err = m.store.GetWorkload(ctx, id)
+					ok = err == nil && row != nil && row.Decision.Admitted && row.Decision.TargetID == target.ID
+					if ok || err != nil || row == nil || row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting {
+						break
+					}
+					m.log.Info("dispatch switch admission retrying after workload CAS race", "route", target.ID, "model", model, "workload_id", id, "generation", generation, "attempt", attempt+2, "reason", row.Decision.Blocker)
+				}
 			}
 			if ok {
 				m.sendDispatchEvent(target.ID, JobLeaseGranted{ID: id})
 			}
+			m.releaseDispatchJobRoute(id, target.ID)
 			errText := ""
 			loadFailed := false
 			if !ok && row != nil {
@@ -266,14 +293,34 @@ func (m *Manager) ensureDispatchActor(target Target) {
 				if row.Error != "" {
 					errText = row.Error
 				}
-				if reason, failed := dispatchLoadFailureForTarget(row, target.ID); failed {
-					errText, loadFailed = reason, true
+				if reason, looksLikeLoadFailure := dispatchLoadFailureForTarget(row, target.ID); looksLikeLoadFailure {
+					// tryAdmit records only typed, definite load_model failures in
+					// modelLoadFailures. The workload blocker text also wraps command
+					// envelope, identity, offline, and capacity errors as "model load
+					// failed"; those must not become durable dispatch-unfit evidence.
+					if _, failures, _ := m.modelLoadFenced(target, model); failures > 0 {
+						errText, loadFailed = reason, true
+					}
+				}
+			}
+			if !ok && errText == "" {
+				if err != nil {
+					errText = "workload refresh failed: " + err.Error()
+				} else {
+					errText = "workload was not admitted to the forced dispatch route"
 				}
 			}
 			if !ok && loadFailed {
 				m.startDispatchTransitionReconcile(target.ID, model)
 			}
-			m.sendDispatchEvent(target.ID, DispatchSwitchDone{Model: model, OK: ok, LoadFailed: loadFailed, Generation: generation, Err: errText})
+			if !ok {
+				m.log.Info("dispatch switch admission rejected", "route", target.ID, "model", model, "workload_id", id, "generation", generation, "load_failed", loadFailed, "reason", errText)
+				m.sendDispatchEvent(target.ID, JobCancelled{ID: id})
+			}
+			if !m.sendDispatchEvent(target.ID, DispatchSwitchDone{Model: model, OK: ok, LoadFailed: loadFailed, Generation: generation, Err: errText}) {
+				m.log.Warn("dispatch switch result dropped", "route", target.ID, "model", model, "workload_id", id, "generation", generation, "reason", "actor unavailable", "admitted", ok)
+				m.releaseDispatchSwitchCommit(target.ID, generation)
+			}
 		}()
 	}
 	a.onSwitchFailure = func(model string, retry time.Time, cause string) {
@@ -290,12 +337,18 @@ func (m *Manager) ensureDispatchActor(target Target) {
 			m.clearDispatchLoadFailure(target.ID, model)
 		}()
 	}
-	a.onSwitchSettled = func() {
-		m.mu.Lock()
-		delete(m.dispatchSwitchCommitted, target.ID)
-		m.mu.Unlock()
+	a.onSwitchSettled = func(generation uint64) {
+		m.releaseDispatchSwitchCommit(target.ID, generation)
 	}
 	m.dispatchActors[target.ID] = a
+	m.mu.Unlock()
+}
+
+func (m *Manager) releaseDispatchSwitchCommit(targetID string, generation uint64) {
+	m.mu.Lock()
+	if committed := m.dispatchSwitchCommitted[targetID]; generation == 0 || committed == generation {
+		delete(m.dispatchSwitchCommitted, targetID)
+	}
 	m.mu.Unlock()
 }
 
@@ -312,9 +365,13 @@ func dispatchLoadFailureForTarget(row *domain.Workload, targetID string) (string
 	return "", false
 }
 
+func dispatchUnfitIsGenuineLoadFailure(row *domain.ModelResidency, target Target) bool {
+	return row != nil && row.DispatchUnfitKind == dispatchUnfitLoadKind && row.DispatchUnfitFingerprint == targetExecutionFingerprint(target) && row.DispatchUnfitCount > 0
+}
+
 func (m *Manager) dispatchLoadAttemptID(target Target, model string, generation uint64) string {
 	attempt := generation
-	if row, err := m.store.GetModelResidency(m.lifecycleContext(), target.ID, model); err == nil && row != nil && row.DispatchUnfitFingerprint == targetExecutionFingerprint(target) {
+	if row, err := m.store.GetModelResidency(m.lifecycleContext(), target.ID, model); err == nil && dispatchUnfitIsGenuineLoadFailure(row, target) {
 		persisted := uint64(row.DispatchUnfitCount + 1)
 		if persisted > attempt {
 			attempt = persisted
@@ -347,10 +404,11 @@ func (m *Manager) persistDispatchUnfit(targetID, model string, until time.Time, 
 			return
 		}
 		count := 1
-		if row.DispatchUnfitFingerprint == fingerprint {
+		if row.DispatchUnfitKind == dispatchUnfitLoadKind && row.DispatchUnfitFingerprint == fingerprint {
 			count = row.DispatchUnfitCount + 1
 		}
 		row.DispatchUnfitFingerprint = fingerprint
+		row.DispatchUnfitKind = dispatchUnfitLoadKind
 		row.DispatchUnfitCount = count
 		row.DispatchUnfitUntil = &until
 		row.DispatchUnfitError = cause
@@ -374,6 +432,7 @@ func (m *Manager) clearDispatchLoadFailure(targetID, model string) {
 		}
 		row.DispatchUnfitUntil = nil
 		row.DispatchUnfitFingerprint = ""
+		row.DispatchUnfitKind = ""
 		row.DispatchUnfitCount = 0
 		row.DispatchUnfitError = ""
 		row.UpdatedAt = time.Now().UTC()
@@ -395,15 +454,17 @@ func (m *Manager) dispatchActorAdmit(targetID string, ids []string) {
 		actor := m.dispatchActors[targetID]
 		m.mu.RUnlock()
 		if actor == nil {
+			m.releaseDispatchJobRoute(id, targetID)
 			continue
 		}
 		if err != nil || row == nil || !row.Decision.Admitted {
-			actor.send(JobAdmissionRejected{ID: id})
+			actor.send(JobCancelled{ID: id})
 		} else if row.Decision.TargetID != targetID {
 			actor.send(JobCancelled{ID: id})
 		} else {
 			actor.send(JobLeaseGranted{ID: id})
 		}
+		m.releaseDispatchJobRoute(id, targetID)
 	}
 }
 
@@ -418,11 +479,9 @@ func (m *Manager) syncDispatchArrival(row *domain.Workload) {
 	if model == "" {
 		return
 	}
-	for _, targetID := range m.dispatchActorTargetIDs() {
+	targetID := m.dispatchTargetForWorkload(m.lifecycleContext(), row, model)
+	if targetID != "" {
 		target := m.targetByID(targetID)
-		if !dispatchTargetSupportsModel(target, model) {
-			continue
-		}
 		m.sendDispatchEvent(targetID, JobArrived{ID: row.Request.ID, Model: model, EnqueuedAt: row.CreatedAt, EstimatedSeconds: dispatchWorkEstimate(target, model, row)})
 	}
 }
@@ -458,13 +517,180 @@ func dispatchWorkEstimate(target Target, model string, row *domain.Workload) flo
 	return seconds
 }
 
-func (m *Manager) sendDispatchEvent(targetID string, event DispatchEvent) {
+// dispatchTargetForWorkload assigns one waiting workload to one actor route.
+// It reuses the admission estimator and placement preferences, with fewer cards
+// as the final best-fit tie-breaker so a small cold model does not claim a split
+// route when a single-card route is otherwise equivalent.
+func (m *Manager) dispatchTargetForWorkload(ctx context.Context, row *domain.Workload, model string) string {
+	if row == nil || model == "" {
+		return ""
+	}
+	m.mu.RLock()
+	assigned := m.dispatchJobRoutes[row.Request.ID]
+	assignedTarget := m.targets[assigned]
+	assignedActor := m.dispatchActors[assigned]
+	adapter := m.adapters[row.Request.Adapter]
+	candidates := make([]Target, 0, len(m.dispatchActors))
+	for targetID := range m.dispatchActors {
+		if target := m.targets[targetID]; target.ID != "" {
+			candidates = append(candidates, m.runtimeProfileCapacityViewLocked(target))
+		}
+	}
+	m.mu.RUnlock()
+	if assigned != "" && assignedActor != nil && assignedTarget.Adapter == row.Request.Adapter && dispatchTargetSupportsModel(assignedTarget, model) && (row.Request.PinnedTargetID == "" || assigned == row.Request.PinnedTargetID) {
+		return assigned
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	if adapter == nil {
+		fallback := candidates[:0]
+		for _, target := range candidates {
+			if dispatchTargetSupportsModel(target, model) && (row.Request.PinnedTargetID == "" || target.ID == row.Request.PinnedTargetID) {
+				fallback = append(fallback, target)
+			}
+		}
+		sort.SliceStable(fallback, func(i, j int) bool {
+			if acceleratorCount(fallback[i]) != acceleratorCount(fallback[j]) {
+				return acceleratorCount(fallback[i]) < acceleratorCount(fallback[j])
+			}
+			return fallback[i].ID < fallback[j].ID
+		})
+		if len(fallback) > 0 {
+			return m.claimDispatchJobRoute(row.Request.ID, fallback[0].ID)
+		}
+		return ""
+	}
+	req, err := adapter.Requirements(ctx, row.Request)
+	if err != nil {
+		m.log.Info("dispatch route selection skipped", "workload_id", row.Request.ID, "model", model, "reason", "requirements failed", "error", err)
+		return ""
+	}
+	if req.Model == "" {
+		req.Model = model
+	}
+	eligible := candidates[:0]
+	for _, target := range candidates {
+		if target.Adapter != row.Request.Adapter || !target.Enabled || target.Quarantined || !dispatchTargetSupportsModel(target, model) {
+			continue
+		}
+		if row.Request.PinnedTargetID != "" && target.ID != row.Request.PinnedTargetID {
+			continue
+		}
+		if target.Cloud && row.Request.Egress == domain.EgressLocalOnly || m.routeUnavailableSoon(row, target, model) {
+			continue
+		}
+		if !targetSupportsDisruption(adapter, target, row.Request.Disruption) {
+			continue
+		}
+		if req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
+			continue
+		}
+		if !containsString(target.ResidentModels, model) && !target.SupportsModelLifecycle {
+			continue
+		}
+		if pool, pooled := modelPool(target, model); pooled {
+			if req.ContextTokens > pool.MaxRequestTokens || req.ImageInput && pool.Vision != nil && !*pool.Vision {
+				continue
+			}
+		} else if _, fits := contextSlack(target, req.ContextTokens); req.ContextTokens > 0 && !fits {
+			continue
+		}
+		if blocker := m.inventoryBlocker(ctx, target, req); blocker != "" {
+			continue
+		}
+		if residency, residencyErr := m.store.GetModelResidency(ctx, target.ID, model); residencyErr == nil && residency != nil && residency.DispatchUnfitFingerprint != "" {
+			if dispatchUnfitIsGenuineLoadFailure(residency, target) {
+				if residency.DispatchUnfitUntil != nil && residency.DispatchUnfitUntil.After(time.Now()) {
+					continue
+				}
+			} else {
+				// Rows written by older controllers did not record whether the
+				// cause was a genuine load_model failure. They cannot safely count
+				// as proof that this model is unloadable on the route.
+				m.clearDispatchLoadFailure(target.ID, model)
+			}
+		}
+		eligible = append(eligible, target)
+	}
+	if len(eligible) == 0 {
+		return ""
+	}
+	estimates := m.estimateTargets(ctx, eligible, row, req)
+	speedViews := make(map[string]Target, len(eligible))
+	for _, target := range eligible {
+		speedViews[target.ID] = m.withLearnedSpeeds(target, model)
+	}
+	plannedTarget := m.plannerAssignedTarget(ctx, row.Request.ID, model)
+	occupied := m.gpuOccupiedByOthers(eligible)
+	sort.SliceStable(eligible, func(i, j int) bool {
+		left, right := eligible[i], eligible[j]
+		if occupied[left.ID] != occupied[right.ID] {
+			return !occupied[left.ID]
+		}
+		if ranker, ok := adapter.(SpeedRanker); ok {
+			if preference := speechSpeedPreference(ranker, left, right, model); preference != 0 {
+				return preference < 0
+			}
+		}
+		if plannedTarget != "" && (left.ID == plannedTarget) != (right.ID == plannedTarget) {
+			return left.ID == plannedTarget
+		}
+		if preference := poolSpeedPreference(speedViews[left.ID], speedViews[right.ID], row.Request, req); preference != 0 {
+			return preference < 0
+		}
+		if preference := contextProfilePreference(left, right, row.Request.Adapter, req); preference != 0 {
+			return preference < 0
+		}
+		if estimates[left.ID] != nil && estimates[right.ID] != nil && estimates[left.ID].score != estimates[right.ID].score {
+			return estimates[left.ID].score < estimates[right.ID].score
+		}
+		if acceleratorCount(left) != acceleratorCount(right) {
+			return acceleratorCount(left) < acceleratorCount(right)
+		}
+		return left.ID < right.ID
+	})
+	if eft := m.routeEFTs(ctx, eligible, model, float64(max(0, req.ContextTokens-req.OutputTokens)), float64(req.OutputTokens), req.ImageInput); len(eft) > 0 {
+		sortRoutesByEFT(eligible, eft)
+	}
+	return m.claimDispatchJobRoute(row.Request.ID, eligible[0].ID)
+}
+
+func (m *Manager) claimDispatchJobRoute(workloadID, targetID string) string {
+	if workloadID == "" || targetID == "" {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.dispatchJobRoutes == nil {
+		m.dispatchJobRoutes = make(map[string]string)
+	}
+	if current := m.dispatchJobRoutes[workloadID]; current != "" && m.dispatchActors[current] != nil {
+		return current
+	}
+	m.dispatchJobRoutes[workloadID] = targetID
+	return targetID
+}
+
+func (m *Manager) releaseDispatchJobRoute(workloadID, targetID string) {
+	if workloadID == "" {
+		return
+	}
+	m.mu.Lock()
+	if targetID == "" || m.dispatchJobRoutes[workloadID] == targetID {
+		delete(m.dispatchJobRoutes, workloadID)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) sendDispatchEvent(targetID string, event DispatchEvent) bool {
 	m.mu.RLock()
 	actor := m.dispatchActors[targetID]
 	m.mu.RUnlock()
 	if actor != nil {
-		actor.send(event)
+		return actor.send(event)
 	}
+	return false
 }
 
 func (m *Manager) dispatchActorTargetIDs() []string {
@@ -492,9 +718,39 @@ func (m *Manager) dispatchResidentModel(ctx context.Context, target Target) stri
 	return ""
 }
 
+func (m *Manager) dispatchAssignments(ctx context.Context, rows []*domain.Workload) map[string]string {
+	assignments := make(map[string]string)
+	waiting := make(map[string]struct{})
+	for _, row := range rows {
+		if row == nil || row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting {
+			continue
+		}
+		waiting[row.Request.ID] = struct{}{}
+		model := workloadModel(row)
+		if row.Plan != nil && row.Plan.Model != "" {
+			model = row.Plan.Model
+		}
+		if targetID := m.dispatchTargetForWorkload(ctx, row, model); targetID != "" {
+			assignments[row.Request.ID] = targetID
+		}
+	}
+	m.mu.Lock()
+	for workloadID := range m.dispatchJobRoutes {
+		if _, exists := waiting[workloadID]; !exists {
+			delete(m.dispatchJobRoutes, workloadID)
+		}
+	}
+	m.mu.Unlock()
+	return assignments
+}
+
 func (m *Manager) syncDispatchActor(ctx context.Context, targetID string, rows []*domain.Workload) {
+	m.syncDispatchActorAssignments(ctx, targetID, rows, m.dispatchAssignments(ctx, rows))
+}
+
+func (m *Manager) syncDispatchActorAssignments(ctx context.Context, targetID string, rows []*domain.Workload, assignments map[string]string) {
 	m.mu.RLock()
-	committed := m.dispatchSwitchCommitted[targetID]
+	committed := m.dispatchSwitchCommitted[targetID] != 0
 	m.mu.RUnlock()
 	if committed {
 		return
@@ -518,6 +774,9 @@ func (m *Manager) syncDispatchActor(ctx context.Context, targetID string, rows [
 			continue
 		}
 		if row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting {
+			if assignments[row.Request.ID] != targetID {
+				continue
+			}
 			waiting = append(waiting, JobArrived{ID: row.Request.ID, Model: model, EnqueuedAt: row.CreatedAt, EstimatedSeconds: dispatchWorkEstimate(target, model, row)})
 			continue
 		}
@@ -564,13 +823,13 @@ func (m *Manager) syncDispatchActor(ctx context.Context, targetID string, rows [
 		}
 		loadCosts[job.Model] = seconds
 		if residency, residencyErr := m.store.GetModelResidency(ctx, targetID, job.Model); residencyErr == nil && residency != nil {
-			if residency.DispatchUnfitFingerprint == targetExecutionFingerprint(target) {
+			if dispatchUnfitIsGenuineLoadFailure(residency, target) {
 				failureCount[job.Model] = residency.DispatchUnfitCount
 				failedReason[job.Model] = residency.DispatchUnfitError
 				if residency.DispatchUnfitUntil != nil && residency.DispatchUnfitUntil.After(time.Now()) {
 					failedUntil[job.Model] = *residency.DispatchUnfitUntil
 				}
-			} else if residency.DispatchUnfitFingerprint != "" && residency.DispatchUnfitFingerprint != targetExecutionFingerprint(target) {
+			} else if residency.DispatchUnfitFingerprint != "" {
 				m.clearDispatchLoadFailure(targetID, job.Model)
 			}
 		}
@@ -600,8 +859,9 @@ func (m *Manager) startDispatchActorPoller(ctx context.Context) {
 			if err != nil {
 				return
 			}
+			assignments := m.dispatchAssignments(ctx, rows)
 			for _, id := range m.dispatchActorTargetIDs() {
-				m.syncDispatchActor(ctx, id, rows)
+				m.syncDispatchActorAssignments(ctx, id, rows, assignments)
 				m.sendDispatchEvent(id, DispatchTimer{At: time.Now().UTC()})
 				inflightMu.Lock()
 				if inflight[id] {
@@ -687,7 +947,7 @@ func (m *Manager) dispatchAdmissionTargets(targets []Target, model, forcedTarget
 		}
 		m.mu.RLock()
 		actorOwnsRoute := m.dispatchActorConfig.Enabled && m.dispatchActors[target.ID] != nil
-		committed := m.dispatchSwitchCommitted[target.ID]
+		committed := m.dispatchSwitchCommitted[target.ID] != 0
 		m.mu.RUnlock()
 		if !actorOwnsRoute && !committed {
 			filtered = append(filtered, target)
