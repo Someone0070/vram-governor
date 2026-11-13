@@ -398,6 +398,54 @@ def yield_requested():
     return False
 
 
+RUN_JOURNAL = os.environ.get("QUICKCAL_RUN_JOURNAL", "/var/lib/vram-governor/calibration-runs.jsonl")
+
+
+def run_journal_key(model, path, config, options, mtp, build, stable_by_device):
+    """Same model file, cards, llama.cpp build and placement = same measurement.
+
+    Cards are named by stable identity (never CUDA index or VRAM MiB), so a
+    reboot, renumbering or a driver reporting 2 MiB less reuses the run."""
+    stat = os.stat(path)
+    devices = ",".join(stable_by_device.get(d, d) for d in config["device"].split(","))
+    return json.dumps([model, stat.st_size, int(stat.st_mtime), build, devices,
+                       config.get("tensor-split", ""), options, mtp], sort_keys=True, default=str)
+
+
+def journal_append(path, key, config, measured):
+    """Record one finished test the moment it ends (append + fsync)."""
+    line = json.dumps({"key": key, "config": config, "measured": measured, "at": time.time()}, default=str)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "a", encoding="utf-8") as stream:
+        stream.write(line + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def journal_load(path):
+    """Successful measurements by key; a torn last line after a crash is skipped."""
+    done = {}
+    try:
+        with open(path, encoding="utf-8") as stream:
+            lines = stream.read().splitlines()
+    except OSError:
+        return done
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("key"), str) and row.get("measured"):
+            done[row["key"]] = row["measured"]
+    return done
+
+
+def budget_limit(value):
+    # 0 or less = no limit: missing models cannot be served until measured
+    seconds = int(value)
+    return seconds if seconds > 0 else None
+
+
 def budget_allows(elapsed, estimated_duration, budget_seconds, started_any=True):
     # the first run always starts: a budget that admits nothing measures
     # nothing (a fixed 35 s/GiB guess once refused every 27B run up front)
@@ -1464,6 +1512,10 @@ def plan(missing_only, only, require_speckv=False):
         sets = dict(route_for(c, roles, index_of) for c in sets_list)
         multi = {role: multi_configs(path, cards, devices, bool(single), options) for role, devices in sets.items()}
         multi = {role: configs for role, configs in multi.items() if configs}
+        if os.environ.get("QUICKCAL_SKIP_MULTI") == "1":
+            # node-local escape hatch: split loads hard-froze the USB worker
+            # (3090 + Quadro RTX 6000, 2026-11-13); single-card routes still finish
+            multi = {}
         routes.update((role, sets[role]) for role in multi)
         if not single and not multi:
             metadata = P.read_gguf_metadata(path)
@@ -1543,10 +1595,10 @@ def main():
             save_progress()
     phase_times = {"slot costs": 0.0, "tests": 0.0, "confirms": 0.0}
     missing_only = "--missing" in sys.argv or "--check" in sys.argv
-    budget_seconds = int(os.environ.get("QUICKCAL_BUDGET_SECONDS", "900"))
+    budget_seconds = budget_limit(os.environ.get("QUICKCAL_BUDGET_SECONDS", "0"))
     if "--budget-seconds" in sys.argv:
         i = sys.argv.index("--budget-seconds")
-        budget_seconds = int(sys.argv[i + 1])
+        budget_seconds = budget_limit(sys.argv[i + 1])
     only = []
     import_slot_costs = None
     skip_value = False
@@ -1639,6 +1691,11 @@ def main():
     capacities = capacity_mib(cards)
     CARD_CAPACITY.update(capacities)
     build = build_id()
+    try:
+        stable_by_device = {name: identity for identity, name in P.device_identities(cards).items()}
+    except P.DiscoveryIncomplete:
+        stable_by_device = {}
+    journaled = journal_load(RUN_JOURNAL)
     prefetch = Prefetcher()
     for model, path, options, mtp, single, multi in work:
         prefetch.expect(path, len(single) + sum(len(c) for c in multi.values()))
@@ -1658,16 +1715,38 @@ def main():
                 print(f"| {model} | {label} | — | does not load, or collapsed | | |", flush=True)
 
     print("| model | placement | load / whole run | gen 1 stream | gen N streams | prompt |\n|---|---|---|---|---|---|", flush=True)
+    def replayed(model, path, options, mtp, config):
+        """Reuse a journaled measurement instead of running the test again."""
+        measured = journaled.get(run_journal_key(model, path, config, options, mtp, build, stable_by_device))
+        if not measured:
+            return False
+        runs[model].append((config, measured))
+        report(model, config, measured)
+        row = next((entry for entry in progress["models"] if entry["model"] == model), None)
+        if row:
+            update_row(row, phase="done", progress=80,
+                       result={"fits": True, "slots": measured.get("stream_limit"), "tok_s": measured.get("tgN", measured.get("tg1")),
+                               "placement": config["device"], "error": None, "replayed": True})
+        return True
+
+    def journal(model, path, options, mtp, config, measured):
+        try:
+            journal_append(RUN_JOURNAL, run_journal_key(model, path, config, options, mtp, build, stable_by_device), config, measured)
+        except OSError as error:
+            print(f"run journal write failed ({error}); this measurement survives only until the run ends", flush=True)
+
     jobs = []
     for model, path, options, mtp, single, multi in work:
         estimate_duration = measured_run_seconds(results, model)
         for c in single:
-            jobs.append({"model": model, "path": path, "options": options, "mtp": mtp, "config": c,
-                         "duration": estimate_duration, "priority": (0, 0)})
+            if not replayed(model, path, options, mtp, c):
+                jobs.append({"model": model, "path": path, "options": options, "mtp": mtp, "config": c,
+                             "duration": estimate_duration, "priority": (0, 0)})
         for role, configs in multi.items():
             for c in configs:
-                jobs.append({"model": model, "path": path, "options": options, "mtp": mtp, "config": c,
-                             "duration": estimate_duration, "priority": (0, 1)})
+                if not replayed(model, path, options, mtp, c):
+                    jobs.append({"model": model, "path": path, "options": options, "mtp": mtp, "config": c,
+                                 "duration": estimate_duration, "priority": (0, 1)})
     demand_models = set()
     hint = os.environ.get("QUICKCAL_WARM_HINT", "/var/lib/vram-governor/warm-hint.json")
     try:
@@ -1685,6 +1764,7 @@ def main():
         row = next((entry for entry in progress["models"] if entry["model"] == model), None)
         measured = run_config(model, path, config, options, mtp, port, reference,
                               progress=(lambda phase, value, **live: update_row(row, phase=phase, progress=value, **live)) if row else None)
+        journal(model, path, options, mtp, config, measured)
         runs[model].append((config, measured))
         report(model, config, measured)
         if row:
@@ -1726,6 +1806,8 @@ def main():
                     continue
                 config = {"device": device, "tensor-split": ",".join(str(v) for v in parts)}
                 existing.add(tuple(parts))
+                if replayed(model, path, options, mtp, config):
+                    continue
                 adaptive_jobs.append({"model": model, "path": path, "options": options, "mtp": mtp,
                                       "config": config, "duration": max(75.0, os.path.getsize(path) / GIB * 35),
                                       "priority": (0, 1)})
@@ -1736,6 +1818,7 @@ def main():
         row = next((entry for entry in progress["models"] if entry["model"] == model), None)
         measured = run_config(model, path, config, options, mtp, port, best_pp(model, config["device"]),
                               progress=(lambda phase, value, **live: update_row(row, phase=phase, progress=value, **live)) if row else None)
+        journal(model, path, options, mtp, config, measured)
         runs[model].append((config, measured))
         report(model, config, measured)
         if row:
@@ -1795,6 +1878,8 @@ def main():
                     preset.update({"ctx-size": str(pool), "parallel": str(parallel), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
                     why = []
                     gtt_before, _ = amd_memory()
+                    # logged before the load: a load that takes the machine down names itself
+                    print(f"confirm load: {model} on {preset.get('device')} pool {pool} x{parallel}", flush=True)
                     ok = P.loads_on_gpus(path, preset, options, capacities=capacities, port=port, why=why)
                     gtt_after, vram_full = amd_memory()
                     spilled = gtt_after - gtt_before

@@ -165,6 +165,22 @@ class StableRoleTests(unittest.TestCase):
             timer = f.read()
         self.assertIn("OnUnitActiveSec=5min", timer)
 
+    def test_returned_cards_and_new_routes_trigger_calibration_even_on_recheck(self):
+        with open(os.path.join(HERE, "vram-gpu-onboard"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn("if role in old_absent:\n                returned_roles.append(role)", source)
+        self.assertIn("if new_cards or new_units or returned_roles:", source)
+        self.assertNotIn("if new_cards and not recheck:", source)
+
+    def test_autocal_calibrates_everything_missing_in_one_run(self):
+        with open(os.path.join(HERE, "vram-llama-autocal"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn("BUDGET_SECONDS=${QUICKCAL_BUDGET_SECONDS:-0}", source)
+        quickcal = selected_module("vram-llama-quickcal", {"budget_limit"})
+        self.assertIsNone(quickcal.budget_limit("0"))
+        self.assertIsNone(quickcal.budget_limit("-5"))
+        self.assertEqual(quickcal.budget_limit("900"), 900)
+
     def test_placement_keeps_previous_preset_on_discovery_or_present_match_failure(self):
         with open(os.path.join(HERE, "vram-llama-placement"), encoding="utf-8") as f:
             source = f.read()
@@ -232,7 +248,7 @@ class StableRoleTests(unittest.TestCase):
     def test_autocal_keeps_router_idle_gate_and_reports_fence_refusal(self):
         with open(os.path.join(HERE, "vram-llama-autocal"), encoding="utf-8") as f:
             source = f.read()
-        self.assertLess(source.index("idle ||"), source.index('"$MAINTENANCE"'))
+        self.assertLess(source.index("idle ||"), source.index('token=$(python3 - "$MAINTENANCE"'))
         self.assertIn("controller did not acknowledge the maintenance fence", source)
         self.assertNotIn("queued work; trying again", source)
 

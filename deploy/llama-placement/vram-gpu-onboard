@@ -253,7 +253,8 @@ def is_reserved(gpu, table, entries):
 
 
 def llama_devices():
-    """{device name: label} from llama.cpp."""
+    """{device name: label} from llama.cpp, numbered as the routers see them."""
+    hide_integrated_vulkan()
     out = subprocess.run([SERVER, "--list-devices"], capture_output=True, text=True, errors="replace", timeout=120, env=dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", LD_LIBRARY_PATH=os.path.dirname(SERVER))).stdout
     found = {}
     for line in out.splitlines():
@@ -561,9 +562,54 @@ def remove_llama_tunnel_dependencies(text):
     return "".join(output), changed
 
 
-def router_device_environment(devices):
+_VK_VISIBLE = []
+
+
+def vulkan_visible_discrete():
+    """GGML_VK_VISIBLE_DEVICES value that hides integrated GPUs, or "".
+
+    Only when the machine has both: llama.cpp otherwise initialises an Intel
+    UHD 630 (48 GiB of shared RAM) beside the real cards, and a vision model's
+    load hard-froze the USB worker (2026-11-13). Indices are vulkaninfo's GPUn
+    numbers, which are the physical-device indices llama.cpp uses."""
+    if _VK_VISIBLE:
+        return _VK_VISIBLE[0]
+    try:
+        out = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, errors="replace", timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    _VK_VISIBLE.append(discrete_vulkan_indices(out))
+    return _VK_VISIBLE[0]
+
+
+def hide_integrated_vulkan():
+    """Discovery must number Vulkan devices exactly like the routers, which run
+    with integrated GPUs hidden."""
+    visible = vulkan_visible_discrete()
+    if visible and "GGML_VK_VISIBLE_DEVICES" not in os.environ:
+        os.environ["GGML_VK_VISIBLE_DEVICES"] = visible
+
+
+def discrete_vulkan_indices(summary):
+    kinds, index = {}, None
+    for line in summary.splitlines():
+        match = re.match(r"^GPU(\d+):", line)
+        if match:
+            index = int(match.group(1))
+            continue
+        match = re.match(r"\s+deviceType\s*=\s*(\S+)", line)
+        if match and index is not None:
+            kinds[index] = match.group(1)
+    discrete = [i for i, kind in sorted(kinds.items()) if kind.endswith("DISCRETE_GPU")]
+    integrated = any(kind.endswith("INTEGRATED_GPU") for kind in kinds.values())
+    return ",".join(str(i) for i in discrete) if discrete and integrated else ""
+
+
+def router_device_environment(devices, vk_visible=None):
     vulkan_only = all(device.startswith("Vulkan") for device in devices)
-    env = "/usr/bin/env CUDA_VISIBLE_DEVICES= " if vulkan_only else ""
+    vk_visible = vulkan_visible_discrete() if vk_visible is None else vk_visible
+    parts = (["CUDA_VISIBLE_DEVICES="] if vulkan_only else []) + ([f"GGML_VK_VISIBLE_DEVICES={vk_visible}"] if vk_visible else [])
+    env = ("/usr/bin/env " + " ".join(parts) + " ") if parts else ""
     cuda_cache_env = ("Environment=CUDA_CACHE_MAXSIZE=4294967296\n"
                       "Environment=CUDA_CACHE_PATH=/var/cache/cuda-jit") if any(
                           device.startswith("CUDA") for device in devices) else ""
@@ -938,6 +984,7 @@ def main():
     pci_present = set(index_of)
     absent, unresolved_roles = classify_role_cards(roles, pci_present, gpu_to_device)
     enabled_units, disabled_units = [], []
+    returned_roles = []
     router_templates_changed = False
     for role, cards_of_role in sorted(roles.items()):
         if role in absent:
@@ -963,6 +1010,8 @@ def main():
             public = None
             if not recheck or role in old_absent:
                 enabled_units.append(unit)
+            if role in old_absent:
+                returned_roles.append(role)
             if units[role][2]:
                 router_env, cuda_cache_env = router_device_environment(devices_of_role)
                 if cuda_cache_env:
@@ -1098,9 +1147,11 @@ def main():
         subprocess.run(["systemctl", "restart", "--no-block", "vram-governor-speech"], check=False)
     if restart_comfy:
         subprocess.run(["systemctl", "restart", "--no-block", "comfyui.service"], check=False)
-    if new_cards and not recheck:
-        # Measure the new card (and the card sets it makes possible) when the
-        # routers are idle; quickcal adds the multi-GPU routes worth keeping.
+    if new_cards or new_units or returned_roles:
+        # Measure new cards, new routes and cards that came back (moved hosts,
+        # were unplugged or blocked) when the routers are idle; known UUIDs
+        # alone are no proof this route was ever calibrated here. quickcal
+        # adds the multi-GPU routes worth keeping.
         subprocess.run(["systemctl", "start", "--no-block", "vram-llama-autocal.service"], check=False)
     log("onboarded:", ", ".join(new_cards + [u for u in new_units]) or "routes refreshed",
         ("; removed: " + ", ".join(removed_units)) if removed_units else "")

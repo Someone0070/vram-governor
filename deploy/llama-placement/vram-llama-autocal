@@ -19,7 +19,9 @@ if [ -z "${ROUTERS:-}" ]; then
 fi
 MAINTENANCE=${VRAM_LLAMA_MAINTENANCE_FILE:-/var/lib/vram-governor/calibration/fence}
 ACK_WAIT=${MAINTENANCE_ACK_SECONDS:-15}
-BUDGET_SECONDS=${QUICKCAL_BUDGET_SECONDS:-900}
+# 0 = no limit: a model that is not calibrated cannot be served anyway, so a
+# run measures everything missing in one go instead of stopping midway.
+BUDGET_SECONDS=${QUICKCAL_BUDGET_SECONDS:-0}
 # Quiet time the controller requires on the node before it acknowledges the
 # fence; it also requires no queued or running job for the node's models, so
 # a gap inside a pipeline does not count. The timer period (3600 s) was used
@@ -31,6 +33,14 @@ LOCK=${CALIBRATION_LOCK_FILE:-/run/vram-llama-autocal.lock}
 
 exec 9>"$LOCK"
 flock -n 9 || { echo "another calibration is running"; exit 0; }
+# Only the lock holder creates the fence, so a marker found here is left over
+# from a run that died without its EXIT trap (hard freeze, power loss). It
+# survives reboots in /var/lib and would otherwise block every later run and
+# keep the controller holding this node's admission (USB worker, 2026-11-13).
+if [ -e "$MAINTENANCE" ] || [ -e "$MAINTENANCE.ack" ]; then
+    echo "removing a fence left by a calibration that did not finish"
+    rm -f "$MAINTENANCE" "$MAINTENANCE.ack"
+fi
 
 # Wait until no loaded model is processing a request.
 idle() {

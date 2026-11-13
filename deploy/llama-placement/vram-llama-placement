@@ -193,6 +193,12 @@ def mtp_settings(meta, weights, options):
 
 def devices():
     """[(name, total_mib)] for llama.cpp's devices, one entry per physical card."""
+    # Same Vulkan numbering as the routers, and every llama-server this
+    # process starts (calibration loads) inherits it: integrated GPUs hidden.
+    try:
+        onboard_module().hide_integrated_vulkan()
+    except Exception:
+        pass
     try:
         out = subprocess.run([SERVER, "--list-devices"], capture_output=True, text=True, errors="replace", timeout=60, env=dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID")).stdout
     except Exception:
@@ -206,14 +212,65 @@ def devices():
     # per CUDA device of the same name, so identical cards all stay.
     cards, shadowed = [], {}
     for name, label, total in sorted(found, key=lambda d: not d[0].startswith("CUDA")):
-        card = re.sub(r"\s*\(.*\)$", "", label)
+        card = re.sub(r"\s*\([^()]*\)$", "", label)
         if name.startswith("CUDA"):
             shadowed[card] = shadowed.get(card, 0) + 1
         elif shadowed.get(card):
             shadowed[card] -= 1
             continue
         cards.append((name, card, total))
+    cards = drop_integrated_vulkan(cards, integrated_vulkan_names())
     return filter_reserved_devices([(name, total) for name, _, total in cards])
+
+
+_ONBOARD = []
+
+
+def onboard_module():
+    if not _ONBOARD:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vram-gpu-onboard")
+        loader = importlib.machinery.SourceFileLoader("llama_onboard_vulkan", path)
+        spec = importlib.util.spec_from_loader("llama_onboard_vulkan", loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        _ONBOARD.append(module)
+    return _ONBOARD[0]
+
+
+def integrated_vulkan_names():
+    """Names of integrated Vulkan GPUs, when the machine also has a discrete one.
+
+    Same rule as vram-gpu-onboard's vulkan_pci: GPUs only, the discrete ones
+    when there are any."""
+    try:
+        out = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, errors="replace", timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    kinds = {}
+    current = None
+    for line in out.splitlines():
+        if re.match(r"^GPU\d+:", line):
+            current = {}
+        elif current is not None:
+            match = re.match(r"\s+(deviceType|deviceName)\s*=\s*(.+)", line)
+            if match:
+                current[match.group(1)] = match.group(2).strip()
+                if "deviceType" in current and "deviceName" in current:
+                    kinds[re.sub(r"\s*\([^()]*\)$", "", current["deviceName"])] = current["deviceType"]
+                    current = None
+    if not any(kind.endswith("DISCRETE_GPU") for kind in kinds.values()):
+        return set()
+    return {name for name, kind in kinds.items() if kind.endswith("INTEGRATED_GPU")}
+
+
+def drop_integrated_vulkan(cards, integrated):
+    """An integrated GPU is never a placement or calibration target.
+
+    llama.cpp lists an Intel UHD 630 as a 48 GiB Vulkan device (shared system
+    RAM); calibrating models on it hard-froze the USB worker repeatedly
+    (2026-11-13)."""
+    return [(name, card, total) for name, card, total in cards
+            if not (name.startswith("Vulkan") and card in integrated)]
 
 
 def filter_reserved_devices(cards):
@@ -699,6 +756,63 @@ def rekey_calibration_records(data, stable_names, current_names=None):
     return migrated, changed
 
 
+def repoint_single_card_records(data, current_names):
+    """A one-card record's key names its card by stable identity; its "device"
+    field holds the llama.cpp name the card had when measured. Adding a card
+    renumbers names (the Quadro was CUDA0 alone and is CUDA1 beside a 3090,
+    2026-11-13), so the key wins: point device fields at the card's current name."""
+    result, changed = {}, False
+    for key, value in data.items():
+        cards = key.split("|")[-1].split(";")
+        identity = cards[0].partition(":")[0] if len(cards) == 1 else ""
+        current = current_names.get(identity)
+        if current and isinstance(value, dict):
+            fixed = dict(value)
+            for field in ("device", "projector_device"):
+                old = fixed.get(field)
+                if isinstance(old, str) and old and "," not in old and old != current:
+                    fixed[field] = current
+            changed |= fixed != value
+            value = fixed
+        result[key] = value
+    return result, changed
+
+
+CAPACITY_DRIFT_MIB = int(os.environ.get("VG_CALIBRATION_CAPACITY_DRIFT_MIB", "512"))
+_CARD_LIST = re.compile(r"[^:;|]+:\d+(?:;[^:;|]+:\d+)*")
+
+
+def rekey_capacity_drift(data, capacity, tolerance=CAPACITY_DRIFT_MIB):
+    """Keep records whose card VRAM drifted by a few MiB.
+
+    Keys end in "card:MiB;card:MiB". A driver reporting 32106 instead of
+    32108 MiB orphaned every record of the RTX 5090 (2026-11); a change within
+    the tolerance is the same card, so the record moves to the current value.
+    Nothing is ever dropped: if the new key is taken, the record stays put."""
+    result, changed = {}, False
+    for key, value in data.items():
+        parts = key.split("|")
+        new_parts = []
+        for part in parts:
+            if _CARD_LIST.fullmatch(part):
+                cards = []
+                for item in part.split(";"):
+                    name, total = item.rsplit(":", 1)
+                    current = capacity.get(name)
+                    if current is not None and int(total) != current and abs(int(total) - current) <= tolerance:
+                        total = str(current)
+                    cards.append(f"{name}:{total}")
+                part = ";".join(cards)
+            new_parts.append(part)
+        new_key = "|".join(new_parts)
+        if new_key != key and new_key not in data and new_key not in result:
+            result[new_key] = value
+            changed = True
+        else:
+            result[key] = value
+    return result, changed
+
+
 def load_calibration():
     try:
         stamp = os.stat(CALIBRATION).st_mtime_ns
@@ -719,6 +833,11 @@ def load_calibration():
             names_by_identity = {}
         stable = {name: identity for identity, name in names_by_identity.items()}
         migrated, changed = rekey_calibration_records(data, stable, names_by_identity)
+        capacity = {name: int(total) for name, total in cards}
+        capacity.update({identity: capacity[name] for identity, name in names_by_identity.items() if name in capacity})
+        migrated, drifted = rekey_capacity_drift(migrated, capacity)
+        migrated, repointed = repoint_single_card_records(migrated, names_by_identity)
+        changed = changed or drifted or repointed
         if changed:
             if not os.path.exists(CALIBRATION + ".bak"):
                 import shutil
@@ -927,6 +1046,10 @@ def save_calibration(results):
             json.dump(results, f, indent=1)
             f.flush()
             os.fsync(f.fileno())
+        # previous version stays one step back: a bad write never wipes results
+        if os.path.exists(CALIBRATION):
+            import shutil
+            shutil.copy2(CALIBRATION, CALIBRATION + ".prev")
         os.replace(tmp, CALIBRATION)
         _CALIBRATION_CACHE[CALIBRATION] = (os.stat(CALIBRATION).st_mtime_ns, results)
     finally:

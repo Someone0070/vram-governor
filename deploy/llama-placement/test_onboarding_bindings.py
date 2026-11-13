@@ -15,12 +15,30 @@ class OnboardingBindingTests(unittest.TestCase):
             "Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID",
         ):
             self.assertIn(setting, source)
-        _, cuda = onboard.router_device_environment(["CUDA0"])
+        env, cuda = onboard.router_device_environment(["CUDA0"], vk_visible="")
+        self.assertEqual(env, "")
         self.assertIn("CUDA_CACHE_MAXSIZE=4294967296", cuda)
         self.assertIn("CUDA_CACHE_PATH=/var/cache/cuda-jit", cuda)
-        env, vulkan = onboard.router_device_environment(["Vulkan0"])
+        env, vulkan = onboard.router_device_environment(["Vulkan0"], vk_visible="")
         self.assertEqual(env, "/usr/bin/env CUDA_VISIBLE_DEVICES= ")
         self.assertEqual(vulkan, "")
+
+    def test_integrated_gpu_is_hidden_from_routers_only_beside_a_discrete_one(self):
+        onboard = selected_module("vram-gpu-onboard", {"router_device_environment", "discrete_vulkan_indices"},
+                                  {"re": __import__("re")})
+        worker = ("GPU0:\n\tdeviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n"
+                  "GPU1:\n\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+                  "GPU2:\n\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+                  "GPU3:\n\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n")
+        self.assertEqual(onboard.discrete_vulkan_indices(worker), "1,2")
+        no_igpu = "GPU0:\n\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\nGPU1:\n\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n"
+        self.assertEqual(onboard.discrete_vulkan_indices(no_igpu), "")
+        igpu_only = "GPU0:\n\tdeviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n"
+        self.assertEqual(onboard.discrete_vulkan_indices(igpu_only), "")
+        env, _ = onboard.router_device_environment(["CUDA0"], vk_visible="1,2")
+        self.assertEqual(env, "/usr/bin/env GGML_VK_VISIBLE_DEVICES=1,2 ")
+        env, _ = onboard.router_device_environment(["Vulkan0"], vk_visible="1,2")
+        self.assertEqual(env, "/usr/bin/env CUDA_VISIBLE_DEVICES= GGML_VK_VISIBLE_DEVICES=1,2 ")
 
     def test_comfy_dropin_follows_stable_uuid_and_skips_reserved_or_absent_cards(self):
         onboard = selected_module("vram-gpu-onboard", {"comfy_device_dropin"}, {
