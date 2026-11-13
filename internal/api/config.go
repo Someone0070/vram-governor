@@ -83,6 +83,9 @@ type Config struct {
 	Auth struct {
 		SharedToken       string `yaml:"shared_token"`
 		DevelopmentBypass bool   `yaml:"development_bypass"`
+		// OpenLANAPI permits tokenless client and administrator API requests
+		// from AdminPrivateCIDRs. It intentionally defaults to false in code.
+		OpenLANAPI bool `yaml:"open_lan_api"`
 		// PasswordlessAdminLAN temporarily permits blank-token admin browser
 		// sessions from admin_private_cidrs. API and node bearer tokens remain required.
 		PasswordlessAdminLAN    bool               `yaml:"passwordless_admin_lan"`

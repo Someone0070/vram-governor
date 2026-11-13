@@ -17,6 +17,9 @@ auth:
   # Development only: silently creates scoped browser sessions for clients in
   # admin_private_cidrs. Production mode rejects this setting when enabled.
   development_bypass: false
+  # Private-LAN default: client and admin APIs accept requests without a bearer
+  # token when the socket peer is in admin_private_cidrs. Node auth is unchanged.
+  open_lan_api: true
   command_signing_secret: ""
   command_signing_secret_env: "VRAM_NODE_COMMAND_SECRET"
   admin_private_cidrs:

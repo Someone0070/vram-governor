@@ -1,15 +1,20 @@
 # Connect GPU nodes to the dedicated LB
 
-There is no separate admin password. The Fleet login normally accepts
-`ADMIN_TOKEN` from `/root/vram-governor-controller-credentials.env` on
-`10.0.0.115`. Read that file locally as root; do not copy the value into
-tickets or chat. The admin session also opens Activity and Chat. A normal UI
-session cannot open Fleet. For a temporary no-login Fleet UI, set
-`auth.passwordless_admin_lan: true` in the controller YAML and restart the
-controller. This issues ordinary admin browser sessions only to clients in
-`auth.admin_private_cidrs`; it does not make the API or node channel anonymous.
-Anyone on that management network can administer the fleet while enabled.
-Set the flag back to `false` and restart to revoke these passwordless sessions.
+There is no separate admin password. The sample controller config enables
+`auth.open_lan_api: true`, so client and administrator APIs use the built-in
+`lan` identity when a request has no `Authorization` header and its socket peer
+is in `auth.admin_private_cidrs`. This includes the Fleet UI's blank-token
+session exchange. Node tokens, `/ws/node`, and command signing stay mandatory.
+Set `open_lan_api: false` to require normal scoped credentials everywhere.
+
+When LAN API access is disabled, the Fleet login accepts `ADMIN_TOKEN` from
+`/root/vram-governor-controller-credentials.env` on `10.0.0.115`. Read that
+file locally as root; do not copy the value into tickets or chat. The admin
+session also opens Activity and Chat. A normal UI session cannot open Fleet.
+The older `auth.passwordless_admin_lan: true` option only permits a blank-token
+administrator browser session; it does not open client APIs or the node
+channel. Anyone on the admitted management network can administer the fleet
+while either LAN option is enabled.
 
 The controller is `wss://10.0.0.115:8443/ws/node`. A TLS-only compatibility
 listener at `wss://10.0.0.115:18082/ws/node` now forwards node WebSockets to

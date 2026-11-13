@@ -35,6 +35,19 @@ func TestSampleControllerConfigParsesResidencyPolicy(t *testing.T) {
 	if config.Workloads.Retention.PayloadDays == nil || *config.Workloads.Retention.PayloadDays != 30 || config.Workloads.Retention.PlannerDecisionDays == nil || *config.Workloads.Retention.PlannerDecisionDays != 14 {
 		t.Fatalf("sample workload retention config is incorrect: %+v", config.Workloads.Retention)
 	}
+	if !config.Auth.OpenLANAPI {
+		t.Fatal("sample controller config should enable auth.open_lan_api")
+	}
+}
+
+func TestOpenLANAPIDefaultsFalseWhenOmitted(t *testing.T) {
+	config, err := LoadConfig(writeConfig(t, "auth:\n  credentials: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Auth.OpenLANAPI {
+		t.Fatal("auth.open_lan_api must default false when omitted")
+	}
 }
 
 func TestResidencyNodeIdleUnloadOverrideParsesAndRequiresPositiveSeconds(t *testing.T) {

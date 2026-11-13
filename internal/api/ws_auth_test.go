@@ -20,6 +20,8 @@ import (
 
 func TestNodeWebSocketRequiresBoundNodePlaneCredential(t *testing.T) {
 	cfg := &Config{}
+	cfg.Auth.OpenLANAPI = true
+	cfg.Auth.AdminPrivateCIDRs = []string{"127.0.0.0/8"}
 	cfg.Auth.Credentials = []CredentialConfig{{ID: "node-a", Token: "node-secret", Plane: "node", OwnerID: "system", NodeID: "node-a", Scopes: []string{"node:connect"}}}
 	backing := store.NewMemoryStore()
 	server := NewServer(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), backing, nil, nil)

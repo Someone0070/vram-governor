@@ -199,3 +199,41 @@ func TestNonInferencePostIsNotReplayedAfterCoreAcceptedIt(t *testing.T) {
 		t.Fatal("method classification")
 	}
 }
+
+func TestTokenlessForwarding(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "core.sock")
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("edge invented Authorization: %q", r.Header.Get("Authorization"))
+		}
+		remote := r.Header.Get("X-VRAM-Edge-Remote")
+		if remote == "198.51.100.9:4444" {
+			t.Fatal("edge forwarded caller-spoofed remote identity")
+		}
+		host, _, err := net.SplitHostPort(remote)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			t.Errorf("edge remote=%q err=%v", remote, err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket})
+	defer p.Close()
+	public := httptest.NewServer(p)
+	defer public.Close()
+
+	request, err := http.NewRequest(http.MethodGet, public.URL+"/auth/whoami", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("X-VRAM-Edge-Remote", "198.51.100.9:4444")
+	request.Header.Set("X-Forwarded-For", "198.51.100.9")
+	response, err := public.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("status=%d", response.StatusCode)
+	}
+}
