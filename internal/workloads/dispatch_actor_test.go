@@ -1,12 +1,15 @@
 package workloads
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -453,7 +456,7 @@ func TestDispatchActorSwitchEconomicsAvoidsSingleJobAndSwitchesBatch(t *testing.
 	defer a.close()
 	got := make(chan [2]string, 2)
 	a.onSwitch = func(model, id string, _ uint64) { got <- [2]string{model, id} }
-	a.send(DispatchRebuild{Resident: "qwen", Waiting: []JobArrived{{ID: "challenger-01", Model: "gemma"}}})
+	a.send(DispatchRebuild{Resident: "qwen", Waiting: []JobArrived{{ID: "challenger-01", Model: "gemma"}}, InFlight: []JobArrived{{ID: "resident", Model: "qwen"}}})
 	a.send(MetricsSample{At: clock.read(), Model: "qwen", Slots: 1})
 	barrierDispatch(t, a)
 	select {
@@ -464,6 +467,13 @@ func TestDispatchActorSwitchEconomicsAvoidsSingleJobAndSwitchesBatch(t *testing.
 	for i := 2; i <= 50; i++ {
 		a.send(JobArrived{ID: fmt.Sprintf("challenger-%02d", i), Model: "gemma"})
 	}
+	barrierDispatch(t, a)
+	select {
+	case v := <-got:
+		t.Fatalf("economic winner switched before resident work drained: %v", v)
+	default:
+	}
+	a.send(JobCompleted{ID: "resident"})
 	select {
 	case v := <-got:
 		if v != [2]string{"gemma", "challenger-01"} {
@@ -471,6 +481,23 @@ func TestDispatchActorSwitchEconomicsAvoidsSingleJobAndSwitchesBatch(t *testing.
 		}
 	case <-time.After(time.Second):
 		t.Fatal("economic batch did not commit a switch")
+	}
+}
+
+func TestDispatchActorIdleResidentRouteSwitchesSingleJobImmediately(t *testing.T) {
+	clock := &fakeDispatchClock{now: time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)}
+	switched := make(chan [2]string, 1)
+	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{MaxWaitSeconds: 120, SwitchCostSeconds: 30}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, nil)
+	a.onSwitch = func(model, id string, _ uint64) { switched <- [2]string{model, id} }
+	defer a.close()
+	a.send(DispatchRebuild{Resident: "qwen", Waiting: []JobArrived{{ID: "challenger", Model: "gemma"}}})
+	select {
+	case got := <-switched:
+		if got != [2]string{"gemma", "challenger"} {
+			t.Fatalf("idle resident switch=%v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("idle resident route weighed switch economics instead of loading immediately")
 	}
 }
 
@@ -535,6 +562,39 @@ func TestDispatchActorDoesNotBackOffAdmissionRejection(t *testing.T) {
 	}
 }
 
+func TestDispatchActorRebuildPreservesCommittedSwitch(t *testing.T) {
+	clock := &fakeDispatchClock{now: time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)}
+	admitted := make(chan []string, 2)
+	switched := make(chan uint64, 2)
+	settled := make(chan uint64, 2)
+	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, func(ids []string) { admitted <- ids })
+	a.onSwitch = func(_, _ string, generation uint64) { switched <- generation }
+	a.onSwitchSettled = func(generation uint64) { settled <- generation }
+	defer a.close()
+	waiting := []JobArrived{{ID: "cold", Model: "model", EnqueuedAt: clock.read()}}
+	a.send(DispatchRebuild{Waiting: waiting})
+	generation := receiveGeneration(t, switched)
+	// This is the poll/onSwitch race: a poll can decide no switch is committed,
+	// then enqueue its rebuild immediately before onSwitch records the commit.
+	a.send(DispatchRebuild{Waiting: waiting})
+	barrierDispatch(t, a)
+	select {
+	case duplicate := <-switched:
+		t.Fatalf("rebuild discarded the committed switch and issued generation %d", duplicate)
+	default:
+	}
+	a.send(DispatchSwitchDone{Model: "model", OK: true, Generation: generation})
+	if got := receiveGeneration(t, settled); got != generation {
+		t.Fatalf("settled generation=%d, want %d", got, generation)
+	}
+	clock.advance(time.Millisecond)
+	a.send(MetricsSample{At: clock.read(), Model: "model", Slots: 1})
+	got := receiveDispatch(t, admitted)
+	if len(got) != 1 || got[0] != "cold" {
+		t.Fatalf("completed switch did not admit its waiter: %v", got)
+	}
+}
+
 func TestDispatchLoadFailureClassificationIsRouteLocal(t *testing.T) {
 	row := &domain.Workload{Decision: domain.AdmissionDecision{
 		Blocker:      "route-a: model load failed: out of memory",
@@ -587,7 +647,7 @@ func TestDispatchLoadFailurePersistsFingerprintScopedBackoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.DispatchUnfitUntil == nil || !stored.DispatchUnfitUntil.Equal(retryAt) || stored.DispatchUnfitFingerprint != targetExecutionFingerprint(target) || stored.DispatchUnfitCount != 1 || stored.DispatchUnfitError != "out of memory" {
+	if stored.DispatchUnfitUntil == nil || !stored.DispatchUnfitUntil.Equal(retryAt) || stored.DispatchUnfitFingerprint != targetExecutionFingerprint(target) || stored.DispatchUnfitKind != dispatchUnfitLoadKind || stored.DispatchUnfitCount != 1 || stored.DispatchUnfitError != "out of memory" {
 		t.Fatalf("durable unfit state mismatch: %+v", stored)
 	}
 	// A replacement manager reads the same row, so the retry fence survives
@@ -678,6 +738,171 @@ func TestDispatchLoadFailureDoesNotPoisonAnotherRouteOrSharedWorkload(t *testing
 	saved, err = backing.GetWorkload(ctx, queued.Request.ID)
 	if err != nil || !saved.Decision.Admitted || saved.Decision.TargetID != routeB.ID || saved.Status != domain.WorkloadRunning {
 		t.Fatalf("idle calibrated route did not admit locked interactive work: row=%+v err=%v", saved, err)
+	}
+}
+
+type coldDispatchHarness struct {
+	manager *Manager
+	store   *store.MemoryStore
+	mu      sync.Mutex
+	loads   []string
+	loaded  chan time.Time
+	logs    bytes.Buffer
+}
+
+func newColdDispatchHarness(t *testing.T) *coldDispatchHarness {
+	t.Helper()
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(backend.Close)
+	accelerators := make([]domain.Accelerator, 4)
+	for i := range accelerators {
+		accelerators[i] = domain.Accelerator{ID: fmt.Sprintf("usb-worker-70b54c-gpu%d", i), VRAMTotalMB: 16_000, VRAMFreeMB: 16_000}
+	}
+	if _, err := backing.UpsertNode(ctx, &domain.Node{ID: "usb-worker-70b54c", SchedulingState: domain.SchedulingEnabled, Desired: domain.Desired{SchedulingEnabled: true}, Observed: domain.Observed{Connectivity: domain.ConnectivityConnected, Ready: true}, Accelerators: accelerators}); err != nil {
+		t.Fatal(err)
+	}
+	h := &coldDispatchHarness{store: backing, loaded: make(chan time.Time, 4)}
+	m := NewManager(slog.New(slog.NewTextHandler(&h.logs, nil)), backing, time.Minute)
+	h.manager = m
+	m.SetNodeStore(backing)
+	m.SetGPUPerformanceControl(nil)
+	m.SetResidencyOptions(ResidencyOptions{Enabled: true, DefaultMinResidency: 0, TransitionTimeout: time.Second})
+	m.RegisterAdapter(NewHTTPAdapter("llamacpp", "llama", backend.Client()))
+	m.SetNodeControl(func(_ context.Context, _ string, command string, args map[string]any, _ string) (map[string]any, error) {
+		if command != "load_model" {
+			return nil, fmt.Errorf("unexpected command %s", command)
+		}
+		targetID := fmt.Sprint(args["target_id"])
+		h.mu.Lock()
+		h.loads = append(h.loads, targetID)
+		h.mu.Unlock()
+		h.loaded <- time.Now()
+		return map[string]any{
+			"action": command, "target_id": targetID, "model": args["model"],
+			"runtime_identity": args["runtime_identity"], "fencing_token": args["fencing_token"],
+			"tier": "hot_vram", "resident": true, "warm_ram": false,
+		}, nil
+	})
+	routes := []Target{
+		{ID: "usb-worker-70b54c-llm-gpu0", AcceleratorID: accelerators[0].ID},
+		{ID: "usb-worker-70b54c-llm-gpu3", AcceleratorID: accelerators[3].ID},
+		{ID: "usb-worker-70b54c-llm-gpus0-3", AcceleratorID: accelerators[0].ID, CompanionAcceleratorIDs: []string{accelerators[1].ID, accelerators[2].ID, accelerators[3].ID}},
+	}
+	for i := range routes {
+		routes[i].NodeID = "usb-worker-70b54c"
+		routes[i].Adapter = "llamacpp"
+		routes[i].Endpoint = backend.URL
+		routes[i].Models = []string{"qwen3.8_4b"}
+		routes[i].ContextLimit = 8192
+		routes[i].Slots = 1
+		routes[i].ActiveRuntimeProfile = "test-profile"
+		routes[i].RuntimeProfiles = []RuntimeCapacityProfile{{ID: "test-profile", ContextLimit: 8192, Slots: 1}}
+		routes[i].CapabilityVersion = "runtime-v1"
+		routes[i].CapabilityRevision = domain.CapabilityContractVersion
+		routes[i].RuntimeIdentity = routes[i].ID + "|runtime-v1"
+		routes[i].ModelFingerprint = routes[i].ID + "|models-v1"
+		routes[i].Capacity = domain.CapacityBudget{VRAMTotalBytes: 16 << 30, VRAMReserveBytes: 1 << 30, VRAMHardCapBytes: 16 << 30}
+		routes[i].CapacityVerified = true
+		routes[i].CapacitySource = "runtime:/slots"
+		routes[i].SupportsModelLifecycle = true
+		routes[i].MaxResidentModels = 1
+		routes[i].Enabled = true
+		routes[i].Capabilities = domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsModelLifecycle: true, MaxResidentModels: 1, MaxAcceleratorsPerWorkload: acceleratorCount(routes[i])}
+		m.RegisterTarget(routes[i])
+		target := m.targetByID(routes[i].ID)
+		if _, err := m.SetModelCapacity(ctx, measuredCapacityWithProfile(target, "qwen3.8_4b", 2<<30, 1<<30)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := backing.UpsertModelResidency(ctx, &domain.ModelResidency{TargetID: target.ID, Model: "qwen3.8_4b", AcceleratorID: target.AcceleratorID, TargetGeneration: m.targetGeneration(target.ID), ExecutionFingerprint: targetExecutionFingerprint(target), DesiredTier: domain.ResidencyColdDisk, ObservedTier: domain.ResidencyColdDisk, Policy: domain.ResidencyAuto, UpdatedAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.SetDispatchActorV1(DispatchActorConfig{Enabled: true, Routes: []string{"*"}, EngineQueueFactor: 1, MaxWaitSeconds: 120, SwitchCostSeconds: 30})
+	t.Cleanup(m.Close)
+	return h
+}
+
+func (h *coldDispatchHarness) loadTargets() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.loads...)
+}
+
+func runColdDispatchChat(t *testing.T, h *coldDispatchHarness, id string) *domain.Workload {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	h.manager.Start(ctx)
+	started := time.Now()
+	row, _, err := h.manager.Submit(ctx, domain.WorkloadRequest{ID: id, OwnerID: "owner", Adapter: "llamacpp", InteractiveStream: true, QueuePolicy: domain.QueueWait, PlacementPolicy: domain.PlacementBestFit, Bounds: domain.WorkloadBounds{ContextTokens: 1024, MaxOutput: 64}, Payload: json.RawMessage(`{"model":"qwen3.8_4b","messages":[{"role":"user","content":"hi"}],"stream":true}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case loadedAt := <-h.loaded:
+		if delay := loadedAt.Sub(started); delay > time.Second {
+			t.Fatalf("cold load started after %s, want <=1s", delay)
+		}
+	case <-ctx.Done():
+		t.Fatalf("cold load never started: row=%+v err=%v", row, ctx.Err())
+	}
+	var output strings.Builder
+	completed, err := h.manager.RunStream(ctx, id, func(chunk []byte) error { _, writeErr := output.Write(chunk); return writeErr })
+	if err != nil {
+		latest, _ := h.store.GetWorkload(context.Background(), id)
+		t.Fatalf("run stream: %v latest=%+v loads=%v logs=%s", err, latest, h.loadTargets(), h.logs.String())
+	}
+	if completed == nil || completed.Status != domain.WorkloadSucceeded || !strings.Contains(output.String(), "[DONE]") {
+		t.Fatalf("cold chat did not complete: row=%+v output=%q", completed, output.String())
+	}
+	return completed
+}
+
+func TestDispatchActorIdleRoutesSingleColdLoadCompletes(t *testing.T) {
+	h := newColdDispatchHarness(t)
+	completed := runColdDispatchChat(t, h, "cold-chat")
+	loads := h.loadTargets()
+	if len(loads) != 1 {
+		t.Fatalf("load_model calls=%v, want exactly one", loads)
+	}
+	if loads[0] == "usb-worker-70b54c-llm-gpus0-3" || completed.Decision.TargetID != loads[0] {
+		t.Fatalf("cold chat placement=%s loads=%v, want one single-card route", completed.Decision.TargetID, loads)
+	}
+}
+
+func TestDispatchActorNonLoadFailureStateDoesNotReject(t *testing.T) {
+	h := newColdDispatchHarness(t)
+	target := h.manager.targetByID("usb-worker-70b54c-llm-gpu0")
+	row, err := h.store.GetModelResidency(context.Background(), target.ID, "qwen3.8_4b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := time.Now().Add(time.Hour)
+	row.DispatchUnfitUntil = &retry
+	row.DispatchUnfitFingerprint = targetExecutionFingerprint(target)
+	row.DispatchUnfitCount = modelLoadFailFastAfter + 10
+	row.DispatchUnfitError = "command envelope identity mismatch"
+	// Legacy rows have no kind. They are evidence of a dispatch failure, not
+	// evidence that load_model genuinely failed on this route.
+	if _, err = h.store.UpsertModelResidency(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	completed := runColdDispatchChat(t, h, "stale-failure-chat")
+	if completed.Status != domain.WorkloadSucceeded {
+		t.Fatalf("stale non-load failure rejected work: %+v", completed)
+	}
+	loads := h.loadTargets()
+	if len(loads) != 1 || loads[0] != target.ID {
+		t.Fatalf("stale non-load state changed placement or duplicated load: %v", loads)
+	}
+	cleared, err := h.store.GetModelResidency(context.Background(), target.ID, "qwen3.8_4b")
+	if err != nil || cleared.DispatchUnfitFingerprint != "" || cleared.DispatchUnfitCount != 0 || cleared.DispatchUnfitUntil != nil {
+		t.Fatalf("stale non-load dispatch state was not cleared: row=%+v err=%v", cleared, err)
 	}
 }
 

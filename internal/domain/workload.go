@@ -477,6 +477,7 @@ type ModelResidency struct {
 	LastError                string              `json:"last_error,omitempty"`
 	DispatchUnfitUntil       *time.Time          `json:"dispatch_unfit_until,omitempty"`
 	DispatchUnfitFingerprint string              `json:"dispatch_unfit_fingerprint,omitempty"`
+	DispatchUnfitKind        string              `json:"dispatch_unfit_kind,omitempty"`
 	DispatchUnfitCount       int                 `json:"dispatch_unfit_count,omitempty"`
 	DispatchUnfitError       string              `json:"dispatch_unfit_error,omitempty"`
 	UpdatedAt                time.Time           `json:"updated_at"`
