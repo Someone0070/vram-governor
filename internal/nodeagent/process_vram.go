@@ -341,7 +341,7 @@ func (c *processVRAMCollector) routerTarget(server LlamaCPPServerConfig) string 
 	if strings.HasPrefix(id, c.cfg.NodeID+"-") {
 		return id
 	}
-	return c.cfg.NodeID + "-" + id
+	return canonicalTargetID(c.cfg.NodeID, id)
 }
 func (c *processVRAMCollector) instanceOwners() (map[int]processOwner, error) {
 	out := map[int]processOwner{}

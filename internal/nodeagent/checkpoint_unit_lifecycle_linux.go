@@ -891,7 +891,7 @@ func verifyOwnedStopNodeIntentAt(ctx context.Context, request ownedStopRequest, 
 	}
 	server, targetOK := func() (LlamaCPPServerConfig, bool) {
 		for _, candidate := range cfg.LlamaCPP.Servers {
-			if command.Args["target_id"] == cfg.NodeID+"-"+candidate.ID {
+			if command.Args["target_id"] == canonicalTargetID(cfg.NodeID, candidate.ID) {
 				return candidate, true
 			}
 		}
@@ -1448,7 +1448,7 @@ func (s *checkpointOwnedStopServer) observeOwnedStop(ctx context.Context, comman
 	var server *LlamaCPPServerConfig
 	for i := range s.config.LlamaCPP.Servers {
 		candidate := &s.config.LlamaCPP.Servers[i]
-		if command.Args["target_id"] == s.config.NodeID+"-"+candidate.ID {
+		if command.Args["target_id"] == canonicalTargetID(s.config.NodeID, candidate.ID) {
 			server = candidate
 			break
 		}

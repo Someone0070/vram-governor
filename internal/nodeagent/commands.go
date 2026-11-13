@@ -1794,7 +1794,7 @@ func (p *commandProcessor) currentCacheRuntimeBindingsMatch(ctx context.Context,
 	if !server.RouterManaged {
 		return false
 	}
-	canonicalTarget := p.cfg.NodeID + "-" + server.ID
+	canonicalTarget := canonicalTargetID(p.cfg.NodeID, server.ID)
 	if targetID != canonicalTarget {
 		return false
 	}
@@ -2527,7 +2527,7 @@ func (p *commandProcessor) pendingQueryMatches(ctx context.Context, command wspr
 	if err != nil {
 		return false
 	}
-	canonicalTarget := p.cfg.NodeID + "-" + server.ID
+	canonicalTarget := canonicalTargetID(p.cfg.NodeID, server.ID)
 	identity, envelopeErr := p.validateResidencyCommandEnvelope(command, canonicalTarget, model, discovery)
 	if envelopeErr != "" || identity != command.Args["runtime_identity"] {
 		return false
@@ -2811,7 +2811,7 @@ func (p *commandProcessor) preflightResidencyEnvelope(ctx context.Context, comma
 	if !ok {
 		return errors.New("target is not an allowlisted local inference server")
 	}
-	canonicalTarget := p.cfg.NodeID + "-" + server.ID
+	canonicalTarget := canonicalTargetID(p.cfg.NodeID, server.ID)
 	model, _ := command.Args["model"].(string)
 	discovery, err := DiscoverLlamaCPP(ctx, p.cfg.NodeID, server)
 	if err != nil {
@@ -2870,7 +2870,7 @@ func (p *commandProcessor) validateResidencyCommandEnvelope(command wsproto.Comm
 		}
 		runtimeIdentity, ok := command.Args["runtime_identity"].(string)
 		if !ok || runtimeIdentity == "" || runtimeIdentity != identity {
-			return identity, "command runtime identity is required and does not match authoritative discovery"
+			return identity, fmt.Sprintf("command runtime identity is required and does not match authoritative discovery (command %q, discovery %q)", runtimeIdentity, identity)
 		}
 		expectedTier, ok := command.Args["expected_tier"].(string)
 		if !ok || expectedTier == "" || expectedTier != expectedResidencyTier(command.Command) {
@@ -2925,7 +2925,7 @@ func (p *commandProcessor) normalizeCommandTarget(command wsproto.CommandPayload
 	for key, value := range command.Args {
 		args[key] = value
 	}
-	args["target_id"] = p.cfg.NodeID + "-" + server.ID
+	args["target_id"] = canonicalTargetID(p.cfg.NodeID, server.ID)
 	command.Args = args
 	return command
 }
@@ -2964,7 +2964,7 @@ func (p *commandProcessor) pendingCleanupFor(command wsproto.CommandPayload) boo
 	target, _ := command.Args["target_id"].(string)
 	model, _ := command.Args["model"].(string)
 	if server, ok := p.routerTarget(target); ok {
-		target = p.cfg.NodeID + "-" + server.ID
+		target = canonicalTargetID(p.cfg.NodeID, server.ID)
 	}
 	for _, pending := range p.pending {
 		if pending.Command == "cleanup_warm_model" && pending.TargetID == target && pending.Model == model {
@@ -2982,7 +2982,7 @@ func (p *commandProcessor) pendingWarmCleanupRetryFor(command wsproto.CommandPay
 	target, _ := command.Args["target_id"].(string)
 	model, _ := command.Args["model"].(string)
 	if server, ok := p.routerTarget(target); ok {
-		target = p.cfg.NodeID + "-" + server.ID
+		target = canonicalTargetID(p.cfg.NodeID, server.ID)
 	}
 	if p.warmRAM == nil || !p.warmRAM.HasEntryFor(target, model) || p.warmRAM.IsVerifiedFor(target, model) {
 		return false
@@ -3069,7 +3069,7 @@ func (p *commandProcessor) commandIntentPlanRelaunch(command wsproto.CommandPayl
 	}
 	target, _ := command.Args["target_id"].(string)
 	server, ok := p.routerTarget(target)
-	if !ok || target != p.cfg.NodeID+"-"+server.ID {
+	if !ok || target != canonicalTargetID(p.cfg.NodeID, server.ID) {
 		return pendingCommand{}, true, errors.New("plan relaunch target is not the canonical local llama.cpp target")
 	}
 	accelerator, _ := command.Args["accelerator_id"].(string)
@@ -3337,7 +3337,7 @@ func (p *commandProcessor) commandIntentWithPlan(command wsproto.CommandPayload,
 		if !ok {
 			return pendingCommand{}, true, errors.New("owned stop target is not locally allowlisted")
 		}
-		if target != p.cfg.NodeID+"-"+server.ID {
+		if target != canonicalTargetID(p.cfg.NodeID, server.ID) {
 			return pendingCommand{}, true, errors.New("owned stop target must use its canonical node-qualified identity")
 		}
 		openPlan := p.openOwnedStopPlan
@@ -3369,7 +3369,7 @@ func (p *commandProcessor) commandIntentWithPlanSpec(command wsproto.CommandPayl
 		if !ok {
 			return pendingCommand{}, true, errors.New("owned stop target is not locally allowlisted")
 		}
-		if target != p.cfg.NodeID+"-"+server.ID {
+		if target != canonicalTargetID(p.cfg.NodeID, server.ID) {
 			return pendingCommand{}, true, errors.New("owned stop target must use its canonical node-qualified identity")
 		}
 		if spec.Version != checkpointLaunchPlanVersion2 || spec.Alias != command.Args["model_alias"] {
@@ -3390,7 +3390,7 @@ func (p *commandProcessor) commandIntentWithPlanSpec(command wsproto.CommandPayl
 			return pendingCommand{}, true, errors.New("owned stop recovery epoch does not match durable node state")
 		}
 		resource := "owned-stop:" + accelerator
-		canonicalTarget := p.cfg.NodeID + "-" + server.ID
+		canonicalTarget := canonicalTargetID(p.cfg.NodeID, server.ID)
 		normalized := make(map[string]any, len(command.Args)+1)
 		for key, value := range command.Args {
 			normalized[key] = value
@@ -3417,7 +3417,7 @@ func (p *commandProcessor) commandIntentAfterOwnedStop(command wsproto.CommandPa
 		if !ok {
 			return pendingCommand{}, true, errors.New("checkpoint target is not allowlisted")
 		}
-		canonicalTarget := p.cfg.NodeID + "-" + server.ID
+		canonicalTarget := canonicalTargetID(p.cfg.NodeID, server.ID)
 		token, err := exactFenceToken(command.Args["fencing_token"])
 		if err != nil || token <= 0 {
 			return pendingCommand{}, true, errors.New("checkpoint fencing_token must be positive")
@@ -3485,7 +3485,7 @@ func (p *commandProcessor) commandIntentAfterOwnedStop(command wsproto.CommandPa
 			if !profileAllowed {
 				return pendingCommand{}, true, errors.New("runtime profile is not allowlisted for target")
 			}
-			target = p.cfg.NodeID + "-" + server.ID
+			target = canonicalTargetID(p.cfg.NodeID, server.ID)
 			// The desired profile is mutable state, not the fenced resource.
 			// Fence the canonical runtime so profile A/B cannot use separate
 			// namespaces and bypass monotonic ordering.
@@ -3543,7 +3543,7 @@ func (p *commandProcessor) commandIntentAfterOwnedStop(command wsproto.CommandPa
 	if !ok {
 		return pendingCommand{}, true, errors.New("target is not an allowlisted local inference server")
 	}
-	canonicalTarget := p.cfg.NodeID + "-" + server.ID
+	canonicalTarget := canonicalTargetID(p.cfg.NodeID, server.ID)
 	runtimeIdentity, _ := command.Args["runtime_identity"].(string)
 	normalized := make(map[string]any, len(command.Args)+1)
 	for key, value := range command.Args {
@@ -3878,7 +3878,7 @@ func (p *commandProcessor) executeCheckpoint(ctx context.Context, command wsprot
 	}
 	targetID, _ := command.Args["target_id"].(string)
 	server, ok := p.routerTarget(targetID)
-	if !ok || targetID != p.cfg.NodeID+"-"+server.ID {
+	if !ok || targetID != canonicalTargetID(p.cfg.NodeID, server.ID) {
 		return nil, "checkpoint target is not an allowlisted local llama.cpp target"
 	}
 	acceleratorID, _ := command.Args["accelerator_id"].(string)
@@ -4300,7 +4300,7 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 		if !ok {
 			return nil, "target is not an allowlisted local inference server"
 		}
-		targetID = p.cfg.NodeID + "-" + server.ID
+		targetID = canonicalTargetID(p.cfg.NodeID, server.ID)
 		discovery, err := DiscoverLlamaCPP(ctx, p.cfg.NodeID, server)
 		if err != nil {
 			return nil, "router discovery failed: " + err.Error()
@@ -4472,7 +4472,7 @@ func (p *commandProcessor) queryModelState(ctx context.Context, command wsproto.
 	targetID, _ := command.Args["target_id"].(string)
 	model, _ := command.Args["model"].(string)
 	server, ok := p.routerTarget(targetID)
-	if !ok || targetID != p.cfg.NodeID+"-"+server.ID || model == "" {
+	if !ok || targetID != canonicalTargetID(p.cfg.NodeID, server.ID) || model == "" {
 		return nil, "target is not an allowlisted local inference model"
 	}
 	discovery, err := DiscoverLlamaCPP(ctx, p.cfg.NodeID, server)
@@ -4755,7 +4755,7 @@ func (p *commandProcessor) warmModel(ctx context.Context, command wsproto.Comman
 	if !serverOK {
 		return nil, "target is not an allowlisted local inference server"
 	}
-	targetID = p.cfg.NodeID + "-" + server.ID
+	targetID = canonicalTargetID(p.cfg.NodeID, server.ID)
 	discovery, discoveryErr := DiscoverLlamaCPP(ctx, p.cfg.NodeID, server)
 	runtimeIdentity := ""
 	if discoveryErr == nil {
@@ -5111,7 +5111,7 @@ func (p *commandProcessor) semanticFingerprint(command wsproto.CommandPayload) s
 	}
 	if target, ok := command.Args["target_id"].(string); ok {
 		if server, found := p.routerTarget(target); found {
-			cloneArgs()["target_id"] = p.cfg.NodeID + "-" + server.ID
+			cloneArgs()["target_id"] = canonicalTargetID(p.cfg.NodeID, server.ID)
 		}
 	}
 	// The resource is derived from the signed accelerator identity when the
@@ -6297,7 +6297,7 @@ func (p *commandProcessor) ReconcileWarmManifests(ctx context.Context) (reconcil
 			p.mu.Unlock()
 			return errors.New("restored warm manifest target is not allowlisted")
 		}
-		canonicalTarget := p.cfg.NodeID + "-" + server.ID
+		canonicalTarget := canonicalTargetID(p.cfg.NodeID, server.ID)
 		configuredPath := server.ModelPaths[manifest.Model]
 		configuredFileFingerprint := server.ModelFingerprints[manifest.Model]
 		configuredRuntimeFingerprint := server.RuntimeFingerprints[manifest.Model]

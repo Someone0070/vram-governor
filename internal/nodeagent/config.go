@@ -324,7 +324,7 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("duplicate llamacpp server id %q", server.ID)
 		}
 		seenServerIDs[server.ID] = struct{}{}
-		canonical := c.NodeID + "-" + server.ID
+		canonical := canonicalTargetID(c.NodeID, server.ID)
 		if previous, exists := seenTargetAliases[server.ID]; exists {
 			return nil, fmt.Errorf("llamacpp server id %q collides with target alias of %s", server.ID, previous)
 		}
@@ -601,4 +601,16 @@ func (c *Config) validateRuntimeTargets() error {
 		units[key] = target.TargetID
 	}
 	return nil
+}
+
+// canonicalTargetID names a node-local server the way the controller does
+// (internal/api/ws.go): prefix the node ID unless the server ID already starts
+// with it. Always prefixing turned "usb-worker-70b54c-llm-gpu0" into
+// "usb-worker-70b54c-usb-worker-70b54c-llm-gpu0", so every load command's
+// runtime identity mismatched and no model could load on that node (2026-11-13).
+func canonicalTargetID(nodeID, id string) string {
+	if strings.HasPrefix(id, nodeID+"-") {
+		return id
+	}
+	return nodeID + "-" + id
 }

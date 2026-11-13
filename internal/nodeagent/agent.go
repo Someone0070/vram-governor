@@ -568,7 +568,7 @@ func checkpointProofMatchesAdvertisement(proof runtime.CheckpointCapabilityProof
 		}
 	}
 	return proof.NodeID == cfg.NodeID &&
-		proof.TargetID == cfg.NodeID+"-"+advertisement.ID &&
+		proof.TargetID == canonicalTargetID(cfg.NodeID, advertisement.ID) &&
 		proof.ModelFingerprint == advertisement.ModelFingerprint &&
 		proof.RuntimeIdentity == advertisement.Version &&
 		proof.ProfileFingerprint == profile &&

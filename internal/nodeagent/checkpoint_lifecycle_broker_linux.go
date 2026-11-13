@@ -875,7 +875,7 @@ func validateCheckpointPlanRelaunchNodeIntent(ctx context.Context, paths checkpo
 	targetID := fmt.Sprint(command.Args["target_id"])
 	targetAllowed := false
 	for _, server := range cfg.LlamaCPP.Servers {
-		if targetID == cfg.NodeID+"-"+server.ID && server.ID != "" {
+		if targetID == canonicalTargetID(cfg.NodeID, server.ID) && server.ID != "" {
 			targetAllowed = true
 			break
 		}
