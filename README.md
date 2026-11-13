@@ -330,10 +330,21 @@ Generate a credential digest, for example:
 | System agent | `/api/agent/v1/incidents/*`, escalation/proposals, `/api/agent/v1/events` |
 | Operator | `/admin/`, overview, residency controls, durable signed node commands |
 
-All non-health API calls require a bearer token or browser session. Browser
-mutations also require the session's `X-CSRF-Token`. Chat and Activity share a
-scoped UI session; Fleet at `/admin/` always requests a separate administrator
-session and deliberately ignores the UI cookie.
+By default in code, non-health API calls require a bearer token or browser
+session. The sample controller config enables `auth.open_lan_api: true`: a
+request with no `Authorization` header from `auth.admin_private_cidrs` then
+runs as the unrestricted built-in `lan` principal on client and administrator
+APIs. Explicit bearer tokens keep their configured identity, scopes, adapters,
+priority and concurrency limits. Requests outside those CIDRs and all node
+authentication (`/ws/node`, enrollment/reporting tokens and command signing)
+remain protected. The edge trusts its own private core-socket peer metadata,
+not caller-supplied `X-Forwarded-For`.
+
+Browser mutations made through a browser session also require the session's
+`X-CSRF-Token`. Chat and Activity share a scoped UI session; Fleet at
+`/admin/` always requests a separate administrator session and deliberately
+ignores the UI cookie. With `open_lan_api` enabled, their blank-token session
+exchange creates a protected session for the same `lan` principal.
 
 For a trusted development network, `auth.development_bypass: true` removes the
 Chat, Activity, and Fleet password prompts. The controller still creates

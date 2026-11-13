@@ -1455,8 +1455,8 @@ func runtimeCapacityProfiles(values []wsproto.RuntimeProfileAdvertisement) []wor
 }
 
 func (s *Server) checkAuth(r *http.Request) bool {
-	_, ok := s.authenticate(r)
-	return ok
+	p, ok := s.authenticateConfigured(r)
+	return ok && !p.openLAN
 }
 
 func (s *Server) sendAck(ctx context.Context, conn *nodeConnection, ok bool, msg string) error {
