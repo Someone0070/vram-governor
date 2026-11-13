@@ -3010,6 +3010,7 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 		}
 		removed := make([]string, 0, len(candidates))
 		retiredSnapshots := make(map[string]Target, len(candidates))
+		retiredActors := make([]*acceleratorDispatcher, 0, len(candidates))
 		exhaustedRetirements := make([]string, 0)
 		if !retry {
 			for _, snapshot := range candidates {
@@ -3021,6 +3022,11 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 				m.retiredTargets[snapshot.id] = retired
 				retiredSnapshots[snapshot.id] = retired
 				delete(m.targets, snapshot.id)
+				if actor := m.dispatchActors[snapshot.id]; actor != nil {
+					retiredActors = append(retiredActors, actor)
+					delete(m.dispatchActors, snapshot.id)
+				}
+				delete(m.dispatchSwitchCommitted, snapshot.id)
 				if m.targetGenerations[snapshot.id] == ^uint64(0) {
 					exhaustedRetirements = append(exhaustedRetirements, snapshot.id)
 				} else {
@@ -3043,6 +3049,9 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 		}
 		if retry {
 			continue
+		}
+		for _, actor := range retiredActors {
+			actor.close()
 		}
 		if len(removed) > 0 {
 			m.placementMu.Lock()
@@ -5762,6 +5771,16 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		}
 	}
 	var reservationBlockers []string
+	forced, _ := ctx.Value(dispatchTargetContextKey{}).(string)
+	forcedTargetRegistered := forced == ""
+	if forced != "" {
+		for _, target := range targets {
+			if target.ID == forced {
+				forcedTargetRegistered = true
+				break
+			}
+		}
+	}
 	if class := reservationClass(w.Request.Adapter); class != "" {
 		targets, reservationBlockers = m.filterReservedTargets(targets, class)
 	}
@@ -5770,7 +5789,6 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		m.fail(ctx, w, err.Error())
 		return
 	}
-	forced, _ := ctx.Value(dispatchTargetContextKey{}).(string)
 	targets = m.dispatchAdmissionTargets(targets, req.Model, forced)
 	concurrencyBlocked := w.Request.ConcurrencyLimit > 0 && m.principalActiveCount(ctx, w.Request.PrincipalID, w.Request.ID) >= w.Request.ConcurrencyLimit
 	boundTarget := ""
@@ -5964,6 +5982,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	coded := func(code domain.AdmissionBlocker, text string) string {
 		blockerCodes[text] = code
 		return text
+	}
+	if !forcedTargetRegistered {
+		blockers = append(blockers, coded(domain.BlockerNodeOffline, forced+": dispatch target is no longer registered"))
 	}
 	var protectedUntil *time.Time
 	var waitingEstimate *targetEstimate

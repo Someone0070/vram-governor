@@ -162,8 +162,9 @@ func (m *Manager) SetCalibrationHold(nodeID, token string) {
 	m.signal()
 }
 
-// NodeIdleForCalibration includes queued work that this node could serve and
-// recent completed requests, so an empty slot between requests is not idle.
+// NodeIdleForCalibration fences work assigned to this node and recent completed
+// requests on it. Unassigned queue demand must not prevent the calibration that
+// can make the node capable of serving that demand.
 func (m *Manager) NodeIdleForCalibration(ctx context.Context, nodeID string, since time.Time) bool {
 	rows, err := m.store.ListControllerWorkloads(ctx)
 	if err != nil {
@@ -208,25 +209,15 @@ func (m *Manager) NodeIdleForCalibration(ctx context.Context, nodeID string, sin
 	}
 	m.mu.RUnlock()
 	for _, row := range rows {
+		assigned := false
 		if row.Plan != nil {
-			if _, owns := targets[row.Plan.TargetID]; owns && (!isTerminalWorkloadStatus(row.Status) || !row.UpdatedAt.Before(since)) {
-				return false
-			}
+			_, assigned = targets[row.Plan.TargetID]
 		}
-		if isTerminalWorkloadStatus(row.Status) {
-			continue
+		if !assigned && row.Decision.TargetID != "" {
+			_, assigned = targets[row.Decision.TargetID]
 		}
-		for id, target := range targets {
-			if target.Adapter != row.Request.Adapter || target.Cloud {
-				continue
-			}
-			if row.Request.PinnedTargetID != "" && row.Request.PinnedTargetID != id {
-				continue
-			}
-			model := workloadModel(row)
-			if model == "" || containsString(target.Models, model) {
-				return false
-			}
+		if assigned && (!isTerminalWorkloadStatus(row.Status) || !row.UpdatedAt.Before(since)) {
+			return false
 		}
 	}
 	return true

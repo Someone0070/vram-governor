@@ -124,7 +124,7 @@ func TestUnavailableRuntimeWaitsUntilRecovery(t *testing.T) {
 	}
 }
 
-func TestCalibrationRefusesQueuedAndRecentWork(t *testing.T) {
+func TestNodeIdleForCalibrationIgnoresUnassignedQueueAndRefusesAssignedAndRecentWork(t *testing.T) {
 	backing := store.NewMemoryStore()
 	mgr := newStreamAttachmentManager(t, backing)
 	target := mgr.targetByID("llm")
@@ -138,8 +138,18 @@ func TestCalibrationRefusesQueuedAndRecentWork(t *testing.T) {
 	if _, _, err := backing.CreateWorkload(ctx, row); err != nil {
 		t.Fatal(err)
 	}
+	if !mgr.NodeIdleForCalibration(ctx, "node", time.Now().Add(-time.Hour)) {
+		t.Fatal("unassigned queued work blocked the calibration needed to serve it")
+	}
+	row, _ = backing.GetWorkload(ctx, "queued")
+	row.Status = domain.WorkloadWaiting
+	row.Decision = domain.AdmissionDecision{TargetID: "llm"}
+	row.UpdatedAt = time.Now()
+	if _, err := backing.UpdateWorkload(ctx, row); err != nil {
+		t.Fatal(err)
+	}
 	if mgr.NodeIdleForCalibration(ctx, "node", time.Now().Add(-time.Hour)) {
-		t.Fatal("queued work allowed calibration")
+		t.Fatal("waiting work assigned to the node allowed calibration")
 	}
 	row, _ = backing.GetWorkload(ctx, "queued")
 	row.Status = domain.WorkloadSucceeded

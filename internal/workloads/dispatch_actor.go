@@ -124,6 +124,7 @@ func (DispatchTimer) dispatchEvent() {}
 type DispatchSwitchDone struct {
 	Model      string
 	OK         bool
+	LoadFailed bool
 	Generation uint64
 	Err        string
 }
@@ -308,7 +309,7 @@ func (a *acceleratorDispatcher) run() {
 					s.metricsAt = now
 					s.switching = ""
 					s.switchSince = time.Time{}
-				} else {
+				} else if e.LoadFailed {
 					// Exponential route/model circuit breaker. A deterministic route/model
 					// jitter spreads retries without making fake-clock behavior flaky.
 					s.failureCount[e.Model]++
@@ -319,6 +320,13 @@ func (a *acceleratorDispatcher) run() {
 					if a.onSwitchFailure != nil {
 						a.onSwitchFailure(e.Model, s.failedUntil[e.Model], e.Err)
 					}
+					s.switching = ""
+					s.switchSince = time.Time{}
+				} else {
+					// Capacity, policy, or a workload CAS race did not prove the model
+					// unloadable on this route. Release the switch commitment without
+					// opening the route/model circuit breaker.
+					a.log.Info("dispatch switch admission rejected", "route", a.target, "model", e.Model, "reason", e.Err)
 					s.switching = ""
 					s.switchSince = time.Time{}
 				}

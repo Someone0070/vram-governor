@@ -492,7 +492,7 @@ func TestDispatchActorIgnoresLateGenerationAndAppliesExponentialBackoff(t *testi
 		t.Fatal("late callback caused a second switch")
 	default:
 	}
-	a.send(DispatchSwitchDone{Model: "model", OK: false, Generation: generation, Err: "out of memory"})
+	a.send(DispatchSwitchDone{Model: "model", OK: false, LoadFailed: true, Generation: generation, Err: "out of memory"})
 	barrierDispatch(t, a)
 	clock.advance(35 * time.Second)
 	a.send(DispatchTimer{At: clock.read()})
@@ -507,6 +507,44 @@ func TestDispatchActorIgnoresLateGenerationAndAppliesExponentialBackoff(t *testi
 	}
 	if got := dispatchFailureBackoff("route-a", "model", 99); got > 15*time.Minute {
 		t.Fatalf("backoff exceeded cap: %s", got)
+	}
+}
+
+func TestDispatchActorDoesNotBackOffAdmissionRejection(t *testing.T) {
+	clock := &fakeDispatchClock{now: time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)}
+	switched := make(chan uint64, 2)
+	failures := make(chan string, 1)
+	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{MaxWaitSeconds: 1}, slog.New(slog.NewTextHandler(io.Discard, nil)), clock.read, nil)
+	a.onSwitch = func(_, _ string, generation uint64) { switched <- generation }
+	a.onSwitchFailure = func(_ string, _ time.Time, reason string) { failures <- reason }
+	defer a.close()
+	a.send(DispatchRebuild{Resident: "resident", Waiting: []JobArrived{{ID: "challenger", Model: "model"}}})
+	barrierDispatch(t, a)
+	clock.advance(time.Second)
+	a.send(DispatchTimer{At: clock.read()})
+	first := receiveGeneration(t, switched)
+	a.send(DispatchSwitchDone{Model: "model", OK: false, Generation: first, Err: "no eligible capacity"})
+	second := receiveGeneration(t, switched)
+	if second <= first {
+		t.Fatalf("admission retry generation=%d, want greater than %d", second, first)
+	}
+	select {
+	case reason := <-failures:
+		t.Fatalf("admission rejection opened the model-load breaker: %q", reason)
+	default:
+	}
+}
+
+func TestDispatchLoadFailureClassificationIsRouteLocal(t *testing.T) {
+	row := &domain.Workload{Decision: domain.AdmissionDecision{
+		Blocker:      "route-a: model load failed: out of memory",
+		Alternatives: []string{"route-a: model load failed: out of memory", "route-b: all execution slots are busy"},
+	}}
+	if reason, failed := dispatchLoadFailureForTarget(row, "route-a"); !failed || reason != row.Decision.Blocker {
+		t.Fatalf("failing route was not recognized: failed=%t reason=%q", failed, reason)
+	}
+	if reason, failed := dispatchLoadFailureForTarget(row, "route-b"); failed || reason != "" {
+		t.Fatalf("another route inherited the load failure: failed=%t reason=%q", failed, reason)
 	}
 }
 
@@ -573,6 +611,127 @@ func TestDispatchLoadFailurePersistsFingerprintScopedBackoff(t *testing.T) {
 	reloaded, err = backing.GetModelResidency(ctx, target.ID, "model")
 	if err != nil || reloaded.DispatchUnfitUntil != nil || reloaded.DispatchUnfitFingerprint != "" {
 		t.Fatalf("fingerprint change did not clear unfit state: row=%+v err=%v", reloaded, err)
+	}
+}
+
+func TestDispatchLoadFailureDoesNotPoisonAnotherRouteOrSharedWorkload(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	m := newStreamAttachmentManager(t, backing)
+	routeA := m.targetByID("llm")
+	routeA.ID = "node-llm-gpu0"
+	routeA.NodeID = "node"
+	routeA.AcceleratorID = "node-gpu0"
+	routeA.ModelFingerprint = "gpu0-models"
+	routeB := routeA
+	routeB.ID = "node-llm-gpu3"
+	routeB.AcceleratorID = "node-gpu3"
+	routeB.ModelFingerprint = "gpu3-models"
+	m.RegisterTarget(routeA)
+	m.RegisterTarget(routeB)
+	for _, target := range []Target{m.targetByID(routeA.ID), m.targetByID(routeB.ID)} {
+		if _, err := m.SetModelCapacity(ctx, measuredCapacityWithProfile(target, "model", 2<<30, 1<<30)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := backing.UpsertModelResidency(ctx, &domain.ModelResidency{
+			TargetID: target.ID, Model: "model", AcceleratorID: target.AcceleratorID,
+			TargetGeneration: m.targetGeneration(target.ID), ExecutionFingerprint: targetExecutionFingerprint(target),
+			DesiredTier: domain.ResidencyHotVRAM, ObservedTier: domain.ResidencyHotVRAM,
+			Policy: domain.ResidencyAuto, UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC()
+	queued := &domain.Workload{
+		Request: domain.WorkloadRequest{
+			ID: "cross-route", OwnerID: "owner", Adapter: "llamacpp", InteractiveStream: true,
+			QoS: domain.QoSInteractive, Disruption: domain.DisruptionLocked, PlacementPolicy: domain.PlacementBestFit,
+			Payload: json.RawMessage(`{"model":"model","messages":[{"role":"user","content":"hi"}],"stream":true}`),
+		},
+		Status: domain.WorkloadWaiting, Decision: domain.AdmissionDecision{Blocker: routeB.ID + ": waiting for a slot"},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if _, _, err := backing.CreateWorkload(ctx, queued); err != nil {
+		t.Fatal(err)
+	}
+	retryAt := now.Add(time.Minute)
+	m.recordDispatchLoadFailure(routeA.ID, "model", retryAt, "gpu0 load failed")
+
+	saved, err := backing.GetWorkload(ctx, queued.Request.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Decision.Blocker != routeB.ID+": waiting for a slot" || saved.Decision.RetryAfter != nil {
+		t.Fatalf("route-local failure rewrote shared workload: %+v", saved.Decision)
+	}
+	failedA, err := backing.GetModelResidency(ctx, routeA.ID, "model")
+	if err != nil || failedA.DispatchUnfitUntil == nil || failedA.DispatchUnfitError != "gpu0 load failed" {
+		t.Fatalf("failed route did not retain its own fence: row=%+v err=%v", failedA, err)
+	}
+	healthyB, err := backing.GetModelResidency(ctx, routeB.ID, "model")
+	if err != nil || healthyB.DispatchUnfitUntil != nil || healthyB.DispatchUnfitError != "" {
+		t.Fatalf("healthy route inherited another route's fence: row=%+v err=%v", healthyB, err)
+	}
+
+	m.tryAdmit(context.WithValue(ctx, dispatchTargetContextKey{}, routeB.ID), saved)
+	saved, err = backing.GetWorkload(ctx, queued.Request.ID)
+	if err != nil || !saved.Decision.Admitted || saved.Decision.TargetID != routeB.ID || saved.Status != domain.WorkloadRunning {
+		t.Fatalf("idle calibrated route did not admit locked interactive work: row=%+v err=%v", saved, err)
+	}
+}
+
+func TestReconcileNodeTargetsStopsRemovedDispatchActorAndExplainsForcedAdmission(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	m := newStreamAttachmentManager(t, backing)
+	target := m.targetByID("llm")
+	target.ID = "node-llm-gpus0-3"
+	target.NodeID = "node"
+	target.AcceleratorID = "node-gpus0-3"
+	target.ModelFingerprint = "split-models"
+	m.RegisterTarget(target)
+	m.SetDispatchActorV1(DispatchActorConfig{Enabled: true, Routes: []string{target.ID}, EngineQueueFactor: 1})
+	m.mu.RLock()
+	actor := m.dispatchActors[target.ID]
+	m.mu.RUnlock()
+	if actor == nil {
+		t.Fatal("dispatch actor was not created for advertised route")
+	}
+
+	m.ReconcileNodeTargets("node", map[string]struct{}{})
+	m.mu.RLock()
+	_, stillRegistered := m.targets[target.ID]
+	retired := m.retiredTargets[target.ID]
+	_, actorStillRegistered := m.dispatchActors[target.ID]
+	m.mu.RUnlock()
+	if stillRegistered || retired.ID != target.ID || actorStillRegistered {
+		t.Fatalf("removed route lifecycle mismatch: registered=%t retired=%+v actor=%t", stillRegistered, retired, actorStillRegistered)
+	}
+	if actor.send(DispatchTimer{At: time.Now()}) {
+		t.Fatal("removed route actor still accepted dispatch work")
+	}
+
+	now := time.Now().UTC()
+	queued := &domain.Workload{
+		Request: domain.WorkloadRequest{ID: "removed-route", OwnerID: "owner", Adapter: "llamacpp", Disruption: domain.DisruptionLocked, Payload: json.RawMessage(`{"model":"model"}`)},
+		Status:  domain.WorkloadQueued, CreatedAt: now, UpdatedAt: now,
+	}
+	if _, _, err := backing.CreateWorkload(ctx, queued); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := backing.GetWorkload(ctx, queued.Request.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.tryAdmit(context.WithValue(ctx, dispatchTargetContextKey{}, target.ID), queued)
+	saved, err := backing.GetWorkload(ctx, queued.Request.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := target.ID + ": dispatch target is no longer registered"
+	if saved.Status != domain.WorkloadWaiting || saved.Decision.Blocker != want || saved.Decision.BlockerCode != domain.BlockerNodeOffline {
+		t.Fatalf("removed dispatch route blocker=%+v status=%s, want %q/node_offline", saved.Decision, saved.Status, want)
 	}
 }
 

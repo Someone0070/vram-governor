@@ -260,16 +260,20 @@ func (m *Manager) ensureDispatchActor(target Target) {
 				m.sendDispatchEvent(target.ID, JobLeaseGranted{ID: id})
 			}
 			errText := ""
+			loadFailed := false
 			if !ok && row != nil {
 				errText = row.Decision.Blocker
 				if row.Error != "" {
 					errText = row.Error
 				}
+				if reason, failed := dispatchLoadFailureForTarget(row, target.ID); failed {
+					errText, loadFailed = reason, true
+				}
 			}
-			if !ok {
+			if !ok && loadFailed {
 				m.startDispatchTransitionReconcile(target.ID, model)
 			}
-			m.sendDispatchEvent(target.ID, DispatchSwitchDone{Model: model, OK: ok, Generation: generation, Err: errText})
+			m.sendDispatchEvent(target.ID, DispatchSwitchDone{Model: model, OK: ok, LoadFailed: loadFailed, Generation: generation, Err: errText})
 		}()
 	}
 	a.onSwitchFailure = func(model string, retry time.Time, cause string) {
@@ -295,6 +299,19 @@ func (m *Manager) ensureDispatchActor(target Target) {
 	m.mu.Unlock()
 }
 
+func dispatchLoadFailureForTarget(row *domain.Workload, targetID string) (string, bool) {
+	if row == nil || targetID == "" {
+		return "", false
+	}
+	prefix := targetID + ": model load failed:"
+	for _, reason := range append([]string{row.Decision.Blocker}, row.Decision.Alternatives...) {
+		if strings.HasPrefix(reason, prefix) {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
 func (m *Manager) dispatchLoadAttemptID(target Target, model string, generation uint64) string {
 	attempt := generation
 	if row, err := m.store.GetModelResidency(m.lifecycleContext(), target.ID, model); err == nil && row != nil && row.DispatchUnfitFingerprint == targetExecutionFingerprint(target) {
@@ -310,29 +327,11 @@ func (m *Manager) recordDispatchLoadFailure(targetID, model string, retry time.T
 	if cause == "" {
 		cause = "load command failed"
 	}
+	// The circuit breaker belongs to one route/model execution fingerprint.
+	// Do not copy it into the shared workload row: every dispatch actor observes
+	// that row, so a route-local failure there becomes another route's failure
+	// reason and retry fence.
 	m.persistDispatchUnfit(targetID, model, retry, cause)
-	rows, err := m.listWorkloads(m.withWorkloadSnapshot(m.lifecycleContext()))
-	if err != nil {
-		return
-	}
-	now := time.Now().UTC()
-	for _, row := range rows {
-		if row == nil || (row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting) {
-			continue
-		}
-		rowModel := workloadModel(row)
-		if row.Plan != nil && row.Plan.Model != "" {
-			rowModel = row.Plan.Model
-		}
-		if rowModel != model {
-			continue
-		}
-		text := fmt.Sprintf("model load failed on %s; retry after %s: %s", targetID, retry.Format(time.RFC3339), cause)
-		row.Status = domain.WorkloadWaiting
-		row.Decision = domain.AdmissionDecision{Admitted: false, Blocker: text, BlockerCode: domain.BlockerModelLoadFailed, RetryAfter: &retry, Confidence: 1}
-		row.UpdatedAt = now
-		_, _ = m.replaceWorkloadCAS(m.lifecycleContext(), row, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting), "")
-	}
 }
 
 func (m *Manager) persistDispatchUnfit(targetID, model string, until time.Time, cause string) {
