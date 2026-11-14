@@ -45,6 +45,9 @@ type HTTPAdapter struct {
 	checkpoint       *CheckpointCoordinator
 	checkpointProofs map[string]checkpointRuntime.CheckpointCapabilityProof
 	checkpointRuns   map[string]checkpointExecution
+	// simpleRuns are executions started by the simple LLM scheduler: they never
+	// own a node slot, so terminal cleanup has nothing to release.
+	simpleRuns map[string]struct{}
 	// checkpointEmitters binds a stream operation to the original client sink.
 	// Resumed suffixes are delivered through this exact binding.
 	checkpointEmitters map[string]func([]byte) error
@@ -985,6 +988,9 @@ func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest
 		a.runMu.Unlock()
 	}()
 	h := &domain.ExecutionHandle{ExternalID: id, StartedAt: startedAt.wall.UTC()}
+	if !checkpoint {
+		a.markSimpleRun(id)
+	}
 	if checkpoint {
 		a.recordCheckpointExecution(h, req, plan, target)
 	}
@@ -1391,6 +1397,9 @@ func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.Worklo
 	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel, output: append(json.RawMessage(nil), prefix...), assistant: initialAssistant, stitchBase: stitchBase}
 	a.runMu.Unlock()
 	h := &domain.ExecutionHandle{ExternalID: id, StartedAt: startedAt.wall.UTC()}
+	if !checkpoint {
+		a.markSimpleRun(id)
+	}
 	if checkpoint {
 		a.recordCheckpointExecution(h, req, plan, target)
 	}
@@ -2074,7 +2083,12 @@ func (a *HTTPAdapter) releaseCheckpointBindingMode(ctx context.Context, h *domai
 	a.checkpointMu.Lock()
 	resolver := a.checkpointResolver
 	execution, tracked := a.checkpointRuns[h.ExternalID]
+	_, simple := a.simpleRuns[h.ExternalID]
+	delete(a.simpleRuns, h.ExternalID)
 	a.checkpointMu.Unlock()
+	if simple && !tracked {
+		return nil
+	}
 	if resolver == nil {
 		// Ordinary live streams do not own a signed node slot.  A resumed or
 		// lease-aware stream does; silently treating a missing control channel as
@@ -3117,4 +3131,13 @@ func (a *MockAdapter) CollectOutputs(ctx context.Context, req domain.WorkloadReq
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append(json.RawMessage(nil), a.runs[h.ExternalID]...), nil, nil
+}
+
+func (a *HTTPAdapter) markSimpleRun(id string) {
+	a.checkpointMu.Lock()
+	if a.simpleRuns == nil {
+		a.simpleRuns = make(map[string]struct{})
+	}
+	a.simpleRuns[id] = struct{}{}
+	a.checkpointMu.Unlock()
 }
