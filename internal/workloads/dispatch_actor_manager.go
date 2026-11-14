@@ -83,6 +83,7 @@ func (m *Manager) startDispatchTransitionReconcile(targetID, model string) {
 // operator clear arrives.
 func (m *Manager) reconcileDispatchRouteQuarantines() {
 	now := m.dispatchClockNow()
+	m.expireUnresolvedResidencyTransitions(m.lifecycleContext(), now)
 	m.mu.Lock()
 	var due []string
 	for key, state := range m.dispatchRouteQuarantines {
@@ -257,6 +258,7 @@ func (m *Manager) ensureDispatchActor(target Target) {
 			defer m.asyncWG.Done()
 			ctx := context.WithValue(m.lifecycleContext(), dispatchTargetContextKey{}, target.ID)
 			ctx = context.WithValue(ctx, dispatchAttemptContextKey{}, m.dispatchLoadAttemptID(target, model, generation))
+			originalID := id
 			row, err := m.store.GetWorkload(ctx, id)
 			ok := err == nil && row != nil && (row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting)
 			if !ok {
@@ -270,6 +272,10 @@ func (m *Manager) ensureDispatchActor(target Target) {
 					reason = "workload is no longer waiting: status=" + string(row.Status)
 				}
 				m.log.Info("dispatch switch admission skipped", "route", target.ID, "model", model, "workload_id", id, "generation", generation, "reason", reason)
+				if replacement, replacementErr := m.nextDispatchSwitchWorkload(ctx, target, model, id); replacementErr == nil && replacement != nil {
+					id, row, err, ok = replacement.Request.ID, replacement, nil, true
+					m.log.Info("dispatch switch retargeted to waiting workload", "route", target.ID, "model", model, "original_workload_id", originalID, "workload_id", id, "generation", generation)
+				}
 			}
 			if ok {
 				for attempt := 0; attempt < 2; attempt++ {
@@ -284,6 +290,10 @@ func (m *Manager) ensureDispatchActor(target Target) {
 			}
 			if ok {
 				m.sendDispatchEvent(target.ID, JobLeaseGranted{ID: id})
+			}
+			if originalID != id {
+				m.sendDispatchEvent(target.ID, JobCancelled{ID: originalID})
+				m.releaseDispatchJobRoute(originalID, target.ID)
 			}
 			m.releaseDispatchJobRoute(id, target.ID)
 			errText := ""
@@ -342,6 +352,37 @@ func (m *Manager) ensureDispatchActor(target Target) {
 	}
 	m.dispatchActors[target.ID] = a
 	m.mu.Unlock()
+}
+
+func (m *Manager) nextDispatchSwitchWorkload(ctx context.Context, target Target, model, exclude string) (*domain.Workload, error) {
+	rows, err := m.listWorkloads(m.withWorkloadSnapshot(ctx))
+	if err != nil {
+		return nil, err
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i] == nil || rows[j] == nil {
+			return rows[j] == nil
+		}
+		if rows[i].CreatedAt.Equal(rows[j].CreatedAt) {
+			return rows[i].Request.ID < rows[j].Request.ID
+		}
+		return rows[i].CreatedAt.Before(rows[j].CreatedAt)
+	})
+	for _, row := range rows {
+		if row == nil || row.Request.ID == exclude || row.Request.Adapter != target.Adapter ||
+			(row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting) || workloadModel(row) != model {
+			continue
+		}
+		m.mu.Lock()
+		assigned := m.dispatchJobRoutes[row.Request.ID]
+		if assigned == "" || assigned == target.ID {
+			m.dispatchJobRoutes[row.Request.ID] = target.ID
+			m.mu.Unlock()
+			return row, nil
+		}
+		m.mu.Unlock()
+	}
+	return nil, nil
 }
 
 func (m *Manager) releaseDispatchSwitchCommit(targetID string, generation uint64) {
@@ -468,7 +509,7 @@ func (m *Manager) dispatchActorAdmit(targetID string, ids []string) {
 	}
 }
 
-func (m *Manager) syncDispatchArrival(row *domain.Workload) {
+func (m *Manager) syncDispatchArrival(ctx context.Context, row *domain.Workload) {
 	if row == nil || row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting {
 		return
 	}
@@ -479,10 +520,11 @@ func (m *Manager) syncDispatchArrival(row *domain.Workload) {
 	if model == "" {
 		return
 	}
-	targetID := m.dispatchTargetForWorkload(m.lifecycleContext(), row, model)
+	targetID := m.dispatchTargetForWorkload(ctx, row, model)
 	if targetID != "" {
 		target := m.targetByID(targetID)
 		m.sendDispatchEvent(targetID, JobArrived{ID: row.Request.ID, Model: model, EnqueuedAt: row.CreatedAt, EstimatedSeconds: dispatchWorkEstimate(target, model, row)})
+		m.reserveDispatchAssignment(ctx, targetID, model, row)
 	}
 }
 
@@ -653,7 +695,111 @@ func (m *Manager) dispatchTargetForWorkload(ctx context.Context, row *domain.Wor
 	if eft := m.routeEFTs(ctx, eligible, model, float64(max(0, req.ContextTokens-req.OutputTokens)), float64(req.OutputTokens), req.ImageInput); len(eft) > 0 {
 		sortRoutesByEFT(eligible, eft)
 	}
+	eligible = independentDispatchTargets(eligible)
+	if len(eligible) == 0 {
+		return ""
+	}
+	// EFT needs calibrated rates. When rates are absent, the virtual assignment
+	// count still spreads a burst by calibrated slots instead of deterministically
+	// pinning every row to the first route ID.
+	sort.SliceStable(eligible, func(i, j int) bool {
+		leftSlots, rightSlots := max(1, eligible[i].Slots), max(1, eligible[j].Slots)
+		if pool, ok := modelPool(eligible[i], model); ok && pool.Slots > 0 {
+			leftSlots = pool.Slots
+		}
+		if pool, ok := modelPool(eligible[j], model); ok && pool.Slots > 0 {
+			rightSlots = pool.Slots
+		}
+		left, right := m.dispatchVirtualAssignments(ctx, eligible[i].ID, model), m.dispatchVirtualAssignments(ctx, eligible[j].ID, model)
+		return left*rightSlots < right*leftSlots
+	})
 	return m.claimDispatchJobRoute(row.Request.ID, eligible[0].ID)
+}
+
+// independentDispatchTargets treats overlapping routes as alternate physical
+// shapes, not additive capacity. Prefer the smallest shapes so gpu0 + gpu3 can
+// run together instead of also feeding a split gpu0+gpu3 route.
+func independentDispatchTargets(routes []Target) []Target {
+	sort.SliceStable(routes, func(i, j int) bool {
+		left, right := acceleratorCount(routes[i]), acceleratorCount(routes[j])
+		if left != right {
+			return left < right
+		}
+		return routes[i].ID < routes[j].ID
+	})
+	independent := routes[:0]
+	for _, candidate := range routes {
+		overlaps := false
+		for _, selected := range independent {
+			if targetsShareAccelerator(candidate, selected) {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			independent = append(independent, candidate)
+		}
+	}
+	return independent
+}
+
+// dispatchModelRouteLimitLocked lifts the legacy per-model accelerator default
+// to the number of independent calibrated replicas owned by dispatch actors.
+// Callers hold m.mu.
+func (m *Manager) dispatchModelRouteLimitLocked(model string) int {
+	if !m.dispatchActorConfig.Enabled || model == "" {
+		return 0
+	}
+	routes := make([]Target, 0, len(m.dispatchActors))
+	for targetID, actor := range m.dispatchActors {
+		target := m.targets[targetID]
+		if actor == nil || target.ID == "" || !target.Enabled || target.Quarantined ||
+			!m.dispatchRouteAllowedLocked(target) || !dispatchTargetSupportsModel(target, model) || target.ModelQuarantines[model] != "" {
+			continue
+		}
+		routes = append(routes, target)
+	}
+	return len(independentDispatchTargets(routes))
+}
+
+func (m *Manager) dispatchVirtualAssignments(ctx context.Context, targetID, model string) int {
+	snapshot := snapshotFromContext(ctx)
+	if snapshot == nil {
+		return 0
+	}
+	snapshot.eftMu.Lock()
+	defer snapshot.eftMu.Unlock()
+	if snapshot.eft == nil {
+		return 0
+	}
+	snapshot.eft.mu.Lock()
+	defer snapshot.eft.mu.Unlock()
+	return snapshot.eft.counts[admissionRouteModelKey{targetID, model}]
+}
+
+// reserveDispatchAssignment makes earlier waiting rows visible to later route
+// selections in the same poll. Without this virtual queue, every row in a
+// burst sees the same frozen active-placement snapshot and chooses one card.
+func (m *Manager) reserveDispatchAssignment(ctx context.Context, targetID, model string, row *domain.Workload) {
+	snapshot := snapshotFromContext(ctx)
+	if snapshot == nil || targetID == "" || model == "" || row == nil {
+		return
+	}
+	target := m.targetByID(targetID)
+	seconds := dispatchWorkEstimate(target, model, row)
+	if seconds <= 0 {
+		seconds = 30
+	}
+	snapshot.eftMu.Lock()
+	if snapshot.eft != nil {
+		snapshot.eft.mu.Lock()
+		key := admissionRouteModelKey{targetID, model}
+		snapshot.eft.counts[key]++
+		snapshot.eft.remaining[key] = append(snapshot.eft.remaining[key], seconds)
+		snapshot.eft.active[key] = append(snapshot.eft.active[key], activePlacement{targetID: targetID, model: model, workloadID: row.Request.ID, contextTokens: row.Request.Bounds.ContextTokens, outputTokens: row.Request.Bounds.MaxOutput})
+		snapshot.eft.mu.Unlock()
+	}
+	snapshot.eftMu.Unlock()
 }
 
 func (m *Manager) claimDispatchJobRoute(workloadID, targetID string) string {
@@ -721,7 +867,19 @@ func (m *Manager) dispatchResidentModel(ctx context.Context, target Target) stri
 func (m *Manager) dispatchAssignments(ctx context.Context, rows []*domain.Workload) map[string]string {
 	assignments := make(map[string]string)
 	waiting := make(map[string]struct{})
-	for _, row := range rows {
+	ordered := append([]*domain.Workload(nil), rows...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i] == nil || ordered[j] == nil {
+			return ordered[j] == nil
+		}
+		if ordered[i].CreatedAt.Equal(ordered[j].CreatedAt) {
+			return ordered[i].Request.ID < ordered[j].Request.ID
+		}
+		return ordered[i].CreatedAt.Before(ordered[j].CreatedAt)
+	})
+	ctx = context.WithValue(ctx, workloadSnapshotKey{}, newWorkloadSnapshot(rows, nil))
+	_ = m.admissionEFTInputs(ctx)
+	for _, row := range ordered {
 		if row == nil || row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting {
 			continue
 		}
@@ -732,6 +890,7 @@ func (m *Manager) dispatchAssignments(ctx context.Context, rows []*domain.Worklo
 		}
 		if targetID := m.dispatchTargetForWorkload(ctx, row, model); targetID != "" {
 			assignments[row.Request.ID] = targetID
+			m.reserveDispatchAssignment(ctx, targetID, model, row)
 		}
 	}
 	m.mu.Lock()
@@ -799,6 +958,17 @@ func (m *Manager) syncDispatchActorAssignments(ctx context.Context, targetID str
 		return inflight[i].EnqueuedAt.Before(inflight[j].EnqueuedAt)
 	})
 	loadCosts := map[string]float64{}
+	calibratedSlots := map[string]int{}
+	for model, pool := range target.ModelPools {
+		if pool.Slots > 0 {
+			calibratedSlots[model] = pool.Slots
+		}
+	}
+	for _, model := range target.Models {
+		if calibratedSlots[model] <= 0 && target.Slots > 0 {
+			calibratedSlots[model] = target.Slots
+		}
+	}
 	failedUntil := map[string]time.Time{}
 	failedReason := map[string]string{}
 	failureCount := map[string]int{}
@@ -838,7 +1008,7 @@ func (m *Manager) syncDispatchActorAssignments(ctx context.Context, targetID str
 	actor := m.dispatchActors[targetID]
 	m.mu.RUnlock()
 	if actor != nil {
-		actor.send(DispatchRebuild{Resident: resident, Waiting: waiting, InFlight: inflight, LoadCosts: loadCosts, FailedUntil: failedUntil, FailedReason: failedReason, FailureCount: failureCount})
+		actor.send(DispatchRebuild{Resident: resident, Waiting: waiting, InFlight: inflight, CalibratedSlots: calibratedSlots, LoadCosts: loadCosts, FailedUntil: failedUntil, FailedReason: failedReason, FailureCount: failureCount})
 	}
 }
 
@@ -877,17 +1047,16 @@ func (m *Manager) startDispatchActorPoller(ctx context.Context) {
 					if model == "" {
 						return
 					}
-					slots, err := m.readRouteSlots(ctx, target, model)
+					calibrated := target.Slots
+					if pool, ok := modelPool(target, model); ok && pool.Slots > 0 {
+						calibrated = pool.Slots
+					}
+					slots, busy, err := m.readRouteDispatchMetrics(ctx, target, model, calibrated)
 					if err != nil {
+						m.log.Debug("dispatch router metrics unavailable", "route", routeID, "model", model, "error", err)
 						return
 					}
-					busy := 0
-					for _, slot := range slots {
-						if slot.Processing {
-							busy++
-						}
-					}
-					m.sendDispatchEvent(routeID, MetricsSample{At: time.Now().UTC(), Model: model, Slots: len(slots), Busy: busy})
+					m.sendDispatchEvent(routeID, MetricsSample{At: time.Now().UTC(), Model: model, Slots: slots, Busy: busy})
 				}(id)
 			}
 		}

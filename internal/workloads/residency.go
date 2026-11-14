@@ -426,24 +426,44 @@ func (m *Manager) residencyAdmissionLock(targetID string) *sync.RWMutex {
 // continue to acquire their own locks, while another admission on this
 // accelerator fails/retries instead of racing aggregate capacity accounting.
 func (m *Manager) beginResidencyTransition(acceleratorID string) bool {
-	if acceleratorID == "" {
-		return true
-	}
+	return m.beginResidencyTransitions([]string{acceleratorID})
+}
+
+func (m *Manager) beginTargetResidencyTransition(target Target) bool {
+	return m.beginResidencyTransitions(targetAccelerators(target))
+}
+
+func (m *Manager) beginResidencyTransitions(acceleratorIDs []string) bool {
 	m.residencyTransitionsMu.Lock()
 	defer m.residencyTransitionsMu.Unlock()
-	if _, busy := m.residencyTransitions[acceleratorID]; busy {
-		return false
+	for _, acceleratorID := range acceleratorIDs {
+		if acceleratorID != "" {
+			if _, busy := m.residencyTransitions[acceleratorID]; busy {
+				return false
+			}
+		}
 	}
-	m.residencyTransitions[acceleratorID] = struct{}{}
+	for _, acceleratorID := range acceleratorIDs {
+		if acceleratorID != "" {
+			m.residencyTransitions[acceleratorID] = struct{}{}
+		}
+	}
 	return true
 }
 
 func (m *Manager) endResidencyTransition(acceleratorID string) {
-	if acceleratorID == "" {
-		return
-	}
+	m.endResidencyTransitions([]string{acceleratorID})
+}
+
+func (m *Manager) endTargetResidencyTransition(target Target) {
+	m.endResidencyTransitions(targetAccelerators(target))
+}
+
+func (m *Manager) endResidencyTransitions(acceleratorIDs []string) {
 	m.residencyTransitionsMu.Lock()
-	delete(m.residencyTransitions, acceleratorID)
+	for _, acceleratorID := range acceleratorIDs {
+		delete(m.residencyTransitions, acceleratorID)
+	}
 	m.residencyTransitionsMu.Unlock()
 }
 
@@ -455,6 +475,17 @@ func (m *Manager) residencyTransitionInFlight(acceleratorID string) bool {
 	_, busy := m.residencyTransitions[acceleratorID]
 	m.residencyTransitionsMu.Unlock()
 	return busy
+}
+
+func (m *Manager) targetResidencyTransitionInFlight(target Target) bool {
+	m.residencyTransitionsMu.Lock()
+	defer m.residencyTransitionsMu.Unlock()
+	for _, acceleratorID := range targetAccelerators(target) {
+		if _, busy := m.residencyTransitions[acceleratorID]; busy {
+			return true
+		}
+	}
+	return false
 }
 
 // beginResidencyOperation serializes operator residency/drain workflows with
@@ -762,10 +793,10 @@ func (m *Manager) ensureModelResident(ctx context.Context, target Target, model 
 	// manager or refresh lock is held. The durable transition/idempotency fence
 	// below serializes the state changes; callers re-read target facts after the
 	// command returns.
-	if !m.beginResidencyTransition(target.AcceleratorID) {
+	if !m.beginTargetResidencyTransition(target) {
 		return nil, fmt.Errorf("accelerator residency transition in progress")
 	}
-	defer m.endResidencyTransition(target.AcceleratorID)
+	defer m.endTargetResidencyTransition(target)
 	return m.ensureModelResidentLocked(ctx, target, model, workload, lease)
 }
 
@@ -2833,6 +2864,7 @@ func (m *Manager) recoverRegisteredResidencyTransitions(ctx context.Context) {
 		m.log.Warn("list residency transitions for recovery", "err", err)
 		return
 	}
+	m.expireUnresolvedResidencyTransitionRows(ctx, time.Now().UTC(), rows)
 	byTarget := make(map[string][]*domain.ResidencyTransition)
 	for _, row := range rows {
 		if row != nil {
@@ -3143,11 +3175,46 @@ func (m *Manager) recoverResidencyTransitionRowsMode(ctx context.Context, target
 }
 
 func (m *Manager) expireUnresolvedResidencyTransitions(ctx context.Context, now time.Time) {
-	// An age threshold cannot prove that a node-side command did not complete.
-	// Keep the durable row planned/running until the original command result,
-	// an authoritative runtime query, or an inverse rollback settles it.
-	_ = ctx
-	_ = now
+	rows, err := m.store.ListRecoverableResidencyTransitions(ctx, "")
+	if err != nil {
+		return
+	}
+	m.expireUnresolvedResidencyTransitionRows(ctx, now, rows)
+}
+
+func (m *Manager) expireUnresolvedResidencyTransitionRows(ctx context.Context, now time.Time, rows []*domain.ResidencyTransition) {
+	maxAge := max(2*m.residency.TransitionTimeout, 2*m.leaseTTL)
+	if maxAge < time.Minute {
+		maxAge = time.Minute
+	}
+	for _, transition := range rows {
+		if transition == nil || transition.WorkloadID == "" || transition.CreatedAt.IsZero() || now.Sub(transition.CreatedAt) < maxAge ||
+			(transition.Status != domain.ResidencyTransitionPlanned && transition.Status != domain.ResidencyTransitionRunning) {
+			continue
+		}
+		workload, workloadErr := m.store.GetWorkload(ctx, transition.WorkloadID)
+		orphaned := errors.Is(workloadErr, store.ErrNotFound)
+		terminal := workloadErr == nil && workload != nil && terminalFleetStatus(workload.Status)
+		if !orphaned && !terminal {
+			continue
+		}
+		finished := now.UTC()
+		transition.Status = domain.ResidencyTransitionFailed
+		transition.FinishedAt = &finished
+		transition.Error = "expired stale residency transition: owning workload is terminal or absent"
+		if residency, residencyErr := m.store.GetModelResidency(ctx, transition.TargetID, transition.Model); residencyErr == nil && residency != nil {
+			transition.ObservedTier = residency.ObservedTier
+		}
+		if !m.persistResidencyTransition(context.WithoutCancel(ctx), transition) {
+			continue
+		}
+		m.mu.Lock()
+		delete(m.recoveryTransitions, transition.ID)
+		m.mu.Unlock()
+		m.clearControllerResidencyPending(transition.TargetID)
+		m.clearDispatchRouteQuarantine(transition.TargetID, transition.Model)
+		m.log.Warn("expired stale residency transition", "transition_id", transition.ID, "target", transition.TargetID, "model", transition.Model, "workload_id", transition.WorkloadID, "age", now.Sub(transition.CreatedAt))
+	}
 }
 
 func withinQuietHours(now time.Time, start, end string) bool {

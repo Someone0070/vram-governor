@@ -25,6 +25,34 @@ func TestRouteStallObserverIgnoresRequestsAbsentFromSlots(t *testing.T) {
 	}
 }
 
+func TestDispatchMetricsUsesRouterMetricsThroughPublicEndpoint(t *testing.T) {
+	var slotsCalls atomic.Int64
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/metrics":
+			if r.URL.Query().Get("model") != "gemma-4-31b-it" {
+				t.Fatalf("metrics model selector=%q", r.URL.Query().Get("model"))
+			}
+			_, _ = fmt.Fprintln(w, "# TYPE llamacpp:requests_processing gauge")
+			_, _ = fmt.Fprintln(w, "llamacpp:requests_processing 1")
+		case "/slots":
+			slotsCalls.Add(1)
+			http.Error(w, "slots should not be needed", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer router.Close()
+	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
+	defer m.Close()
+	m.RegisterAdapter(NewHTTPAdapter("llamacpp", "llama", router.Client()))
+	target := Target{ID: "tunneled-route", Adapter: "llamacpp", Endpoint: router.URL}
+	slots, busy, err := m.readRouteDispatchMetrics(context.Background(), target, "gemma-4-31b-it", 2)
+	if err != nil || slots != 2 || busy != 1 || slotsCalls.Load() != 0 {
+		t.Fatalf("metrics sample slots=%d busy=%d slots_calls=%d err=%v", slots, busy, slotsCalls.Load(), err)
+	}
+}
+
 func TestRouteStallWatchdogUnloadsAndRetriesRunningAttempt(t *testing.T) {
 	backing := store.NewMemoryStore()
 	var loaded atomic.Bool

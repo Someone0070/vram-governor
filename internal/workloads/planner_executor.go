@@ -728,6 +728,10 @@ func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerActi
 	if target.ID == "" {
 		return m.plannerInstanceStep(ctx, a, p, hot)
 	}
+	if !hot && m.dispatchDemandProtectsPlacement(ctx, target, p.Model) {
+		m.log.Info("planner unload skipped for dispatcher demand", "action", a.ID, "route", target.ID, "model", p.Model)
+		return true, nil
+	}
 	desired := reclaimResidencyTier(target)
 	if hot {
 		desired = domain.ResidencyHotVRAM
@@ -801,6 +805,37 @@ func (m *Manager) plannerResidencyStep(ctx context.Context, a *store.PlannerActi
 		m.clearModelLoadFailure(target.ID, p.Model)
 	}
 	return err == nil, err
+}
+
+func (m *Manager) dispatchDemandProtectsPlacement(ctx context.Context, target Target, model string) bool {
+	m.mu.RLock()
+	actorOwned := m.dispatchActorConfig.Enabled && m.dispatchActors[target.ID] != nil && m.dispatchRouteAllowedLocked(target)
+	committed := m.dispatchSwitchCommitted[target.ID] != 0
+	m.mu.RUnlock()
+	if !actorOwned && !committed {
+		return false
+	}
+	rows, err := m.controllerWorkloadSummaries(ctx)
+	if err != nil {
+		return true
+	}
+	for _, row := range rows {
+		if row == nil || workloadModel(row) != model || row.Request.Adapter != target.Adapter {
+			continue
+		}
+		if row.Status == domain.WorkloadQueued || row.Status == domain.WorkloadWaiting {
+			m.mu.RLock()
+			assigned := m.dispatchJobRoutes[row.Request.ID]
+			m.mu.RUnlock()
+			if assigned == "" || assigned == target.ID {
+				return true
+			}
+		}
+		if row.Status == domain.WorkloadRunning && (row.Decision.TargetID == target.ID || row.Plan != nil && row.Plan.TargetID == target.ID) {
+			return true
+		}
+	}
+	return false
 }
 func (m *Manager) rollbackPlannerAction(ctx context.Context, a *store.PlannerAction, reason string) error {
 	if a.Action.FailedOption == nil {

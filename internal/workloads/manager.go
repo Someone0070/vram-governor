@@ -585,13 +585,19 @@ func (m *Manager) CurrentlyAvailableSlotsForModel(ctx context.Context, target Ta
 }
 
 func (m *Manager) modelLimitLocked(model string) int {
-	if limit := m.modelCapacityPolicies[model]; limit > 0 {
-		return limit
+	limit := 1
+	if configured := m.modelCapacityPolicies[model]; configured > 0 {
+		limit = configured
+	} else if m.defaultMaxAcceleratorsPerModel > 0 {
+		limit = m.defaultMaxAcceleratorsPerModel
 	}
-	if m.defaultMaxAcceleratorsPerModel > 0 {
-		return m.defaultMaxAcceleratorsPerModel
+	// Dispatch-managed router routes are calibrated replicas. The legacy
+	// one-accelerator default must not serialize a queued model across those
+	// independent cards; overlapping split routes remain one alternative shape.
+	if replicas := m.dispatchModelRouteLimitLocked(model); replicas > limit {
+		limit = replicas
 	}
-	return 1
+	return limit
 }
 
 func (m *Manager) modelAcceleratorAllowed(target Target, model string) (bool, int) {
@@ -1600,7 +1606,7 @@ func (m *Manager) RegisterTarget(target Target) {
 		// the in-flight projection until that fenced command publishes its own
 		// authoritative result; an unrelated refresh must not invalidate the
 		// runnable snapshot or erase a model mid-transition.
-		if sameCapability && len(target.ResidentModels) == 0 && (m.residencyTransitionInFlight(existing.AcceleratorID) || activeReservation) {
+		if sameCapability && len(target.ResidentModels) == 0 && (m.targetResidencyTransitionInFlight(existing) || activeReservation) {
 			target.ResidentModels = append([]string(nil), existing.ResidentModels...)
 		}
 		if target.AcceleratorVRAMMB <= 0 {
@@ -5151,7 +5157,7 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 	defer m.admissionEFT.Store(nil)
 	phaseStarted = time.Now()
 	for _, w := range rows {
-		m.syncDispatchArrival(w)
+		m.syncDispatchArrival(ctx, w)
 		m.redriveCancellation(ctx, w)
 	}
 	m.reconcileRunningNodeLoss(ctx, rows)
@@ -6196,7 +6202,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": "+reason))
 			continue
 		}
-		if m.residencyTransitionInFlight(target.AcceleratorID) {
+		if m.targetResidencyTransitionInFlight(target) {
 			unlockAdmission()
 			waitingEstimate = preferEstimate(waitingEstimate, targetEstimates[target.ID])
 			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": accelerator residency transition in progress"))
@@ -6428,7 +6434,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				blockers = append(blockers, target.ID+": accelerator is busy; higher-priority work is waiting for it")
 				return admitCandidateNext
 			}
-			if !m.beginResidencyTransition(target.AcceleratorID) {
+			if !m.beginTargetResidencyTransition(target) {
 				unlockAdmission()
 				blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": accelerator residency transition in progress"))
 				return admitCandidateNext
@@ -6436,12 +6442,12 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			unlockAdmission()
 			reservation, acquired, reason, err := m.reserveTarget(ctx, target, w, req)
 			if err != nil {
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				blockers = append(blockers, target.ID+": lease error")
 				return admitCandidateNext
 			}
 			if !acquired {
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if strings.HasPrefix(reason, "accelerator is busy") || strings.HasPrefix(reason, acceleratorReservedBy) {
 					m.notePassWaiter(target.AcceleratorID, effectiveWorkloadPriority(w))
 				}
@@ -6473,7 +6479,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if !targetExecutionFactsEqual(target, currentTarget) {
 				targetLock.RUnlock()
 				m.residencyAdmissionMu.Unlock()
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
@@ -6486,7 +6492,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				if reservation.targetGeneration != comfyProof.targetGeneration {
 					targetLock.RUnlock()
 					m.residencyAdmissionMu.Unlock()
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -6500,7 +6506,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			unlockAdmission()
 			residencyTransitionIDs, reclaimErr := m.reclaimForeignTargets(ctx, target, w, reservation.lease)
 			if reclaimErr != nil {
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
@@ -6517,7 +6523,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if !targetExecutionFactsEqual(target, currentTarget) {
 				targetLock.RUnlock()
 				m.residencyAdmissionMu.Unlock()
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
@@ -6531,7 +6537,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if m.targetGeneration(target.ID) != reservation.targetGeneration {
 				targetLock.RUnlock()
 				m.residencyAdmissionMu.Unlock()
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
@@ -6545,7 +6551,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				m.residencyAdmissionMu.Unlock()
 				beforeLoadPlacement, placementFound := m.snapshotAdmissionPlacement(reservation.workloadID)
 				if !placementFound {
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -6554,7 +6560,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				}
 				transitionIDs, loadErr := m.ensureModelResidentLocked(ctx, target, req.Model, w, reservation.lease)
 				if loadErr != nil {
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -6577,7 +6583,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				if !targetExecutionFactsEqual(beforeLoadTarget, currentTarget) {
 					targetLock.RUnlock()
 					m.residencyAdmissionMu.Unlock()
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -6590,7 +6596,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				m.residencyAdmissionMu.Unlock()
 				handoffErr := m.handoffAdmissionOwnedPlacementGeneration(reservation, beforeLoadTarget, target, beforeLoadGeneration, afterLoadGeneration, req.Model, w.Request.OwnerID, w.Request.IdempotencyKey, transitionIDs, beforeLoadPlacement)
 				if handoffErr != nil {
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -6607,7 +6613,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				if !targetIdentityMatches(target, currentTarget) || m.targetGeneration(target.ID) != afterLoadGeneration || !reservationFenceMatches {
 					targetLock.RUnlock()
 					m.residencyAdmissionMu.Unlock()
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -6616,7 +6622,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				}
 				target = currentTarget
 			}
-			m.endResidencyTransition(target.AcceleratorID)
+			m.endTargetResidencyTransition(target)
 			// Final live validation is deliberately after all transitions and before
 			// the workload becomes runnable. This catches a missing/failed projection
 			// and rechecks the measured aggregate using the exact in-flight workload

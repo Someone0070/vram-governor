@@ -80,13 +80,14 @@ type JobAdmissionRejected struct{ ID string }
 func (JobAdmissionRejected) dispatchEvent() {}
 
 type DispatchRebuild struct {
-	Resident     string
-	Waiting      []JobArrived
-	InFlight     []JobArrived
-	LoadCosts    map[string]float64
-	FailedUntil  map[string]time.Time
-	FailedReason map[string]string
-	FailureCount map[string]int
+	Resident        string
+	Waiting         []JobArrived
+	InFlight        []JobArrived
+	CalibratedSlots map[string]int
+	LoadCosts       map[string]float64
+	FailedUntil     map[string]time.Time
+	FailedReason    map[string]string
+	FailureCount    map[string]int
 }
 
 func (DispatchRebuild) dispatchEvent() {}
@@ -162,8 +163,10 @@ type dispatchActorState struct {
 	jobs             map[string]dispatchJob
 	queues           map[string][]string
 	inflight         map[string]bool
+	offered          map[string]bool
 	resident         string
 	slots, busy      int
+	calibratedSlots  map[string]int
 	metricsAt        time.Time
 	startedAt        map[string]time.Time
 	meanSeconds      map[string]float64
@@ -234,7 +237,7 @@ func (a *acceleratorDispatcher) close() {
 
 func (a *acceleratorDispatcher) run() {
 	defer close(a.done)
-	s := dispatchActorState{jobs: map[string]dispatchJob{}, queues: map[string][]string{}, inflight: map[string]bool{}, startedAt: map[string]time.Time{}, meanSeconds: map[string]float64{}, switchCost: map[string]float64{}, modelLoadCost: map[string]float64{}, failedUntil: map[string]time.Time{}, failedReason: map[string]string{}, failureCount: map[string]int{}, switchGeneration: uint64(time.Now().UnixNano())}
+	s := dispatchActorState{jobs: map[string]dispatchJob{}, queues: map[string][]string{}, inflight: map[string]bool{}, offered: map[string]bool{}, calibratedSlots: map[string]int{}, startedAt: map[string]time.Time{}, meanSeconds: map[string]float64{}, switchCost: map[string]float64{}, modelLoadCost: map[string]float64{}, failedUntil: map[string]time.Time{}, failedReason: map[string]string{}, failureCount: map[string]int{}, switchGeneration: uint64(time.Now().UnixNano())}
 	for event := range a.events {
 		now := a.now()
 		shouldPlan := true
@@ -254,7 +257,7 @@ func (a *acceleratorDispatcher) run() {
 		case JobCancelled:
 			dispatchForget(&s, e.ID)
 		case JobAdmissionRejected:
-			delete(s.inflight, e.ID)
+			delete(s.offered, e.ID)
 			shouldPlan = false
 		case JobLeaseGranted, JobStarted:
 			id := ""
@@ -265,6 +268,7 @@ func (a *acceleratorDispatcher) run() {
 				id = v.ID
 			}
 			if _, ok := s.jobs[id]; ok {
+				delete(s.offered, id)
 				s.inflight[id] = true
 				if _, exists := s.startedAt[id]; !exists {
 					s.startedAt[id] = now
@@ -303,10 +307,14 @@ func (a *acceleratorDispatcher) run() {
 					if a.onSwitchSuccess != nil {
 						a.onSwitchSuccess(e.Model)
 					}
-					// The completed load invalidates the prior model's sample. The
-					// route's slot count remains the only usable warm start so the
-					// winning batch can be fed immediately on swap completion.
-					s.metricsAt = now
+					// Loading a different model invalidates the old runtime sample.
+					// Admission can immediately use the model's calibrated slot count
+					// while a fresh router sample is collected.
+					s.metricsAt = time.Time{}
+					if calibrated := s.calibratedSlots[e.Model]; calibrated > 0 {
+						s.slots = calibrated
+					}
+					s.busy = 0
 					s.switching = ""
 					s.switchSince = time.Time{}
 				} else if e.LoadFailed {
@@ -370,14 +378,19 @@ func (a *acceleratorDispatcher) run() {
 				s.busy = max(0, e.Busy)
 			}
 		case DispatchRebuild:
-			pending := s.inflight
+			offered := s.offered
 			pendingStarted := s.startedAt
 			switching, switchSince, switchIssued := s.switching, s.switchSince, s.switchIssued
 			s.jobs = map[string]dispatchJob{}
 			s.queues = map[string][]string{}
 			s.inflight = map[string]bool{}
+			s.offered = map[string]bool{}
 			s.startedAt = map[string]time.Time{}
 			s.resident = e.Resident
+			s.calibratedSlots = e.CalibratedSlots
+			if s.calibratedSlots == nil {
+				s.calibratedSlots = map[string]int{}
+			}
 			s.switching, s.switchSince, s.switchIssued = switching, switchSince, switchIssued
 			s.modelLoadCost = e.LoadCosts
 			s.failedUntil = e.FailedUntil
@@ -417,11 +430,9 @@ func (a *acceleratorDispatcher) run() {
 					s.queues[id.Model] = removeDispatchID(s.queues[id.Model], id.ID)
 				}
 			}
-			for id := range pending {
+			for id := range offered {
 				if _, ok := s.jobs[id]; ok && !s.inflight[id] {
-					s.inflight[id] = true
-					j := s.jobs[id]
-					s.queues[j.model] = removeDispatchID(s.queues[j.model], id)
+					s.offered[id] = true
 				}
 			}
 		case DispatchTimer:
@@ -446,6 +457,7 @@ func dispatchForget(s *dispatchActorState, id string) {
 		s.queues[j.model] = removeDispatchID(s.queues[j.model], id)
 	}
 	delete(s.inflight, id)
+	delete(s.offered, id)
 	delete(s.startedAt, id)
 }
 
@@ -531,47 +543,64 @@ func (a *acceleratorDispatcher) plan(now time.Time, s *dispatchActorState) {
 	if !s.metricsAt.IsZero() {
 		age = max(0, int(now.Sub(s.metricsAt).Milliseconds()))
 	}
-	budget := 0
-	if s.slots > 0 {
-		budget = s.slots + int(math.Ceil(float64(s.slots)*a.config.EngineQueueFactor))
+	stale := s.metricsAt.IsZero() || now.Sub(s.metricsAt) > a.config.MetricsStaleAfter
+	effectiveSlots := s.slots
+	if stale {
+		if calibrated := s.calibratedSlots[s.resident]; calibrated > 0 {
+			effectiveSlots = calibrated
+		}
+	}
+	budget := effectiveSlots
+	if !stale && effectiveSlots > 0 {
+		budget = effectiveSlots + int(math.Ceil(float64(effectiveSlots)*a.config.EngineQueueFactor))
 	}
 	inflight := len(s.inflight)
-	stale := s.metricsAt.IsZero() || now.Sub(s.metricsAt) > a.config.MetricsStaleAfter
+	offered := len(s.offered)
+	used := inflight + offered
+	if !stale && s.busy > inflight {
+		used = s.busy + offered
+	}
 	reason := "no_waiting"
 	ids := []string{}
 	if waiting > 0 {
 		switch {
 		case s.resident == "":
 			reason = "resident_unknown"
-		case stale:
-			reason = "metrics_stale"
-		case s.slots <= 0:
+		case effectiveSlots <= 0:
 			reason = "zero_slots"
-		case inflight >= budget:
+		case used >= budget:
 			reason = "budget_full"
 		default:
-			reason = "resident_budget_available"
-			headroom := budget - inflight
+			if stale {
+				reason = "calibrated_slots_fallback"
+			} else {
+				reason = "resident_budget_available"
+			}
+			headroom := budget - used
 			for _, id := range s.queues[s.resident] {
 				if len(ids) >= headroom {
 					break
 				}
-				if _, ok := s.jobs[id]; ok && !s.inflight[id] {
+				if _, ok := s.jobs[id]; ok && !s.inflight[id] && !s.offered[id] {
 					ids = append(ids, id)
-					s.inflight[id] = true
+					s.offered[id] = true
 				}
 			}
 			if len(ids) > 0 {
-				reason = "dispatch_resident"
+				if stale {
+					reason = "dispatch_calibrated_slots_fallback"
+				} else {
+					reason = "dispatch_resident"
+				}
 			}
 		}
 	}
 	_ = queuedWork
 	// Log decisions that change something; an idle route re-decides on every
 	// 250 ms sample and logged ~345k identical lines a day.
-	if key := fmt.Sprint(s.resident, waiting, inflight, budget, reason, s.slots, s.busy); len(ids) > 0 || key != a.lastDecision {
+	if key := fmt.Sprint(s.resident, waiting, inflight, offered, budget, reason, effectiveSlots, s.busy); len(ids) > 0 || key != a.lastDecision {
 		a.lastDecision = key
-		a.log.Info("dispatch decision", "route", a.target, "model", s.resident, "waiting", waiting, "inflight", inflight, "budget", budget, "sample_age_ms", age, "reason", reason, "slots", s.slots, "busy", s.busy)
+		a.log.Info("dispatch decision", "route", a.target, "model", s.resident, "waiting", waiting, "inflight", inflight, "offered", offered, "budget", budget, "sample_age_ms", age, "reason", reason, "slots", effectiveSlots, "busy", s.busy)
 	}
 	if len(ids) > 0 && a.onAdmit != nil {
 		a.onAdmit(ids)

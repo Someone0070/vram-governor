@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -156,6 +158,64 @@ func (m *Manager) readRouteSlots(ctx context.Context, target Target, model strin
 		return nil, err
 	}
 	return slots, nil
+}
+
+// readRouteDispatchMetrics samples the router endpoint exposed through the
+// node's runtime SSH tunnel. llama.cpp's /metrics endpoint stays available
+// while child slots are busy or changing models; /slots remains a compatibility
+// fallback for older routers.
+func (m *Manager) readRouteDispatchMetrics(ctx context.Context, target Target, model string, calibratedSlots int) (int, int, error) {
+	m.mu.RLock()
+	adapter, _ := m.adapters[target.Adapter].(*HTTPAdapter)
+	m.mu.RUnlock()
+	if adapter == nil || adapter.kind != "llama" {
+		return 0, 0, errors.New("route does not use llama HTTP adapter")
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, runtimeFailureProbeTimeout)
+	defer cancel()
+	metricsURL := strings.TrimRight(target.Endpoint, "/") + "/metrics?model=" + url.QueryEscape(model)
+	body, status, _, metricsErr := adapter.request(requestCtx, http.MethodGet, metricsURL, target.Authorization, nil)
+	if metricsErr == nil && status == http.StatusOK {
+		if busy, ok := llamaProcessingMetric(body); ok && calibratedSlots > 0 {
+			return calibratedSlots, busy, nil
+		}
+	}
+	slots, slotsErr := m.readRouteSlots(ctx, target, model)
+	if slotsErr != nil {
+		if metricsErr != nil {
+			return 0, 0, fmt.Errorf("router /metrics: %v; /slots: %w", metricsErr, slotsErr)
+		}
+		return 0, 0, fmt.Errorf("router /metrics returned %d or lacked requests_processing; /slots: %w", status, slotsErr)
+	}
+	busy := 0
+	for _, slot := range slots {
+		if slot.Processing {
+			busy++
+		}
+	}
+	return len(slots), busy, nil
+}
+
+func llamaProcessingMetric(body []byte) (int, bool) {
+	for _, line := range strings.Split(string(body), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		name := fields[0]
+		if i := strings.IndexByte(name, '{'); i >= 0 {
+			name = name[:i]
+		}
+		if name != "llamacpp:requests_processing" && name != "llamacpp_requests_processing" {
+			continue
+		}
+		value, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+		if err != nil || value < 0 || value > float64(^uint(0)>>1) {
+			return 0, false
+		}
+		return int(math.Ceil(value)), true
+	}
+	return 0, false
 }
 
 func (m *Manager) observeRouteSlots(target Target, model string, slots []llamaSlotTelemetry, now time.Time) *routeStall {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 )
 
@@ -445,8 +446,8 @@ func TestDispatchActorCommitsAgeBoundSwitchAfterDrainAndFeedsBatch(t *testing.T)
 	}
 	a.send(DispatchSwitchDone{Model: "gemma", OK: true})
 	got := receiveDispatch(t, admitted)
-	if len(got) != 2 || got[0] != "gemma-01" || got[1] != "gemma-02" {
-		t.Fatalf("challenger batch after switch=%v, want first two gemma jobs", got)
+	if len(got) != 1 || got[0] != "gemma-01" {
+		t.Fatalf("challenger fallback after switch=%v, want one calibrated slot until fresh metrics", got)
 	}
 }
 
@@ -742,12 +743,13 @@ func TestDispatchLoadFailureDoesNotPoisonAnotherRouteOrSharedWorkload(t *testing
 }
 
 type coldDispatchHarness struct {
-	manager *Manager
-	store   *store.MemoryStore
-	mu      sync.Mutex
-	loads   []string
-	loaded  chan time.Time
-	logs    bytes.Buffer
+	manager  *Manager
+	store    *store.MemoryStore
+	mu       sync.Mutex
+	loads    []string
+	loaded   chan time.Time
+	loadGate <-chan struct{}
+	logs     bytes.Buffer
 }
 
 func newColdDispatchHarness(t *testing.T) *coldDispatchHarness {
@@ -773,7 +775,7 @@ func newColdDispatchHarness(t *testing.T) *coldDispatchHarness {
 	m.SetGPUPerformanceControl(nil)
 	m.SetResidencyOptions(ResidencyOptions{Enabled: true, DefaultMinResidency: 0, TransitionTimeout: time.Second})
 	m.RegisterAdapter(NewHTTPAdapter("llamacpp", "llama", backend.Client()))
-	m.SetNodeControl(func(_ context.Context, _ string, command string, args map[string]any, _ string) (map[string]any, error) {
+	m.SetNodeControl(func(commandCtx context.Context, _ string, command string, args map[string]any, _ string) (map[string]any, error) {
 		if command != "load_model" {
 			return nil, fmt.Errorf("unexpected command %s", command)
 		}
@@ -782,6 +784,13 @@ func newColdDispatchHarness(t *testing.T) *coldDispatchHarness {
 		h.loads = append(h.loads, targetID)
 		h.mu.Unlock()
 		h.loaded <- time.Now()
+		if h.loadGate != nil {
+			select {
+			case <-h.loadGate:
+			case <-commandCtx.Done():
+				return nil, commandCtx.Err()
+			}
+		}
 		return map[string]any{
 			"action": command, "target_id": targetID, "model": args["model"],
 			"runtime_identity": args["runtime_identity"], "fencing_token": args["fencing_token"],
@@ -799,9 +808,9 @@ func newColdDispatchHarness(t *testing.T) *coldDispatchHarness {
 		routes[i].Endpoint = backend.URL
 		routes[i].Models = []string{"qwen3.8_4b"}
 		routes[i].ContextLimit = 8192
-		routes[i].Slots = 1
+		routes[i].Slots = 2
 		routes[i].ActiveRuntimeProfile = "test-profile"
-		routes[i].RuntimeProfiles = []RuntimeCapacityProfile{{ID: "test-profile", ContextLimit: 8192, Slots: 1}}
+		routes[i].RuntimeProfiles = []RuntimeCapacityProfile{{ID: "test-profile", ContextLimit: 8192, Slots: 2}}
 		routes[i].CapabilityVersion = "runtime-v1"
 		routes[i].CapabilityRevision = domain.CapabilityContractVersion
 		routes[i].RuntimeIdentity = routes[i].ID + "|runtime-v1"
@@ -872,6 +881,183 @@ func TestDispatchActorIdleRoutesSingleColdLoadCompletes(t *testing.T) {
 	}
 	if loads[0] == "usb-worker-70b54c-llm-gpus0-3" || completed.Decision.TargetID != loads[0] {
 		t.Fatalf("cold chat placement=%s loads=%v, want one single-card route", completed.Decision.TargetID, loads)
+	}
+}
+
+func TestDispatchBacklogLoadsEveryIndependentRouteConcurrently(t *testing.T) {
+	h := newColdDispatchHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	h.loadGate = gate
+	h.manager.SetResidencyOptions(ResidencyOptions{Enabled: true, DefaultMinResidency: 0, TransitionTimeout: 5 * time.Second})
+	now := time.Now().UTC()
+	for i := 0; i < 64; i++ {
+		id := fmt.Sprintf("backlog-%02d", i)
+		_, _, err := h.store.CreateWorkload(ctx, &domain.Workload{
+			Request: domain.WorkloadRequest{ID: id, OwnerID: "owner", Adapter: "llamacpp", QueuePolicy: domain.QueueWait, Bounds: domain.WorkloadBounds{ContextTokens: 1024, MaxOutput: 64}, Payload: json.RawMessage(`{"model":"qwen3.8_4b","messages":[{"role":"user","content":"hi"}]}`)},
+			Status:  domain.WorkloadQueued, CreatedAt: now.Add(time.Duration(i) * time.Microsecond), UpdatedAt: now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := h.store.ListControllerWorkloads(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignments := h.manager.dispatchAssignments(ctx, rows)
+	assignedCounts := map[string]int{}
+	for _, targetID := range assignments {
+		assignedCounts[targetID]++
+	}
+	if assignedCounts["usb-worker-70b54c-llm-gpu0"] == 0 || assignedCounts["usb-worker-70b54c-llm-gpu3"] == 0 || assignedCounts["usb-worker-70b54c-llm-gpus0-3"] != 0 {
+		t.Fatalf("64-job backlog was not spread across independent calibrated routes: %v", assignedCounts)
+	}
+	if limit := h.manager.MaxAcceleratorsForModel("qwen3.8_4b"); limit != 2 {
+		t.Fatalf("dispatch replicas retained the legacy one-card model limit: got %d, want 2", limit)
+	}
+	h.manager.Start(ctx)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-h.loaded:
+		case <-ctx.Done():
+			t.Fatalf("only %d independent routes began loading: loads=%v logs=%s", i, h.loadTargets(), h.logs.String())
+		}
+	}
+	loads := h.loadTargets()
+	if len(loads) < 2 || loads[0] == loads[1] {
+		t.Fatalf("backlog did not load two routes concurrently: %v assignments=%v logs=%s", loads, assignedCounts, h.logs.String())
+	}
+	for _, targetID := range loads[:2] {
+		if strings.Contains(targetID, "gpus0-3") {
+			t.Fatalf("overlapping split route was treated as additive capacity: %v", loads)
+		}
+	}
+	release()
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		h.manager.placementMu.Lock()
+		active := map[string]int{}
+		for _, placement := range h.manager.activePlacements {
+			active[placement.targetID]++
+		}
+		h.manager.placementMu.Unlock()
+		if active["usb-worker-70b54c-llm-gpu0"] >= 2 && active["usb-worker-70b54c-llm-gpu3"] >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("both routes did not fill their two calibrated slots concurrently: active=%v assignments=%v loads=%v logs=%s", active, assignedCounts, h.loadTargets(), h.logs.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestDispatchActorStaleMetricsFillsCalibratedSlotsAndReportsOffersSeparately(t *testing.T) {
+	clock := &fakeDispatchClock{now: time.Date(2026, 11, 14, 5, 40, 0, 0, time.UTC)}
+	admitted := make(chan []string, 1)
+	var logs bytes.Buffer
+	a := newAcceleratorDispatcher("route-a", DispatchActorConfig{MetricsStaleAfter: time.Second}, slog.New(slog.NewTextHandler(&logs, nil)), clock.read, func(ids []string) { admitted <- ids })
+	defer a.close()
+	a.send(DispatchRebuild{Resident: "gemma", CalibratedSlots: map[string]int{"gemma": 2}, Waiting: []JobArrived{{ID: "a", Model: "gemma"}, {ID: "b", Model: "gemma"}, {ID: "c", Model: "gemma"}}})
+	got := receiveDispatch(t, admitted)
+	if len(got) != 2 {
+		t.Fatalf("stale metrics fallback dispatched %d jobs, want two calibrated slots: %v", len(got), got)
+	}
+	barrierDispatch(t, a)
+	text := logs.String()
+	if !strings.Contains(text, "reason=dispatch_calibrated_slots_fallback") || !strings.Contains(text, "inflight=0") || !strings.Contains(text, "offered=0") {
+		t.Fatalf("decision log did not separate durable inflight from offers or name fallback: %s", text)
+	}
+}
+
+func TestStaleTerminalWorkloadTransitionExpiresAndNextLoadProceeds(t *testing.T) {
+	h := newColdDispatchHarness(t)
+	ctx := context.Background()
+	target := h.manager.targetByID("usb-worker-70b54c-llm-gpu0")
+	finished := time.Now().UTC().Add(-10 * time.Minute)
+	if _, _, err := h.store.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: "old-job", Adapter: "llamacpp"}, Status: domain.WorkloadSucceeded, CreatedAt: finished, FinishedAt: &finished}); err != nil {
+		t.Fatal(err)
+	}
+	stale := &domain.ResidencyTransition{ID: "rtr-stale", IdempotencyKey: "old-key", TargetID: target.ID, AcceleratorID: target.AcceleratorID, Model: "qwen3.8_4b", FromTier: domain.ResidencyColdDisk, ToTier: domain.ResidencyHotVRAM, Reason: "workload_demand runtime=" + target.RuntimeIdentity, WorkloadID: "old-job", Status: domain.ResidencyTransitionRunning, CreatedAt: finished}
+	if _, created, err := h.store.CreateResidencyTransition(ctx, stale); err != nil || !created {
+		t.Fatalf("create stale transition: created=%v err=%v", created, err)
+	}
+	h.manager.mu.Lock()
+	h.manager.recoveryTransitions[stale.ID] = struct{}{}
+	h.manager.mu.Unlock()
+	h.manager.expireUnresolvedResidencyTransitions(ctx, time.Now().UTC())
+	expired, err := h.store.GetResidencyTransition(ctx, stale.ID)
+	if err != nil || expired.Status != domain.ResidencyTransitionFailed || expired.FinishedAt == nil {
+		t.Fatalf("stale transition was not terminalized: row=%+v err=%v", expired, err)
+	}
+	lifecycle, ok := h.manager.adapterLifecycle(target.Adapter)
+	if !ok {
+		t.Fatal("missing lifecycle adapter")
+	}
+	loaded, err := h.manager.transitionModel(ctx, lifecycle, target, "qwen3.8_4b", domain.ResidencyHotVRAM, "workload_demand", "owner", "new-job", "new-key", nil)
+	if err != nil || loaded == nil || loaded.Status != domain.ResidencyTransitionSucceeded {
+		t.Fatalf("new load remained blocked after stale transition expiry: row=%+v err=%v", loaded, err)
+	}
+}
+
+func TestOverlappingRoutesHaveOneCardOwnerAndPlannerPreservesDispatchLoad(t *testing.T) {
+	h := newColdDispatchHarness(t)
+	ctx := context.Background()
+	split := h.manager.targetByID("usb-worker-70b54c-llm-gpus0-3")
+	single := h.manager.targetByID("usb-worker-70b54c-llm-gpu3")
+	if !h.manager.beginTargetResidencyTransition(split) {
+		t.Fatal("split route could not claim its cards")
+	}
+	if h.manager.beginTargetResidencyTransition(single) {
+		t.Fatal("single-card route claimed a card already owned by overlapping split route")
+	}
+	h.manager.endTargetResidencyTransition(split)
+	queued, _, err := h.store.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: "planner-guard", Adapter: "llamacpp", Payload: json.RawMessage(`{"model":"qwen3.8_4b"}`)}, Status: domain.WorkloadQueued, CreatedAt: time.Now().UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.manager.mu.Lock()
+	h.manager.dispatchJobRoutes[queued.Request.ID] = single.ID
+	h.manager.mu.Unlock()
+	single.ResidentModels = []string{"qwen3.8_4b"}
+	if !h.manager.dispatchDemandProtectsPlacement(ctx, single, "qwen3.8_4b") {
+		t.Fatal("queued dispatcher demand did not protect its newly loaded placement from planner unload")
+	}
+	h.manager.mu.Lock()
+	registered := h.manager.targets[single.ID]
+	registered.ResidentModels = []string{"qwen3.8_4b"}
+	h.manager.targets[single.ID] = registered
+	h.manager.mu.Unlock()
+	action := &store.PlannerAction{ID: "planner-unload", Action: planner.Action{Kind: "unload", Model: "qwen3.8_4b", From: single.ID}, Steps: []store.PlannerStep{{Kind: "unload", Placement: planner.Placement{ID: single.ID, NodeID: single.NodeID, Model: "qwen3.8_4b", Cards: targetAccelerators(single)}}}}
+	done, err := h.manager.plannerResidencyStep(ctx, action, action.Steps[0].Placement, false)
+	if err != nil || !done {
+		t.Fatalf("planner did not abandon conflicting unload cleanly: done=%v err=%v", done, err)
+	}
+	if loads := h.loadTargets(); len(loads) != 0 {
+		t.Fatalf("planner guard crossed the node command boundary: %v", loads)
+	}
+}
+
+func TestDispatchSwitchRetargetsWhenOriginalWorkloadFinishedElsewhere(t *testing.T) {
+	h := newColdDispatchHarness(t)
+	ctx := context.Background()
+	target := h.manager.targetByID("usb-worker-70b54c-llm-gpu0")
+	now := time.Now().UTC()
+	finished := now
+	if _, _, err := h.store.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: "served-elsewhere", Adapter: "llamacpp", Payload: json.RawMessage(`{"model":"qwen3.8_4b"}`)}, Status: domain.WorkloadSucceeded, CreatedAt: now.Add(-time.Second), FinishedAt: &finished}); err != nil {
+		t.Fatal(err)
+	}
+	waiting, _, err := h.store.CreateWorkload(ctx, &domain.Workload{Request: domain.WorkloadRequest{ID: "still-waiting", Adapter: "llamacpp", Payload: json.RawMessage(`{"model":"qwen3.8_4b"}`)}, Status: domain.WorkloadQueued, CreatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := h.manager.nextDispatchSwitchWorkload(ctx, target, "qwen3.8_4b", "served-elsewhere")
+	if err != nil || replacement == nil || replacement.Request.ID != waiting.Request.ID {
+		t.Fatalf("switch abandoned model backlog with a replacement waiting: row=%+v err=%v", replacement, err)
 	}
 }
 
