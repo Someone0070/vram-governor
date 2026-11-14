@@ -321,13 +321,13 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 			queuedModels[req.Model]++
 		}
 	}
-	sort.SliceStable(queue, func(i, j int) bool {
-		left, right := effectiveWorkloadPriority(queue[i]), effectiveWorkloadPriority(queue[j])
-		if left != right {
-			return left > right
+	running := make(map[string]int)
+	for _, w := range rows {
+		if w != nil && w.Request.Adapter == "llamacpp" && w.Status == domain.WorkloadRunning {
+			running[simpleLLMClient(w)]++
 		}
-		return queue[i].CreatedAt.Before(queue[j].CreatedAt)
-	})
+	}
+	queue = fairSimpleLLMOrder(queue, running)
 	for _, w := range queue {
 		// Simple mode intentionally adopts queued and waiting rows left by the
 		// legacy scheduler. Their originating HTTP connection may predate this
@@ -694,4 +694,77 @@ func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target 
 		}
 	}
 	return persisted, err
+}
+
+// simpleLLMClient is the fairness key: the owner, else the principal.
+func simpleLLMClient(w *domain.Workload) string {
+	if w.Request.OwnerID != "" {
+		return w.Request.OwnerID
+	}
+	return w.Request.PrincipalID
+}
+
+// fairSimpleLLMOrder interleaves clients so a one-off request is not starved by
+// another client's bulk backlog (a single calliope-farm request waited 15 min
+// behind a busy client's queue for the same, already loaded model, 2026-11-14).
+// The next position goes to the client with the fewest jobs running plus
+// already placed earlier in this order; ties go to the higher-priority, then
+// older, head job. Within one client, priority then age decide as before.
+func fairSimpleLLMOrder(queue []*domain.Workload, running map[string]int) []*domain.Workload {
+	byClient := make(map[string][]*domain.Workload)
+	clients := make([]string, 0)
+	for _, w := range queue {
+		client := simpleLLMClient(w)
+		if _, seen := byClient[client]; !seen {
+			clients = append(clients, client)
+		}
+		byClient[client] = append(byClient[client], w)
+	}
+	for _, client := range clients {
+		jobs := byClient[client]
+		sort.SliceStable(jobs, func(i, j int) bool {
+			left, right := effectiveWorkloadPriority(jobs[i]), effectiveWorkloadPriority(jobs[j])
+			if left != right {
+				return left > right
+			}
+			return jobs[i].CreatedAt.Before(jobs[j].CreatedAt)
+		})
+	}
+	load := make(map[string]int, len(clients))
+	for _, client := range clients {
+		load[client] = running[client]
+	}
+	ordered := make([]*domain.Workload, 0, len(queue))
+	for len(ordered) < len(queue) {
+		best := ""
+		for _, client := range clients {
+			if len(byClient[client]) == 0 {
+				continue
+			}
+			if best == "" {
+				best = client
+				continue
+			}
+			if load[client] != load[best] {
+				if load[client] < load[best] {
+					best = client
+				}
+				continue
+			}
+			head, bestHead := byClient[client][0], byClient[best][0]
+			if p, q := effectiveWorkloadPriority(head), effectiveWorkloadPriority(bestHead); p != q {
+				if p > q {
+					best = client
+				}
+				continue
+			}
+			if head.CreatedAt.Before(bestHead.CreatedAt) {
+				best = client
+			}
+		}
+		ordered = append(ordered, byClient[best][0])
+		byClient[best] = byClient[best][1:]
+		load[best]++
+	}
+	return ordered
 }
