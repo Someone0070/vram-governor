@@ -262,6 +262,15 @@ func (m *Manager) restorePlannerActions(ctx context.Context) {
 	}
 }
 func (m *Manager) acceptPlannerDecision(ctx context.Context, backing store.PlannerStore, d store.PlannerDecision, s planner.Snapshot) error {
+	if m.simpleLLMEnabled() {
+		for _, hold := range d.Plan.Holds {
+			if hold.Placement.RuntimeClass == "" {
+				// Simple mode leaves llama.cpp placement and model swapping to
+				// the advertised routers. Runtime-class planners remain active.
+				return nil
+			}
+		}
+	}
 	// A stale decision cannot bypass failed-option exclusion.
 	m.planner.mu.Lock()
 	blocked := false
@@ -573,17 +582,21 @@ func (m *Manager) advancePlannerActions(ctx context.Context) (bool, error) {
 		return true, m.rollbackPlannerAction(ctx, &a, "planner switched to shadow")
 	}
 	var done bool
-	switch step.Kind {
-	case "park":
-		done, err = m.parkPlannerPlacement(ctx, &a, step.Placement)
-	case "unload":
-		done, err = m.plannerResidencyStep(ctx, &a, step.Placement, false)
-	case "load":
-		done, err = m.plannerResidencyStep(ctx, &a, step.Placement, true)
-	case "resume":
-		done, err = m.plannerResumeStep(ctx, a, step.Placement)
-	default:
-		err = fmt.Errorf("unknown planner step %q", step.Kind)
+	if m.simpleLLMEnabled() && step.Placement.RuntimeClass == "" {
+		done = true
+	} else {
+		switch step.Kind {
+		case "park":
+			done, err = m.parkPlannerPlacement(ctx, &a, step.Placement)
+		case "unload":
+			done, err = m.plannerResidencyStep(ctx, &a, step.Placement, false)
+		case "load":
+			done, err = m.plannerResidencyStep(ctx, &a, step.Placement, true)
+		case "resume":
+			done, err = m.plannerResumeStep(ctx, a, step.Placement)
+		default:
+			err = fmt.Errorf("unknown planner step %q", step.Kind)
+		}
 	}
 	if err != nil {
 		if ctx.Err() != nil {

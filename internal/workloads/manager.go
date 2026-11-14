@@ -25,6 +25,8 @@ import (
 )
 
 type Manager struct {
+	llmScheduler                string
+	simpleLLM                   simpleLLMState
 	dispatchActorConfig         DispatchActorConfig
 	dispatchActorRoutes         map[string]struct{}
 	dispatchActors              map[string]*acceleratorDispatcher
@@ -348,6 +350,8 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 		runtimeProfileNodeEpochs: make(map[string]uint64), runtimeProfileCardEpochs: make(map[string]uint64),
 		defaultMaxAcceleratorsPerModel: 1,
 		modelCapacityPolicies:          make(map[string]int),
+		llmScheduler:                   LLMSchedulerLegacy,
+		simpleLLM:                      newSimpleLLMState(),
 		acceleratorReservations:        make(map[string]store.AcceleratorReservation),
 		recoveryWake:                   make(chan struct{}, 1),
 	}
@@ -1769,7 +1773,7 @@ func (m *Manager) RegisterTarget(target Target) {
 	if target.QueueRunning > 0 {
 		m.noteRuntimeCacheWork(target)
 	}
-	if registrationCtx != nil {
+	if registrationCtx != nil && !(target.Adapter == "llamacpp" && m.simpleLLMEnabled()) {
 		// Establish the durable resource row synchronously for a newly
 		// discovered target; transition recovery itself remains owned by the
 		// retrying recovery loop below.
@@ -1817,6 +1821,7 @@ func (m *Manager) RegisterTarget(target Target) {
 		}
 	}
 	m.ensureDispatchActor(target)
+	m.observeSimpleLLMTarget(target)
 	m.signal()
 }
 
@@ -3440,7 +3445,10 @@ func (m *Manager) Start(ctx context.Context) {
 				m.redriveCancellation(recoveryCtx, w)
 				continue
 			}
-			if m.cancelOrphanedOpenAI(recoveryCtx, w) {
+			// Simple llama.cpp scheduling adopts legacy queued/waiting rows across
+			// controller restarts; the router request has not started yet and can be
+			// safely issued by this process.
+			if !m.simpleLLMWorkload(w) && m.cancelOrphanedOpenAI(recoveryCtx, w) {
 				continue
 			}
 			if w.Status != domain.WorkloadRunning {
@@ -4480,6 +4488,8 @@ func (m *Manager) residencyRecoveryLoop(ctx context.Context) {
 func (m *Manager) loop(ctx context.Context) {
 	ticker := time.NewTicker(runtimeFailureProbeCadence)
 	defer ticker.Stop()
+	simpleTicker := time.NewTicker(250 * time.Millisecond)
+	defer simpleTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -4495,6 +4505,10 @@ func (m *Manager) loop(ctx context.Context) {
 			m.reconcile(ctx)
 			m.reconcileResidency(ctx)
 			m.startRouteStallCheck(ctx, time.Now())
+		case <-simpleTicker.C:
+			if m.simpleLLMEnabled() {
+				m.reconcile(ctx)
+			}
 		case <-m.kick:
 			m.reconcile(ctx)
 		}
@@ -5157,11 +5171,14 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 	defer m.admissionEFT.Store(nil)
 	phaseStarted = time.Now()
 	for _, w := range rows {
-		m.syncDispatchArrival(ctx, w)
+		if !m.simpleLLMWorkload(w) {
+			m.syncDispatchArrival(ctx, w)
+		}
 		m.redriveCancellation(ctx, w)
 	}
 	m.reconcileRunningNodeLoss(ctx, rows)
 	m.reconcileRunningGhosts(ctx, rows, time.Now())
+	m.reconcileSimpleLLM(ctx, rows)
 	recoveryDuration = time.Since(phaseStarted)
 	phaseStarted = time.Now()
 	agedForFairShare := make(map[string]bool)
@@ -5196,6 +5213,9 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 			continue
 		}
 		if w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting {
+			continue
+		}
+		if m.simpleLLMWorkload(w) {
 			continue
 		}
 		waiting++
@@ -8996,6 +9016,9 @@ func (m *Manager) expirePendingStream(id string, pending *pendingStream) {
 		return
 	}
 	m.fail(ctx, w, "stream client did not attach within 5 seconds")
+	if pending.reservation == nil {
+		m.simpleLLMRelease(id)
+	}
 	m.signal()
 }
 
@@ -10890,6 +10913,22 @@ func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) er
 	defer stopClientCancellation()
 
 	segment := streamSegment{ctx: pending.ctx, target: pending.target, reservation: pending.reservation}
+	if pending.reservation == nil && m.simpleLLMEnabled() {
+		for {
+			row, streamErr := m.executeSimpleLLMStream(segment.ctx, id, segment.target, session)
+			if !errors.Is(streamErr, errStreamRetry) {
+				return row, streamErr
+			}
+			select {
+			case segment = <-session.segments:
+			case <-ctx.Done():
+				if current, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id); getErr == nil {
+					_ = m.cancelDisconnectedStream(context.WithoutCancel(ctx), current)
+				}
+				return row, ctx.Err()
+			}
+		}
+	}
 	for {
 		row, streamErr := m.executeStreamSegment(segment.ctx, id, segment.target, segment.reservation, session)
 		if !errors.Is(streamErr, errStreamPreempted) && !errors.Is(streamErr, errStreamRetry) {
@@ -12880,6 +12919,9 @@ func (m *Manager) CancelWithReason(ctx context.Context, id, ownerID string, admi
 	m.mu.Unlock()
 	if pending != nil {
 		m.signal()
+	}
+	if m.simpleLLMEnabled() && w.Request.Adapter == "llamacpp" {
+		m.simpleLLMRelease(id)
 	}
 	return err
 }

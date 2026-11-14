@@ -1,0 +1,697 @@
+package workloads
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"vram-governor/internal/domain"
+)
+
+const (
+	LLMSchedulerLegacy = "legacy"
+	LLMSchedulerSimple = "simple"
+
+	simpleLLMRouteCooldown  = 30 * time.Second
+	simpleLLMRequestTimeout = 10 * time.Minute
+	simpleLLMMaxAttempts    = 3
+)
+
+type simpleLLMRouteState struct {
+	currentModel  string
+	inFlight      int
+	contextTokens int
+	failedUntil   map[string]time.Time
+}
+
+type simpleLLMAssignment struct {
+	routeID       string
+	model         string
+	contextTokens int
+}
+
+type simpleLLMState struct {
+	mu      sync.Mutex
+	routes  map[string]*simpleLLMRouteState
+	running map[string]simpleLLMAssignment
+}
+
+func newSimpleLLMState() simpleLLMState {
+	return simpleLLMState{routes: make(map[string]*simpleLLMRouteState), running: make(map[string]simpleLLMAssignment)}
+}
+
+// SetLLMScheduler changes only llama.cpp admission. Every other adapter keeps
+// using the legacy placement, residency, lease and execution path.
+func (m *Manager) SetLLMScheduler(mode string) {
+	if mode == "" {
+		mode = LLMSchedulerLegacy
+	}
+	if mode != LLMSchedulerLegacy && mode != LLMSchedulerSimple {
+		mode = LLMSchedulerLegacy
+	}
+	m.mu.Lock()
+	m.llmScheduler = mode
+	m.mu.Unlock()
+	m.signal()
+}
+
+func (m *Manager) simpleLLMEnabled() bool {
+	m.mu.RLock()
+	enabled := m.llmScheduler == LLMSchedulerSimple
+	m.mu.RUnlock()
+	return enabled
+}
+
+func (m *Manager) simpleLLMWorkload(w *domain.Workload) bool {
+	return w != nil && w.Request.Adapter == "llamacpp" && m.simpleLLMEnabled()
+}
+
+func advertisedSimpleModel(target Target) string {
+	models := append([]string(nil), target.ResidentModels...)
+	sort.Strings(models)
+	if len(models) > 0 {
+		return models[0]
+	}
+	return ""
+}
+
+func (m *Manager) observeSimpleLLMTarget(target Target) {
+	if target.Adapter != "llamacpp" || !m.simpleLLMEnabled() {
+		return
+	}
+	m.simpleLLM.mu.Lock()
+	state := m.simpleLLM.routes[target.ID]
+	if state == nil {
+		state = &simpleLLMRouteState{failedUntil: make(map[string]time.Time)}
+		m.simpleLLM.routes[target.ID] = state
+	}
+	if state.inFlight == 0 {
+		if advertised := advertisedSimpleModel(target); advertised != "" {
+			state.currentModel = advertised
+		}
+	}
+	m.simpleLLM.mu.Unlock()
+}
+
+func simpleLLMSlots(target Target, model string) int {
+	if pool, ok := modelPool(target, model); ok && pool.Slots > 0 {
+		return pool.Slots
+	}
+	return 1
+}
+
+func simpleLLMContextLimit(target Target, model string) int {
+	if pool, ok := modelPool(target, model); ok {
+		return pool.MaxRequestTokens
+	}
+	return target.ContextLimit
+}
+
+func simpleLLMTargetFits(target Target, req Requirements) bool {
+	if pool, ok := modelPool(target, req.Model); ok {
+		if req.ContextTokens > pool.MaxRequestTokens || req.ContextTokens > pool.PoolTokens {
+			return false
+		}
+		return !req.ImageInput || pool.Vision == nil || *pool.Vision
+	}
+	return target.ContextLimit > 0 && req.ContextTokens <= target.ContextLimit
+}
+
+func (m *Manager) simpleLLMNodeConnected(ctx context.Context, target Target) bool {
+	if m.nodes == nil {
+		return true
+	}
+	nodes, err := m.nodes.ListNodes(ctx)
+	if err != nil {
+		return false
+	}
+	for _, node := range nodes {
+		match := target.NodeID != "" && node.ID == target.NodeID
+		if !match {
+			for _, accelerator := range node.Accelerators {
+				if target.AcceleratorID != "" && accelerator.ID == target.AcceleratorID {
+					match = true
+					break
+				}
+			}
+		}
+		if match {
+			return node.Observed.Connectivity == domain.ConnectivityConnected
+		}
+	}
+	return false
+}
+
+type simpleLLMCandidate struct {
+	target Target
+	slots  int
+}
+
+func (m *Manager) simpleLLMCandidates(ctx context.Context, w *domain.Workload, req Requirements) ([]simpleLLMCandidate, bool) {
+	m.mu.RLock()
+	targets := make([]Target, 0, len(m.targets))
+	for _, target := range m.targets {
+		targets = append(targets, target)
+	}
+	m.mu.RUnlock()
+	boundTarget := ""
+	if w.Request.PlacementPolicy == domain.PlacementSticky {
+		boundTarget = m.boundTarget(ctx, w.Request)
+	}
+	possible, contextFit := 0, 0
+	candidates := make([]simpleLLMCandidate, 0, len(targets))
+	for _, target := range targets {
+		if target.Adapter != "llamacpp" || !target.Enabled || target.Quarantined || target.ModelQuarantines[req.Model] != "" {
+			continue
+		}
+		if w.Request.PinnedTargetID != "" && target.ID != w.Request.PinnedTargetID || boundTarget != "" && target.ID != boundTarget {
+			continue
+		}
+		if target.Cloud && w.Request.Egress == domain.EgressLocalOnly || req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
+			continue
+		}
+		if !containsString(target.Models, req.Model) || !m.simpleLLMNodeConnected(ctx, target) || m.CalibrationActive(target.NodeID) {
+			continue
+		}
+		possible++
+		if !simpleLLMTargetFits(target, req) {
+			continue
+		}
+		contextFit++
+		candidates = append(candidates, simpleLLMCandidate{target: target, slots: simpleLLMSlots(target, req.Model)})
+	}
+	return candidates, possible > 0 && contextFit == 0
+}
+
+func simpleLLMAccelerators(target Target) int { return 1 + len(target.CompanionAcceleratorIDs) }
+
+func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, candidates []simpleLLMCandidate, queued map[string]int, now time.Time) (Target, int, bool) {
+	m.simpleLLM.mu.Lock()
+	defer m.simpleLLM.mu.Unlock()
+	if _, exists := m.simpleLLM.running[w.Request.ID]; exists {
+		return Target{}, 0, false
+	}
+	type ranked struct {
+		candidate simpleLLMCandidate
+		class     int
+		orphaned  bool
+		inFlight  int
+	}
+	eligible := make([]ranked, 0, len(candidates))
+	for _, candidate := range candidates {
+		state := m.simpleLLM.routes[candidate.target.ID]
+		if state == nil {
+			state = &simpleLLMRouteState{currentModel: advertisedSimpleModel(candidate.target), failedUntil: make(map[string]time.Time)}
+			m.simpleLLM.routes[candidate.target.ID] = state
+		}
+		if until := state.failedUntil[req.Model]; until.After(now) {
+			continue
+		}
+		if state.inFlight > 0 && state.currentModel != req.Model {
+			continue
+		}
+		pool, pooled := modelPool(candidate.target, req.Model)
+		if pooled && state.currentModel == req.Model && state.contextTokens+req.ContextTokens > pool.PoolTokens {
+			continue
+		}
+		class := 0
+		switch {
+		case state.currentModel == req.Model && state.inFlight < candidate.slots:
+			class = 1
+		case state.inFlight == 0:
+			class = 2
+		default:
+			continue
+		}
+		eligible = append(eligible, ranked{candidate: candidate, class: class, orphaned: state.currentModel == "" || queued[state.currentModel] == 0, inFlight: state.inFlight})
+	}
+	if len(eligible) == 0 {
+		return Target{}, 0, false
+	}
+	sort.Slice(eligible, func(i, j int) bool {
+		left, right := eligible[i], eligible[j]
+		if left.class != right.class {
+			return left.class < right.class
+		}
+		if left.class == 2 && left.orphaned != right.orphaned {
+			return left.orphaned
+		}
+		if n, other := simpleLLMAccelerators(left.candidate.target), simpleLLMAccelerators(right.candidate.target); n != other {
+			return n < other
+		}
+		if left.inFlight != right.inFlight {
+			return left.inFlight < right.inFlight
+		}
+		return left.candidate.target.ID < right.candidate.target.ID
+	})
+	chosen := eligible[0].candidate
+	state := m.simpleLLM.routes[chosen.target.ID]
+	state.currentModel = req.Model
+	state.inFlight++
+	state.contextTokens += req.ContextTokens
+	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, contextTokens: req.ContextTokens}
+	return chosen.target, chosen.slots, true
+}
+
+func (m *Manager) simpleLLMRelease(id string) {
+	m.simpleLLM.mu.Lock()
+	assignment, exists := m.simpleLLM.running[id]
+	if exists {
+		delete(m.simpleLLM.running, id)
+		if state := m.simpleLLM.routes[assignment.routeID]; state != nil {
+			state.inFlight = max(0, state.inFlight-1)
+			state.contextTokens = max(0, state.contextTokens-assignment.contextTokens)
+		}
+	}
+	m.simpleLLM.mu.Unlock()
+	if exists {
+		m.signal()
+	}
+}
+
+func (m *Manager) simpleLLMCooldown(targetID, model string) {
+	m.simpleLLM.mu.Lock()
+	state := m.simpleLLM.routes[targetID]
+	if state == nil {
+		state = &simpleLLMRouteState{failedUntil: make(map[string]time.Time)}
+		m.simpleLLM.routes[targetID] = state
+	}
+	if state.failedUntil == nil {
+		state.failedUntil = make(map[string]time.Time)
+	}
+	state.failedUntil[model] = time.Now().Add(simpleLLMRouteCooldown)
+	m.simpleLLM.mu.Unlock()
+}
+
+func (m *Manager) simpleLLMWaiting(ctx context.Context, w *domain.Workload, blocker string, permanent bool) {
+	if permanent {
+		m.fail(ctx, w, blocker)
+		return
+	}
+	if w.Status == domain.WorkloadWaiting && w.Decision.Blocker == blocker {
+		return
+	}
+	w.Status = domain.WorkloadWaiting
+	w.Decision = domain.AdmissionDecision{Admitted: false, Blocker: blocker, Confidence: .9}
+	w.UpdatedAt = time.Now().UTC()
+	_, _ = m.replaceWorkloadCAS(ctx, w, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting), "")
+}
+
+func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workload) {
+	if !m.simpleLLMEnabled() || m.draining.Load() {
+		return
+	}
+	queue := make([]*domain.Workload, 0)
+	queuedModels := make(map[string]int)
+	m.mu.RLock()
+	adapter := m.adapters["llamacpp"]
+	m.mu.RUnlock()
+	if adapter == nil {
+		return
+	}
+	for _, w := range rows {
+		if w == nil || w.Request.Adapter != "llamacpp" || w.CancellationOwner != "" || w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting {
+			continue
+		}
+		queue = append(queue, w)
+		if req, err := adapter.Requirements(ctx, w.Request); err == nil {
+			queuedModels[req.Model]++
+		}
+	}
+	sort.SliceStable(queue, func(i, j int) bool {
+		left, right := effectiveWorkloadPriority(queue[i]), effectiveWorkloadPriority(queue[j])
+		if left != right {
+			return left > right
+		}
+		return queue[i].CreatedAt.Before(queue[j].CreatedAt)
+	})
+	for _, w := range queue {
+		// Simple mode intentionally adopts queued and waiting rows left by the
+		// legacy scheduler. Their originating HTTP connection may predate this
+		// controller process, so the legacy orphan cleanup must not discard them.
+		if m.edgeAwaitingAttachment(w) {
+			continue
+		}
+		if blocker, _ := m.dependencyBlocker(ctx, w); blocker != "" {
+			m.simpleLLMWaiting(ctx, w, blocker, false)
+			continue
+		}
+		if w.Request.Deadline != nil && !w.Request.Deadline.After(time.Now()) {
+			m.simpleLLMWaiting(ctx, w, "deadline has expired", true)
+			continue
+		}
+		if w.Request.ConcurrencyLimit > 0 && m.principalActiveCount(ctx, w.Request.PrincipalID, w.Request.ID) >= w.Request.ConcurrencyLimit {
+			m.simpleLLMWaiting(ctx, w, fmt.Sprintf("principal concurrency limit %d reached", w.Request.ConcurrencyLimit), false)
+			continue
+		}
+		req, err := adapter.Requirements(ctx, w.Request)
+		if err != nil {
+			m.fail(ctx, w, err.Error())
+			continue
+		}
+		candidates, contextTooLarge := m.simpleLLMCandidates(ctx, w, req)
+		target, slots, claimed := m.claimSimpleLLMRoute(w, req, candidates, queuedModels, time.Now())
+		if !claimed {
+			blocker := "no eligible simple llama.cpp route"
+			if contextTooLarge {
+				blocker = fmt.Sprintf("request context %d exceeds every eligible route for %s", req.ContextTokens, req.Model)
+			}
+			m.simpleLLMWaiting(ctx, w, blocker, contextTooLarge)
+			continue
+		}
+		if !m.admitSimpleLLM(ctx, w, adapter, req, target, slots) {
+			m.simpleLLMRelease(w.Request.ID)
+		}
+	}
+}
+
+func (m *Manager) admitSimpleLLM(ctx context.Context, w *domain.Workload, adapter Adapter, req Requirements, target Target, slots int) bool {
+	plan, err := m.prepareExecutionPlan(adapter, w, target)
+	if err != nil {
+		m.fail(ctx, w, err.Error())
+		return false
+	}
+	plan.Model = req.Model
+	plan.ResidencyTransitionIDs = nil
+	plan.SessionCheckpointable = false
+	now := time.Now().UTC()
+	w.Status = domain.WorkloadRunning
+	w.StartedAt = &now
+	w.FinishedAt = nil
+	w.ExecutionAttempts++
+	w.Plan = plan
+	w.Execution = nil
+	w.Error = ""
+	w.Decision = domain.AdmissionDecision{Admitted: true, Confidence: .9, TargetID: target.ID, AcceleratorID: target.AcceleratorID, ContextLimit: simpleLLMContextLimit(target, req.Model), TargetSlots: slots, CapacitySource: target.CapacitySource, CapacityVerified: target.CapacityVerified, SessionCheckpointable: false}
+	w.UpdatedAt = now
+	updated, err := m.replaceWorkloadCAS(ctx, w, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting), "")
+	if err != nil {
+		return false
+	}
+	w = updated
+	m.recordTraceAdmission(ctx, w, target)
+	m.audit(ctx, w.Request.OwnerID, w.Request.ID, "workload.admitted", "info", w.Decision)
+	if w.Request.Notifications.OnStart {
+		m.enqueueNotification(ctx, w, "workload.started")
+	}
+	m.lifecycleMu.Lock()
+	parent := m.managerCtx
+	closed := m.lifecycleClosed
+	m.lifecycleMu.Unlock()
+	if closed {
+		return false
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(parent, simpleLLMRequestTimeout)
+	m.mu.Lock()
+	m.cancels[w.Request.ID] = cancel
+	if w.Request.InteractiveStream {
+		if session := m.streamSessions[w.Request.ID]; session != nil {
+			select {
+			case session.segments <- streamSegment{ctx: runCtx, target: target}:
+				m.mu.Unlock()
+				return true
+			default:
+				m.mu.Unlock()
+				cancel()
+				return false
+			}
+		}
+		pending := &pendingStream{ctx: runCtx, cancel: cancel, target: target, attached: make(chan struct{})}
+		if client, ok := m.streamClients.Load(w.Request.ID); ok {
+			pending.clientCtx = client.(*streamClient).ctx
+		}
+		m.pendingStreams[w.Request.ID] = pending
+		if m.trackAsync() {
+			pending.timer = time.AfterFunc(0, func() {
+				defer pending.timerDone.Do(m.untrackAsync)
+				if pending.waitForAbandonedClient() {
+					m.expirePendingStream(w.Request.ID, pending)
+				}
+			})
+		}
+		m.mu.Unlock()
+		return true
+	}
+	m.mu.Unlock()
+	if !m.trackAsync() {
+		cancel()
+		return false
+	}
+	go func() {
+		defer m.untrackAsync()
+		m.executeSimpleLLM(runCtx, w.Request.ID, target)
+	}()
+	return true
+}
+
+func simpleLLMRetryable(err error) bool {
+	var backend *BackendError
+	return errors.As(err, &backend) && backend.Retryable
+}
+
+func (m *Manager) requeueSimpleLLM(ctx context.Context, w *domain.Workload, target Target, failure error) bool {
+	if w.ExecutionAttempts >= simpleLLMMaxAttempts || !simpleLLMRetryable(failure) {
+		return false
+	}
+	m.simpleLLMCooldown(target.ID, workloadModel(w))
+	now := time.Now().UTC()
+	w.Status = domain.WorkloadWaiting
+	w.Decision = domain.AdmissionDecision{Admitted: false, Blocker: "simple llama.cpp route failed; retrying on another route", Confidence: .9}
+	w.Plan = nil
+	w.Execution = nil
+	w.StartedAt = nil
+	w.FinishedAt = nil
+	w.Error = failure.Error()
+	if w.TargetRetryAfter == nil {
+		w.TargetRetryAfter = make(map[string]time.Time)
+	}
+	w.TargetRetryAfter[target.ID] = now.Add(simpleLLMRouteCooldown)
+	w.UpdatedAt = now
+	_, err := m.replaceWorkloadCAS(ctx, w, workloadStatuses(domain.WorkloadRunning), "")
+	return err == nil
+}
+
+func (m *Manager) executeSimpleLLM(ctx context.Context, id string, target Target) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.cancels, id)
+		m.mu.Unlock()
+		m.simpleLLMRelease(id)
+	}()
+	w, err := m.store.GetWorkload(context.WithoutCancel(ctx), id)
+	if err != nil {
+		return
+	}
+	m.mu.RLock()
+	adapter, ok := m.adapters[w.Request.Adapter].(*HTTPAdapter)
+	m.mu.RUnlock()
+	if !ok {
+		m.fail(context.WithoutCancel(ctx), w, "simple llama.cpp scheduler requires the HTTP adapter")
+		return
+	}
+	handle, err := adapter.StartSimpleAsync(ctx, w.Request, w.Plan, target)
+	if err == nil {
+		w.Execution = handle
+		w.UpdatedAt = time.Now().UTC()
+		w, err = m.replaceWorkloadCAS(context.WithoutCancel(ctx), w, workloadStatuses(domain.WorkloadRunning), "")
+	}
+	if err != nil {
+		m.finishSimpleLLMFailure(w, target, err)
+		return
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		obs, observeErr := adapter.Observe(ctx, w.Request, w.Plan, handle, target)
+		if observeErr != nil {
+			_, _, _ = adapter.CollectOutputs(context.WithoutCancel(ctx), w.Request, w.Plan, handle, target)
+			m.finishSimpleLLMFailure(w, target, observeErr)
+			return
+		}
+		latest, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id)
+		if getErr != nil || latest.Status != domain.WorkloadRunning || latest.Plan == nil || w.Plan == nil || latest.Plan.ID != w.Plan.ID {
+			return
+		}
+		w = latest
+		if obs.Status == domain.WorkloadSucceeded {
+			output, refs, collectErr := adapter.CollectOutputs(context.WithoutCancel(ctx), w.Request, w.Plan, handle, target)
+			if collectErr != nil {
+				m.finishSimpleLLMFailure(w, target, collectErr)
+				return
+			}
+			now := time.Now().UTC()
+			w.Status = domain.WorkloadSucceeded
+			w.Progress = 1
+			w.Execution = handle
+			w.InlineOutput = output
+			w.OutputRefs = refs
+			w.Error = ""
+			w.UpdatedAt, w.FinishedAt = now, &now
+			persisted, persistErr := m.replaceWorkloadCAS(context.WithoutCancel(ctx), w, workloadStatuses(domain.WorkloadRunning), "")
+			if persistErr == nil {
+				m.syncPromptMapping(context.Background(), persisted)
+				m.settleWorkloadBudget(context.Background(), persisted)
+				m.recordProviderSuccess(target)
+				m.audit(context.Background(), persisted.Request.OwnerID, id, "workload.succeeded", "info", nil)
+				m.exportResults(persisted)
+				if persisted.Request.Notifications.OnFinish {
+					m.enqueueNotification(context.Background(), persisted, "workload.succeeded")
+				}
+			}
+			return
+		}
+		if obs.Status == domain.WorkloadFailed || obs.Status == domain.WorkloadCancelled {
+			message := obs.Error
+			if message == "" {
+				message = "llama.cpp backend reported " + string(obs.Status)
+			}
+			m.finishSimpleLLMFailure(w, target, errors.New(message))
+			return
+		}
+		select {
+		case <-ctx.Done():
+			if !m.isCancelling(id) {
+				m.finishSimpleLLMFailure(w, target, ctx.Err())
+			}
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *Manager) finishSimpleLLMFailure(w *domain.Workload, target Target, failure error) {
+	if w == nil || failure == nil || m.isCancelling(w.Request.ID) {
+		return
+	}
+	ctx := context.Background()
+	latest, err := m.store.GetWorkload(ctx, w.Request.ID)
+	if err != nil || latest.Status != domain.WorkloadRunning {
+		return
+	}
+	if m.requeueSimpleLLM(ctx, latest, target, failure) {
+		m.signal()
+		return
+	}
+	m.fail(ctx, latest, failure.Error())
+}
+
+func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target Target, session *streamSession) (*domain.Workload, error) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.cancels, id)
+		m.mu.Unlock()
+		m.simpleLLMRelease(id)
+	}()
+	w, err := m.store.GetWorkload(context.WithoutCancel(ctx), id)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	adapter, ok := m.adapters[w.Request.Adapter].(*HTTPAdapter)
+	m.mu.RUnlock()
+	if !ok {
+		return w, errors.New("simple llama.cpp scheduler requires the HTTP adapter")
+	}
+	emit := func(chunk []byte) error {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		session.lastActivity = time.Now()
+		if err := session.emit(chunk); err != nil {
+			if !session.clientDisconnected {
+				session.clientDisconnected = true
+				close(session.clientDone)
+			}
+			return err
+		}
+		if len(chunk) > 0 {
+			session.delivered = true
+			session.segmentDelivered = true
+			session.recordForwardedLocked(chunk)
+			session.transcript = append(session.transcript, chunk...)
+		}
+		return nil
+	}
+	handle, err := adapter.StartSimpleStreamLive(ctx, w.Request, w.Plan, target, emit)
+	if err == nil {
+		w.Execution = handle
+		w.UpdatedAt = time.Now().UTC()
+		w, err = m.replaceWorkloadCAS(context.WithoutCancel(ctx), w, workloadStatuses(domain.WorkloadRunning), "")
+	}
+	if err == nil {
+		for {
+			obs, observeErr := adapter.Observe(ctx, w.Request, w.Plan, handle, target)
+			if observeErr != nil {
+				err = observeErr
+				break
+			}
+			if obs.Status == domain.WorkloadSucceeded {
+				break
+			}
+			if obs.Status == domain.WorkloadFailed || obs.Status == domain.WorkloadCancelled {
+				err = errors.New(obs.Error)
+				break
+			}
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+			case <-time.After(25 * time.Millisecond):
+			}
+			if err != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
+		session.mu.Lock()
+		delivered := session.delivered
+		session.mu.Unlock()
+		if !delivered && m.requeueSimpleLLM(context.Background(), w, target, err) {
+			latest, _ := m.store.GetWorkload(context.Background(), id)
+			return latest, errStreamRetry
+		}
+		if !m.isCancelling(id) {
+			m.fail(context.Background(), w, err.Error())
+		}
+		latest, _ := m.store.GetWorkload(context.Background(), id)
+		return latest, err
+	}
+	latest, err := m.store.GetWorkload(context.Background(), id)
+	if err != nil || latest.Status != domain.WorkloadRunning {
+		return latest, err
+	}
+	now := time.Now().UTC()
+	latest.Status = domain.WorkloadSucceeded
+	latest.Progress = 1
+	latest.Execution = handle
+	latest.InlineOutput = []byte(`{"streamed":true}`)
+	session.mu.Lock()
+	latest.StreamOutput = append([]byte(nil), session.transcript...)
+	if session.partial != nil {
+		if answer, aggregateErr := session.partial.result(); aggregateErr == nil {
+			latest.InlineOutput = answer
+		}
+	}
+	if len(session.responseOutput) > 0 {
+		latest.InlineOutput = combinedResponseOutput(session.responseOutput, session.partial)
+	}
+	session.mu.Unlock()
+	latest.Error = ""
+	latest.UpdatedAt, latest.FinishedAt = now, &now
+	persisted, err := m.replaceWorkloadCAS(context.Background(), latest, workloadStatuses(domain.WorkloadRunning), "")
+	if err == nil {
+		m.syncPromptMapping(context.Background(), persisted)
+		m.settleWorkloadBudget(context.Background(), persisted)
+		m.recordProviderSuccess(target)
+		m.audit(context.Background(), persisted.Request.OwnerID, id, "workload.succeeded", "info", map[string]bool{"streamed": true})
+		if persisted.Request.Notifications.OnFinish {
+			m.enqueueNotification(context.Background(), persisted, "workload.succeeded")
+		}
+	}
+	return persisted, err
+}

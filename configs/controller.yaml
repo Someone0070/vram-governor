@@ -1,6 +1,7 @@
 # VRAM Governor controller config. Development defaults are explicit.
 listen_addr: ":8080"
 log_level: "info"
+llm_scheduler: simple
 production: false
 tls_cert_file: ""
 tls_key_file: ""

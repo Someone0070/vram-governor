@@ -214,6 +214,10 @@ func (m *Manager) dispatchLeaseLimit(ctx context.Context, targetID string, slots
 
 func (m *Manager) ensureDispatchActor(target Target) {
 	m.mu.Lock()
+	if m.llmScheduler == LLMSchedulerSimple && target.Adapter == "llamacpp" {
+		m.mu.Unlock()
+		return
+	}
 	if !m.dispatchActorConfig.Enabled || m.dispatchActorRoutes == nil {
 		m.mu.Unlock()
 		return
