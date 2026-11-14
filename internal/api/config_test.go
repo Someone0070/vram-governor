@@ -38,6 +38,26 @@ func TestSampleControllerConfigParsesResidencyPolicy(t *testing.T) {
 	if !config.Auth.OpenLANAPI {
 		t.Fatal("sample controller config should enable auth.open_lan_api")
 	}
+	if config.LLMScheduler != "simple" {
+		t.Fatalf("sample controller config should select simple LLM scheduling, got %q", config.LLMScheduler)
+	}
+}
+
+func TestLLMSchedulerConfigDefaultsLegacyAndValidates(t *testing.T) {
+	config, err := LoadConfig(writeConfig(t, "auth:\n  credentials: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.LLMScheduler != "legacy" {
+		t.Fatalf("omitted llm_scheduler must default to legacy, got %q", config.LLMScheduler)
+	}
+	config, err = LoadConfig(writeConfig(t, "llm_scheduler: simple\nauth:\n  credentials: []\n"))
+	if err != nil || config.LLMScheduler != "simple" {
+		t.Fatalf("simple llm_scheduler was not accepted: config=%+v err=%v", config, err)
+	}
+	if _, err = LoadConfig(writeConfig(t, "llm_scheduler: experimental\nauth:\n  credentials: []\n")); err == nil || !strings.Contains(err.Error(), "llm_scheduler") {
+		t.Fatalf("unknown llm_scheduler was accepted: %v", err)
+	}
 }
 
 func TestOpenLANAPIDefaultsFalseWhenOmitted(t *testing.T) {

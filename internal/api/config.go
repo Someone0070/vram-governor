@@ -53,7 +53,10 @@ func (c *WorkloadRetentionConfig) UnmarshalYAML(node *yaml.Node) error {
 
 // Config is the controller's configuration file shape (configs/controller.yaml).
 type Config struct {
-	NodeJoin struct {
+	// LLMScheduler selects the controller path for llama.cpp workloads only.
+	// The zero value is normalized to legacy for upgrade compatibility.
+	LLMScheduler string `yaml:"llm_scheduler"`
+	NodeJoin     struct {
 		PublicBaseURL string `yaml:"public_base_url"`
 	} `yaml:"node_join"`
 	Alerts struct {
@@ -244,6 +247,12 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
+	}
+	if c.LLMScheduler == "" {
+		c.LLMScheduler = "legacy"
+	}
+	if c.LLMScheduler != "legacy" && c.LLMScheduler != "simple" {
+		return nil, fmt.Errorf("llm_scheduler must be simple or legacy")
 	}
 	if c.Liveness.HeartbeatIntervalSeconds == 0 {
 		c.Liveness.HeartbeatIntervalSeconds = 2

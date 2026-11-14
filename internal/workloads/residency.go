@@ -556,6 +556,9 @@ func (m *Manager) hasFencedHotTransition(ctx context.Context, target Target, mod
 }
 
 func (m *Manager) observeTargetResidencyLocked(ctx context.Context, target Target) bool {
+	if target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+		return true
+	}
 	if !target.SupportsModelLifecycle {
 		return true
 	}
@@ -1755,6 +1758,9 @@ func demandLoadKey(workloadID, targetID, model, requestKey string, lease *domain
 }
 
 func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleAdapter, target Target, model string, to domain.ResidencyTier, reason, actor, workloadID, idempotencyKey string, lease *domain.AcceleratorLease) (*domain.ResidencyTransition, error) {
+	if target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+		return nil, fmt.Errorf("llama.cpp residency transitions are disabled by llm_scheduler=simple")
+	}
 	if to == domain.ResidencyHotVRAM {
 		m.mu.RLock()
 		blocked := m.instanceTargetBlockerLocked(target)
@@ -2596,6 +2602,9 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 	ctx = m.withWorkloadSnapshot(ctx)
 	for _, residency := range rows {
 		target := m.targetByID(residency.TargetID)
+		if target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+			continue
+		}
 		if target.ID != "" && !hasExact(target.Models, residency.Model) {
 			if err := m.reconcileUnservedResidency(ctx, target, residency); err != nil {
 				m.log.Warn("reconcile unserved model residency", "target", target.ID, "model", residency.Model, "err", err)
@@ -2621,6 +2630,9 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 			continue
 		}
 		target := m.targetByID(residency.TargetID)
+		if target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+			continue
+		}
 		if target.ID != "" && !hasExact(target.Models, residency.Model) {
 			continue
 		}
@@ -2872,6 +2884,9 @@ func (m *Manager) recoverRegisteredResidencyTransitions(ctx context.Context) {
 		}
 	}
 	for targetID, transitions := range byTarget {
+		if target := m.targetByID(targetID); target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+			continue
+		}
 		m.recoverResidencyTransitionRows(ctx, targetID, transitions)
 	}
 }
@@ -2891,6 +2906,9 @@ func (m *Manager) recoverPendingResidencyObservations(ctx context.Context) {
 	for _, observation := range pending {
 		if ctx.Err() != nil {
 			return
+		}
+		if observation.target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+			continue
 		}
 		if !m.observeTargetResidency(ctx, observation.target) {
 			continue
@@ -2915,6 +2933,9 @@ func (m *Manager) recoverActorManagedResidencyTransitionsForTarget(ctx context.C
 }
 
 func (m *Manager) recoverResidencyTransitionsForTargetMode(ctx context.Context, targetID string, actorRecovery bool) {
+	if target := m.targetByID(targetID); target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+		return
+	}
 	rows, err := m.store.ListRecoverableResidencyTransitions(ctx, targetID)
 	if err != nil {
 		return

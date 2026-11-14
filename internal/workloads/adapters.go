@@ -896,6 +896,17 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 // an immediate, bounded fallback decision. Streaming requests use
 // StartStream and preserve client backpressure directly.
 func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target) (*domain.ExecutionHandle, error) {
+	return a.startAsync(ctx, req, plan, target, true)
+}
+
+// StartSimpleAsync uses the ordinary llama.cpp request path without attaching
+// checkpoint or slot ownership. The simple scheduler deliberately delegates
+// model loading and eviction to the router.
+func (a *HTTPAdapter) StartSimpleAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target) (*domain.ExecutionHandle, error) {
+	return a.startAsync(ctx, req, plan, target, false)
+}
+
+func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, checkpoint bool) (*domain.ExecutionHandle, error) {
 	if a.kind != "llama" {
 		return nil, ErrUnsupported
 	}
@@ -974,7 +985,9 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 		a.runMu.Unlock()
 	}()
 	h := &domain.ExecutionHandle{ExternalID: id, StartedAt: startedAt.wall.UTC()}
-	a.recordCheckpointExecution(h, req, plan, target)
+	if checkpoint {
+		a.recordCheckpointExecution(h, req, plan, target)
+	}
 	return h, nil
 }
 
@@ -1137,6 +1150,16 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 // StartStream method intentionally keeps its blocking contract for callers
 // that consume a stream directly.
 func (a *HTTPAdapter) StartStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error) (*domain.ExecutionHandle, error) {
+	return a.startStreamLive(ctx, req, plan, target, emit, true)
+}
+
+// StartSimpleStreamLive preserves the legacy OpenAI streaming transport while
+// omitting every checkpoint/slot binding in simple scheduler mode.
+func (a *HTTPAdapter) StartSimpleStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error) (*domain.ExecutionHandle, error) {
+	return a.startStreamLive(ctx, req, plan, target, emit, false)
+}
+
+func (a *HTTPAdapter) startStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error, checkpoint bool) (*domain.ExecutionHandle, error) {
 	if a.kind != "llama" && a.kind != "openrouter" {
 		return nil, ErrUnsupported
 	}
@@ -1165,7 +1188,7 @@ func (a *HTTPAdapter) StartStreamLive(ctx context.Context, req domain.WorkloadRe
 	if err != nil {
 		return nil, err
 	}
-	return a.startLiveStream(ctx, req, plan, target, payload, emit, nil, -1, "", nil)
+	return a.startLiveStreamMode(ctx, req, plan, target, payload, emit, nil, -1, "", nil, checkpoint)
 }
 
 // StartStreamWithLease reserves the exact router slot before opening the
@@ -1314,7 +1337,7 @@ func (a *HTTPAdapter) StartStreamWithLease(ctx context.Context, req domain.Workl
 	if err != nil {
 		return nil, rollbackSlot(err)
 	}
-	h, err := a.startLiveStream(ctx, req, plan, target, payload, emit, nil, slotID, command.ConversationID, nil)
+	h, err := a.startLiveStreamMode(ctx, req, plan, target, payload, emit, nil, slotID, command.ConversationID, nil, true)
 	if err != nil {
 		return nil, rollbackSlot(err)
 	}
@@ -1342,6 +1365,10 @@ func (a *HTTPAdapter) StartStreamWithLease(ctx context.Context, req domain.Workl
 }
 
 func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, payload []byte, emit func([]byte) error, prefix []byte, slotID int, conversationID string, stitchBase *PartialOutput) (*domain.ExecutionHandle, error) {
+	return a.startLiveStreamMode(ctx, req, plan, target, payload, emit, prefix, slotID, conversationID, stitchBase, true)
+}
+
+func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, payload []byte, emit func([]byte) error, prefix []byte, slotID int, conversationID string, stitchBase *PartialOutput, checkpoint bool) (*domain.ExecutionHandle, error) {
 	var body map[string]any
 	_ = json.Unmarshal(payload, &body)
 	cacheFinish := a.preparePromptCache(req, target, body)
@@ -1364,7 +1391,9 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel, output: append(json.RawMessage(nil), prefix...), assistant: initialAssistant, stitchBase: stitchBase}
 	a.runMu.Unlock()
 	h := &domain.ExecutionHandle{ExternalID: id, StartedAt: startedAt.wall.UTC()}
-	a.recordCheckpointExecution(h, req, plan, target)
+	if checkpoint {
+		a.recordCheckpointExecution(h, req, plan, target)
+	}
 	startup := make(chan error, 1)
 	go func() {
 		backendRequest, requestErr := http.NewRequestWithContext(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+llmPath(req), bytes.NewReader(payload))
@@ -2537,7 +2566,7 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	if slotID < 0 {
 		slotID = lease.SlotID
 	}
-	h, err := a.startLiveStream(ctx, req, plan, target, payload, resumeEmit, stitchedPrefix, slotID, conversationID, &partial)
+	h, err := a.startLiveStreamMode(ctx, req, plan, target, payload, resumeEmit, stitchedPrefix, slotID, conversationID, &partial, true)
 	if err != nil {
 		return failResume(nil, assignedLease, err)
 	}
