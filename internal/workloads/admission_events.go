@@ -77,6 +77,12 @@ func (m *Manager) unresolvedResidencyBlocker(ctx context.Context, target Target,
 			continue
 		}
 		affected := m.targetByID(row.TargetID)
+		if affected.ID == "" && m.routeRemovedFromLiveCard(row.TargetID, row.AcceleratorID) {
+			// The route was removed from its node (its router no longer exists),
+			// so its pending repair can never complete and holds no card. A removed
+			// split route's leftover row fenced the Quadro forever (2026-11-14).
+			continue
+		}
 		if affected.ID == "" {
 			affected = Target{ID: row.TargetID, AcceleratorID: row.AcceleratorID}
 		}
@@ -144,4 +150,30 @@ func (m *Manager) noteTargetCapacityAvailable(targetID string) {
 	m.noteTargetCapacityReleasedLocked(targetID)
 	m.placementMu.Unlock()
 	m.signal()
+}
+
+// routeRemovedFromLiveCard reports a route that is no longer registered while
+// its card is: the node is up and advertises other routes on that accelerator,
+// just not this one (or the route was retired in this process). Its leftover
+// residency rows can never be repaired and must not fence the card.
+func (m *Manager) routeRemovedFromLiveCard(targetID, acceleratorID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, registered := m.targets[targetID]; registered {
+		return false
+	}
+	if m.retiredTargets[targetID].ID != "" {
+		return true
+	}
+	if acceleratorID == "" {
+		return false
+	}
+	for _, target := range m.targets {
+		for _, id := range targetAccelerators(target) {
+			if id == acceleratorID {
+				return true
+			}
+		}
+	}
+	return false
 }
