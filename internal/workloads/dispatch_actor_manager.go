@@ -580,6 +580,17 @@ func (m *Manager) dispatchTargetForWorkload(ctx context.Context, row *domain.Wor
 	}
 	m.mu.RUnlock()
 	if assigned != "" && assignedActor != nil && assignedTarget.Adapter == row.Request.Adapter && dispatchTargetSupportsModel(assignedTarget, model) && (row.Request.PinnedTargetID == "" || assigned == row.Request.PinnedTargetID) {
+		// A job parked on a route that holds a different model would need an
+		// eviction there; if another route already holds this model, it serves
+		// the job now. Crossed assignments (glm-ocr jobs on the gemma card and
+		// gemma jobs on the glm-ocr card) refused each other's switches and
+		// deadlocked both cards (2026-11-14). An empty route keeps its jobs so a
+		// backlog still spreads to it.
+		if len(assignedTarget.ResidentModels) > 0 && !containsString(assignedTarget.ResidentModels, model) && row.Request.PinnedTargetID == "" {
+			if holder := residentDispatchRoute(candidates, row.Request.Adapter, model, assigned); holder != "" {
+				return m.claimDispatchJobRoute(row.Request.ID, holder)
+			}
+		}
 		return assigned
 	}
 	if len(candidates) == 0 {
@@ -1150,4 +1161,19 @@ func (m *Manager) dispatchRouteIDAllowedLocked(id string) bool {
 		target = Target{ID: id}
 	}
 	return m.dispatchRouteAllowedLocked(target)
+}
+
+// residentDispatchRoute returns a usable route other than exclude that already
+// holds model, preferring the fewest accelerators.
+func residentDispatchRoute(candidates []Target, adapter, model, exclude string) string {
+	best := Target{}
+	for _, target := range candidates {
+		if target.ID == exclude || target.Adapter != adapter || !target.Enabled || target.Quarantined || !containsString(target.ResidentModels, model) {
+			continue
+		}
+		if best.ID == "" || acceleratorCount(target) < acceleratorCount(best) || acceleratorCount(target) == acceleratorCount(best) && target.ID < best.ID {
+			best = target
+		}
+	}
+	return best.ID
 }
