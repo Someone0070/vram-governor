@@ -25,6 +25,9 @@ type simpleLLMRouteState struct {
 	inFlight      int
 	contextTokens int
 	failedUntil   map[string]time.Time
+	// reservedFor drains this route for a model no route holds: it takes no new
+	// jobs for other models until it is idle and has swapped.
+	reservedFor string
 }
 
 type simpleLLMAssignment struct {
@@ -210,6 +213,9 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		if until := state.failedUntil[req.Model]; until.After(now) {
 			continue
 		}
+		if state.reservedFor != "" && state.reservedFor != req.Model {
+			continue
+		}
 		if state.inFlight > 0 && state.currentModel != req.Model {
 			continue
 		}
@@ -229,6 +235,7 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		eligible = append(eligible, ranked{candidate: candidate, class: class, orphaned: state.currentModel == "" || queued[state.currentModel] == 0, inFlight: state.inFlight})
 	}
 	if len(eligible) == 0 {
+		m.reserveSimpleLLMRouteLocked(req.Model, candidates, now)
 		return Target{}, 0, false
 	}
 	sort.Slice(eligible, func(i, j int) bool {
@@ -250,6 +257,9 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 	chosen := eligible[0].candidate
 	state := m.simpleLLM.routes[chosen.target.ID]
 	state.currentModel = req.Model
+	if state.reservedFor == req.Model {
+		state.reservedFor = ""
+	}
 	state.inFlight++
 	state.contextTokens += req.ContextTokens
 	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, contextTokens: req.ContextTokens}
@@ -328,6 +338,7 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 		}
 	}
 	queue = fairSimpleLLMOrder(queue, running)
+	m.clearStaleSimpleLLMReservations(queuedModels)
 	for _, w := range queue {
 		// Simple mode intentionally adopts queued and waiting rows left by the
 		// legacy scheduler. Their originating HTTP connection may predate this
@@ -767,4 +778,50 @@ func fairSimpleLLMOrder(queue []*domain.Workload, running map[string]int) []*dom
 		load[best]++
 	}
 	return ordered
+}
+
+// reserveSimpleLLMRouteLocked drains one route for a model that no route holds
+// and no idle route can take: busy cards are refilled with their current model
+// the moment a slot frees, so without a reservation they never go idle and the
+// other model waits forever (a qwen3.8 request starved behind 50+ gemma jobs on
+// both cards, 2026-11-15). Prefers a route whose model is also on another route,
+// then the fewest jobs in flight. Caller holds m.simpleLLM.mu.
+func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleLLMCandidate, now time.Time) {
+	current := make(map[string]int)
+	for _, candidate := range candidates {
+		state := m.simpleLLM.routes[candidate.target.ID]
+		if state == nil {
+			continue
+		}
+		if state.currentModel == model || state.reservedFor == model {
+			return
+		}
+		current[state.currentModel]++
+	}
+	best, bestState, bestShared := "", (*simpleLLMRouteState)(nil), false
+	for _, candidate := range candidates {
+		state := m.simpleLLM.routes[candidate.target.ID]
+		if state == nil || state.reservedFor != "" || state.failedUntil[model].After(now) {
+			continue
+		}
+		shared := current[state.currentModel] > 1
+		if best == "" || shared && !bestShared || shared == bestShared && (state.inFlight < bestState.inFlight || state.inFlight == bestState.inFlight && candidate.target.ID < best) {
+			best, bestState, bestShared = candidate.target.ID, state, shared
+		}
+	}
+	if bestState != nil {
+		bestState.reservedFor = model
+		m.log.Info("simple llm route reserved", "route", best, "model", model, "draining", bestState.currentModel, "in_flight", bestState.inFlight)
+	}
+}
+
+// clearStaleSimpleLLMReservations releases routes reserved for a model nobody waits for any more.
+func (m *Manager) clearStaleSimpleLLMReservations(queued map[string]int) {
+	m.simpleLLM.mu.Lock()
+	defer m.simpleLLM.mu.Unlock()
+	for _, state := range m.simpleLLM.routes {
+		if state.reservedFor != "" && queued[state.reservedFor] == 0 {
+			state.reservedFor = ""
+		}
+	}
 }
