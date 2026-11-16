@@ -115,6 +115,15 @@ func (p *Param) isMedia() bool {
 	return p.Type == TypeImage || p.Type == TypeVideo || p.Type == TypeAudio
 }
 
+// AbsentValue is the bypass "when" value of an optional media parameter the
+// caller left out.
+const AbsentValue = "absent"
+
+// optionalMedia: a media parameter callers may leave out. Its bound nodes are
+// then removed, every input linked to them is dropped (they must feed only
+// optional inputs), and its bypasses with when ["absent"] apply.
+func (p *Param) optionalMedia() bool { return p.isMedia() && !p.Required }
+
 func containsValue(values []string, value string) bool {
 	for _, v := range values {
 		if v == value {
@@ -220,8 +229,11 @@ func (t *Template) Validate() error {
 				}
 			}
 		}
-		if (len(p.Tokens) > 0 || len(p.Bypass) > 0) && p.Type != TypeEnum {
-			return fmt.Errorf("template %s: parameter %s tokens/bypass need an enum parameter", t.ID, p.Name)
+		if len(p.Tokens) > 0 && p.Type != TypeEnum {
+			return fmt.Errorf("template %s: parameter %s tokens need an enum parameter", t.ID, p.Name)
+		}
+		if len(p.Bypass) > 0 && p.Type != TypeEnum && !p.optionalMedia() {
+			return fmt.Errorf("template %s: parameter %s bypass needs an enum or optional media parameter", t.ID, p.Name)
 		}
 		for _, bypass := range p.Bypass {
 			n, ok := nodes[bypass.Node]
@@ -229,6 +241,12 @@ func (t *Template) Validate() error {
 				return fmt.Errorf("template %s: parameter %s bypass is incomplete", t.ID, p.Name)
 			}
 			for _, value := range bypass.When {
+				if p.optionalMedia() {
+					if value != AbsentValue {
+						return fmt.Errorf("template %s: parameter %s bypass on media takes only %q", t.ID, p.Name, AbsentValue)
+					}
+					continue
+				}
 				if !containsValue(p.Values, value) {
 					return fmt.Errorf("template %s: parameter %s bypass names unknown value %q", t.ID, p.Name, value)
 				}
@@ -245,7 +263,7 @@ func (t *Template) Validate() error {
 		if p.isMedia() && p.Default != nil {
 			return fmt.Errorf("template %s: media parameter %s may not have a default", t.ID, p.Name)
 		}
-		if !p.Required && p.Default == nil && p.Type != TypeSeed {
+		if !p.Required && p.Default == nil && p.Type != TypeSeed && !p.isMedia() {
 			return fmt.Errorf("template %s: optional parameter %s needs a default", t.ID, p.Name)
 		}
 		if p.Default != nil {
@@ -427,11 +445,15 @@ func (t *Template) Compile(params map[string]any) (*Compiled, error) {
 		return nil, err
 	}
 	out := &Compiled{Graph: graph, Params: map[string]any{}}
+	absent := map[string]bool{}
 	for i := range t.Params {
 		p := &t.Params[i]
 		v, supplied := params[p.Name]
 		if !supplied || v == nil {
 			switch {
+			case p.optionalMedia():
+				absent[p.Name] = true
+				continue
 			case p.Required:
 				problems[p.Name] = "is required"
 				continue
@@ -457,8 +479,18 @@ func (t *Template) Compile(params map[string]any) (*Compiled, error) {
 	// Write values only after every parameter is known: a Format may insert
 	// another enum parameter's tokens.
 	bypassed := map[string]map[string]string{}
+	removed := map[string]bool{}
 	for i := range t.Params {
 		p := &t.Params[i]
+		if absent[p.Name] {
+			for _, bypass := range p.Bypass {
+				bypassed[bypass.Node] = bypass.Outputs
+			}
+			for _, b := range p.Bind {
+				removed[b.Node] = true
+			}
+			continue
+		}
 		value := out.Params[p.Name]
 		if chosen, isEnum := value.(string); isEnum && p.Type == TypeEnum {
 			for _, bypass := range p.Bypass {
@@ -491,6 +523,17 @@ func (t *Template) Compile(params map[string]any) (*Compiled, error) {
 			for name, input := range inputs {
 				if link, isLink := input.([]any); isLink && len(link) == 2 && link[0] == removedID {
 					inputs[name] = removed[outputs[fmt.Sprint(link[1])]]
+				}
+			}
+		}
+	}
+	for removedID := range removed {
+		delete(graph, removedID)
+		for _, other := range graph {
+			inputs := other.(map[string]any)["inputs"].(map[string]any)
+			for name, input := range inputs {
+				if link, isLink := input.([]any); isLink && len(link) == 2 && link[0] == removedID {
+					delete(inputs, name)
 				}
 			}
 		}
