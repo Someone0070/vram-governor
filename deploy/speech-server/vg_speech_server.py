@@ -376,12 +376,36 @@ def worker(name, cuda=None):
     return state["workers"][key]
 
 
+# systemd units that mine on a card while it has no speech work, by stable id:
+# VG_MINER_UNITS=gpu12=gpu-miner@3080_10gb.service,... (CMP 3080s, 2026-11-16).
+# Stopped when the card's first job arrives, started when its last one ends.
+MINER_UNITS = dict(item.split("=", 1) for item in os.environ.get("VG_MINER_UNITS", "").split(",") if "=" in item)
+miner_lock = threading.Lock()
+
+
+def set_miners(cuda, mining):
+    units = [unit for gpu, unit in MINER_UNITS.items() if CUDA_DEVICES.get(gpu) == str(cuda)]
+    if not units:
+        return
+    with miner_lock:
+        with gpu_waiting_lock:
+            busy = gpu_waiting.get(str(cuda), 0) > 0
+        if busy == mining:
+            return  # the card changed state again meanwhile; that call decides
+        for unit in units:
+            result = subprocess.run(["systemctl", "start" if mining else "stop", unit], capture_output=True, text=True, timeout=90)
+            log(f"{'started' if mining else 'stopped'} {unit} for cuda{cuda}" + (f" (failed: {result.stderr.strip()[:120]})" if result.returncode else ""))
+
+
 def cuda_call(engine, cuda, request, on_progress=None):
     # Count by card so aliases and the default route share a worker lifetime.
     cuda = str(cuda)
     with gpu_waiting_lock:
         gpu_waiting[cuda] = gpu_waiting.get(cuda, 0) + 1
+        first = gpu_waiting[cuda] == 1
         lock = cuda_locks.setdefault(cuda, threading.Lock())
+    if first:
+        set_miners(cuda, False)
     with lock:
         held = None
         try:
@@ -397,6 +421,8 @@ def cuda_call(engine, cuda, request, on_progress=None):
                 last = gpu_waiting[cuda] == 0
             if last and held is not None:
                 held.stop()  # exit before the LB hands the card on
+            if last:
+                set_miners(cuda, True)
 
 
 def whisper_cpp(samples, language, prompt, task, vulkan_index, on_progress=None):
@@ -699,8 +725,11 @@ def batched_whisper_call(cuda, request):
     key = (request.get("task"), (request.get("language") or "").lower())
     with gpu_waiting_lock:
         gpu_waiting[cuda] = gpu_waiting.get(cuda, 0) + 1
+        first = gpu_waiting[cuda] == 1
         lock = cuda_locks.setdefault(cuda, threading.Lock())
         whisper_queues.setdefault(cuda, []).append(entry)
+    if first:
+        set_miners(cuda, False)
     try:
         while not entry["done"].is_set():
             with lock:
@@ -733,6 +762,7 @@ def batched_whisper_call(cuda, request):
             last = gpu_waiting[cuda] == 0
         if last:
             worker("whisper", cuda).stop()  # exit before the LB hands the card on
+            set_miners(cuda, True)
     if entry["error"] is not None:
         raise entry["error"]
     return entry["reply"]
