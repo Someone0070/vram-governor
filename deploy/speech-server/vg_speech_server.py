@@ -381,6 +381,35 @@ def worker(name, cuda=None):
 # Stopped when the card's first job arrives, started when its last one ends.
 MINER_UNITS = dict(item.split("=", 1) for item in os.environ.get("VG_MINER_UNITS", "").split(",") if "=" in item)
 miner_lock = threading.Lock()
+mining_tuning = {}
+
+
+def card_tuning(cuda, mining):
+    """No mining power cap or memory lock during speech (owner, 2026-11-16):
+    the mining limits are read before the card goes to stock and set again
+    before the miner restarts. Index = nvidia-smi order = CUDA PCI_BUS_ID order."""
+    index = str(cuda)
+    smi = lambda *args: subprocess.run(["nvidia-smi", "-i", index, *args], capture_output=True, text=True, timeout=30)
+    if not mining:
+        out = smi("--query-gpu=power.limit,power.default_limit,clocks.mem,clocks.max.mem", "--format=csv,noheader,nounits").stdout
+        try:
+            limit, default, mem, max_mem = (float(x) for x in out.split(","))
+        except ValueError:
+            log(f"cuda{index}: cannot read power/clocks ({out.strip()[:80]}); tuning left as is")
+            return
+        mining_tuning[index] = (limit, int(mem) if mem < max_mem * 0.9 else None)
+        smi("-pl", f"{default:.0f}")
+        smi("-rmc")
+        smi("-rgc")
+        log(f"cuda{index}: stock power {default:.0f} W and clocks for speech (mining: {limit:.0f} W, mem lock {mining_tuning[index][1]})")
+        return
+    saved = mining_tuning.pop(index, None)
+    if saved:
+        limit, mem = saved
+        smi("-pl", f"{limit:.0f}")
+        if mem:
+            smi("-lmc", f"{mem},{mem}")
+        log(f"cuda{index}: mining power {limit:.0f} W, mem lock {mem} restored")
 
 
 def set_miners(cuda, mining):
@@ -392,9 +421,13 @@ def set_miners(cuda, mining):
             busy = gpu_waiting.get(str(cuda), 0) > 0
         if busy == mining:
             return  # the card changed state again meanwhile; that call decides
+        if mining:
+            card_tuning(cuda, True)
         for unit in units:
             result = subprocess.run(["systemctl", "start" if mining else "stop", unit], capture_output=True, text=True, timeout=90)
             log(f"{'started' if mining else 'stopped'} {unit} for cuda{cuda}" + (f" (failed: {result.stderr.strip()[:120]})" if result.returncode else ""))
+        if not mining:
+            card_tuning(cuda, False)
 
 
 def cuda_call(engine, cuda, request, on_progress=None):
