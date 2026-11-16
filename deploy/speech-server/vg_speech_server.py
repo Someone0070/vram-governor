@@ -176,7 +176,7 @@ def public_words(words):
     return [{"word": w["word"].strip(), "start": round(w["start"], 2), "end": round(w["end"], 2)} for w in words if w["word"].strip()]
 
 
-def whisper(samples, language, prompt, task):
+def whisper(samples, language, prompt, task, words_wanted=False):
     import torch
     pipe = load_whisper()
     dev = device()
@@ -204,7 +204,10 @@ def whisper(samples, language, prompt, task):
             oom = False
             try:
                 with torch.inference_mode():
-                    result = pipe(piece.copy(), chunk_length_s=30, batch_size=batch, return_timestamps="word", generate_kwargs=generate)
+                    # Word timing forces eager attention and keeps every attention
+                    # weight: ~7 GB per job. Sentence-level timestamps are the
+                    # default; words only when the request asks (2026-11-16).
+                    result = pipe(piece.copy(), chunk_length_s=30, batch_size=batch, return_timestamps="word" if words_wanted else True, generate_kwargs=generate)
                 break
             except torch.OutOfMemoryError:
                 oom = True
@@ -234,6 +237,10 @@ def whisper(samples, language, prompt, task):
         # give the activations back before the next window and to other
         # runtimes on the card
         torch.cuda.empty_cache()
+    if not words_wanted:
+        # chunks are already sentence-like segments when timing is not per word
+        segments = [{"start": round(w["start"], 2), "end": round(min(w["end"], duration), 2), "text": w["word"].strip()} for w in words if w["word"].strip()]
+        return " ".join(t for t in texts if t), segments, []
     return " ".join(t for t in texts if t), words_to_segments(words, duration), public_words(words)
 
 
@@ -441,7 +448,7 @@ def whisper_cpp(samples, language, prompt, task, vulkan_index, on_progress=None)
     return text, words_to_segments(words, duration), public_words(words)
 
 
-def transcribe(model_id, data, language, prompt, task, gpu="", job=""):
+def transcribe(model_id, data, language, prompt, task, gpu="", job="", words_wanted=False):
     model_id = ALIASES.get(model_id or "whisper-1", model_id)
     spec = MODELS.get(model_id)
     if spec is None or spec["engine"] == "ocr":
@@ -481,7 +488,7 @@ def transcribe(model_id, data, language, prompt, task, gpu="", job=""):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "samples.npy")
             np.save(path, samples)
-            reply = cuda_call(spec["engine"], cuda, {"samples": path, "language": language, "prompt": prompt, "task": task}, advance)
+            reply = cuda_call(spec["engine"], cuda, {"samples": path, "language": language, "prompt": prompt, "task": task, "words": words_wanted}, advance)
         text, segments, words = reply["text"], reply["segments"], reply.get("words")
     else:
         if spec["engine"] != "whisper" or gpu not in VULKAN_DEVICES:
@@ -621,7 +628,8 @@ class Handler(BaseHTTPRequestHandler):
                 task = "translate" if "translations" in self.path else "transcribe"
                 job = self.headers.get("X-VG-Job", "")
                 try:
-                    out = transcribe(fields.get("model"), data, fields.get("language", ""), fields.get("prompt", ""), task, gpu, job)
+                    granularity = " ".join(str(fields.get(k, "")) for k in ("timestamp_granularities[]", "timestamp_granularities"))
+                    out = transcribe(fields.get("model"), data, fields.get("language", ""), fields.get("prompt", ""), task, gpu, job, words_wanted="word" in granularity)
                 finally:
                     if job:
                         with progress_lock:

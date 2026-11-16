@@ -140,6 +140,13 @@ def transformers_engine(kind):
     import torch
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable to torch")
+    # Hard VRAM cap: the card is shared with llama.cpp routes calibrated around a
+    # fixed reserve; without a cap the caching allocator took 12-16 GB and starved
+    # them (2026-11-16). Over the cap the job's batch halves (OOM retry path).
+    cap_mib = int(os.environ.get("VG_SPEECH_MAX_MIB", "0") or 0)
+    if cap_mib > 0:
+        total_mib = torch.cuda.get_device_properties(0).total_memory >> 20
+        torch.cuda.set_per_process_memory_fraction(min(1.0, cap_mib / total_mib), 0)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import vg_speech_server as speech
     output = sys.stdout
@@ -159,7 +166,7 @@ def transformers_engine(kind):
         samples = np.load(request["samples"], allow_pickle=False)
         with redirect_stdout(sys.stderr):
             if kind == "whisper":
-                text, segments, words = speech.whisper(samples, request.get("language", ""), request.get("prompt", ""), request.get("task", "transcribe"))
+                text, segments, words = speech.whisper(samples, request.get("language", ""), request.get("prompt", ""), request.get("task", "transcribe"), bool(request.get("words")))
             else:
                 text, segments, words = speech.cohere(samples, request.get("language", ""), advance)
         return {"text": text, "segments": segments, "words": words}
