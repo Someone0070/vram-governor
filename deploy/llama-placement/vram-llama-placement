@@ -81,6 +81,8 @@ CALIBRATION = os.environ.get("VG_LLAMA_CALIBRATION", "/var/lib/vram-governor/lla
 ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
 GPU_INDEX = os.environ.get("VG_GPU_INDEX_TABLE", "/var/lib/vram-governor/gpu-index.json")
 GPU_RESERVED = os.environ.get("VG_GPU_RESERVED_FILE", "/etc/vram-governor/gpu-reserved.json")
+# no llama.cpp placement or calibration on these cards (ComfyUI/speech only)
+GPU_NO_LLM = os.environ.get("VG_GPU_NO_LLM_FILE", "/etc/vram-governor/gpu-no-llm.json")
 CACHE_BYTES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32, "q4_1": 20 / 32, "q4_0": 18 / 32, "iq4_nl": 18 / 32}
 GIB = 1 << 30
 # This tool's own keys; llama-server would reject them.
@@ -274,12 +276,16 @@ def drop_integrated_vulkan(cards, integrated):
 
 
 def filter_reserved_devices(cards):
-    """Drop reserved physical cards before placement or any calibration work."""
-    if not os.path.lexists(GPU_RESERVED):
+    """Drop reserved and no-LLM physical cards before placement or any calibration work."""
+    paths = [path for path in (GPU_RESERVED, GPU_NO_LLM) if os.path.lexists(path)]
+    if not paths:
         return cards
     try:
-        with open(GPU_RESERVED, encoding="utf-8") as source:
-            entries = json.load(source)
+        entries = []
+        for path in paths:
+            with open(path, encoding="utf-8") as source:
+                listed = json.load(source)
+            entries += listed if isinstance(listed, list) else [None]
         if not isinstance(entries, list) or any(not isinstance(e, dict) or not isinstance(e.get("id"), str) or not re.fullmatch(r"(?:GPU-[^\s]+|[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])", e["id"]) or not isinstance(e.get("use"), str) or not e["use"].strip() for e in entries):
             raise ValueError("expected [{\"id\": ..., \"use\": ...}]")
         path = os.path.join(os.path.dirname(__file__), "vram-gpu-onboard")

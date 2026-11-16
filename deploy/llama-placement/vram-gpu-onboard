@@ -45,6 +45,9 @@ os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 INDEX = os.environ.get("VG_GPU_INDEX_TABLE", "/var/lib/vram-governor/gpu-index.json")
 RESERVED = os.environ.get("VG_GPU_RESERVED_FILE", "/etc/vram-governor/gpu-reserved.json")
+# Cards that never get a llama.cpp route but stay usable for ComfyUI/speech
+# (the RTX 5090 is images/video only; same schema as gpu-reserved.json).
+NO_LLM = os.environ.get("VG_GPU_NO_LLM_FILE", "/etc/vram-governor/gpu-no-llm.json")
 PORTS = "/var/lib/vram-governor/route-ports.json"
 ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
 AGENT = "/etc/vram-governor/node-agent.yaml"
@@ -232,14 +235,15 @@ def stable_indexes(gpus):
     return table
 
 
-def reserved_entries():
+def reserved_entries(path=None):
+    path = path or RESERVED
     try:
-        with open(RESERVED, encoding="utf-8") as source:
+        with open(path, encoding="utf-8") as source:
             entries = json.load(source)
     except FileNotFoundError:
         return []
     if not isinstance(entries, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not re.fullmatch(r"(?:GPU-[^\s]+|[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])", row["id"]) or not isinstance(row.get("use"), str) or not row["use"].strip() for row in entries):
-        raise ValueError(f"invalid GPU reservation file: {RESERVED}")
+        raise ValueError(f"invalid GPU reservation file: {path}")
     for row in entries:
         if not row["id"].startswith("GPU-"):
             row["id"] = normalize_pci(row["id"])
@@ -853,7 +857,11 @@ def main():
         return 1
     table = stable_indexes(gpus)
     available_gpus = [gpu for gpu in gpus if not is_reserved(gpu, table, reservations)]
-    index_of = {f"gpu{table.get(uuid_key(uuid), table.get(pci))}": table.get(uuid_key(uuid), table.get(pci)) for pci, vendor, _, uuid in available_gpus}
+    # llama.cpp routes only on cards not listed as no-LLM; their roles then look
+    # absent and their routes are disabled (kept, not deleted), across reboots.
+    no_llm = reserved_entries(NO_LLM)
+    llama_gpus = [gpu for gpu in available_gpus if not is_reserved(gpu, table, no_llm)]
+    index_of = {f"gpu{table.get(uuid_key(uuid), table.get(pci))}": table.get(uuid_key(uuid), table.get(pci)) for pci, vendor, _, uuid in llama_gpus}
     devices = llama_devices()
     try:
         roles = json.load(open(ROLES))
@@ -863,7 +871,7 @@ def main():
     # Role definitions contain stable gpuN identities. Convert old device-name
     # entries once, only when a device maps to exactly one physical card.
     gpu_to_device, legacy_device_to_gpu = {}, {}
-    for pci, vendor, name, uuid in sorted(available_gpus, key=lambda g: table.get(uuid_key(g[3]), table.get(g[0], 1 << 30))):
+    for pci, vendor, name, uuid in sorted(llama_gpus, key=lambda g: table.get(uuid_key(g[3]), table.get(g[0], 1 << 30))):
         identity = f"gpu{table.get(uuid_key(uuid), table.get(pci))}"
         device = device_for(pci, vendor, name, devices, set())
         if device:
