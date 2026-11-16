@@ -163,6 +163,11 @@ def transformers_engine(kind):
             speech.load_cohere()
 
     def run(request):
+        if "batch" in request:
+            items = [(np.load(r["samples"], allow_pickle=False), r.get("language", ""), r.get("task", "transcribe")) for r in request["batch"]]
+            with redirect_stdout(sys.stderr):
+                results = speech.whisper_batch(items)
+            return {"results": [{"text": t, "segments": s, "words": w} for t, s, w in results]}
         samples = np.load(request["samples"], allow_pickle=False)
         with redirect_stdout(sys.stderr):
             if kind == "whisper":

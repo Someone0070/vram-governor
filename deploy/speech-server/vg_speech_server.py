@@ -488,7 +488,11 @@ def transcribe(model_id, data, language, prompt, task, gpu="", job="", words_wan
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "samples.npy")
             np.save(path, samples)
-            reply = cuda_call(spec["engine"], cuda, {"samples": path, "language": language, "prompt": prompt, "task": task, "words": words_wanted}, advance)
+            request = {"samples": path, "language": language, "prompt": prompt, "task": task, "words": words_wanted}
+            if spec["engine"] == "whisper" and not words_wanted and not prompt and audio <= WINDOW_S:
+                reply = batched_whisper_call(cuda, request)
+            else:
+                reply = cuda_call(spec["engine"], cuda, request, advance)
         text, segments, words = reply["text"], reply["segments"], reply.get("words")
     else:
         if spec["engine"] != "whisper" or gpu not in VULKAN_DEVICES:
@@ -678,6 +682,104 @@ def main():
                 log("warm-up failed for", model_id, error)
     threading.Thread(target=warm, daemon=True).start()
     server.serve_forever()
+
+
+WHISPER_BATCH_MAX = int(os.environ.get("VG_WHISPER_BATCH", "8"))
+whisper_queues = {}
+
+
+def batched_whisper_call(cuda, request):
+    """Short whisper clips waiting for the same card share one batched
+    generation (up to VG_WHISPER_BATCH, same task and language): one clip at a
+    time left the GPU mostly idle on short audio (2026-11-16). The first waiter
+    that gets the card's lock runs a batch of everything compatible queued so
+    far; the others wait for their reply or lead the next batch."""
+    cuda = str(cuda)
+    entry = {"request": request, "done": threading.Event(), "reply": None, "error": None}
+    key = (request.get("task"), (request.get("language") or "").lower())
+    with gpu_waiting_lock:
+        gpu_waiting[cuda] = gpu_waiting.get(cuda, 0) + 1
+        lock = cuda_locks.setdefault(cuda, threading.Lock())
+        whisper_queues.setdefault(cuda, []).append(entry)
+    try:
+        while not entry["done"].is_set():
+            with lock:
+                if entry["done"].is_set():
+                    break
+                with gpu_waiting_lock:
+                    queue = whisper_queues[cuda]
+                    batch = [e for e in queue if (e["request"].get("task"), (e["request"].get("language") or "").lower()) == key][:WHISPER_BATCH_MAX]
+                    for e in batch:
+                        queue.remove(e)
+                held = worker("whisper", cuda)
+                # Different engines must not keep weights on the same card.
+                for name, other in list(state["workers"].items()):
+                    if name.endswith(f"-cuda{cuda}") and other is not held:
+                        other.stop()
+                try:
+                    reply = held.call({"batch": [e["request"] for e in batch]})
+                    for e, result in zip(batch, reply["results"]):
+                        e["reply"] = result
+                    if len(batch) > 1:
+                        log(f"whisper batch of {len(batch)} on cuda{cuda}")
+                except Exception as error:  # noqa: BLE001
+                    for e in batch:
+                        e["error"] = error
+                for e in batch:
+                    e["done"].set()
+    finally:
+        with gpu_waiting_lock:
+            gpu_waiting[cuda] -= 1
+            last = gpu_waiting[cuda] == 0
+        if last:
+            worker("whisper", cuda).stop()  # exit before the LB hands the card on
+    if entry["error"] is not None:
+        raise entry["error"]
+    return entry["reply"]
+
+
+def whisper_batch(items):
+    """[(samples, language, task)] of short clips (one window each) in one
+    batched generation; on any failure each clip runs alone (whisper())."""
+    import torch
+    pipe = load_whisper()
+    dev = device()
+    pipe.model.to(dev)
+    pipe.device = torch.device(dev)
+    _, language, task = items[0]
+    generate = {"task": task}
+    if language:
+        generate["language"] = language.lower()
+    failed = None
+    try:
+        with torch.inference_mode():
+            results = pipe([samples.copy() for samples, _, _ in items], chunk_length_s=30, batch_size=len(items), return_timestamps=True, generate_kwargs=generate)
+    except Exception as error:  # noqa: BLE001
+        failed = str(error)[:120]
+    if failed is not None:
+        # outside the except block: the traceback no longer pins the batch's
+        # tensors, so the cache can actually be released before the retry
+        gc.collect()
+        torch.cuda.empty_cache()
+        if len(items) == 1:
+            samples, language, task = items[0]
+            return [whisper(samples, language, "", task)]
+        half = len(items) // 2
+        log(f"whisper batch of {len(items)} failed ({failed}); retrying as {half} + {len(items) - half}")
+        return whisper_batch(items[:half]) + whisper_batch(items[half:])
+    torch.cuda.empty_cache()
+    out = []
+    for (samples, _, _), result in zip(items, results):
+        duration = len(samples) / RATE
+        segments = []
+        for chunk in result.get("chunks", []):
+            start, end = chunk["timestamp"]
+            start = start or 0.0
+            end = end if end is not None else duration
+            if chunk["text"].strip():
+                segments.append({"start": round(start, 2), "end": round(min(end, duration), 2), "text": chunk["text"].strip()})
+        out.append((result["text"].strip(), segments, []))
+    return out
 
 
 if __name__ == "__main__":

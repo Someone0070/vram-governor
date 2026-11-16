@@ -70,6 +70,11 @@ BASE = os.environ.get("VG_LLAMA_PRESETS_BASE", "/etc/vram-governor/llama-presets
 OUT = os.environ.get("VG_LLAMA_PRESETS", "/etc/vram-governor/llama-presets.ini")
 SERVER = os.environ.get("VG_LLAMA_SERVER", "/root/llama.cpp-mixed/build/bin/llama-server")
 RESERVE_MIB = int(os.environ.get("VG_LLAMA_RESERVE_MIB", "512"))
+# Extra MiB per card kept free for non-llama work on it, by stable ID:
+# {"gpu0": 5632} (speech on the Quadro, 2026-11-16). Part of the card's
+# Calibration measures the whole card; placement takes the extra out of the
+# measured KV pool (reserved_pool), so no recalibration is needed.
+GPU_VRAM_RESERVE = os.environ.get("VG_GPU_VRAM_RESERVE_FILE", "/etc/vram-governor/gpu-vram-reserve.json")
 POOLS = os.environ.get("VG_LLAMA_POOLS", "/etc/vram-governor/llama-model-pools.json")
 # Placement only needs room for this much context; the pool then takes all
 # VRAM left on the chosen GPUs.
@@ -374,7 +379,7 @@ def placement(model, path, base, cards, context):
     # Margin calibrated on the RTX 4070 SUPER: qwen2.5-14b (8.4 GiB weights,
     # 1.7 GiB q4_0 KV at 32k) runs fully on the card using 10.0 GiB.
     need = weights + kv + GIB // 2 + weights // 50 + mmproj_bytes(path)
-    capacities = [(name, (total - RESERVE_MIB) << 20) for name, total in cards]
+    capacities = [(name, (total - reserve_mib(name, cards)) << 20) for name, total in cards]
     note = f"weights {weights / GIB:.1f} GiB + KV {kv / GIB:.1f} GiB at ctx {context} = {need / GIB:.1f} GiB"
     if need <= capacities[0][1] or len(cards) == 1:
         return {"device": cards[0][0]}, note + f" -> {cards[0][0]}"
@@ -443,6 +448,53 @@ def resolve_role_cards(roles, identities):
 
 
 _IDENTITY_CACHE = {}
+
+
+def card_reserve_table():
+    try:
+        with open(GPU_VRAM_RESERVE, encoding="utf-8") as source:
+            table = json.load(source)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(table, dict) or any(not isinstance(v, int) or v < 0 for v in table.values()):
+        raise ValueError(f"invalid per-card VRAM reserve file: {GPU_VRAM_RESERVE}")
+    return table
+
+
+def reserve_mib(name, cards):
+    """MiB kept free on one card: the global reserve plus its own extra."""
+    table = card_reserve_table()
+    if not table:
+        return RESERVE_MIB
+    try:
+        stable = {device: identity for identity, device in device_identities(cards).items()}
+    except DiscoveryIncomplete:
+        stable = {}
+    return RESERVE_MIB + table.get(stable.get(name, name), 0)
+
+
+def reserved_pool(path, options, record, cards):
+    """Calibrated pool of a record, shrunk when weights + KV + margin would
+    not leave the card's extra reserve free (pools measured on the whole
+    card). None when not even MIN_CONTEXT fits: no copy on this card."""
+    names = [n for n in record.get("device", "").split(",") if n]
+    totals = dict(cards)
+    if not names or all(reserve_mib(n, cards) <= RESERVE_MIB for n in names) or any(n not in totals for n in names):
+        return record["pool"]
+    meta = read_gguf_metadata(path)
+    kv_at = lambda tokens: kv_cache_bytes(meta, tokens, options.get("cache-type-k", "f16"), options.get("cache-type-v", "f16"))
+    weights = os.path.getsize(path)
+    margin = GIB // 2 + weights // 50
+    # the tightest card bounds a split; each card holds 1/len of weights and KV
+    room = min((totals[n] - reserve_mib(n, cards)) << 20 for n in names) * len(names) - mmproj_bytes(path) - weights - margin
+    if room >= kv_at(record["pool"]):
+        return record["pool"]
+    if room < kv_at(MIN_CONTEXT):
+        return None
+    per_token = max(1, (kv_at(65536) - kv_at(32768)) // 32768)
+    fixed_kv = max(0, kv_at(32768) - per_token * 32768)
+    pool = min(record["pool"], (room - fixed_kv) // per_token)
+    return max(MIN_CONTEXT, pool - pool % 256)
 
 
 def device_identities(cards):
@@ -592,7 +644,7 @@ def context_pool(model, path, placed, base, cards):
     fixed_kv = max(0, kv_at(32768) - per_token * 32768)
     slots = 8 if weights < 6 * GIB else 4
     names = placed.get("device", cards[0][0] if cards else "").split(",")
-    capacities = {name: (total - RESERVE_MIB) << 20 for name, total in cards}
+    capacities = {name: (total - reserve_mib(name, cards)) << 20 for name, total in cards}
     if cards:
         capacities[cards[0][0]] -= mmproj_bytes(path)
     margin = GIB // 2 + weights // 50
@@ -864,7 +916,7 @@ def calibrate(base, cards, context):
         if "tensor-split" not in placed:
             continue
         weights = os.path.getsize(path)
-        capacities = [(name, (total - RESERVE_MIB) << 20) for name, total in cards]
+        capacities = [(name, (total - reserve_mib(name, cards)) << 20) for name, total in cards]
         try:
             meta = read_gguf_metadata(path)
             options = base[model] if base.has_section(model) else {}
@@ -902,7 +954,7 @@ def calibrate(base, cards, context):
                 def fits(size):
                     preset = dict(candidate, **mtp)
                     preset.update({"ctx-size": str(size), "parallel": str(max(1, min(slots, size // 2048))), "kv-unified": "1", "fit": "off"})
-                    return loads_on_gpus(path, preset, options, capacities={n: t - RESERVE_MIB for n, t in cards})
+                    return loads_on_gpus(path, preset, options, capacities={n: t - reserve_mib(n, cards) for n, t in cards})
 
                 r["pool"] = measured_pool(fits, hint, trained) if r["tg"] and gpu_layers == "99" else 0
             except Exception:
@@ -929,7 +981,7 @@ def calibrate(base, cards, context):
         def fits(size):
             preset = dict(placed, **mtp)
             preset.update({"ctx-size": str(size), "parallel": str(max(1, min(slots, size // 2048))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
-            ok = loads_on_gpus(path, preset, options, capacities={n: t - RESERVE_MIB for n, t in cards})
+            ok = loads_on_gpus(path, preset, options, capacities={n: t - reserve_mib(n, cards) for n, t in cards})
             print(f"{model}: MTP pool {size}: {'fits' if ok else 'does not fit'}", flush=True)
             return ok
 
@@ -979,7 +1031,7 @@ def sweep_candidates(model, path, base, cards):
     weights = os.path.getsize(path)
     meta = read_gguf_metadata(path)
     need = weights + kv_cache_bytes(meta, MIN_CONTEXT, options.get("cache-type-k", "f16"), options.get("cache-type-v", "f16")) + GIB // 2 + weights // 50 + mmproj_bytes(path)
-    capacities = [(name, (total - RESERVE_MIB) << 20) for name, total in cards]
+    capacities = [(name, (total - reserve_mib(name, cards)) << 20) for name, total in cards]
     if options.get("placement") == "single":
         capacities = capacities[:1]
     out = [{"device": name} for name, capacity in capacities if need <= capacity]
@@ -1019,7 +1071,7 @@ def sweep(base, cards, only):
             def fits(size):
                 preset = dict(placed, **mtp)
                 preset.update({"ctx-size": str(size), "parallel": str(max(1, min(8, size // 8192))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
-                return loads_on_gpus(path, preset, options, capacities={n: t - RESERVE_MIB for n, t in cards})
+                return loads_on_gpus(path, preset, options, capacities={n: t - reserve_mib(n, cards) for n, t in cards})
 
             trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
             pool = measured_pool(fits, estimate, trained, floor=8192)
@@ -1357,7 +1409,7 @@ def measured_prefix_settings(model, path, placed, options, cards, allow_probe=Fa
     candidates = [baseline, checkpoints, retained]
     if window:
         candidates += [dict(retained, **{"swa-full": "1"})]
-    capacity = {name: total - RESERVE_MIB for name, total in cards}
+    capacity = {name: total - reserve_mib(name, cards) for name, total in cards}
     measured = []
     started = time.monotonic()
     # Bootstrap uses the existing load/request timeout ceilings. Once the first
@@ -1467,6 +1519,13 @@ def main():
             if record and record.get("skip"):
                 continue  # judged for this route and not worth a copy
             if record:
+                kept = reserved_pool(path, options, record, cards)
+                if kept is None:
+                    print(f"{role}: {model} skipped; does not fit beside the card's VRAM reserve", file=sys.stderr)
+                    continue
+                if kept < record["pool"]:
+                    record = dict(record, pool=kept, slots=max(1, min(record["slots"], kept // 2048)))
+                    print(f"{role}: {model} pool {kept} tokens (card VRAM reserve)", file=sys.stderr)
                 placed = sweep_placed(record)
                 note = f"role {role}: calibrated {record['tg1']:.0f} tok/s single, {record['pp']:.0f} tok/s prompt"
             elif role == "gpu0" and cards and (options.get("embeddings") in ("1", "true", "on") or placed.get("device") == cards[0][0]):
@@ -1476,7 +1535,7 @@ def main():
             included.append((model, path))
         swept = None
         try:
-            swept = load_calibration().get(role_key(role, model, path, cards)) if role else load_calibration().get(sweep_key(model, path, cards))
+            swept = (record if role else load_calibration().get(sweep_key(model, path, cards)))
             if swept:
                 meta = read_gguf_metadata(path)
                 trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
