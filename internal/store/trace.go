@@ -50,8 +50,14 @@ func traceLimit(n int) int {
 	return n
 }
 
+// traceBodySQL is a finished workload as trace history needs it: no payload,
+// outputs or opaque material, with the trace card computed in SQL. Full bodies
+// of a day of bulk jobs (36k-token prompts) took the controller past its 2.5 GB
+// limit 16 times in 12 minutes (2026-11-17).
+const traceBodySQL = `CASE WHEN body ? 'payload_retention' THEN body #- '{request,payload}' ELSE ((body - ARRAY['output_refs','outputs','output','results','result','transcripts','transcript','artifacts','artifact_data','inline_output','stream_output','resume_delivered']) #- '{request,payload}' #- '{plan,material}' #- '{execution,opaque}') || jsonb_build_object('payload_retention', jsonb_build_object('trace_card', ` + workloadTraceCardSQL + `)) END`
+
 func (p *PostgresWorkloadStore) ListTracePage(ctx context.Context, since, until time.Time, cursor TraceCursor, limit int) ([]TraceRow, error) {
-	return p.traceRows(ctx, `SELECT body, trace_facts FROM workloads WHERE finished_at >= $1 AND finished_at < $2 AND (finished_at, id) > ($3, $4) AND status IN ('succeeded','failed','cancelled','rejected') ORDER BY finished_at, id LIMIT $5`, since, until, cursor.FinishedAt, cursor.ID, traceLimit(limit))
+	return p.traceRows(ctx, `SELECT `+traceBodySQL+`, trace_facts FROM workloads WHERE finished_at >= $1 AND finished_at < $2 AND (finished_at, id) > ($3, $4) AND status IN ('succeeded','failed','cancelled','rejected') ORDER BY finished_at, id LIMIT $5`, since, until, cursor.FinishedAt, cursor.ID, traceLimit(limit))
 }
 func (p *PostgresWorkloadStore) ListFleetActive(ctx context.Context) ([]TraceRow, error) {
 	return p.traceRows(ctx, `SELECT body, trace_facts FROM workloads WHERE status IN ('queued','waiting','pending_approval','running') AND COALESCE(body->>'cancellation_owner', '') = '' ORDER BY created_at, id`)

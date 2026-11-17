@@ -208,11 +208,10 @@ func plannerDecisionNewer(a, b PlannerDecision) bool {
 	return a.At.After(b.At)
 }
 
-func (p *PostgresWorkloadStore) PruneWorkloadPayloads(ctx context.Context, cutoff time.Time, days, limit int) (int, error) {
-	limit = payloadRetentionLimit(limit)
-	var count int
-	err := p.db.QueryRowContext(ctx, `WITH candidates AS (
-		SELECT id, jsonb_build_object(
+// workloadTraceCardSQL computes the trace card (model, prompt size, output
+// bound, stream) from a workload body in SQL, so expired or bulk rows never
+// have to load their payloads into the controller.
+const workloadTraceCardSQL = `jsonb_build_object(
 			'model', COALESCE(body->'request'->'payload'->>'model',''),
 			'prompt_bytes', workload_payload_content_bytes(body->'request'->'payload'->'prompt')
 				+ workload_payload_content_bytes(body->'request'->'payload'->'input')
@@ -221,7 +220,13 @@ func (p *PostgresWorkloadStore) PruneWorkloadPayloads(ctx context.Context, cutof
 			'input_items', CASE WHEN jsonb_typeof(body->'request'->'payload'->'input')='array' THEN jsonb_array_length(body->'request'->'payload'->'input') ELSE 0 END,
 			'max_output', GREATEST(COALESCE((body->'request'->'bounds'->>'max_output')::integer,0), COALESCE((body->'request'->'payload'->>'max_tokens')::integer,0), COALESCE((body->'request'->'payload'->>'max_completion_tokens')::integer,0), COALESCE((body->'request'->'payload'->>'max_output_tokens')::integer,0)),
 			'stream', COALESCE((body->'request'->>'interactive_stream')::boolean,false) OR COALESCE((body->'request'->'payload'->>'stream')::boolean,false)
-		) AS trace_card FROM workloads
+		)`
+
+func (p *PostgresWorkloadStore) PruneWorkloadPayloads(ctx context.Context, cutoff time.Time, days, limit int) (int, error) {
+	limit = payloadRetentionLimit(limit)
+	var count int
+	err := p.db.QueryRowContext(ctx, `WITH candidates AS (
+		SELECT id, `+workloadTraceCardSQL+` AS trace_card FROM workloads
 		WHERE status IN ('succeeded','failed','cancelled','rejected')
 		  AND body->>'finished_at' < $1
 		  AND body->'payload_retention' IS NULL
