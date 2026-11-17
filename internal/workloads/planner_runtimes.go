@@ -221,6 +221,16 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 				}
 			}
 		}
+		if class == "comfy" && t.AcceleratorVRAMMB > 0 {
+			// ComfyUI fills whatever VRAM is free with model cache and offloads to
+			// RAM when short, so its measured peak is the card, not a requirement.
+			// A 31.7 GB "need" on a 32.6 GB 5090 exceeded what the card can ever
+			// free and held every video job forever (2026-11-17).
+			ceiling := 0.9 * float64(t.AcceleratorVRAMMB) / float64(len(p.Cards))
+			for _, card := range p.Cards {
+				p.VRAMMiB[card] = min(p.VRAMMiB[card], ceiling)
+			}
+		}
 		// The normal observation path attributes a verified standalone footprint;
 		// whole-card telemetry could instead belong to another runtime.
 		busy, pending := t.QueueRunning, t.QueuePending
