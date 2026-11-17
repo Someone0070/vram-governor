@@ -515,6 +515,7 @@ func (t *Template) Compile(params map[string]any) (*Compiled, error) {
 			graph[b.Node].(map[string]any)["inputs"].(map[string]any)[b.Input] = written
 		}
 	}
+	baseline := linkShape(graph)
 	for removedID, outputs := range bypassed {
 		removed := graph[removedID].(map[string]any)["inputs"].(map[string]any)
 		delete(graph, removedID)
@@ -527,18 +528,80 @@ func (t *Template) Compile(params map[string]any) (*Compiled, error) {
 			}
 		}
 	}
-	for removedID := range removed {
-		delete(graph, removedID)
-		for _, other := range graph {
-			inputs := other.(map[string]any)["inputs"].(map[string]any)
-			for name, input := range inputs {
-				if link, isLink := input.([]any); isLink && len(link) == 2 && link[0] == removedID {
-					delete(inputs, name)
+	if len(removed) > 0 || len(bypassed) > 0 {
+		pruneRemoved(graph, removed, baseline)
+	}
+	return out, nil
+}
+
+// pruneRemoved deletes the removed nodes, drops every input linked to them,
+// and repeats for nodes left without any linked input they had (a resize fed
+// only by an absent image) or without any consumer they had (a preprocess
+// that only fed a bypassed node): the managed Comfy harness validates the
+// whole graph, so half-wired leftovers fail a job that omits an image
+// (2026-11-16, ResizeImageMaskNode with no input).
+type nodeShape struct{ hadLinks, hadConsumers bool }
+
+func countLinks(node map[string]any) int {
+	n := 0
+	for _, input := range node["inputs"].(map[string]any) {
+		if link, ok := input.([]any); ok && len(link) == 2 {
+			n++
+		}
+	}
+	return n
+}
+
+func countConsumers(graph map[string]any) map[string]int {
+	count := map[string]int{}
+	for _, other := range graph {
+		for _, input := range other.(map[string]any)["inputs"].(map[string]any) {
+			if link, ok := input.([]any); ok && len(link) == 2 {
+				if id, ok := link[0].(string); ok {
+					count[id]++
 				}
 			}
 		}
 	}
-	return out, nil
+	return count
+}
+
+// linkShape records, before any bypass or removal, which nodes had linked
+// inputs and which had consumers.
+func linkShape(graph map[string]any) map[string]nodeShape {
+	consumers := countConsumers(graph)
+	shape := map[string]nodeShape{}
+	for id, node := range graph {
+		shape[id] = nodeShape{hadLinks: countLinks(node.(map[string]any)) > 0, hadConsumers: consumers[id] > 0}
+	}
+	return shape
+}
+
+func pruneRemoved(graph map[string]any, removed map[string]bool, baseline map[string]nodeShape) {
+	first := true
+	for first || len(removed) > 0 {
+		first = false
+		for id := range removed {
+			delete(graph, id)
+		}
+		for _, other := range graph {
+			inputs := other.(map[string]any)["inputs"].(map[string]any)
+			for name, input := range inputs {
+				if link, ok := input.([]any); ok && len(link) == 2 {
+					if id, ok := link[0].(string); ok && removed[id] {
+						delete(inputs, name)
+					}
+				}
+			}
+		}
+		removed = map[string]bool{}
+		now := countConsumers(graph)
+		for id, node := range graph {
+			if (baseline[id].hadLinks && countLinks(node.(map[string]any)) == 0) || (baseline[id].hadConsumers && now[id] == 0) {
+				removed[id] = true
+			}
+		}
+	}
 }
 
 func randomSeed() int64 {

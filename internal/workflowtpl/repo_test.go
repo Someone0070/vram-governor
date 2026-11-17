@@ -72,3 +72,39 @@ func TestOptionalMediaAbsentRemovesAndBypasses(t *testing.T) {
 		t.Errorf("with a start image the in-place nodes stay; refs %v", full.ArtifactRefs)
 	}
 }
+
+// Any subset of optional images can be left out without leaving half-wired
+// nodes: the managed Comfy harness validates the whole graph (2026-11-16,
+// ResizeImageMaskNode with no input when start_image was omitted).
+func TestOmittedImagesLeaveNoDanglingLinks(t *testing.T) {
+	registry, err := LoadDir(filepath.Join("..", "..", "configs", "comfy-bootstrap", "workflows"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]map[string]any{
+		"video-ltx25-msr-multishot": {"prompt": "x", "ref1": "a", "ref2": "b"},
+		"video-minimax-h3-r2v":      {"prompt": "x", "ref1": "a", "ref3": "c"},
+	}
+	for id, params := range cases {
+		tpl, err := registry.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := tpl.Compile(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for nodeID, node := range out.Graph {
+			for name, input := range node.(map[string]any)["inputs"].(map[string]any) {
+				if link, ok := input.([]any); ok && len(link) == 2 {
+					if _, exists := out.Graph[link[0].(string)]; !exists {
+						t.Errorf("%s: %s.%s links to removed node %v", id, nodeID, name, link[0])
+					}
+				}
+			}
+		}
+		if _, ok := out.Graph["s351"]; id == "video-ltx25-msr-multishot" && ok {
+			t.Errorf("multishot without start_image kept the start-image resize node")
+		}
+	}
+}
