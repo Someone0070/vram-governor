@@ -123,7 +123,7 @@ func commonText(a, b string) string {
 	}
 	return a[:i]
 }
-func sharedPrefix(parts []string, text string, s prefixSample) ([]string, string, int) {
+func sharedPrefix(parts []string, text string, s *prefixSample) ([]string, string, int) {
 	if len(parts) > 0 && len(s.parts) > 0 {
 		n, size := 0, 0
 		for n < min(len(parts), len(s.parts)) && parts[n] == s.parts[n] {

@@ -194,19 +194,26 @@ func (m *Manager) plannerPrefix(id string) (prefixSample, bool) {
 }
 
 func (c *promptCacheState) bestPrefixLocked(p prefixSample, now time.Time) (prefixSample, int, string, bool) {
-	candidates := map[string]prefixSample{}
-	size, key := 0, ""
-	for _, s := range c.recent {
+	// Hash only the winner: every sample shares the system message, so keying
+	// each improving candidate marshalled and hashed whole prompts per sample
+	// per waiting job (9% of all controller allocation, 2026-11-18).
+	best, size := -1, 0
+	var bestParts []string
+	var bestText string
+	for i := range c.recent {
+		s := &c.recent[i]
 		if s.model != p.model || s.scope != p.scope || now.Sub(s.at) >= time.Hour {
 			continue
 		}
 		parts, text, n := sharedPrefix(p.parts, p.text, s)
 		if n >= size && n > 0 {
-			size, key = n, prefixKey(p.model, p.scope, parts, text)
-			candidates[key] = s
+			best, size, bestParts, bestText = i, n, parts, text
 		}
 	}
-	return candidates[key], size, key, size > 0
+	if best < 0 {
+		return prefixSample{}, 0, "", false
+	}
+	return c.recent[best], size, prefixKey(p.model, p.scope, bestParts, bestText), true
 }
 
 func (m *Manager) controllerProgressModels(w *domain.Workload) []string {

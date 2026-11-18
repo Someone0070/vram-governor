@@ -594,8 +594,19 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 	if cachedOnly, _ := ctx.Value(plannerCachedHistoryKey{}).(bool); !cachedOnly {
 		m.planner.snapshotCache = s
 		m.planner.snapshotKey = key
+		m.planner.passSnapshot, m.planner.passSnapshotAt = s, time.Now()
 	}
 	m.planner.mu.Unlock()
 	return planner.Canonical(s), nil
 
+}
+
+// recentPlannerSnapshot is the last full snapshot when at most maxAge old.
+func (m *Manager) recentPlannerSnapshot(maxAge time.Duration) (planner.Snapshot, bool) {
+	m.planner.mu.Lock()
+	defer m.planner.mu.Unlock()
+	if m.planner.passSnapshotAt.IsZero() || time.Since(m.planner.passSnapshotAt) > maxAge {
+		return planner.Snapshot{}, false
+	}
+	return planner.Canonical(m.planner.passSnapshot), true
 }

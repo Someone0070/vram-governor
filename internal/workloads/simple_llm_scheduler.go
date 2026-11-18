@@ -123,11 +123,29 @@ func simpleLLMTargetFits(target Target, req Requirements) bool {
 	return target.ContextLimit > 0 && req.ContextTokens <= target.ContextLimit
 }
 
+// One reconcile pass reads the node list once: asking Postgres for every
+// waiting job x route was 13% of all controller allocation (2026-11-18).
+type simpleLLMNodesKey struct{}
+type simpleLLMNodes struct {
+	once  sync.Once
+	nodes []*domain.Node
+	err   error
+}
+
+func (m *Manager) simpleLLMNodeList(ctx context.Context) ([]*domain.Node, error) {
+	memo, _ := ctx.Value(simpleLLMNodesKey{}).(*simpleLLMNodes)
+	if memo == nil {
+		return m.nodes.ListNodes(ctx)
+	}
+	memo.once.Do(func() { memo.nodes, memo.err = m.nodes.ListNodes(ctx) })
+	return memo.nodes, memo.err
+}
+
 func (m *Manager) simpleLLMNodeConnected(ctx context.Context, target Target) bool {
 	if m.nodes == nil {
 		return true
 	}
-	nodes, err := m.nodes.ListNodes(ctx)
+	nodes, err := m.simpleLLMNodeList(ctx)
 	if err != nil {
 		return false
 	}
@@ -339,6 +357,7 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 	}
 	queue = fairSimpleLLMOrder(queue, running)
 	m.clearStaleSimpleLLMReservations(queuedModels)
+	ctx = context.WithValue(ctx, simpleLLMNodesKey{}, &simpleLLMNodes{})
 	for _, w := range queue {
 		// Simple mode intentionally adopts queued and waiting rows left by the
 		// legacy scheduler. Their originating HTTP connection may predate this

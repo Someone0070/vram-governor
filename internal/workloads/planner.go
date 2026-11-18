@@ -48,6 +48,10 @@ type plannerControl struct {
 	scatterMu         sync.Mutex
 	snapshotKey       string
 	snapshotCache     planner.Snapshot
+	// the planner pass's latest full snapshot, for readers that tolerate a
+	// few seconds of age (RAM hints) instead of building their own
+	passSnapshot   planner.Snapshot
+	passSnapshotAt time.Time
 	capViews          []planner.CapabilityView
 	historyAfter      time.Time
 	historyRows       map[string]trace.Record
