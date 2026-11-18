@@ -85,6 +85,9 @@ type RequestVRAMIncrementObserver interface {
 }
 
 type Target struct {
+	CloudUpdatedAt               time.Time                                   `json:"-" yaml:"-"`
+	CloudProviderID              string                                      `json:"cloud_provider_id,omitempty" yaml:"-"`
+	CloudModels                  map[string]domain.CloudModel                `json:"cloud_models,omitempty" yaml:"-"`
 	CapabilityError              string                                      `json:"capability_error,omitempty" yaml:"-"`
 	ID                           string                                      `json:"id" yaml:"id"`
 	NodeID                       string                                      `json:"node_id,omitempty" yaml:"node_id,omitempty"`

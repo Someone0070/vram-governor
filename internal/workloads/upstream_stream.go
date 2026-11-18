@@ -97,10 +97,12 @@ func (p *streamProgress) firstTokenSample() clockSample {
 // requestAggregated sends body upstream with stream=true and rebuilds the
 // OpenAI non-streaming response (chat.completion or text_completion) from
 // the chunks. Errors and non-SSE replies are returned as they came.
-func (a *HTTPAdapter) requestAggregated(ctx context.Context, url, authorization string, body map[string]any, completion bool, progress *streamProgress) ([]byte, int, http.Header, error) {
+func (a *HTTPAdapter) requestAggregated(ctx context.Context, url, authorization string, body map[string]any, completion bool, progress *streamProgress, cloud ...bool) ([]byte, int, http.Header, error) {
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
-	body["return_progress"] = true
+	if len(cloud) == 0 || !cloud[0] {
+		body["return_progress"] = true
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, 0, nil, err
@@ -117,6 +119,9 @@ func (a *HTTPAdapter) requestAggregated(ctx context.Context, url, authorization 
 		req.Header.Set("Authorization", authorization)
 	}
 	client := *a.client
+	if len(cloud) > 0 && cloud[0] {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	client.Timeout = 0 // the idle watchdog below bounds the stream instead
 	resp, err := client.Do(req)
 	if err != nil {

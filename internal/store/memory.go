@@ -22,6 +22,8 @@ import (
 // MemoryStore is the concurrency-safe development implementation of the full
 // controller store. Production uses PostgresWorkloadStore.
 type MemoryStore struct {
+	cloudProviders     map[string]domain.CloudProvider
+	cloudSpend         map[string]domain.CloudSpend
 	plannerDecisions   map[string]PlannerDecision
 	plannerRuntime     *PlannerRuntime
 	plannerActions     map[string]PlannerAction

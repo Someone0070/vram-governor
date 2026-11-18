@@ -18,6 +18,10 @@ import (
 // Record deliberately has no payload, output, error text, opaque handles or credentials.
 // Missing measurements remain zero or null; replay must not mistake them for estimates.
 type Record struct {
+	CloudProviderID    string                `json:"cloud_provider_id,omitempty"`
+	ProviderModel      string                `json:"provider_model,omitempty"`
+	CachedTokens       int64                 `json:"cached_tokens,omitempty"`
+	ActualCostMicros   int64                 `json:"actual_cost_micros,omitempty"`
 	ID                 string                `json:"id"`
 	Arrival            time.Time             `json:"arrival"`
 	AdmittedAt         *time.Time            `json:"admitted_at"`
@@ -133,6 +137,7 @@ func FromRow(row store.TraceRow) Record {
 		r.Shape = PromptShape{PromptBytes: card.PromptBytes, Messages: card.Messages, InputItems: card.InputItems}
 	}
 	if w.Plan != nil {
+		r.CloudProviderID, r.ProviderModel, r.ActualCostMicros = w.Plan.CloudProviderID, w.Plan.ProviderModel, w.Plan.ActualCostMicros
 		r.Model = w.Plan.Model
 		if r.Model == "" {
 			r.Model = payload.Model
@@ -160,6 +165,10 @@ func FromRow(row store.TraceRow) Record {
 			r.StartedAt = &at
 		}
 		if p := w.Execution.Performance; p != nil {
+			r.CachedTokens = p.CachedTokens
+			if p.CloudProviderID != "" {
+				r.CloudProviderID, r.ProviderModel, r.ActualCostMicros = p.CloudProviderID, p.ProviderModel, p.ActualCostMicros
+			}
 			r.PromptTokens = p.PromptTokens
 			r.CompletionTokens = p.CompletionTokens
 			r.PromptTPS = p.PromptTPS

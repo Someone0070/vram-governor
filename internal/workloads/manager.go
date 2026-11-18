@@ -20,11 +20,14 @@ import (
 
 	"vram-governor/internal/artifacts"
 	"vram-governor/internal/capability"
+	"vram-governor/internal/cloudproviders"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
 )
 
 type Manager struct {
+	cloudProviders              *cloudproviders.Service
+	cloudApplyMu                sync.Mutex
 	llmScheduler                string
 	simpleLLM                   simpleLLMState
 	dispatchActorConfig         DispatchActorConfig
@@ -6032,6 +6035,10 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		if target.Adapter != w.Request.Adapter {
 			continue
 		}
+		if target.CloudProviderID != "" {
+			blockers = append(blockers, target.ID+": runtime cloud providers require the simple llama.cpp scheduler")
+			continue
+		}
 		if w.Request.PinnedTargetID != "" && target.ID != w.Request.PinnedTargetID || target.ComfyUI && w.Request.PinnedTargetID != target.ID {
 			continue
 		}
@@ -8480,6 +8487,13 @@ func (m *Manager) recordProviderFailure(target Target, failure error) (time.Time
 	m.providerMu.Lock()
 	circuit := m.providerCircuits[target.ID]
 	circuit.Failures++
+	if target.CloudProviderID != "" {
+		delay = 30 * time.Second
+		for i := 1; i < circuit.Failures && delay < 5*time.Minute; i++ {
+			delay *= 2
+		}
+		delay = min(delay, 5*time.Minute)
+	}
 	circuit.OpenUntil = time.Now().UTC().Add(delay)
 	m.providerCircuits[target.ID] = circuit
 	m.providerMu.Unlock()

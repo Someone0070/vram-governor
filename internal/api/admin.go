@@ -584,6 +584,15 @@ func (s *Server) handleAdminIntegrations(w http.ResponseWriter, r *http.Request)
 		{ID: "webhooks", Label: "Signed webhook outbox", Enabled: s.cfg.Notifications.Enabled, Ready: s.cfg.Notifications.Enabled && notificationSecretReady && len(s.cfg.Notifications.AllowedHosts) > 0, Detail: fmt.Sprintf("%d allowlisted destinations; at most %d attempts per delivery", len(s.cfg.Notifications.AllowedHosts), s.cfg.Notifications.MaxAttempts), SecretBindings: map[string]bool{"signing_secret": notificationSecretReady}, Allowed: append([]string(nil), s.cfg.Notifications.AllowedHosts...)},
 		{ID: "system_agent", Label: "System-agent escalation", Enabled: true, Ready: len(s.cfg.Agents.LocalVerifierModels) > 0, Detail: fmt.Sprintf("%d local verifiers; %d allowed cloud models; paid emergency %t", len(s.cfg.Agents.LocalVerifierModels), len(s.cfg.Agents.AllowedCloudModels), s.cfg.Agents.PaidEmergencyFallback), Allowed: append([]string(nil), s.cfg.Agents.AllowedCloudProviders...)},
 	}
+	if providers, err := s.cloudProviders.List(r.Context()); err == nil {
+		for _, provider := range providers {
+			ready, reason := s.cloudProviders.Ready(provider)
+			if ready {
+				reason = "Runtime cloud provider is ready"
+			}
+			statuses = append(statuses, integrationStatus{ID: "cloud-" + provider.ID, Label: provider.Label, Enabled: provider.Enabled, Ready: ready, Detail: reason})
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"integrations": statuses, "residency": map[string]any{"enabled": s.cfg.Workloads.Residency.Enabled == nil || *s.cfg.Workloads.Residency.Enabled, "idle_unload_seconds": s.cfg.Workloads.Residency.IdleUnloadSeconds, "min_residency_seconds": s.cfg.Workloads.Residency.MinResidencySeconds, "quiet_hours_start": s.cfg.Workloads.Residency.QuietHoursStart, "quiet_hours_end": s.cfg.Workloads.Residency.QuietHoursEnd}, "restart_required_fields": []string{"target endpoints", "credentials", "database URL", "artifact backend", "provider allowlists", "webhook allowlists"}})
 }
 

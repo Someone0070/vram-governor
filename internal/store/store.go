@@ -927,6 +927,7 @@ type CreatorStudioStore interface {
 // Both development and PostgreSQL stores implement this aggregate surface so
 // controller wiring never mixes durable and ephemeral authority.
 type Store interface {
+	CloudProviderStore
 	NodeStore
 	EngineStore
 	ProfileStore

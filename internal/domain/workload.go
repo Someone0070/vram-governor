@@ -237,6 +237,10 @@ type RequirementsPreview struct {
 }
 
 type ExecutionPlan struct {
+	CloudProviderID          string            `json:"cloud_provider_id,omitempty"`
+	ProviderModel            string            `json:"provider_model,omitempty"`
+	EstimatedCostMicros      int64             `json:"estimated_cost_micros,omitempty"`
+	ActualCostMicros         int64             `json:"actual_cost_micros,omitempty"`
 	ID                       string            `json:"id"`
 	WorkloadID               string            `json:"workload_id"`
 	PlanHash                 string            `json:"plan_hash"`
@@ -281,6 +285,10 @@ type ExecutionHandle struct {
 // Prompt/decode phase rates remain empty when the backend does not expose the
 // phase timings separately.
 type ExecutionPerformance struct {
+	CachedTokens     int64   `json:"cached_tokens,omitempty"`
+	CloudProviderID  string  `json:"cloud_provider_id,omitempty"`
+	ProviderModel    string  `json:"provider_model,omitempty"`
+	ActualCostMicros int64   `json:"actual_cost_micros,omitempty"`
 	DurationMS       float64 `json:"duration_ms,omitempty"`
 	TTFTMS           float64 `json:"ttft_ms,omitempty"`
 	PromptTokens     int64   `json:"prompt_tokens,omitempty"`
@@ -322,6 +330,7 @@ type Workload struct {
 	UpdatedAt               time.Time            `json:"updated_at"`
 	FinishedAt              *time.Time           `json:"finished_at,omitempty"`
 	ExecutionAttempts       int                  `json:"execution_attempts,omitempty"`
+	CloudAttempts           int                  `json:"cloud_attempts,omitempty"`
 	LlamaSamplerInitRetried bool                 `json:"llama_sampler_init_retried,omitempty"`
 	TargetRetryAfter        map[string]time.Time `json:"target_retry_after,omitempty"`
 	CheckpointRef           string               `json:"checkpoint_ref,omitempty"`

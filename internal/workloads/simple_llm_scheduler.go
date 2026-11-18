@@ -100,6 +100,9 @@ func (m *Manager) observeSimpleLLMTarget(target Target) {
 }
 
 func simpleLLMSlots(target Target, model string) int {
+	if target.Cloud {
+		return max(1, target.Slots)
+	}
 	if pool, ok := modelPool(target, model); ok && pool.Slots > 0 {
 		return pool.Slots
 	}
@@ -107,6 +110,9 @@ func simpleLLMSlots(target Target, model string) int {
 }
 
 func simpleLLMContextLimit(target Target, model string) int {
+	if m, ok := target.CloudModels[model]; ok {
+		return m.ContextLimit
+	}
 	if pool, ok := modelPool(target, model); ok {
 		return pool.MaxRequestTokens
 	}
@@ -114,6 +120,9 @@ func simpleLLMContextLimit(target Target, model string) int {
 }
 
 func simpleLLMTargetFits(target Target, req Requirements) bool {
+	if model, ok := target.CloudModels[req.Model]; ok {
+		return model.ContextLimit == 0 || req.ContextTokens <= model.ContextLimit
+	}
 	if pool, ok := modelPool(target, req.Model); ok {
 		if req.ContextTokens > pool.MaxRequestTokens || req.ContextTokens > pool.PoolTokens {
 			return false
@@ -142,6 +151,9 @@ func (m *Manager) simpleLLMNodeList(ctx context.Context) ([]*domain.Node, error)
 }
 
 func (m *Manager) simpleLLMNodeConnected(ctx context.Context, target Target) bool {
+	if target.Cloud {
+		return true
+	}
 	if m.nodes == nil {
 		return true
 	}
@@ -194,14 +206,36 @@ func (m *Manager) simpleLLMCandidates(ctx context.Context, w *domain.Workload, r
 		if target.Cloud && w.Request.Egress == domain.EgressLocalOnly || req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
 			continue
 		}
-		if !containsString(target.Models, req.Model) || !m.simpleLLMNodeConnected(ctx, target) || m.CalibrationActive(target.NodeID) {
+		if !containsString(target.Models, req.Model) || !m.simpleLLMNodeConnected(ctx, target) || !target.Cloud && m.CalibrationActive(target.NodeID) {
 			continue
 		}
+		if target.CloudProviderID != "" {
+			if w.CloudAttempts >= 2 || req.RuntimeProtocol != "" || w.Request.WorkloadType != "llm.chat" && w.Request.WorkloadType != "" {
+				continue
+			}
+			if _, open := m.providerCircuitOpen(target.ID); open {
+				continue
+			}
+		}
 		possible++
-		if !simpleLLMTargetFits(target, req) {
+		fitReq := req
+		if target.CloudProviderID != "" {
+			prompt, output := cloudEstimateTokens(w, req)
+			fitReq.ContextTokens = int(prompt + output)
+		}
+		if !simpleLLMTargetFits(target, fitReq) {
 			continue
 		}
 		contextFit++
+		if target.CloudProviderID != "" {
+			m.mu.RLock()
+			service := m.cloudProviders
+			m.mu.RUnlock()
+			prompt, output := cloudEstimateTokens(w, req)
+			if service == nil || !service.Available(ctx, target.CloudProviderID, req.Model, prompt, output) {
+				continue
+			}
+		}
 		candidates = append(candidates, simpleLLMCandidate{target: target, slots: simpleLLMSlots(target, req.Model)})
 	}
 	return candidates, possible > 0 && contextFit == 0
@@ -228,13 +262,13 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 			state = &simpleLLMRouteState{currentModel: advertisedSimpleModel(candidate.target), failedUntil: make(map[string]time.Time)}
 			m.simpleLLM.routes[candidate.target.ID] = state
 		}
-		if until := state.failedUntil[req.Model]; until.After(now) {
+		if until := state.failedUntil[req.Model]; candidate.target.CloudProviderID == "" && until.After(now) {
 			continue
 		}
-		if state.reservedFor != "" && state.reservedFor != req.Model {
+		if !candidate.target.Cloud && state.reservedFor != "" && state.reservedFor != req.Model {
 			continue
 		}
-		if state.inFlight > 0 && state.currentModel != req.Model {
+		if !candidate.target.Cloud && state.inFlight > 0 && state.currentModel != req.Model {
 			continue
 		}
 		pool, pooled := modelPool(candidate.target, req.Model)
@@ -243,6 +277,8 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		}
 		class := 0
 		switch {
+		case candidate.target.Cloud && state.inFlight < candidate.slots:
+			class = 1
 		case state.currentModel == req.Model && state.inFlight < candidate.slots:
 			class = 1
 		case state.inFlight == 0:
@@ -258,6 +294,9 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 	}
 	sort.Slice(eligible, func(i, j int) bool {
 		left, right := eligible[i], eligible[j]
+		if left.candidate.target.Cloud != right.candidate.target.Cloud {
+			return !left.candidate.target.Cloud
+		}
 		if left.class != right.class {
 			return left.class < right.class
 		}
@@ -285,6 +324,7 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 }
 
 func (m *Manager) simpleLLMRelease(id string) {
+	m.releaseCloud(id)
 	m.simpleLLM.mu.Lock()
 	assignment, exists := m.simpleLLM.running[id]
 	if exists {
@@ -399,12 +439,22 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 }
 
 func (m *Manager) admitSimpleLLM(ctx context.Context, w *domain.Workload, adapter Adapter, req Requirements, target Target, slots int) bool {
+	estimate, allowed := m.reserveCloud(ctx, w, req, target)
+	if !allowed {
+		m.simpleLLMWaiting(ctx, w, "cloud daily spend cap reached or provider not ready", false)
+		return false
+	}
 	plan, err := m.prepareExecutionPlan(adapter, w, target)
 	if err != nil {
 		m.fail(ctx, w, err.Error())
 		return false
 	}
 	plan.Model = req.Model
+	if target.CloudProviderID != "" {
+		plan.CloudProviderID, plan.ProviderModel, plan.EstimatedCostMicros = target.CloudProviderID, target.CloudModels[req.Model].ProviderModel, estimate
+		plan.ExecutionLocality = domain.ExecutionLocalityHosted
+		plan.TargetContextLimit = simpleLLMContextLimit(target, req.Model)
+	}
 	plan.ResidencyTransitionIDs = nil
 	plan.SessionCheckpointable = false
 	now := time.Now().UTC()
@@ -412,6 +462,9 @@ func (m *Manager) admitSimpleLLM(ctx context.Context, w *domain.Workload, adapte
 	w.StartedAt = &now
 	w.FinishedAt = nil
 	w.ExecutionAttempts++
+	if target.CloudProviderID != "" {
+		w.CloudAttempts++
+	}
 	w.Plan = plan
 	w.Execution = nil
 	w.Error = ""
@@ -486,10 +539,21 @@ func simpleLLMRetryable(err error) bool {
 }
 
 func (m *Manager) requeueSimpleLLM(ctx context.Context, w *domain.Workload, target Target, failure error) bool {
-	if w.ExecutionAttempts >= simpleLLMMaxAttempts || !simpleLLMRetryable(failure) {
+	if !simpleLLMRetryable(failure) {
 		return false
 	}
-	m.simpleLLMCooldown(target.ID, workloadModel(w))
+	retryAt := time.Now().UTC().Add(simpleLLMRouteCooldown)
+	if target.CloudProviderID != "" {
+		retryAt, _ = m.recordProviderFailure(target, failure)
+		if w.CloudAttempts >= 2 {
+			return false
+		}
+	} else if w.ExecutionAttempts >= simpleLLMMaxAttempts {
+		return false
+	}
+	if target.CloudProviderID == "" {
+		m.simpleLLMCooldown(target.ID, workloadModel(w))
+	}
 	now := time.Now().UTC()
 	w.Status = domain.WorkloadWaiting
 	w.Decision = domain.AdmissionDecision{Admitted: false, Blocker: "simple llama.cpp route failed; retrying on another route", Confidence: .9}
@@ -501,7 +565,7 @@ func (m *Manager) requeueSimpleLLM(ctx context.Context, w *domain.Workload, targ
 	if w.TargetRetryAfter == nil {
 		w.TargetRetryAfter = make(map[string]time.Time)
 	}
-	w.TargetRetryAfter[target.ID] = now.Add(simpleLLMRouteCooldown)
+	w.TargetRetryAfter[target.ID] = retryAt
 	w.UpdatedAt = now
 	_, err := m.replaceWorkloadCAS(ctx, w, workloadStatuses(domain.WorkloadRunning), "")
 	return err == nil
@@ -559,6 +623,10 @@ func (m *Manager) executeSimpleLLM(ctx context.Context, id string, target Target
 			w.Status = domain.WorkloadSucceeded
 			w.Progress = 1
 			w.Execution = handle
+			if err := m.settleCloud(context.WithoutCancel(ctx), w, target); err != nil {
+				m.finishSimpleLLMFailure(w, target, err)
+				return
+			}
 			w.InlineOutput = output
 			w.OutputRefs = refs
 			w.Error = ""
@@ -620,6 +688,7 @@ func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target 
 	}()
 	w, err := m.store.GetWorkload(context.WithoutCancel(ctx), id)
 	if err != nil {
+		err = cloudBackendError(target, err, 0)
 		return nil, err
 	}
 	m.mu.RLock()
@@ -681,6 +750,7 @@ func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target 
 		session.mu.Lock()
 		delivered := session.delivered
 		session.mu.Unlock()
+		err = cloudBackendError(target, err, 0)
 		if !delivered && m.requeueSimpleLLM(context.Background(), w, target, err) {
 			latest, _ := m.store.GetWorkload(context.Background(), id)
 			return latest, errStreamRetry
@@ -699,6 +769,10 @@ func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target 
 	latest.Status = domain.WorkloadSucceeded
 	latest.Progress = 1
 	latest.Execution = handle
+	if err := m.settleCloud(context.Background(), latest, target); err != nil {
+		m.fail(context.Background(), latest, err.Error())
+		return latest, err
+	}
 	latest.InlineOutput = []byte(`{"streamed":true}`)
 	session.mu.Lock()
 	latest.StreamOutput = append([]byte(nil), session.transcript...)
@@ -808,6 +882,9 @@ func fairSimpleLLMOrder(queue []*domain.Workload, running map[string]int) []*dom
 func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleLLMCandidate, now time.Time) {
 	current := make(map[string]int)
 	for _, candidate := range candidates {
+		if candidate.target.Cloud {
+			continue
+		}
 		state := m.simpleLLM.routes[candidate.target.ID]
 		if state == nil {
 			continue
@@ -819,6 +896,9 @@ func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleL
 	}
 	best, bestState, bestShared := "", (*simpleLLMRouteState)(nil), false
 	for _, candidate := range candidates {
+		if candidate.target.Cloud {
+			continue
+		}
 		state := m.simpleLLM.routes[candidate.target.ID]
 		if state == nil || state.reservedFor != "" || state.failedUntil[model].After(now) {
 			continue

@@ -780,12 +780,13 @@ func llmPath(req domain.WorkloadRequest) string {
 	return "/v1/chat/completions"
 }
 
-func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target) (*domain.ExecutionHandle, error) {
+func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target) (retHandle *domain.ExecutionHandle, retErr error) {
+	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind == "comfy" && target.RuntimeProtocol == managedComfyProtocol {
 		return a.startManagedComfy(ctx, req, plan, target, "")
 	}
 	startedAt := a.clockNow()
-	path := llmPath(req)
+	path := targetLLMPath(target, req)
 	if a.kind == "comfy" {
 		path = "/prompt"
 		if err := a.stageComfyInputs(ctx, req, target); err != nil {
@@ -820,6 +821,9 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 		var body map[string]any
 		if json.Unmarshal(payload, &body) == nil {
 			cacheFinish = a.preparePromptCache(req, target, body)
+			if err := rewriteCloudBody(target, req, body); err != nil {
+				return nil, err
+			}
 			payload, _ = json.Marshal(body)
 		}
 	}
@@ -849,7 +853,7 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 			return nil, err
 		}
 		stream = &streamProgress{maxTokens: requestMaxTokens(body)}
-		result, status, headers, err = a.requestAggregated(ctx, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, body, req.WorkloadType == WorkloadTypeCompletion, stream)
+		result, status, headers, err = a.requestAggregated(ctx, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, body, req.WorkloadType == WorkloadTypeCompletion, stream, target.CloudProviderID != "")
 	} else {
 		result, status, headers, err = a.request(ctx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
 	}
@@ -909,7 +913,8 @@ func (a *HTTPAdapter) StartSimpleAsync(ctx context.Context, req domain.WorkloadR
 	return a.startAsync(ctx, req, plan, target, false)
 }
 
-func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, checkpoint bool) (*domain.ExecutionHandle, error) {
+func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, checkpoint bool) (retHandle *domain.ExecutionHandle, retErr error) {
+	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind != "llama" {
 		return nil, ErrUnsupported
 	}
@@ -928,6 +933,9 @@ func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest
 	}
 	delete(body, "governor")
 	cacheFinish := a.preparePromptCache(req, target, body)
+	if err := rewriteCloudBody(target, req, body); err != nil {
+		return nil, err
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		cacheFinish(nil, false)
@@ -935,7 +943,7 @@ func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest
 	}
 	startedAt := a.clockNow()
 	id := newID("http-run")
-	path := llmPath(req)
+	path := targetLLMPath(target, req)
 	runCtx, cancel := context.WithCancel(ctx)
 	var stream *streamProgress
 	if streamedLLMPath(a.kind, req.WorkloadType) {
@@ -951,7 +959,7 @@ func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest
 			requestErr error
 		)
 		if stream != nil {
-			result, status, _, requestErr = a.requestAggregated(runCtx, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, body, req.WorkloadType == WorkloadTypeCompletion, stream)
+			result, status, _, requestErr = a.requestAggregated(runCtx, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, body, req.WorkloadType == WorkloadTypeCompletion, stream, target.CloudProviderID != "")
 		} else {
 			result, status, _, requestErr = a.request(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
 		}
@@ -980,7 +988,7 @@ func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest
 			// observers must never observe a successful run without its metrics.
 			run.done = true
 			run.output = append(json.RawMessage(nil), result...)
-			run.err = requestErr
+			run.err = cloudBackendError(target, requestErr, status)
 			run.status = status
 			run.finishedAt = finishedAt.wall
 			run.backendID = backendID
@@ -1072,7 +1080,8 @@ func (a *HTTPAdapter) observeComfyWebSocket(ctx context.Context, target Target, 
 	}
 }
 
-func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error) (*domain.ExecutionHandle, error) {
+func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error) (retHandle *domain.ExecutionHandle, retErr error) {
+	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind != "llama" && a.kind != "openrouter" {
 		return nil, ErrUnsupported
 	}
@@ -1099,11 +1108,14 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 	}
 	cacheFinish := a.preparePromptCache(req, target, body)
 	defer func() { cacheFinish(nil, false) }()
+	if err := rewriteCloudBody(target, req, body); err != nil {
+		return nil, err
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	backendRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+llmPath(req), bytes.NewReader(payload))
+	backendRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+targetLLMPath(target, req), bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -1113,7 +1125,7 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 		backendRequest.Header.Set("Authorization", target.Authorization)
 	}
 	startedAt := a.clockNow()
-	response, err := a.streamClient().Do(backendRequest)
+	response, err := cloudHTTPClient(a.streamClient(), target).Do(backendRequest)
 	if err != nil {
 		return nil, &BackendError{TargetID: target.ID, Retryable: true, RetryAfter: 5 * time.Second, Message: a.kind + " transport failed: " + err.Error(), Cause: err}
 	}
@@ -1165,7 +1177,8 @@ func (a *HTTPAdapter) StartSimpleStreamLive(ctx context.Context, req domain.Work
 	return a.startStreamLive(ctx, req, plan, target, emit, false)
 }
 
-func (a *HTTPAdapter) startStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error, checkpoint bool) (*domain.ExecutionHandle, error) {
+func (a *HTTPAdapter) startStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error, checkpoint bool) (retHandle *domain.ExecutionHandle, retErr error) {
+	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind != "llama" && a.kind != "openrouter" {
 		return nil, ErrUnsupported
 	}
@@ -1378,6 +1391,9 @@ func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.Worklo
 	var body map[string]any
 	_ = json.Unmarshal(payload, &body)
 	cacheFinish := a.preparePromptCache(req, target, body)
+	if err := rewriteCloudBody(target, req, body); err != nil {
+		return nil, err
+	}
 	payload, _ = json.Marshal(body)
 	startedAt := a.clockNow()
 	id := newID("http-run-stream")
@@ -1405,7 +1421,7 @@ func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.Worklo
 	}
 	startup := make(chan error, 1)
 	go func() {
-		backendRequest, requestErr := http.NewRequestWithContext(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+llmPath(req), bytes.NewReader(payload))
+		backendRequest, requestErr := http.NewRequestWithContext(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+targetLLMPath(target, req), bytes.NewReader(payload))
 		if requestErr == nil {
 			backendRequest.Header.Set("Content-Type", "application/json")
 			backendRequest.Header.Set("Accept", "text/event-stream")
@@ -1418,7 +1434,7 @@ func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.Worklo
 		}
 		var response *http.Response
 		if requestErr == nil {
-			response, requestErr = a.streamClient().Do(backendRequest)
+			response, requestErr = cloudHTTPClient(a.streamClient(), target).Do(backendRequest)
 			if requestErr == nil {
 				response.Body = withIdleTimeout(response.Body, upstreamIdleTimeout)
 			}
@@ -1435,7 +1451,7 @@ func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.Worklo
 		// A live handle is publishable only after the backend request has been
 		// accepted. This keeps transport/status failures on the synchronous
 		// start seam, where a resumed slot can be compensated before return.
-		startup <- requestErr
+		startup <- cloudBackendError(target, requestErr, 0)
 		if requestErr == nil {
 			defer response.Body.Close()
 			reader := bufio.NewReaderSize(response.Body, 32<<10)
@@ -1493,7 +1509,7 @@ func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.Worklo
 				requestErr = &BackendError{TargetID: target.ID, Retryable: true, Message: parkedMessage}
 			}
 			run.done = true
-			run.err = requestErr
+			run.err = cloudBackendError(target, requestErr, 0)
 			run.performance = performance
 			run.finishedAt = finishedAt.wall
 			run.backendID = backendID
@@ -1546,13 +1562,19 @@ func executionPerformanceWithElapsed(duration, firstTokenElapsed time.Duration, 
 	seconds := duration.Seconds()
 	var body struct {
 		Usage struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
+			PromptTokens        int64 `json:"prompt_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int64 `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
 			CompletionTokens int64 `json:"completion_tokens"`
 			TotalTokens      int64 `json:"total_tokens"`
 		} `json:"usage"`
 	}
 	_ = json.Unmarshal(response, &body)
 	performance := &domain.ExecutionPerformance{DurationMS: seconds * 1000, PromptTokens: body.Usage.PromptTokens, CompletionTokens: body.Usage.CompletionTokens, TotalTokens: body.Usage.TotalTokens, Source: source}
+	var cachedUsage promptUsage
+	_ = json.Unmarshal(response, &cachedUsage)
+	performance.CachedTokens = min(max(0, body.Usage.PromptTokensDetails.CachedTokens, cachedUsage.Usage.InputDetails.Cached, cachedUsage.Timings.Cached), max(0, body.Usage.PromptTokens))
 	if firstTokenElapsed > 0 {
 		if firstTokenElapsed > duration {
 			firstTokenElapsed = duration

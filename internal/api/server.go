@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"vram-governor/internal/artifacts"
+	"vram-governor/internal/cloudproviders"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/jobs"
 	"vram-governor/internal/planner"
@@ -33,6 +34,8 @@ import (
 // Server wires together the controller's HTTP API, the node<->controller
 // websocket endpoint, the node registry (store), and the liveness monitor.
 type Server struct {
+	cloudProviders       *cloudproviders.Service
+	cloudMutationMu      sync.Mutex
 	controllerHistory    controllerHistoryStatus
 	answers              answerCache
 	adapterRefreshMu     sync.Mutex
@@ -189,6 +192,7 @@ func NewServer(cfg *Config, log *slog.Logger, backing store.Store, jobsMgr *jobs
 	recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, log: log, nodes: backing, engines: backing, profiles: backing, jobs: jobsMgr, workloadStore: backing, incidentStore: backing, authSessions: backing, enrollments: backing, joinStore: backing, commandSecret: []byte(commandSecret), checkpointProofNonces: make(map[string]string), checkpointProofIssuedAt: make(map[string]time.Time), checkpointProofSessions: make(map[string]string), checkpointProofHighWater: make(map[string]uint64), checkpointProofFences: make(map[string]uint64), checkpointProofGenerations: make(map[string]uint64), nodeConnections: make(map[string]*nodeConnection), nodeRecoveryTimers: make(map[string]*nodeRecoveryTimer), recoveryReadFailures: make(map[string]int), activeConnections: make(map[*nodeConnection]struct{}), recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel, telemetryHistory: make(map[string][]telemetrySnapshot), nodeSetupPlans: make(map[string]*nodeSetupPlan), mux: http.NewServeMux()}
 	s.powerActions = make(map[string]powerActionRecord)
+	s.cloudProviders = cloudproviders.New(backing, nil)
 	if cfg.Workloads.Checkpoint.Enabled && cfg.Workloads.Checkpoint.Root != "" {
 		s.checkpointProofNoncePath = filepath.Join(cfg.Workloads.Checkpoint.Root, ".proof-nonces.json")
 		if err := s.loadCheckpointProofNonces(); err != nil {
@@ -218,6 +222,7 @@ func NewServer(cfg *Config, log *slog.Logger, backing store.Store, jobsMgr *jobs
 	}
 	s.mux.HandleFunc("GET /api/admin/inference/held", s.handleHeldInference)
 	s.routes(dashboardFS)
+	s.cloudProviderRoutes()
 	s.recoveryWG.Add(2)
 	go s.resumeNodeRecoveries()
 	go s.controllerHistoryLoop()
@@ -763,6 +768,9 @@ func (s *Server) SetWorkloadManager(manager *workloads.Manager, backing ...store
 		}
 	}
 	if manager != nil {
+		if err := manager.ConfigureCloudProviders(s.recoveryCtx, s.cloudProviders); err != nil {
+			s.log.Error("load runtime cloud provider routes failed")
+		}
 		manager.ConfigureInstances(s.recoveryCtx, s.cfg.Workloads.ProbesEnabled)
 		if err := manager.ConfigurePlannerObjective(s.cfg.Workloads.Planner.Mode, s.cfg.Workloads.Planner.Objective.Effective(), s.cfg.Workloads.Planner.LiveModels...); err != nil {
 			s.log.Error("configure planner", "error", err)

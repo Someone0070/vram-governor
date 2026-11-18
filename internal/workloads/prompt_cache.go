@@ -251,7 +251,7 @@ func (m *Manager) prefixAffinity(req domain.WorkloadRequest, targets []Target, e
 	}
 	var earliest time.Time
 	for _, candidate := range targets {
-		if !candidate.Enabled || candidate.Quarantined || candidate.Adapter != req.Adapter || (!containsString(candidate.Models, s.model) && !containsString(candidate.Models, "*")) || req.PinnedTargetID != "" && req.PinnedTargetID != candidate.ID {
+		if candidate.Cloud || !candidate.Enabled || candidate.Quarantined || candidate.Adapter != req.Adapter || (!containsString(candidate.Models, s.model) && !containsString(candidate.Models, "*")) || req.PinnedTargetID != "" && req.PinnedTargetID != candidate.ID {
 			continue
 		}
 		e := estimates[candidate.ID]
@@ -299,7 +299,7 @@ type promptUsage struct {
 
 func (a *HTTPAdapter) preparePromptCache(req domain.WorkloadRequest, target Target, body map[string]any) func([]byte, bool) {
 	c := a.promptCache
-	if c == nil || a.kind != "llama" || req.WorkloadType == WorkloadTypeEmbeddings {
+	if c == nil || a.kind != "llama" || target.Cloud || req.WorkloadType == WorkloadTypeEmbeddings {
 		return func([]byte, bool) {}
 	}
 	model, scope, parts, text := cacheRequest(req)

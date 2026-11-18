@@ -112,7 +112,7 @@ func (m *Manager) checkRouteStalls(ctx context.Context, now time.Time) {
 			continue
 		}
 		target := m.targetByID(row.Plan.TargetID)
-		if target.ID == "" || target.Endpoint == "" || target.Adapter != "llamacpp" && target.Adapter != "llama" {
+		if target.Cloud || target.ID == "" || target.Endpoint == "" || target.Adapter != "llamacpp" && target.Adapter != "llama" {
 			continue
 		}
 		key := target.ID + "\x00" + row.Plan.Model
