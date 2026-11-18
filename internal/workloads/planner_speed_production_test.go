@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand"
 	"testing"
 	"time"
 	"vram-governor/internal/capability"
@@ -217,6 +218,32 @@ func TestProductionCurveClipsHistoryToPlacementSlots(t *testing.T) {
 	for n := range p.Rates {
 		if n > 4 {
 			t.Fatalf("rate evidence exceeds four slots: %v", p.Rates)
+		}
+	}
+}
+
+func TestConcurrencyIndexMatchesObservedConcurrency(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	base := time.Unix(0, 0)
+	at := func() *time.Time { v := base.Add(time.Duration(rng.Intn(40)) * time.Second); return &v }
+	for trial := 0; trial < 300; trial++ {
+		var rows []trace.Record
+		for i := 0; i < 1+rng.Intn(30); i++ {
+			r := trace.Record{ID: fmt.Sprint(i), TargetID: []string{"a", "b", ""}[rng.Intn(3)]}
+			if rng.Intn(8) > 0 {
+				r.StartedAt = at()
+				if rng.Intn(6) > 0 {
+					f := r.StartedAt.Add(time.Duration(rng.Intn(12)-1) * time.Second) // ties, empty and reversed too
+					r.FinishedAt = &f
+				}
+			}
+			rows = append(rows, r)
+		}
+		index := newConcurrencyIndex(rows)
+		for i := range rows {
+			if want, got := observedConcurrency(rows[i], rows), index.peak(&rows[i]); want != got {
+				t.Fatalf("trial %d row %d: index %d, scan %d (%+v)", trial, i, got, want, rows[i])
+			}
 		}
 	}
 }

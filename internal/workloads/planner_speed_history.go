@@ -50,6 +50,69 @@ func observedConcurrency(job trace.Record, rows []trace.Record) int {
 	return peak
 }
 
+// concurrencyIndex answers observedConcurrency for every job of a history in
+// O(n log n): rescanning the whole history per job (and copying each large
+// trace.Record) was 14% of the controller's CPU at ~19k jobs/day (2026-11-18).
+type concurrencyIndex map[string]struct {
+	at     []time.Time // distinct event times, ascending
+	active []int       // overlap holding from at[k] until at[k+1]
+}
+
+func newConcurrencyIndex(rows []trace.Record) concurrencyIndex {
+	type event struct {
+		at    time.Time
+		delta int
+	}
+	byTarget := map[string][]event{}
+	for i := range rows {
+		r := &rows[i]
+		if r.StartedAt == nil || r.FinishedAt != nil && !r.StartedAt.Before(*r.FinishedAt) {
+			continue // empty intervals overlap nothing
+		}
+		byTarget[r.TargetID] = append(byTarget[r.TargetID], event{*r.StartedAt, 1})
+		if r.FinishedAt != nil {
+			byTarget[r.TargetID] = append(byTarget[r.TargetID], event{*r.FinishedAt, -1})
+		}
+	}
+	index := concurrencyIndex{}
+	for target, events := range byTarget {
+		sort.Slice(events, func(i, j int) bool { return events[i].at.Before(events[j].at) })
+		steps := index[target]
+		active := 0
+		for i, e := range events {
+			active += e.delta
+			if i+1 < len(events) && events[i+1].at.Equal(e.at) {
+				continue // the state after every event at one instant
+			}
+			steps.at = append(steps.at, e.at)
+			steps.active = append(steps.active, active)
+		}
+		index[target] = steps
+	}
+	return index
+}
+
+// peak equals observedConcurrency(job, rows) for the rows the index was built from.
+func (x concurrencyIndex) peak(job *trace.Record) int {
+	if job.StartedAt == nil || job.FinishedAt == nil || !job.StartedAt.Before(*job.FinishedAt) {
+		return 0
+	}
+	steps, ok := x[job.TargetID]
+	if !ok {
+		return 0
+	}
+	start, end := *job.StartedAt, *job.FinishedAt
+	k := sort.Search(len(steps.at), func(k int) bool { return steps.at[k].After(start) })
+	peak := 0
+	if k > 0 {
+		peak = steps.active[k-1]
+	}
+	for ; k < len(steps.at) && steps.at[k].Before(end); k++ {
+		peak = max(peak, steps.active[k])
+	}
+	return peak
+}
+
 // Caller holds planner.mu. Rebuild recent samples from raw timings, replacing
 // old speed rows rather than double-counting the same execution.
 func (m *Manager) repairedPlannerSpeedsLocked(records []capability.Record, history []trace.Record) []capability.Record {
@@ -58,7 +121,9 @@ func (m *Manager) repairedPlannerSpeedsLocked(records []capability.Record, histo
 	for i, r := range out {
 		byID[r.ID] = i
 	}
-	for _, r := range history {
+	var concurrency concurrencyIndex
+	for i := range history {
+		r := &history[i]
 		p, ok := m.planner.jobMeasurements[r.ID]
 		// Only finished jobs carry a completed measurement; an unfinished row
 		// (no FinishedAt) panicked here while planner.mu was held, which then
@@ -66,7 +131,10 @@ func (m *Manager) repairedPlannerSpeedsLocked(records []capability.Record, histo
 		if !ok || p.PromptTPS <= 0 || p.DecodeTPS <= 0 || r.TargetID == "" || r.FinishedAt == nil {
 			continue
 		}
-		n := observedConcurrency(r, history)
+		if concurrency == nil {
+			concurrency = newConcurrencyIndex(history)
+		}
+		n := concurrency.peak(r)
 		id := "speed:" + r.ID
 		index, exists := byID[id]
 		if exists && out[index].Speed != nil {
