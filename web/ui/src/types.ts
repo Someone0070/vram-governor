@@ -59,7 +59,7 @@ export type NodePower = {node_id:string;node_name:string;plug_configured:boolean
 export type NodeEnrollment = {node_id:string;node_name:string;status:"active"|"revoked";created_at:string;updated_at:string};
 export type CloudProviderModel = {
   lb_model:string;provider_model:string;input_usd_per_m:number;cached_usd_per_m:number;output_usd_per_m:number;context_limit?:number;
-  price_source?:string;price_at?:string;price_locked?:boolean;quantization?:string;price_error?:string;openrouter_model?:string;
+  price_source?:string;price_at?:string;price_locked?:boolean;quantization?:string;price_error?:string;openrouter_model?:string;disabled?:boolean;
 };
 export type CloudProviderSpend = {day:string;provider_id:string;spent_micros:number;granted_micros:number;requests:number;prompt_tokens:number;cached_tokens:number;completion_tokens:number};
 export type CloudProviderCatalogEntry = {
@@ -67,11 +67,15 @@ export type CloudProviderCatalogEntry = {
   input_usd_per_m?:number;cached_usd_per_m?:number;output_usd_per_m?:number;quantization?:string;price_source?:string;price_at?:string;price_error?:string;
 };
 export type CloudProviderCatalog = {models:CloudProviderCatalogEntry[];lb_models:string[]};
+export type CloudProviderRecent = {
+  at:string;lb_model:string;provider_model:string;status:"ok"|"retried"|"failed"|"cancelled";
+  prompt_tokens:number;cached_tokens:number;completion_tokens:number;cost_micros:number;duration_ms:number;error?:string;
+};
 export type CloudProvider = {
   id:string;label:string;base_url:string;enabled:boolean;slots:number;models:CloudProviderModel[];daily_cap_usd:number;
   key_last4?:string;key_set_at?:string;created_at:string;updated_at:string;
   ready:boolean;not_ready_reason?:string;target_id:string;today:CloudProviderSpend;
-  cap_micros:number;reserved_micros:number;remaining_micros:number;
+  cap_micros:number;reserved_micros:number;remaining_micros:number;in_flight:number;recent:CloudProviderRecent[];
   pricing_source?:{openrouter_provider?:string};catalog?:CloudProviderCatalogEntry[];catalog_at?:string;catalog_base_url?:string;
 };
 export type CloudProviderTest = {models:string[];http_status:number;latency_ms:number;error?:string};

@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { api, ConfirmDialog, usePoll } from "./common";
-import { kTokens, usd, when } from "./helpers";
-import type { CloudProvider, CloudProviderCatalog, CloudProviderCatalogEntry, CloudProviderModel, CloudProviderTest } from "./types";
+import { clock, kTokens, usd, when } from "./helpers";
+import type { CloudProvider, CloudProviderCatalog, CloudProviderCatalogEntry, CloudProviderModel, CloudProviderRecent, CloudProviderTest } from "./types";
 
 // Settings → Cloud providers: runtime cloud routes that fill in a free eligible
 // local route, billed per token. Backend contract in CLOUD-PROVIDERS.md.
@@ -115,7 +115,7 @@ function ProviderForm({ provider, onClose, onSaved }: { provider: CloudProvider 
     </section>}
 
     <div className="c-card-h"><h2>Models</h2><button className="c-btn ghost" onClick={addModel}>+ Model</button></div>
-    <div className="c-scroll"><table className="c-tbl"><thead><tr><th>LB model</th><th>Provider model</th><th>Input $/M</th><th>Cached $/M</th><th>Output $/M</th><th>Context</th><th>Quantization</th><th>Price source</th><th>Lock price</th><th></th></tr></thead><tbody>
+    <div className="c-scroll"><table className="c-tbl"><thead><tr><th>LB model</th><th>Provider model</th><th>Input $/M</th><th>Cached $/M</th><th>Output $/M</th><th>Context</th><th>Quantization</th><th>Price source</th><th>Lock price</th><th>Enabled</th><th></th></tr></thead><tbody>
       {form.models.map((m, i) => <tr key={i}>
         <td><input value={m.lb_model} placeholder="lb model name" onChange={e => updateModel(i, { lb_model: e.target.value })} /></td>
         <td><input value={m.provider_model} list="cloud-provider-model-ids" placeholder="provider model id" onChange={e => updateModel(i, { provider_model: e.target.value })} /></td>
@@ -126,9 +126,10 @@ function ProviderForm({ provider, onClose, onSaved }: { provider: CloudProvider 
         <td><input value={m.quantization || ""} placeholder="e.g. fp4" onChange={e => updateModel(i, { quantization: e.target.value || undefined })} /></td>
         <td className="c-mono">{priceSourceText(m.price_source, m.price_at)}{m.price_error && <div className="c-step bad">{m.price_error}</div>}</td>
         <td><button className={`c-toggle ${m.price_locked ? "" : "off"}`} aria-pressed={Boolean(m.price_locked)} onClick={() => updateModel(i, { price_locked: !m.price_locked })}>{m.price_locked ? "Locked" : "Unlocked"}<i /></button></td>
+        <td><button className={`c-toggle ${m.disabled ? "off" : ""}`} aria-pressed={!m.disabled} onClick={() => updateModel(i, { disabled: !m.disabled })}>{m.disabled ? "Off" : "On"}<i /></button></td>
         <td><button className="c-btn danger" onClick={() => removeModel(i)}>Remove</button></td>
       </tr>)}
-      {!form.models.length && <tr><td colSpan={10}><div className="c-empty">No models mapped yet. Add one by hand, or fetch the provider's catalog above and check the ones to use.</div></td></tr>}
+      {!form.models.length && <tr><td colSpan={11}><div className="c-empty">No models mapped yet. Add one by hand, or fetch the provider's catalog above and check the ones to use.</div></td></tr>}
     </tbody></table></div>
     <datalist id="cloud-provider-model-ids">{providerModelIds.map(id => <option value={id} key={id} />)}</datalist>
 
@@ -150,7 +151,7 @@ function ProviderCard({ p, onEdit, onDisable, onGrant }: { p: CloudProvider; onE
     <div className="c-card-h"><div><h2>{p.label}</h2><span className="c-sub">{p.id} · {p.base_url}</span></div><span className={`c-pill ${p.ready ? "p-run" : p.enabled ? "p-wait" : "p-idle"}`}>{p.ready ? "Ready" : p.enabled ? "Not ready" : "Off"}</span></div>
     <div className="c-kv">
       {!p.ready && p.not_ready_reason && <><span>Not ready because</span><b>{p.not_ready_reason}</b></>}
-      <span>Models</span><b>{p.models.length ? p.models.map(m => <span className="c-chip" title={priceTitle(m)} key={m.lb_model}>{m.lb_model} → {m.provider_model}{m.quantization ? ` · ${m.quantization}` : ""}</span>) : "no models mapped"}</b>
+      <span>Models</span><b>{p.models.length ? p.models.map(m => <span className="c-chip" style={m.disabled ? { opacity: .5, textDecoration: "line-through" } : undefined} title={`${priceTitle(m)}${m.disabled ? " · disabled: takes no requests" : ""}`} key={m.lb_model}>{m.lb_model} → {m.provider_model}{m.quantization ? ` · ${m.quantization}` : ""}</span>) : "no models mapped"}</b>
       <span>Slots</span><b>{p.slots}</b>
       <span>Catalog</span><b>{p.catalog_at ? when(p.catalog_at) : "not fetched yet"}</b>
       <span>Spend today</span><b>{usd(p.today.spent_micros)} / {usd(p.cap_micros)}{p.today.granted_micros ? ` (+${usd(p.today.granted_micros)} granted)` : ""}</b>
@@ -164,6 +165,35 @@ function ProviderCard({ p, onEdit, onDisable, onGrant }: { p: CloudProvider; onE
     {grantError && <p className="c-bad c-pad">{grantError}</p>}
     <div className="c-card-f"><div className="c-actions"><button className="c-btn ghost" onClick={onEdit}>Edit</button><button className="c-btn danger" onClick={onDisable}>Disable</button></div></div>
   </section>;
+}
+
+const recentTone: Record<CloudProviderRecent["status"], string> = { ok: "p-run", retried: "p-wait", failed: "p-fail", cancelled: "p-idle" };
+const agoText = (at: string, now: number) => { const s = Math.max(0, (now - new Date(at).getTime()) / 1000); return `${clock(s)} ago` };
+
+/** Farm entry for a cloud provider, styled like a rig box with the same components. */
+export function CloudProviderBox({ p, now, onOpen }: { p: CloudProvider; now: number; onOpen: () => void }) {
+  const recent = (p.recent || []).slice(0, 8);
+  const tokensToday = p.today.prompt_tokens + p.today.cached_tokens;
+  const cachedShare = tokensToday ? Math.round((p.today.cached_tokens / tokensToday) * 100) : 0;
+  const capped = p.remaining_micros <= 0;
+  return <button className={`c-rig ${p.enabled ? "" : "off"}`} onClick={onOpen}>
+    <div className="c-rig-h"><div><b>{p.label}</b><span className="c-sub">Cloud provider · {p.id}</span></div><div className="c-rig-pills"><span className={`c-pill ${p.ready ? "p-run" : p.enabled ? "p-wait" : "p-idle"}`}>{p.ready ? "Ready" : p.enabled ? "Not ready" : "Off"}</span></div></div>
+    <div className="c-rig-gpus">
+      {recent.map((r, i) => <div className="c-rg" key={i}>
+        <span>{agoText(r.at, now)} · {r.lb_model}</span>
+        <em><span className={`c-pill ${recentTone[r.status]}`}>{r.status}</span> {usd(r.cost_micros)} · {r.duration_ms} ms</em>
+        {r.error && <span className="c-step bad" style={{ gridColumn: "1 / -1" }}>{r.error}</span>}
+      </div>)}
+      {!recent.length && <span className="c-sub">No requests yet today.</span>}
+      <span className="c-loaded">{p.today.prompt_tokens} prompt · {p.today.cached_tokens} cached ({cachedShare}%) · {p.today.completion_tokens} completion tok today</span>
+    </div>
+    <div className="c-rig-f">
+      <div><span className="c-lbl">In flight</span><b>{p.in_flight}/{p.slots}</b></div>
+      <div><span className="c-lbl">Spend today</span><b>{usd(p.today.spent_micros)}/{usd(p.cap_micros)}{p.today.granted_micros ? ` +${usd(p.today.granted_micros)}` : ""}</b></div>
+      <div><span className="c-lbl">Remaining</span><b className={capped ? "c-bad" : undefined}>{usd(p.remaining_micros)}</b></div>
+      <div><span className="c-lbl">Requests</span><b>{p.today.requests}</b></div>
+    </div>
+  </button>;
 }
 
 export function CloudProvidersCard() {

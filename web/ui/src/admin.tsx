@@ -6,11 +6,11 @@ import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTarget
 import { describeJob, interrupted, JobTable, plainBlocker, typicalByModel } from "./jobs";
 import { CalibrationActivity, type ActiveCalibrations } from "./calibration";
 import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
-import type { FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target } from "./types";
+import type { CloudProvider, FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target } from "./types";
 import { PowerChip } from "./power";
 import { FleetPage } from "./fleet";
 import { AddRigCard } from "./setup";
-import { CloudProvidersCard } from "./cloudProviders";
+import { CloudProviderBox, CloudProvidersCard } from "./cloudProviders";
 import "./residency.css";
 import "./console.css";
 
@@ -61,7 +61,7 @@ function attentionItems(data:Overview,now:number):Attention[]{
   return out;
 }
 
-function FarmPage({data,plugs,typical,calibrations,now,go}:{data:Overview;plugs:SmartPlug[];typical:ReturnType<typeof typicalByModel>;calibrations:ActiveCalibrations;now:number;go:(h:string)=>void}){
+function FarmPage({data,plugs,typical,calibrations,now,go,cloudProviders}:{data:Overview;plugs:SmartPlug[];typical:ReturnType<typeof typicalByModel>;calibrations:ActiveCalibrations;now:number;go:(h:string)=>void;cloudProviders:CloudProvider[]}){
   const gpus=data.nodes.flatMap(n=>n.accelerators),online=data.nodes.filter(n=>n.observed.connectivity==="connected").flatMap(n=>n.accelerators).length;
   const live=new Map(data.nodes.map(n=>[n.id,rigLiveTPS(n,data,typical,now)]));
   const active=data.workloads.filter(j=>j.status==="running"||waitingStatuses.has(j.status)).sort((a,b)=>(a.status==="running"?0:1)-(b.status==="running"?0:1)||new Date(a.created_at).getTime()-new Date(b.created_at).getTime());
@@ -73,6 +73,7 @@ function FarmPage({data,plugs,typical,calibrations,now,go}:{data:Overview;plugs:
     {attention.length>0&&<section className="c-card"><div className="c-card-h"><h2>Needs attention</h2><span className="c-sub">{attention.length} item{attention.length>1?"s":""}</span></div>
       {attention.map((a,i)=><div className="c-attn" key={i}><span className={`c-pill ${a.tone}`}>{a.label}</span><span>{a.text}</span>{a.action&&<button className="c-btn ghost" onClick={()=>go(a.action![1])}>{a.action[0]}</button>}</div>)}</section>}
     <div className="c-farm">{data.nodes.map(node=><RigBox node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} live={live.get(node.id)||0} calibrating={Boolean(calibrations[node.id])} onOpen={()=>go(`#rig/${node.id}/stats`)} key={node.id}/>)}
+      {cloudProviders.map(p=><CloudProviderBox p={p} now={now} onOpen={()=>go("#settings")} key={p.id}/>)}
       <div className="c-add"><b>Add a rig</b><span className="c-sub">Create a join code in Settings and run its one-line command on the new machine. It shows up here, then its Set up tab installs runtimes and models.</span><a className="c-chip link" href="#settings">Settings · Add a rig</a></div></div>
     <CalibrationActivity active={calibrations} nodes={data.nodes} now={now} go={go}/>
     <section className="c-card"><div className="c-card-h"><h2>Running now</h2><span className="c-sub">across the whole farm · tok/s measured live</span></div>
@@ -173,6 +174,9 @@ function Admin(){
   const {data:integrations}=usePoll<Integrations>(ready?"/admin/api/integrations":null,{integrations:[],residency:{enabled:false,idle_unload_seconds:0,min_residency_seconds:0},restart_required_fields:[]},15000);
   const {data:plugData,refresh:refreshPlugs}=usePoll<{smart_plugs:SmartPlug[]}>(ready?"/admin/api/smart-plugs":null,{smart_plugs:[]},5000);
   const {data:enrollmentData,refresh:refreshEnrollments}=usePoll<{nodes:NodeEnrollment[]}>(ready?"/admin/api/node-enrollments":null,{nodes:[]},15000);
+  // Same cadence as the farm overview; an unavailable endpoint (eg. not admin) just keeps this empty.
+  const {data:cloudData,error:cloudError}=usePoll<{providers:CloudProvider[]}>(ready?"/api/v1/admin/cloud-providers":null,{providers:[]},2000);
+  const cloudProviders=cloudError?[]:(cloudData.providers||[]);
   const data=useMemo<Overview>(()=>({...emptyOverview,...raw,nodes:normalizeNodes(raw.nodes),targets:raw.targets||[],workloads:raw.workloads||[],events:raw.events||[],model_residencies:raw.model_residencies||[],residency_transitions:raw.residency_transitions||[],budget_reservations:raw.budget_reservations||[],scheduler_learning_samples:raw.scheduler_learning_samples||[],interference_profiles:raw.interference_profiles||[],performance_profiles:raw.performance_profiles||[],transition_plans:raw.transition_plans||[],node_commands:raw.node_commands||[],incidents:raw.incidents||[],notifications:raw.notifications||[]}),[raw]);
   const typical=useMemo(()=>typicalByModel(data.workloads),[data.workloads]);
   // Active calibrations ride on the fleet report; poll faster while one runs.
@@ -191,7 +195,7 @@ function Admin(){
       <nav>{nav.map(([label,hash,on])=><a className={on?"on":""} href={hash} key={label}>{label}</a>)}<i className="sep"/><a href="/chat/">Chat</a>{data.targets.some(t=>t.comfy_ui)&&<a href="/comfy/" target="_blank" rel="noreferrer">ComfyUI ↗</a>}<i className="sep"/><a className={route.view==="settings"?"on":""} href="#settings">Settings</a></nav>
       <div className={`c-live ${error?"bad":""}`}><i/>{error?"TELEMETRY DEGRADED":"CONTROL ONLINE"}</div></header>
     <main className="c-main">{error&&<p className="c-bad banner">{error}</p>}
-      {route.view==="farm"&&<FarmPage data={data} plugs={plugs} typical={typical} calibrations={calibrations} now={now} go={go}/>}
+      {route.view==="farm"&&<FarmPage data={data} plugs={plugs} typical={typical} calibrations={calibrations} now={now} go={go} cloudProviders={cloudProviders}/>}
       {route.view==="rig"&&(node?<RigPage node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} tab={route.tab} typical={typical} calibration={calibrations[node.id]} now={now} refresh={both} go={go}/>:<div className="c-empty">{data.nodes.length?"That rig is not registered.":"Loading…"} <button className="c-btn ghost" onClick={()=>go("#farm")}>Back to the farm</button></div>)}
       {route.view==="fleet"&&<FleetPage/>}
       {route.view==="jobs"&&<JobsPage data={data} typical={typical} calibrations={calibrations} now={now} filter={jobFilter} go={go}/>}
