@@ -130,6 +130,14 @@ func sharedPrefix(parts []string, text string, s prefixSample) ([]string, string
 			size += len(parts[n])
 			n++
 		}
+		// The first differing message usually still opens the same way (a
+		// shared document header before a varying chunk), and llama.cpp reuses
+		// that text too: count it, or every slot looks equally good.
+		if n < min(len(parts), len(s.parts)) {
+			if p := commonText(parts[n], s.parts[n]); len(p) > 0 {
+				return parts[:n], p, size + len(p)
+			}
+		}
 		return parts[:n], "", size
 	}
 	p := commonText(text, s.text)
@@ -417,7 +425,10 @@ func (a *HTTPAdapter) preparePromptCache(req domain.WorkloadRequest, target Targ
 			sample := prefixSample{duration: time.Since(started), model: model, scope: scope, target: target.ID, runtime: runtime, parts: parts, text: text, slot: slot, tokens: prompt, promptTPS: tps, at: time.Now()}
 			kept := c.recent[:0]
 			for _, s := range c.recent {
-				if time.Since(s.at) < time.Hour {
+				// A slot holds only its latest prompt: older samples for it
+				// would steer requests to KV that is already gone.
+				sameSlot := slot >= 0 && s.slot == slot && s.target == target.ID && s.runtime == runtime && s.model == model
+				if time.Since(s.at) < time.Hour && !sameSlot {
 					kept = append(kept, s)
 				}
 			}

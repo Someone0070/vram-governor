@@ -135,3 +135,47 @@ func TestPromptMetricsWindowsAndHourlySummary(t *testing.T) {
 		t.Fatalf("hourly logging: %s", output.String())
 	}
 }
+
+// Chunks of one document share a header inside the user message: the slot that
+// last read that header must win, and a slot that has moved on must not.
+func TestPrefixAffinityFollowsSharedHeaderWithinMessage(t *testing.T) {
+	m := &Manager{}
+	a := NewHTTPAdapter("llamacpp", "llama", nil)
+	a.promptCache = &m.promptCache
+	target := Target{ID: "b", Adapter: "llamacpp", Models: []string{"m"}, Enabled: true, Slots: 4}
+	headerA, headerB := strings.Repeat("VIDEO A header ", 40), strings.Repeat("VIDEO B header ", 40)
+	run := func(data string) any {
+		body := map[string]any{}
+		finish := a.preparePromptCache(prefixRequest(data), target, body)
+		finish([]byte(`{"usage":{"prompt_tokens":1000},"timings":{"prompt_per_second":100}}`), true)
+		return body["id_slot"]
+	}
+	hold := func(data string) (any, func([]byte, bool)) {
+		body := map[string]any{}
+		finish := a.preparePromptCache(prefixRequest(data), target, body)
+		return body["id_slot"], finish
+	}
+	// slot 0 reads video A while slot 1 reads video B
+	slotA, finishA := hold(headerA + "chunk 1")
+	slotB, finishB := hold(headerB + "chunk 1")
+	finishA([]byte(`{"usage":{"prompt_tokens":1000},"timings":{"prompt_per_second":100}}`), true)
+	finishB([]byte(`{"usage":{"prompt_tokens":1000},"timings":{"prompt_per_second":100}}`), true)
+	if slotA == slotB {
+		t.Fatalf("concurrent requests shared slot %v", slotA)
+	}
+	if got := run(headerA + "chunk 2"); got != slotA {
+		t.Fatalf("video A chunk went to slot %v, want %v (its header's slot)", got, slotA)
+	}
+	if got := run(headerB + "chunk 2"); got != slotB {
+		t.Fatalf("video B chunk went to slot %v, want %v", got, slotB)
+	}
+	n := 0
+	for _, s := range m.promptCache.recent {
+		if s.slot == slotA.(int) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("slot %v keeps %d samples, want only its latest", slotA, n)
+	}
+}
