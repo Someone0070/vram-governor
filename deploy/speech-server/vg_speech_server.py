@@ -382,6 +382,13 @@ def worker(name, cuda=None):
 MINER_UNITS = dict(item.split("=", 1) for item in os.environ.get("VG_MINER_UNITS", "").split(",") if "=" in item)
 miner_lock = threading.Lock()
 mining_tuning = {}
+miners_stopped = set()  # cuda indexes whose miners this server stopped
+# The LB sends a card one job at a time, so releasing the card the moment its
+# queue empties reloaded the model and restarted the miner every ~20 s job
+# (2026-11-18). Mining cards keep the model and stay unmined this long after
+# their last job; shared cards (Comfy, LLMs) still release at once.
+LINGER_S = float(os.environ.get("VG_SPEECH_LINGER_S", "60"))
+card_generation = {}  # cuda -> count of jobs started, to tell a stale release
 
 
 def card_tuning(cuda, mining):
@@ -421,6 +428,8 @@ def set_miners(cuda, mining):
             busy = gpu_waiting.get(str(cuda), 0) > 0
         if busy == mining:
             return  # the card changed state again meanwhile; that call decides
+        if mining == (str(cuda) not in miners_stopped):
+            return  # already in that state (a job arrived while the card lingered)
         if mining:
             card_tuning(cuda, True)
         for unit in units:
@@ -428,6 +437,19 @@ def set_miners(cuda, mining):
             log(f"{'started' if mining else 'stopped'} {unit} for cuda{cuda}" + (f" (failed: {result.stderr.strip()[:120]})" if result.returncode else ""))
         if not mining:
             card_tuning(cuda, False)
+        (miners_stopped.discard if mining else miners_stopped.add)(str(cuda))
+
+
+def release_card(cuda, generation):
+    """Free the card's VRAM and resume its miner, unless a job started since."""
+    with cuda_locks[cuda]:
+        with gpu_waiting_lock:
+            if gpu_waiting.get(cuda, 0) or card_generation.get(cuda) != generation:
+                return
+        for key, other in list(state["workers"].items()):
+            if key.endswith(f"-cuda{cuda}"):
+                other.stop()  # exit before the LB hands the card on
+    set_miners(cuda, True)
 
 
 def cuda_call(engine, cuda, request, on_progress=None):
@@ -436,6 +458,7 @@ def cuda_call(engine, cuda, request, on_progress=None):
     with gpu_waiting_lock:
         gpu_waiting[cuda] = gpu_waiting.get(cuda, 0) + 1
         first = gpu_waiting[cuda] == 1
+        card_generation[cuda] = card_generation.get(cuda, 0) + 1
         lock = cuda_locks.setdefault(cuda, threading.Lock())
     if first:
         set_miners(cuda, False)
@@ -452,10 +475,17 @@ def cuda_call(engine, cuda, request, on_progress=None):
             with gpu_waiting_lock:
                 gpu_waiting[cuda] -= 1
                 last = gpu_waiting[cuda] == 0
-            if last and held is not None:
-                held.stop()  # exit before the LB hands the card on
+                generation = card_generation[cuda]
             if last:
-                set_miners(cuda, True)
+                mining_card = any(CUDA_DEVICES.get(gpu) == cuda for gpu in MINER_UNITS)
+                if mining_card and LINGER_S > 0:
+                    timer = threading.Timer(LINGER_S, release_card, (cuda, generation))
+                    timer.daemon = True
+                    timer.start()
+                else:
+                    if held is not None:
+                        held.stop()  # exit before the LB hands the card on
+                    set_miners(cuda, True)
 
 
 def whisper_cpp(samples, language, prompt, task, vulkan_index, on_progress=None):
