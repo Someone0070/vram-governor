@@ -113,7 +113,7 @@
       "adapter": "comfy",
       "model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
       "workflow": "video-minimax-h3-i2v.json",
-      "operations": ["video.first_last_frame", "video.image_to_video"],
+      "operations": ["video.first_last_frame", "video.generate", "video.image_to_video"],
       "features": ["input.image", "input.last_frame", "output.audio"],
       "input_schema": {
         "type": "object",

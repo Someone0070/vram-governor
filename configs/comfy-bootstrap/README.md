@@ -85,7 +85,7 @@ Two profiles take a start image (and optionally an end image) as input. They dec
 | Profile | Operations | Graph | Notes |
 | --- | --- | --- | --- |
 | `video-ltx25-i2v@1` | `video.image_to_video` | `video-ltx25-i2v.json` | LTX-2.5 two-stage (half-res pass, 2x latent upscale, refine) with generated audio; 16:9 at ~0.9 MP by default. Best for 3D and stylized looks. |
-| `video-minimax-h3-i2v@1` | `video.image_to_video`, `video.first_last_frame` | `video-minimax-h3-i2v.json`, `video-minimax-h3-flf2v.json` | MiniMax-H3 with audio, 8-step turbo LoRA, 768x448 so it fits a 10 GB card. Holds 2D/cartoon art on-model far better than LTX. |
+| `video-minimax-h3-i2v@1` | `video.image_to_video`, `video.first_last_frame`, `video.generate` (r2v, continue, extend, foley) | `video-minimax-h3-i2v.json`, `video-minimax-h3-flf2v.json` | MiniMax-H3 with audio, 8-step turbo LoRA, 768x448 so it fits a 10 GB card. Holds 2D/cartoon art on-model far better than LTX. |
 
 Flow:
 

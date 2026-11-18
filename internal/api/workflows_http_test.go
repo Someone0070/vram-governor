@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -157,5 +158,27 @@ func TestWorkflowTemplatesMustMatchAConfiguredProfile(t *testing.T) {
 	}
 	if err := validateWorkflowTemplates(registry, nil); err == nil {
 		t.Fatal("missing profile accepted")
+	}
+}
+
+// The shipped templates must pass the controller's startup check against the
+// shipped profiles, or a deploy carrying them never starts.
+func TestRepoWorkflowTemplatesMatchRepoProfiles(t *testing.T) {
+	registry, err := workflowtpl.LoadDir("../../configs/comfy-bootstrap/workflows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("../../configs/comfy-bootstrap/profiles.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var target struct {
+		Profiles []domain.RuntimeProfile `json:"profiles"`
+	}
+	if err := json.Unmarshal(raw, &target); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateWorkflowTemplates(registry, []WorkloadTargetConfig{{ID: "comfy", Profiles: target.Profiles}}); err != nil {
+		t.Fatal(err)
 	}
 }
