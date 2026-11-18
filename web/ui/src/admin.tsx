@@ -10,6 +10,7 @@ import type { FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Targ
 import { PowerChip } from "./power";
 import { FleetPage } from "./fleet";
 import { AddRigCard } from "./setup";
+import { CloudProvidersCard } from "./cloudProviders";
 import "./residency.css";
 import "./console.css";
 
@@ -154,6 +155,7 @@ function SettingsPage({data,integrations,enrollments,refreshEnrollments,refresh}
       <section className="c-card"><div className="c-card-h"><h2>Integrations</h2></div>
         {integrations.integrations.map(item=><div className="c-attn" key={item.id}><span className={`c-pill ${item.ready?"p-run":item.enabled?"p-wait":"p-idle"}`}>{item.ready?"Ready":item.enabled?"Partial":"Off"}</span><span><b>{item.label}</b> · {item.detail}</span></div>)}</section>
     </div>
+    <CloudProvidersCard/>
     <AddRigCard/>
     <section className="c-card"><div className="c-card-h"><h2>Rigs with their own credential</h2><button className="c-btn ghost" onClick={refreshEnrollments}>Refresh</button></div>
       {error&&<p className="c-bad c-pad">{error}</p>}

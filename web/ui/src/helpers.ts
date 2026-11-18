@@ -15,6 +15,7 @@ export const shortId=(id:string)=>id.length>20?`${id.slice(0,7)}…${id.slice(-4
 export const when=(value?:string)=>value?new Date(value).toLocaleString():"—";
 export const timeOf=(value?:string)=>value?new Date(value).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}):"—";
 export const tps=(value?:number)=>!value?"–":value>=1000?`${(value/1000).toFixed(1)}K`:value>=100?value.toFixed(0):value.toFixed(1);
+export const usd=(micros?:number)=>`$${((micros||0)/1_000_000).toFixed(2)}`;
 
 /** m:ss or h:mm:ss, like ComfyUI's queue timer. */
 export function clock(seconds:number){const s=Math.max(0,Math.floor(seconds)),h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?`${h}:${String(m).padStart(2,"0")}`:`${m}`)+`:${String(x).padStart(2,"0")}`}

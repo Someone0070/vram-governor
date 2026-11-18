@@ -413,10 +413,19 @@ type TestResult struct {
 	Error      string   `json:"error,omitempty"`
 }
 
-func (s *Service) Test(ctx context.Context, id, key string) (TestResult, error) {
+// Test lists the provider's models. baseURL with a typed key tests unsaved
+// settings, so a first test can find the model ids the first save needs.
+func (s *Service) Test(ctx context.Context, id, key, baseURL string) (TestResult, error) {
 	p, err := s.Get(ctx, id)
-	if err != nil {
+	if err != nil && !(errors.Is(err, store.ErrNotFound) && baseURL != "" && key != "") {
 		return TestResult{}, err
+	}
+	if baseURL != "" && key != "" {
+		p.ID, p.BaseURL = id, baseURL
+		u, perr := url.Parse(baseURL)
+		if perr != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return TestResult{}, errors.New("base_url must be an https URL without credentials, query or fragment")
+		}
 	}
 	if key == "" {
 		key, err = s.Key(p)

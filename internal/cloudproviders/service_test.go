@@ -223,12 +223,12 @@ func TestCloudProviderModelsTestAndErrors(t *testing.T) {
 	if _, err := s.Put(ctx, p, key); err != nil {
 		t.Fatal(err)
 	}
-	result, err := s.Test(ctx, p.ID, "")
+	result, err := s.Test(ctx, p.ID, "", "")
 	if err != nil || result.HTTPStatus != 200 || len(result.Models) != 1 || result.Models[0] != "provider/gemma" {
 		t.Fatalf("models test: %+v %v", result, err)
 	}
 	key = "unsaved-secret-key"
-	result, err = s.Test(ctx, p.ID, key)
+	result, err = s.Test(ctx, p.ID, key, "")
 	if err != nil || result.HTTPStatus != 200 {
 		t.Fatal("unsaved test key failed")
 	}
@@ -237,8 +237,22 @@ func TestCloudProviderModelsTestAndErrors(t *testing.T) {
 	if stored != "stored-secret-key" {
 		t.Fatal("test persisted temporary key")
 	}
+	// a provider that was never saved can be tested with a typed URL and key
+	result, err = s.Test(ctx, "brand-new", key, server.URL+"/v1")
+	if err != nil || result.HTTPStatus != 200 || len(result.Models) != 1 {
+		t.Fatalf("unsaved provider test: %+v %v", result, err)
+	}
+	if _, err := s.Get(ctx, "brand-new"); err == nil {
+		t.Fatal("testing an unsaved provider saved it")
+	}
+	if _, err := s.Test(ctx, "brand-new", key, "http://plain.example/v1"); err == nil {
+		t.Fatal("non-https test URL accepted")
+	}
+	if _, err := s.Test(ctx, "brand-new", "", server.URL+"/v1"); err == nil {
+		t.Fatal("unsaved provider without a key accepted")
+	}
 	status.Store(401)
-	result, err = s.Test(ctx, p.ID, key)
+	result, err = s.Test(ctx, p.ID, key, "")
 	data, _ := json.Marshal(result)
 	if err != nil || result.HTTPStatus != 401 || strings.Contains(string(data), key) {
 		t.Fatal("unsafe provider error")

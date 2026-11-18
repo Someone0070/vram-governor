@@ -137,7 +137,8 @@ func (s *Server) handleCloudProviderTest(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		APIKey string `json:"api_key"`
+		APIKey  string `json:"api_key"`
+		BaseURL string `json:"base_url"`
 	}
 	if r.ContentLength != 0 {
 		if err := decodeJSONLimit(r, &body, 16<<10); err != nil {
@@ -145,7 +146,7 @@ func (s *Server) handleCloudProviderTest(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	result, err := s.cloudProviders.Test(r.Context(), r.PathValue("id"), body.APIKey)
+	result, err := s.cloudProviders.Test(r.Context(), r.PathValue("id"), body.APIKey, body.BaseURL)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			cloudAPIError(w, err)
