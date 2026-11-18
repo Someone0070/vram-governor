@@ -1,29 +1,41 @@
 import React, { useState } from "react";
 import { api, ConfirmDialog, usePoll } from "./common";
-import { kTokens, usd } from "./helpers";
-import type { CloudProvider, CloudProviderModel, CloudProviderTest } from "./types";
+import { kTokens, usd, when } from "./helpers";
+import type { CloudProvider, CloudProviderCatalog, CloudProviderCatalogEntry, CloudProviderModel, CloudProviderTest } from "./types";
 
 // Settings → Cloud providers: runtime cloud routes that fill in a free eligible
 // local route, billed per token. Backend contract in CLOUD-PROVIDERS.md.
 
 const providersPath = (id?: string) => `/api/v1/admin/cloud-providers${id ? `/${encodeURIComponent(id)}` : ""}`;
+const priceSourceText = (source?: string, at?: string) => source === "openrouter" ? `from OpenRouter, ${when(at)}` : source ? source : "manual";
 const priceTitle = (m: CloudProviderModel) =>
-  `$${m.input_usd_per_m}/M in · $${m.cached_usd_per_m}/M cached · $${m.output_usd_per_m}/M out${m.context_limit ? ` · ${kTokens(m.context_limit)} context` : ""}`;
+  `$${m.input_usd_per_m}/M in · $${m.cached_usd_per_m}/M cached · $${m.output_usd_per_m}/M out${m.context_limit ? ` · ${kTokens(m.context_limit)} context` : ""}${m.quantization ? ` · ${m.quantization}` : ""} · ${priceSourceText(m.price_source, m.price_at)}`;
 
 type FormState = { id: string; label: string; base_url: string; enabled: boolean; slots: number; daily_cap_usd: number; api_key: string; models: CloudProviderModel[] };
+type CatalogRow = { entry: CloudProviderCatalogEntry; checked: boolean; lbModel: string };
+const notUsed = "not used";
 const newModelRow = (): CloudProviderModel => ({ lb_model: "", provider_model: "", input_usd_per_m: 0, cached_usd_per_m: 0, output_usd_per_m: 0, context_limit: 0 });
 const emptyForm = (): FormState => ({ id: "coreweave", label: "CoreWeave", base_url: "https://api.inference.wandb.ai/v1", enabled: true, slots: 4, daily_cap_usd: 1, api_key: "", models: [] });
 const formFrom = (p: CloudProvider): FormState => ({ id: p.id, label: p.label, base_url: p.base_url, enabled: p.enabled, slots: p.slots, daily_cap_usd: p.daily_cap_usd, api_key: "", models: p.models.map(m => ({ ...m })) });
+const modelFromEntry = (entry: CloudProviderCatalogEntry, lbModel: string): CloudProviderModel => ({
+  lb_model: lbModel, provider_model: entry.provider_model, input_usd_per_m: entry.input_usd_per_m || 0, cached_usd_per_m: entry.cached_usd_per_m || 0, output_usd_per_m: entry.output_usd_per_m || 0,
+  context_limit: entry.context_length || 0, quantization: entry.quantization, price_source: entry.price_source || "manual", price_at: entry.price_at, price_error: entry.price_error,
+});
 
 function ProviderForm({ provider, onClose, onSaved }: { provider: CloudProvider | null; onClose: () => void; onSaved: () => void }) {
   const isNew = !provider;
   const [form, setForm] = useState<FormState>(() => (provider ? formFrom(provider) : emptyForm()));
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [testBusy, setTestBusy] = useState(false), [testResult, setTestResult] = useState<CloudProviderTest | null>(null);
+  const [catalogBusy, setCatalogBusy] = useState(false), [catalogError, setCatalogError] = useState("");
+  const [catalog, setCatalog] = useState<CatalogRow[] | null>(null), [lbModels, setLbModels] = useState<string[]>([]);
+  const noKeyYet = isNew && !form.api_key;
   function set<K extends keyof FormState>(k: K, v: FormState[K]) { setForm(f => ({ ...f, [k]: v })) }
   function updateModel(i: number, patch: Partial<CloudProviderModel>) { setForm(f => ({ ...f, models: f.models.map((m, j) => j === i ? { ...m, ...patch } : m) })) }
+  function editPrice(i: number, patch: Partial<CloudProviderModel>) { updateModel(i, { ...patch, price_locked: true }) }
   function addModel() { setForm(f => ({ ...f, models: [...f.models, newModelRow()] })) }
   function removeModel(i: number) { setForm(f => ({ ...f, models: f.models.filter((_, j) => j !== i) })) }
+  function setCatalogRow(i: number, patch: Partial<CatalogRow>) { setCatalog(rows => rows && rows.map((r, j) => j === i ? { ...r, ...patch } : r)) }
 
   async function test() {
     setTestBusy(true); setTestResult(null);
@@ -32,16 +44,33 @@ function ProviderForm({ provider, onClose, onSaved }: { provider: CloudProvider 
       setTestResult(await api<CloudProviderTest>(`${providersPath(form.id)}/test`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify(body) }));
     } catch (e) { setTestResult({ models: [], http_status: 0, latency_ms: 0, error: (e as Error).message }) } finally { setTestBusy(false) }
   }
+  async function fetchCatalog() {
+    setCatalogBusy(true); setCatalogError(""); setCatalog(null);
+    try {
+      const body = form.api_key ? { api_key: form.api_key, base_url: form.base_url } : {};
+      const result = await api<CloudProviderCatalog>(`${providersPath(form.id)}/catalog`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify(body) });
+      setLbModels(result.lb_models || []);
+      setCatalog((result.models || []).map(entry => ({ entry, checked: (entry.confidence || 0) >= 0.95 && Boolean(entry.suggested_lb_model), lbModel: entry.suggested_lb_model || notUsed })));
+    } catch (e) { setCatalogError((e as Error).message) } finally { setCatalogBusy(false) }
+  }
+  function mergedModels(): CloudProviderModel[] {
+    const byLb = new Map(form.models.map(m => [m.lb_model, m] as const));
+    for (const row of catalog || []) if (row.checked && row.lbModel && row.lbModel !== notUsed) byLb.set(row.lbModel, modelFromEntry(row.entry, row.lbModel));
+    return [...byLb.values()];
+  }
   async function save() {
     setBusy(true); setError("");
     try {
-      const body: Record<string, unknown> = { label: form.label, base_url: form.base_url, enabled: form.enabled, slots: form.slots, daily_cap_usd: form.daily_cap_usd, models: form.models };
+      const body: Record<string, unknown> = { label: form.label, base_url: form.base_url, enabled: form.enabled, slots: form.slots, daily_cap_usd: form.daily_cap_usd, models: mergedModels() };
       if (form.api_key) body.api_key = form.api_key;
       await api(providersPath(form.id), { method: "PUT", headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify(body) });
       set("api_key", "");
       onSaved();
     } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
+
+  const checkedCount = (catalog || []).filter(r => r.checked && r.lbModel !== notUsed).length;
+  const providerModelIds = [...new Set([...(testResult?.models || []), ...((catalog || []).map(r => r.entry.provider_model))])];
 
   return <section className="c-card">
     <div className="c-card-h"><h2>{isNew ? "Add provider" : `Edit ${provider!.label}`}</h2><button className="c-btn ghost" onClick={onClose}>Cancel</button></div>
@@ -53,27 +82,56 @@ function ProviderForm({ provider, onClose, onSaved }: { provider: CloudProvider 
     <div className="c-ctl-row"><div><b>Daily cap</b><p>Hard stop for today's spend, in USD. Grants add to it for today only.</p></div><input type="number" min={0} step={0.01} value={form.daily_cap_usd} onChange={e => set("daily_cap_usd", Number(e.target.value))} /></div>
     <div className="c-ctl-row"><div><b>API key</b><p>{provider?.key_last4 ? `Stored key ending ...${provider.key_last4}. ` : ""}Leave empty to keep the stored key. Never shown again after it is saved.</p></div><input type="password" autoComplete="new-password" value={form.api_key} onChange={e => set("api_key", e.target.value)} /></div>
 
-    <div className="c-card-h"><h2>Models</h2><button className="c-btn ghost" onClick={addModel}>+ Model</button></div>
-    <div className="c-scroll"><table className="c-tbl"><thead><tr><th>LB model</th><th>Provider model</th><th>Input $/M</th><th>Cached $/M</th><th>Output $/M</th><th>Context</th><th></th></tr></thead><tbody>
-      {form.models.map((m, i) => <tr key={i}>
-        <td><input value={m.lb_model} placeholder="lb model name" onChange={e => updateModel(i, { lb_model: e.target.value })} /></td>
-        <td><input value={m.provider_model} list="cloud-provider-model-ids" placeholder="provider model id" onChange={e => updateModel(i, { provider_model: e.target.value })} /></td>
-        <td><input type="number" min={0} step={0.000001} value={m.input_usd_per_m} onChange={e => updateModel(i, { input_usd_per_m: Number(e.target.value) })} /></td>
-        <td><input type="number" min={0} step={0.000001} value={m.cached_usd_per_m} onChange={e => updateModel(i, { cached_usd_per_m: Number(e.target.value) })} /></td>
-        <td><input type="number" min={0} step={0.000001} value={m.output_usd_per_m} onChange={e => updateModel(i, { output_usd_per_m: Number(e.target.value) })} /></td>
-        <td><input type="number" min={0} value={m.context_limit || 0} onChange={e => updateModel(i, { context_limit: Number(e.target.value) })} /></td>
-        <td><button className="c-btn danger" onClick={() => removeModel(i)}>Remove</button></td>
-      </tr>)}
-      {!form.models.length && <tr><td colSpan={7}><div className="c-empty">No models mapped yet. Add one to route an LB model name to a provider model id.</div></td></tr>}
-    </tbody></table></div>
-    <datalist id="cloud-provider-model-ids">{(testResult?.models || []).map(id => <option value={id} key={id} />)}</datalist>
-
     <div className="c-card-f"><div className="c-actions">
-      <button className="c-btn ghost" disabled={(isNew && !form.api_key) || testBusy} title={isNew && !form.api_key ? "Paste the API key first, then test the connection." : undefined} onClick={() => void test()}>{testBusy ? "Testing…" : "Test connection"}</button>
+      <button className="c-btn ghost" disabled={noKeyYet || testBusy} title={noKeyYet ? "Paste the API key first, then test the connection." : undefined} onClick={() => void test()}>{testBusy ? "Testing…" : "Test connection"}</button>
+      <button className="c-btn ghost" disabled={noKeyYet || catalogBusy} title={noKeyYet ? "Paste the API key first, then fetch its models." : undefined} onClick={() => void fetchCatalog()}>{catalogBusy ? "Fetching…" : "Fetch models"}</button>
       {testResult && (testResult.error || testResult.http_status === 0
         ? <span className="c-bad">{testResult.http_status || "no response"} · {testResult.latency_ms} ms · {testResult.error || "request failed"}</span>
         : <span className="c-good">{testResult.http_status} · {testResult.latency_ms} ms · {testResult.models.length} model{testResult.models.length === 1 ? "" : "s"} reported</span>)}
     </div></div>
+    {catalogError && <p className="c-bad c-pad">{catalogError}</p>}
+
+    {catalog && <section className="c-card">
+      <div className="c-card-h"><h2>Suggestions</h2><span className="c-sub">{checkedCount} of {catalog.length} checked · 0.95+ confidence starts checked</span></div>
+      <div className="c-scroll"><table className="c-tbl"><thead><tr><th></th><th>Provider model</th><th>Suggested LB model</th><th>Confidence</th><th>Input $/M</th><th>Cached $/M</th><th>Output $/M</th><th>Quantization</th><th>Context</th><th>Price source</th></tr></thead><tbody>
+        {catalog.map((row, i) => <tr key={row.entry.provider_model}>
+          <td><input type="checkbox" checked={row.checked} onChange={e => setCatalogRow(i, { checked: e.target.checked })} /></td>
+          <td className="c-mono">{row.entry.provider_model}</td>
+          <td><select className="c-select" value={row.lbModel} onChange={e => setCatalogRow(i, { lbModel: e.target.value })}>
+            <option value={notUsed}>{notUsed}</option>
+            {lbModels.map(name => <option value={name} key={name}>{name}</option>)}
+          </select></td>
+          <td className="c-mono">{Math.round((row.entry.confidence || 0) * 100)}%</td>
+          <td className="c-mono">{row.entry.input_usd_per_m ?? "–"}</td>
+          <td className="c-mono">{row.entry.cached_usd_per_m ?? "–"}</td>
+          <td className="c-mono">{row.entry.output_usd_per_m ?? "–"}</td>
+          <td className="c-mono">{row.entry.quantization || "–"}</td>
+          <td className="c-mono">{row.entry.context_length ? kTokens(row.entry.context_length) : "–"}</td>
+          <td><span className="c-mono">{priceSourceText(row.entry.price_source, row.entry.price_at)}</span>{row.entry.price_error && <div className="c-step bad">{row.entry.price_error}</div>}</td>
+        </tr>)}
+        {!catalog.length && <tr><td colSpan={10}><div className="c-empty">The provider's catalog had no models to suggest.</div></td></tr>}
+      </tbody></table></div>
+      <div className="c-card-f"><span>Checked rows with an LB model are added to the models below on Save, with their fetched prices.</span></div>
+    </section>}
+
+    <div className="c-card-h"><h2>Models</h2><button className="c-btn ghost" onClick={addModel}>+ Model</button></div>
+    <div className="c-scroll"><table className="c-tbl"><thead><tr><th>LB model</th><th>Provider model</th><th>Input $/M</th><th>Cached $/M</th><th>Output $/M</th><th>Context</th><th>Quantization</th><th>Price source</th><th>Lock price</th><th></th></tr></thead><tbody>
+      {form.models.map((m, i) => <tr key={i}>
+        <td><input value={m.lb_model} placeholder="lb model name" onChange={e => updateModel(i, { lb_model: e.target.value })} /></td>
+        <td><input value={m.provider_model} list="cloud-provider-model-ids" placeholder="provider model id" onChange={e => updateModel(i, { provider_model: e.target.value })} /></td>
+        <td><input type="number" min={0} step={0.000001} value={m.input_usd_per_m} onChange={e => editPrice(i, { input_usd_per_m: Number(e.target.value) })} /></td>
+        <td><input type="number" min={0} step={0.000001} value={m.cached_usd_per_m} onChange={e => editPrice(i, { cached_usd_per_m: Number(e.target.value) })} /></td>
+        <td><input type="number" min={0} step={0.000001} value={m.output_usd_per_m} onChange={e => editPrice(i, { output_usd_per_m: Number(e.target.value) })} /></td>
+        <td><input type="number" min={0} value={m.context_limit || 0} onChange={e => updateModel(i, { context_limit: Number(e.target.value) })} /></td>
+        <td><input value={m.quantization || ""} placeholder="e.g. fp4" onChange={e => updateModel(i, { quantization: e.target.value || undefined })} /></td>
+        <td className="c-mono">{priceSourceText(m.price_source, m.price_at)}{m.price_error && <div className="c-step bad">{m.price_error}</div>}</td>
+        <td><button className={`c-toggle ${m.price_locked ? "" : "off"}`} aria-pressed={Boolean(m.price_locked)} onClick={() => updateModel(i, { price_locked: !m.price_locked })}>{m.price_locked ? "Locked" : "Unlocked"}<i /></button></td>
+        <td><button className="c-btn danger" onClick={() => removeModel(i)}>Remove</button></td>
+      </tr>)}
+      {!form.models.length && <tr><td colSpan={10}><div className="c-empty">No models mapped yet. Add one by hand, or fetch the provider's catalog above and check the ones to use.</div></td></tr>}
+    </tbody></table></div>
+    <datalist id="cloud-provider-model-ids">{providerModelIds.map(id => <option value={id} key={id} />)}</datalist>
+
     {error && <p className="c-bad c-pad">{error}</p>}
     <div className="c-card-f"><div className="c-actions"><button className="c-btn ghost" disabled={busy} onClick={onClose}>Cancel</button><button className="c-btn" disabled={busy} onClick={() => void save()}>{busy ? "Saving…" : "Save"}</button></div></div>
   </section>;
@@ -92,8 +150,9 @@ function ProviderCard({ p, onEdit, onDisable, onGrant }: { p: CloudProvider; onE
     <div className="c-card-h"><div><h2>{p.label}</h2><span className="c-sub">{p.id} · {p.base_url}</span></div><span className={`c-pill ${p.ready ? "p-run" : p.enabled ? "p-wait" : "p-idle"}`}>{p.ready ? "Ready" : p.enabled ? "Not ready" : "Off"}</span></div>
     <div className="c-kv">
       {!p.ready && p.not_ready_reason && <><span>Not ready because</span><b>{p.not_ready_reason}</b></>}
-      <span>Models</span><b>{p.models.length ? p.models.map(m => <span className="c-chip" title={priceTitle(m)} key={m.lb_model}>{m.lb_model} → {m.provider_model}</span>) : "no models mapped"}</b>
+      <span>Models</span><b>{p.models.length ? p.models.map(m => <span className="c-chip" title={priceTitle(m)} key={m.lb_model}>{m.lb_model} → {m.provider_model}{m.quantization ? ` · ${m.quantization}` : ""}</span>) : "no models mapped"}</b>
       <span>Slots</span><b>{p.slots}</b>
+      <span>Catalog</span><b>{p.catalog_at ? when(p.catalog_at) : "not fetched yet"}</b>
       <span>Spend today</span><b>{usd(p.today.spent_micros)} / {usd(p.cap_micros)}{p.today.granted_micros ? ` (+${usd(p.today.granted_micros)} granted)` : ""}</b>
       <span>Remaining</span><b className={capped ? "c-bad" : undefined}>{usd(p.remaining_micros)}</b>
       <span>Requests today</span><b>{p.today.requests}</b>
@@ -135,6 +194,7 @@ export function CloudProvidersCard() {
       {error && <p className="c-bad c-pad">{error}</p>}
       {actionError && <p className="c-bad c-pad">{actionError}</p>}
       {!providers.length && <div className="c-empty">No cloud providers configured. Add one to let the queue spill over when local GPUs are busy.</div>}
+      <div className="c-card-f"><span>When local cards are busy, each request goes to the cheapest provider with a free slot under its cap.</span></div>
     </section>
     {providers.length > 0 && <div className="c-two">{providers.map(p => <ProviderCard p={p} key={p.id} onEdit={() => setEditing(p)} onDisable={() => setDisabling(p)} onGrant={async (id, usdAmount) => { try { await grant(id, usdAmount) } catch (e) { setActionError((e as Error).message); throw e } }} />)}</div>}
     {disabling && <ConfirmDialog title={`Disable ${disabling.label}?`} confirmLabel="Disable" danger busy={disableBusy} error={disableError} onConfirm={() => void disable()} onCancel={() => { if (!disableBusy) { setDisabling(null); setDisableError("") } }}>
