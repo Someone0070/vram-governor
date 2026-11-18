@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"vram-governor/internal/domain"
 )
@@ -51,6 +52,36 @@ func TestCloudSpendIncrementsAtomicallyAndProviderCopies(t *testing.T) {
 	after, _ := s.GetCloudSpend(ctx, "2026-11-18", "cw")
 	if after != spend {
 		t.Fatal("disable lost spend")
+	}
+}
+func TestCloudCatalogProviderCopies(t *testing.T) {
+	s := NewMemoryStore()
+	at := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	p := domain.CloudProvider{ID: "copy", CatalogAt: &at, Models: []domain.CloudModel{{PriceAt: &at}}, Catalog: []domain.CloudCatalogModel{{ProviderModel: "gemma", Pricing: []byte(`{"prompt":"1"}`), PriceAt: &at}}}
+	if err := s.PutCloudProvider(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	p.Catalog[0].Pricing[0] = 'x'
+	at = at.Add(time.Hour)
+	for _, list := range []bool{false, true} {
+		got, err := s.GetCloudProvider(context.Background(), p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if list {
+			rows, err := s.ListCloudProviders(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = rows[0]
+		}
+		if got.CatalogAt.Hour() != 12 || got.Models[0].PriceAt.Hour() != 12 || got.Catalog[0].PriceAt.Hour() != 12 || string(got.Catalog[0].Pricing) != `{"prompt":"1"}` {
+			t.Fatal("store retained caller-owned catalog data")
+		}
+		*got.CatalogAt = at
+		*got.Models[0].PriceAt = at
+		*got.Catalog[0].PriceAt = at
+		got.Catalog[0].Pricing[0] = 'z'
 	}
 }
 func TestCloudProviderMigration(t *testing.T) {

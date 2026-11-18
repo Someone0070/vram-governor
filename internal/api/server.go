@@ -771,6 +771,7 @@ func (s *Server) SetWorkloadManager(manager *workloads.Manager, backing ...store
 		if err := manager.ConfigureCloudProviders(s.recoveryCtx, s.cloudProviders); err != nil {
 			s.log.Error("load runtime cloud provider routes failed")
 		}
+		s.cloudProviders.StartCatalogRefresh(s.recoveryCtx, manager.ApplyCloudProviders)
 		manager.ConfigureInstances(s.recoveryCtx, s.cfg.Workloads.ProbesEnabled)
 		if err := manager.ConfigurePlannerObjective(s.cfg.Workloads.Planner.Mode, s.cfg.Workloads.Planner.Objective.Effective(), s.cfg.Workloads.Planner.LiveModels...); err != nil {
 			s.log.Error("configure planner", "error", err)

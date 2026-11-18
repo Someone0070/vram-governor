@@ -93,8 +93,11 @@ type Service struct {
 	// This controller is the only writer of providers and spend, so admission
 	// reads them from memory: querying Postgres for every waiting job on every
 	// scheduler pass is what made the controller CPU-bound (2026-11-18).
-	providers map[string]domain.CloudProvider
-	spend     map[string]cachedSpend // day + "|" + provider id; re-read after 15 s so a manual SQL fix shows
+	providers   map[string]domain.CloudProvider
+	spend       map[string]cachedSpend // day + "|" + provider id; re-read after 15 s so a manual SQL fix shows
+	lbModels    func() []string
+	refreshOnce sync.Once
+	pricingURL  string
 }
 
 func New(backing store.CloudProviderStore, client *http.Client) *Service {
@@ -106,7 +109,11 @@ func New(backing store.CloudProviderStore, client *http.Client) *Service {
 	transportClient.Timeout = 10 * time.Second
 	// Do not forward credentials through redirects, including to another host.
 	transportClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Service{store: backing, cipher: c, cipherErr: err, client: &transportClient, reservations: make(map[string]reservation), now: time.Now, providers: make(map[string]domain.CloudProvider), spend: make(map[string]cachedSpend)}
+	pricingURL := os.Getenv("VRAM_OPENROUTER_PRICING_URL")
+	if pricingURL == "" {
+		pricingURL = "https://openrouter.ai/api/v1/models"
+	}
+	return &Service{store: backing, cipher: c, cipherErr: err, client: &transportClient, reservations: make(map[string]reservation), now: time.Now, providers: make(map[string]domain.CloudProvider), spend: make(map[string]cachedSpend), pricingURL: strings.TrimRight(pricingURL, "/")}
 }
 
 func (s *Service) Key(p domain.CloudProvider) (string, error) {
@@ -131,15 +138,18 @@ func (s *Service) Ready(p domain.CloudProvider) (bool, string) {
 	return true, ""
 }
 func (s *Service) List(ctx context.Context) ([]domain.CloudProvider, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	list, err := s.store.ListCloudProviders(ctx)
 	if err == nil {
-		s.mu.Lock()
+		for i := range list {
+			providerDefaults(&list[i])
+		}
 		s.providers = make(map[string]domain.CloudProvider, len(list))
 		s.spend = make(map[string]cachedSpend)
 		for _, p := range list {
-			s.providers[p.ID] = p
+			s.providers[p.ID] = cloneProvider(p)
 		}
-		s.mu.Unlock()
 	}
 	return list, err
 }
@@ -177,7 +187,9 @@ func (s *Service) recordSpendLocked(v domain.CloudSpend) {
 	}
 }
 func (s *Service) Get(ctx context.Context, id string) (domain.CloudProvider, error) {
-	return s.store.GetCloudProvider(ctx, id)
+	p, err := s.store.GetCloudProvider(ctx, id)
+	providerDefaults(&p)
+	return p, err
 }
 
 func Validate(p domain.CloudProvider) error {
@@ -212,11 +224,30 @@ func Validate(p domain.CloudProvider) error {
 		if m.ContextLimit < 0 {
 			return errors.New("context_limit must be non-negative (0 means unspecified)")
 		}
+		if m.PriceSource != "" && m.PriceSource != "manual" && m.PriceSource != "openrouter" {
+			return errors.New("price_source must be manual or openrouter")
+		}
+		if m.OpenRouterModel != "" && !validOpenRouterModel(m.OpenRouterModel) {
+			return errors.New("openrouter_model must be author/slug")
+		}
 	}
 	return nil
 }
 
 func (s *Service) Put(ctx context.Context, p domain.CloudProvider, key string) (domain.CloudProvider, error) {
+	return s.PutWithAutoAdd(ctx, p, key, false)
+}
+
+func (s *Service) PutWithAutoAdd(ctx context.Context, p domain.CloudProvider, key string, autoAdd bool) (domain.CloudProvider, error) {
+	p = cloneProvider(p)
+	providerDefaults(&p)
+	if autoAdd {
+		var err error
+		p, err = s.autoAdd(ctx, p, key)
+		if err != nil {
+			return domain.CloudProvider{}, err
+		}
+	}
 	if err := Validate(p); err != nil {
 		return p, err
 	}
@@ -227,6 +258,18 @@ func (s *Service) Put(ctx context.Context, p domain.CloudProvider, key string) (
 		return domain.CloudProvider{}, errors.New("provider persistence unavailable")
 	}
 	p.KeyCiphertext, p.KeyNonce, p.KeyLast4, p.KeySetAt, p.CreatedAt = previous.KeyCiphertext, previous.KeyNonce, previous.KeyLast4, previous.KeySetAt, previous.CreatedAt
+	// Catalog is controller-owned cache, never replaced by a PUT request.
+	if !autoAdd || p.CatalogAt == nil {
+		p.Catalog, p.CatalogAt = previous.Catalog, previous.CatalogAt
+		p.CatalogBaseURL = previous.CatalogBaseURL
+		origin := previous.CatalogBaseURL
+		if origin == "" {
+			origin = previous.BaseURL
+		}
+		if origin != p.BaseURL {
+			p.Catalog, p.CatalogAt, p.CatalogBaseURL = nil, nil, ""
+		}
+	}
 	now := s.now().UTC()
 	p.UpdatedAt = now
 	if p.CreatedAt.IsZero() {
@@ -248,7 +291,7 @@ func (s *Service) Put(ctx context.Context, p domain.CloudProvider, key string) (
 	if err := s.store.PutCloudProvider(ctx, p); err != nil {
 		return domain.CloudProvider{}, errors.New("provider persistence failed")
 	}
-	s.providers[p.ID] = p
+	s.providers[p.ID] = cloneProvider(p)
 	return p, nil
 }
 func (s *Service) Disable(ctx context.Context, id string) error {

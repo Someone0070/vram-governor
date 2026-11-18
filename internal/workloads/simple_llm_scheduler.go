@@ -179,8 +179,9 @@ func (m *Manager) simpleLLMNodeConnected(ctx context.Context, target Target) boo
 }
 
 type simpleLLMCandidate struct {
-	target Target
-	slots  int
+	target        Target
+	slots         int
+	estimatedCost int64
 }
 
 func (m *Manager) simpleLLMCandidates(ctx context.Context, w *domain.Workload, req Requirements) ([]simpleLLMCandidate, bool) {
@@ -236,7 +237,16 @@ func (m *Manager) simpleLLMCandidates(ctx context.Context, w *domain.Workload, r
 				continue
 			}
 		}
-		candidates = append(candidates, simpleLLMCandidate{target: target, slots: simpleLLMSlots(target, req.Model)})
+		cost := int64(0)
+		if model, ok := target.CloudModels[req.Model]; ok {
+			prompt, output := cloudEstimateTokens(w, req)
+			var err error
+			cost, err = domain.CloudCost(model, prompt, 0, output)
+			if err != nil {
+				continue
+			}
+		}
+		candidates = append(candidates, simpleLLMCandidate{target: target, slots: simpleLLMSlots(target, req.Model), estimatedCost: cost})
 	}
 	return candidates, possible > 0 && contextFit == 0
 }
@@ -296,6 +306,15 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		left, right := eligible[i], eligible[j]
 		if left.candidate.target.Cloud != right.candidate.target.Cloud {
 			return !left.candidate.target.Cloud
+		}
+		if left.candidate.target.Cloud && right.candidate.target.Cloud {
+			if left.candidate.estimatedCost != right.candidate.estimatedCost {
+				return left.candidate.estimatedCost < right.candidate.estimatedCost
+			}
+			if left.inFlight != right.inFlight {
+				return left.inFlight < right.inFlight
+			}
+			return left.candidate.target.ID < right.candidate.target.ID
 		}
 		if left.class != right.class {
 			return left.class < right.class

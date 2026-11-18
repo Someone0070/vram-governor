@@ -17,6 +17,7 @@ func (s *Server) cloudProviderRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/admin/cloud-providers/{id}", s.handleCloudProviders)
 	s.mux.HandleFunc("DELETE /api/v1/admin/cloud-providers/{id}", s.handleCloudProviders)
 	s.mux.HandleFunc("POST /api/v1/admin/cloud-providers/{id}/test", s.handleCloudProviderTest)
+	s.mux.HandleFunc("POST /api/v1/admin/cloud-providers/{id}/catalog", s.handleCloudProviderCatalog)
 	s.mux.HandleFunc("POST /api/v1/admin/cloud-providers/{id}/grant", s.handleCloudProviderGrant)
 }
 
@@ -99,20 +100,22 @@ func (s *Server) handleCloudProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	// api_key is never part of the persisted provider type or audit payload.
 	var body struct {
-		Label       string              `json:"label"`
-		BaseURL     string              `json:"base_url"`
-		Enabled     bool                `json:"enabled"`
-		Slots       int                 `json:"slots"`
-		Models      []domain.CloudModel `json:"models"`
-		DailyCapUSD domain.USD          `json:"daily_cap_usd"`
-		APIKey      string              `json:"api_key"`
+		Label          string                    `json:"label"`
+		BaseURL        string                    `json:"base_url"`
+		Enabled        bool                      `json:"enabled"`
+		Slots          int                       `json:"slots"`
+		Models         []domain.CloudModel       `json:"models"`
+		DailyCapUSD    domain.USD                `json:"daily_cap_usd"`
+		APIKey         string                    `json:"api_key"`
+		PricingSource  domain.CloudPricingSource `json:"pricing_source"`
+		AutoAddMatched bool                      `json:"auto_add_matched"`
 	}
 	if err := decodeJSONLimit(r, &body, 128<<10); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid provider JSON; USD values support at most six decimal places"})
 		return
 	}
-	provider := domain.CloudProvider{ID: id, Label: body.Label, BaseURL: strings.TrimRight(body.BaseURL, "/"), Enabled: body.Enabled, Slots: body.Slots, Models: body.Models, DailyCapUSD: body.DailyCapUSD}
-	provider, err := s.cloudProviders.Put(r.Context(), provider, body.APIKey)
+	provider := domain.CloudProvider{ID: id, Label: body.Label, BaseURL: strings.TrimRight(body.BaseURL, "/"), Enabled: body.Enabled, Slots: body.Slots, Models: body.Models, DailyCapUSD: body.DailyCapUSD, PricingSource: body.PricingSource}
+	provider, err := s.cloudProviders.PutWithAutoAdd(r.Context(), provider, body.APIKey, body.AutoAddMatched)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -130,6 +133,33 @@ func (s *Server) handleCloudProviders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"provider": status})
+}
+func (s *Server) handleCloudProviderCatalog(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.cloudAdmin(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		APIKey  string `json:"api_key"`
+		BaseURL string `json:"base_url"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSONLimit(r, &body, 16<<10); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid catalog JSON"})
+			return
+		}
+	}
+	result, err := s.cloudProviders.Catalog(r.Context(), r.PathValue("id"), body.APIKey, body.BaseURL)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			cloudAPIError(w, err)
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+	s.auditCloud(r, p, "catalog", r.PathValue("id"), map[string]int{"model_count": len(result.Models)})
+	writeJSON(w, http.StatusOK, result)
 }
 func (s *Server) handleCloudProviderTest(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.cloudAdmin(w, r)

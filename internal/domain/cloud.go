@@ -48,28 +48,61 @@ func (u *USD) UnmarshalJSON(b []byte) error {
 }
 
 type CloudModel struct {
-	LBModel       string `json:"lb_model"`
-	ProviderModel string `json:"provider_model"`
-	InputUSDPerM  USD    `json:"input_usd_per_m"`
-	CachedUSDPerM USD    `json:"cached_usd_per_m"`
-	OutputUSDPerM USD    `json:"output_usd_per_m"`
-	ContextLimit  int    `json:"context_limit"`
+	LBModel         string     `json:"lb_model"`
+	ProviderModel   string     `json:"provider_model"`
+	InputUSDPerM    USD        `json:"input_usd_per_m"`
+	CachedUSDPerM   USD        `json:"cached_usd_per_m"`
+	OutputUSDPerM   USD        `json:"output_usd_per_m"`
+	ContextLimit    int        `json:"context_limit"`
+	OpenRouterModel string     `json:"openrouter_model,omitempty"`
+	PriceSource     string     `json:"price_source"`
+	PriceAt         *time.Time `json:"price_at,omitempty"`
+	PriceLocked     bool       `json:"price_locked,omitempty"`
+	PriceError      string     `json:"price_error,omitempty"`
+	Quantization    string     `json:"quantization,omitempty"`
+}
+
+type CloudPricingSource struct {
+	OpenRouterProvider string `json:"openrouter_provider,omitempty"`
+}
+
+// CloudCatalogModel retains discovery metadata separately from active mappings.
+type CloudCatalogModel struct {
+	ProviderModel    string          `json:"provider_model"`
+	ContextLength    int             `json:"context_length"`
+	ContextWindow    int             `json:"context_window,omitempty"`
+	MaxModelLen      int             `json:"max_model_len,omitempty"`
+	Pricing          json.RawMessage `json:"pricing,omitempty"`
+	SuggestedLBModel string          `json:"suggested_lb_model,omitempty"`
+	Confidence       float64         `json:"confidence"`
+	InputUSDPerM     USD             `json:"input_usd_per_m"`
+	CachedUSDPerM    USD             `json:"cached_usd_per_m"`
+	OutputUSDPerM    USD             `json:"output_usd_per_m"`
+	OpenRouterModel  string          `json:"openrouter_model,omitempty"`
+	PriceSource      string          `json:"price_source"`
+	PriceAt          *time.Time      `json:"price_at,omitempty"`
+	PriceError       string          `json:"price_error,omitempty"`
+	Quantization     string          `json:"quantization,omitempty"`
 }
 
 type CloudProvider struct {
-	ID            string       `json:"id"`
-	Label         string       `json:"label"`
-	BaseURL       string       `json:"base_url"`
-	Enabled       bool         `json:"enabled"`
-	Slots         int          `json:"slots"`
-	Models        []CloudModel `json:"models"`
-	DailyCapUSD   USD          `json:"daily_cap_usd"`
-	KeyLast4      string       `json:"key_last4"`
-	KeySetAt      *time.Time   `json:"key_set_at,omitempty"`
-	KeyCiphertext []byte       `json:"-"`
-	KeyNonce      []byte       `json:"-"`
-	CreatedAt     time.Time    `json:"created_at"`
-	UpdatedAt     time.Time    `json:"updated_at"`
+	ID             string              `json:"id"`
+	Label          string              `json:"label"`
+	BaseURL        string              `json:"base_url"`
+	Enabled        bool                `json:"enabled"`
+	Slots          int                 `json:"slots"`
+	Models         []CloudModel        `json:"models"`
+	DailyCapUSD    USD                 `json:"daily_cap_usd"`
+	KeyLast4       string              `json:"key_last4"`
+	KeySetAt       *time.Time          `json:"key_set_at,omitempty"`
+	KeyCiphertext  []byte              `json:"-"`
+	KeyNonce       []byte              `json:"-"`
+	CreatedAt      time.Time           `json:"created_at"`
+	UpdatedAt      time.Time           `json:"updated_at"`
+	PricingSource  CloudPricingSource  `json:"pricing_source"`
+	Catalog        []CloudCatalogModel `json:"catalog,omitempty"`
+	CatalogAt      *time.Time          `json:"catalog_at,omitempty"`
+	CatalogBaseURL string              `json:"catalog_base_url,omitempty"`
 }
 
 type CloudSpend struct {

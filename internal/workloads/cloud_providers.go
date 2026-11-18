@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 
 	"vram-governor/internal/cloudproviders"
@@ -17,7 +18,37 @@ func (m *Manager) ConfigureCloudProviders(ctx context.Context, service *cloudpro
 	m.mu.Lock()
 	m.cloudProviders = service
 	m.mu.Unlock()
+	service.SetLBModels(m.CloudLBModels)
 	return m.ApplyCloudProviders(ctx)
+}
+
+// CloudLBModels includes aliases and model-pool keys from every local llama
+// target, including targets currently disabled or disconnected.
+func (m *Manager) CloudLBModels() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	seen := map[string]bool{}
+	for _, t := range m.targets {
+		if t.Cloud || t.Adapter != "llamacpp" {
+			continue
+		}
+		for _, model := range t.Models {
+			if model != "" {
+				seen[model] = true
+			}
+		}
+		for model := range t.ModelPools {
+			if model != "" {
+				seen[model] = true
+			}
+		}
+	}
+	models := make([]string, 0, len(seen))
+	for model := range seen {
+		models = append(models, model)
+	}
+	sort.Strings(models)
+	return models
 }
 
 func (m *Manager) WakeCloudProviders() { m.signal() }

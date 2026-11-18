@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +76,12 @@ func (c *cloudSQLConn) QueryContext(ctx context.Context, q string, args []driver
 }
 func TestCloudPostgresRoundtripAndAtomicIncrementSQL(t *testing.T) {
 	p := domain.CloudProvider{ID: "cw", BaseURL: "https://example.invalid/v1", KeyCiphertext: []byte{7, 8, 9}, KeyNonce: []byte{1, 2, 3}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Models: []domain.CloudModel{{LBModel: "gemma", InputUSDPerM: 340000}}}
+	at := p.UpdatedAt
+	p.Models[0].PriceSource, p.Models[0].PriceAt, p.Models[0].PriceLocked = "openrouter", &at, true
+	p.Models[0].OpenRouterModel, p.Models[0].Quantization, p.Models[0].PriceError = "google/gemma", "fp4", "last lookup failed"
+	p.PricingSource.OpenRouterProvider = "CoreWeave"
+	p.CatalogAt, p.CatalogBaseURL = &at, p.BaseURL
+	p.Catalog = []domain.CloudCatalogModel{{ProviderModel: "google/gemma", ContextLength: 8192, Pricing: json.RawMessage(`{"prompt":"0.00000034"}`), InputUSDPerM: 340000, PriceAt: &at, PriceSource: "openrouter"}}
 	state := &cloudSQLDriver{t: t, provider: p}
 	name := fmt.Sprintf("cloud-contract-%d", fakePGSeq.Add(1))
 	sql.Register(name, state)
@@ -104,6 +111,9 @@ func TestCloudPostgresRoundtripAndAtomicIncrementSQL(t *testing.T) {
 		}
 		if got.ID != p.ID || !bytes.Equal(got.KeyCiphertext, p.KeyCiphertext) || got.Models[0].InputUSDPerM != 340000 {
 			t.Fatal("postgres provider roundtrip changed values")
+		}
+		if !reflect.DeepEqual(got.Models, p.Models) || !reflect.DeepEqual(got.Catalog, p.Catalog) || got.CatalogAt == nil || !got.CatalogAt.Equal(at) || got.PricingSource != p.PricingSource || got.CatalogBaseURL != p.BaseURL {
+			t.Fatal("provider JSON lost catalog/pricing metadata")
 		}
 	}
 	if _, err := s.GetCloudProvider(ctx, "missing"); !errors.Is(err, ErrNotFound) {
