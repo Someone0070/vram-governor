@@ -81,7 +81,36 @@ type reservation struct {
 	provider string
 	micros   int64
 	model    domain.CloudModel
+	started  time.Time
+	failure  string // set by NoteFailure before the release
+	retried  bool
 }
+
+// RequestLog is one finished cloud request, for the farm's live view.
+type RequestLog struct {
+	At               time.Time `json:"at"`
+	LBModel          string    `json:"lb_model"`
+	ProviderModel    string    `json:"provider_model"`
+	Status           string    `json:"status"` // ok, retried, failed, cancelled
+	PromptTokens     int64     `json:"prompt_tokens"`
+	CachedTokens     int64     `json:"cached_tokens"`
+	CompletionTokens int64     `json:"completion_tokens"`
+	CostMicros       int64     `json:"cost_micros"`
+	DurationMS       int64     `json:"duration_ms"`
+	Error            string    `json:"error,omitempty"`
+}
+
+const recentRequests = 50
+
+// logLocked: caller holds s.mu.
+func (s *Service) logLocked(provider string, entry RequestLog) {
+	list := append([]RequestLog{entry}, s.recent[provider]...)
+	if len(list) > recentRequests {
+		list = list[:recentRequests]
+	}
+	s.recent[provider] = list
+}
+
 type Service struct {
 	store        store.CloudProviderStore
 	cipher       *Cipher
@@ -94,7 +123,8 @@ type Service struct {
 	// reads them from memory: querying Postgres for every waiting job on every
 	// scheduler pass is what made the controller CPU-bound (2026-11-18).
 	providers   map[string]domain.CloudProvider
-	spend       map[string]cachedSpend // day + "|" + provider id; re-read after 15 s so a manual SQL fix shows
+	recent      map[string][]RequestLog // newest first, in memory only
+	spend       map[string]cachedSpend  // day + "|" + provider id; re-read after 15 s so a manual SQL fix shows
 	lbModels    func() []string
 	refreshOnce sync.Once
 	pricingURL  string
@@ -113,7 +143,7 @@ func New(backing store.CloudProviderStore, client *http.Client) *Service {
 	if pricingURL == "" {
 		pricingURL = "https://openrouter.ai/api/v1/models"
 	}
-	return &Service{store: backing, cipher: c, cipherErr: err, client: &transportClient, reservations: make(map[string]reservation), now: time.Now, providers: make(map[string]domain.CloudProvider), spend: make(map[string]cachedSpend), pricingURL: strings.TrimRight(pricingURL, "/")}
+	return &Service{store: backing, cipher: c, cipherErr: err, client: &transportClient, reservations: make(map[string]reservation), now: time.Now, providers: make(map[string]domain.CloudProvider), recent: make(map[string][]RequestLog), spend: make(map[string]cachedSpend), pricingURL: strings.TrimRight(pricingURL, "/")}
 }
 
 func (s *Service) Key(p domain.CloudProvider) (string, error) {
@@ -317,6 +347,8 @@ type Status struct {
 	Today           domain.CloudSpend `json:"today"`
 	CapMicros       int64             `json:"cap_micros"`
 	ReservedMicros  int64             `json:"reserved_micros"`
+	InFlight        int               `json:"in_flight"`
+	Recent          []RequestLog      `json:"recent"`
 	RemainingMicros int64             `json:"remaining_micros"`
 }
 
@@ -330,12 +362,21 @@ func (s *Service) Status(ctx context.Context, p domain.CloudProvider) (Status, e
 	}
 	reserved := s.reserved(p.ID)
 	ready, reason := s.Ready(p)
-	return Status{CloudProvider: p, Ready: ready, NotReadyReason: reason, TargetID: "cloud-" + p.ID, Today: spend, CapMicros: int64(p.DailyCapUSD), ReservedMicros: reserved, RemainingMicros: max(0, safeRemaining(int64(p.DailyCapUSD), spend.GrantedMicros, spend.SpentMicros, reserved))}, nil
+	return Status{CloudProvider: p, Ready: ready, NotReadyReason: reason, TargetID: "cloud-" + p.ID, Today: spend, CapMicros: int64(p.DailyCapUSD), ReservedMicros: reserved, InFlight: s.inFlightLocked(p.ID), Recent: append([]RequestLog{}, s.recent[p.ID]...), RemainingMicros: max(0, safeRemaining(int64(p.DailyCapUSD), spend.GrantedMicros, spend.SpentMicros, reserved))}, nil
 }
 func safeRemaining(cap, granted, spent, reserved int64) int64 {
 	// Saturating addition prevents wrapping an otherwise unlimited grant history.
 	limit := cap + min(granted, math.MaxInt64-cap)
 	return max(0, limit-spent) - reserved
+}
+func (s *Service) inFlightLocked(id string) int {
+	n := 0
+	for _, r := range s.reservations {
+		if r.provider == id {
+			n++
+		}
+	}
+	return n
 }
 func (s *Service) reserved(id string) int64 {
 	var total int64
@@ -377,7 +418,7 @@ func (s *Service) checkBudget(ctx context.Context, workID, id, lbModel string, p
 	var model domain.CloudModel
 	found := false
 	for _, m := range p.Models {
-		if m.LBModel == lbModel {
+		if m.LBModel == lbModel && !m.Disabled {
 			model, found = m, true
 			break
 		}
@@ -401,11 +442,41 @@ func (s *Service) checkBudget(ctx context.Context, workID, id, lbModel string, p
 		return 0, false
 	}
 	if reserve {
-		s.reservations[workID] = reservation{provider: id, micros: estimate, model: model}
+		s.reservations[workID] = reservation{provider: id, micros: estimate, model: model, started: s.now()}
 	}
 	return estimate, true
 }
-func (s *Service) Release(workID string) { s.mu.Lock(); delete(s.reservations, workID); s.mu.Unlock() }
+
+// Release ends a reservation that never settled: logged as retried, failed or
+// cancelled (no failure noted).
+func (s *Service) Release(workID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.reservations[workID]
+	if !ok {
+		return
+	}
+	status := "cancelled"
+	if r.failure != "" {
+		status = map[bool]string{true: "retried", false: "failed"}[r.retried]
+	}
+	s.logLocked(r.provider, RequestLog{At: s.now().UTC(), LBModel: r.model.LBModel, ProviderModel: r.model.ProviderModel, Status: status, DurationMS: s.now().Sub(r.started).Milliseconds(), Error: r.failure})
+	delete(s.reservations, workID)
+}
+
+// NoteFailure records why a cloud request ended before it settled. The message
+// must already be safe to show (cloudBackendError strips provider bodies).
+func (s *Service) NoteFailure(workID, message string, retried bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.reservations[workID]; ok {
+		if len(message) > 120 {
+			message = message[:120]
+		}
+		r.failure, r.retried = message, retried
+		s.reservations[workID] = r
+	}
+}
 
 // Settle holds the reservation until the atomic durable increment succeeds.
 // Repeated calls after success are harmless; admission cannot race the increment.
@@ -430,6 +501,7 @@ func (s *Service) Settle(ctx context.Context, workID string, perf *domain.Execut
 	}
 	s.recordSpendLocked(updated)
 	perf.CloudProviderID, perf.ProviderModel, perf.ActualCostMicros = r.provider, r.model.ProviderModel, cost
+	s.logLocked(r.provider, RequestLog{At: s.now().UTC(), LBModel: r.model.LBModel, ProviderModel: r.model.ProviderModel, Status: "ok", PromptTokens: perf.PromptTokens, CachedTokens: min(perf.CachedTokens, perf.PromptTokens), CompletionTokens: perf.CompletionTokens, CostMicros: cost, DurationMS: s.now().Sub(r.started).Milliseconds()})
 	delete(s.reservations, workID)
 	return nil
 }

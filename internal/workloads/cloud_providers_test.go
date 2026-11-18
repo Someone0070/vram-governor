@@ -361,3 +361,30 @@ func TestCloudDefaultOutputAndLocalCachedUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestCloudDisabledModelGetsNoRequests(t *testing.T) {
+	ctx := context.Background()
+	backing := store.NewMemoryStore()
+	m := newSimpleSchedulerManager(t, backing)
+	s, p := managedCloud(t, backing, m, "https://example.invalid/v1", nil)
+	if candidates, _ := cloudCandidates(t, m, cloudWork("on")); len(candidates) != 1 {
+		t.Fatalf("enabled model not routable: %d", len(candidates))
+	}
+	p.Models[0].Disabled = true
+	if _, err := s.Put(ctx, p, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ApplyCloudProviders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if candidates, _ := cloudCandidates(t, m, cloudWork("off")); len(candidates) != 0 {
+		t.Fatal("disabled model still routable")
+	}
+	if s.Available(ctx, p.ID, "gemma", 100, 100) {
+		t.Fatal("disabled model still passes the spend gate")
+	}
+	stored, _ := s.Get(ctx, p.ID)
+	if len(stored.Models) != 1 || !stored.Models[0].Disabled || stored.Models[0].ProviderModel != "provider/gemma" {
+		t.Fatal("disabling lost the mapping")
+	}
+}

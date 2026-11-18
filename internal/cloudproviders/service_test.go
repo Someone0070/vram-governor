@@ -258,3 +258,47 @@ func TestCloudProviderModelsTestAndErrors(t *testing.T) {
 		t.Fatal("unsafe provider error")
 	}
 }
+
+func TestRecentRequestsAndInFlight(t *testing.T) {
+	secretEnv(t)
+	ctx := context.Background()
+	s := New(store.NewMemoryStore(), nil)
+	p, err := s.Put(ctx, providerFixture(), "provider-key-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"ok", "retry", "fail", "gone"} {
+		if _, ok := s.Reserve(ctx, id, p.ID, "gemma", 100, 100); !ok {
+			t.Fatal("reserve", id)
+		}
+	}
+	if st, _ := s.Status(ctx, p); st.InFlight != 4 {
+		t.Fatalf("in flight %d", st.InFlight)
+	}
+	if err := s.Settle(ctx, "ok", &domain.ExecutionPerformance{PromptTokens: 100, CachedTokens: 40, CompletionTokens: 20}); err != nil {
+		t.Fatal(err)
+	}
+	s.NoteFailure("retry", "cloud provider returned HTTP 503", true)
+	s.Release("retry")
+	s.NoteFailure("fail", "cloud provider returned HTTP 429", false)
+	s.Release("fail")
+	s.Release("gone")
+	s.Release("ok") // already settled: no second entry
+	st, _ := s.Status(ctx, p)
+	if st.InFlight != 0 || len(st.Recent) != 4 {
+		t.Fatalf("in flight %d, recent %d", st.InFlight, len(st.Recent))
+	}
+	got := []string{}
+	for _, r := range st.Recent {
+		got = append(got, r.Status)
+	}
+	if strings.Join(got, ",") != "cancelled,failed,retried,ok" {
+		t.Fatalf("statuses newest first: %v", got)
+	}
+	if ok := st.Recent[3]; ok.CachedTokens != 40 || ok.CostMicros <= 0 || ok.LBModel != "gemma" || ok.ProviderModel != "google/gemma" {
+		t.Fatalf("settled entry: %+v", ok)
+	}
+	if st.Recent[1].Error != "cloud provider returned HTTP 429" {
+		t.Fatalf("failure reason: %+v", st.Recent[1])
+	}
+}

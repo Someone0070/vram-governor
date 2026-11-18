@@ -60,6 +60,8 @@ type CloudModel struct {
 	PriceLocked     bool       `json:"price_locked,omitempty"`
 	PriceError      string     `json:"price_error,omitempty"`
 	Quantization    string     `json:"quantization,omitempty"`
+	// Disabled keeps the mapping and prices but routes nothing to this model.
+	Disabled bool `json:"disabled,omitempty"`
 }
 
 type CloudPricingSource struct {

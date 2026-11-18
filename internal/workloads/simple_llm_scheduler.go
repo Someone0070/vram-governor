@@ -564,6 +564,7 @@ func (m *Manager) requeueSimpleLLM(ctx context.Context, w *domain.Workload, targ
 	retryAt := time.Now().UTC().Add(simpleLLMRouteCooldown)
 	if target.CloudProviderID != "" {
 		retryAt, _ = m.recordProviderFailure(target, failure)
+		m.noteCloudFailure(w.Request.ID, failure, w.CloudAttempts < 2)
 		if w.CloudAttempts >= 2 {
 			return false
 		}

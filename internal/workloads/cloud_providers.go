@@ -80,6 +80,9 @@ func (m *Manager) ApplyCloudProviders(ctx context.Context) error {
 		}
 		t := Target{ID: "cloud-" + p.ID, CloudProviderID: p.ID, CloudUpdatedAt: p.UpdatedAt, Adapter: "llamacpp", Cloud: true, Enabled: true, Endpoint: p.BaseURL, Slots: p.Slots, Authorization: "Bearer " + key, CloudModels: make(map[string]domain.CloudModel)}
 		for _, model := range p.Models {
+			if model.Disabled {
+				continue
+			}
 			t.Models = append(t.Models, model.LBModel)
 			t.CloudModels[model.LBModel] = model
 		}
@@ -214,6 +217,14 @@ func cloudEstimateTokens(w *domain.Workload, req Requirements) (int64, int64) {
 		output = 1024
 	}
 	return int64(max(0, req.ContextTokens-req.OutputTokens)), output
+}
+func (m *Manager) noteCloudFailure(id string, failure error, retried bool) {
+	m.mu.RLock()
+	service := m.cloudProviders
+	m.mu.RUnlock()
+	if service != nil && failure != nil {
+		service.NoteFailure(id, failure.Error(), retried)
+	}
 }
 func (m *Manager) releaseCloud(id string) {
 	m.mu.RLock()

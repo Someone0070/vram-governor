@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -180,5 +181,32 @@ func TestRepoWorkflowTemplatesMatchRepoProfiles(t *testing.T) {
 	}
 	if err := validateWorkflowTemplates(registry, []WorkloadTargetConfig{{ID: "comfy", Profiles: target.Profiles}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A request without an egress inherits its principal's policy instead of the
+// manager's local_only default; an explicit local_only stays local.
+func TestRequestEgressInheritsPrincipalPolicy(t *testing.T) {
+	s := &Server{}
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	for _, c := range []struct {
+		policy string
+		asked  domain.EgressPolicy
+		want   domain.EgressPolicy
+	}{
+		{"sanitized_cloud", "", domain.EgressSanitized},
+		{"cloud_allowed", "", domain.EgressAllowed},
+		{"local_only", "", domain.EgressLocalOnly},
+		{"cloud_allowed", domain.EgressLocalOnly, domain.EgressLocalOnly},
+		{"sanitized_cloud", domain.EgressAllowed, domain.EgressSanitized},
+		{"local_only", domain.EgressAllowed, domain.EgressLocalOnly},
+	} {
+		req := domain.WorkloadRequest{Adapter: "llamacpp", Egress: c.asked}
+		if err := s.prepareRequest(r, Principal{ID: "p", Adapters: map[string]struct{}{"llamacpp": {}}, EgressPolicy: c.policy}, &req); err != nil {
+			t.Fatal(err)
+		}
+		if req.Egress != c.want {
+			t.Errorf("policy %s asked %q: egress %q, want %q", c.policy, c.asked, req.Egress, c.want)
+		}
 	}
 }

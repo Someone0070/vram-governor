@@ -97,6 +97,12 @@ func (s *Server) prepareRequest(r *http.Request, p Principal, req *domain.Worklo
 	if key := strings.TrimSpace(r.Header.Get("Idempotency-Key")); key != "" {
 		req.IdempotencyKey = key
 	}
+	// A request that names no egress inherits its principal's policy; the
+	// manager's empty default is local_only, which kept every OpenAI-style chat
+	// request off cloud routes even for cloud-allowed principals (2026-11-18).
+	if req.Egress == "" && p.EgressPolicy != "" {
+		req.Egress = domain.EgressPolicy(p.EgressPolicy)
+	}
 	if p.EgressPolicy == string(domain.EgressLocalOnly) {
 		req.Egress = domain.EgressLocalOnly
 	} else if p.EgressPolicy == string(domain.EgressSanitized) && req.Egress == domain.EgressAllowed {
