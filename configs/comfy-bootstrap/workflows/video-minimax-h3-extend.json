@@ -4,7 +4,7 @@
   "title": "Extend a clip seamlessly (MiniMax-H3 + audio, backport)",
   "description": "Continues a previous clip from its last latent frames (kat3ri MiniMax-H3-Extend backport): motion and sound carry across the join. Up to 2 reference images (ref2 only together with ref1). Output: the new segment only.",
   "operation": "video.generate",
-  "profile": "video-minimax-h3-i2v@1",
+  "profile": "video-minimax-h3-gen@1",
   "outputs": [
     "video/mp4"
   ],

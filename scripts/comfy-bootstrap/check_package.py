@@ -25,7 +25,8 @@ PROFILE_EXPECTATIONS = {
 # registration. Graphs carry placeholders the client replaces.
 IMAGE_INPUT_PROFILES = {
     "video-ltx25-i2v": (["video.image_to_video"], ["video-ltx25-i2v.json"], {"INPUT_IMAGE", "REPLACE_POSITIVE_PROMPT"}),
-    "video-minimax-h3-i2v": (["video.first_last_frame", "video.generate", "video.image_to_video"], ["video-minimax-h3-i2v.json", "video-minimax-h3-flf2v.json"], {"INPUT_IMAGE", "REPLACE_POSITIVE_PROMPT"}),
+    "video-minimax-h3-i2v": (["video.first_last_frame", "video.image_to_video"], ["video-minimax-h3-i2v.json", "video-minimax-h3-flf2v.json"], {"INPUT_IMAGE", "REPLACE_POSITIVE_PROMPT"}),
+    "video-minimax-h3-gen": (["video.generate"], ["video-minimax-h3-i2v.json"], {"INPUT_IMAGE", "REPLACE_POSITIVE_PROMPT"}),
 }
 IMAGE_TYPES = ["application/json", "image/jpeg", "image/png", "image/webp"]
 # Profiles that only parameterized workflow templates (workflows/*.json) run;

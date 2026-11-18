@@ -4,7 +4,7 @@
   "title": "Video-to-audio foley (HunyuanVideo-Foley)",
   "description": "Generates synced, material-specific sound effects for a video from its frames and a text prompt, and returns the video with the new audio track. Duration follows the video. Tencent Hunyuan Community License (commercial use allowed outside the EU/UK/South Korea; 'Powered by Tencent Hunyuan').",
   "operation": "video.generate",
-  "profile": "video-minimax-h3-i2v@1",
+  "profile": "video-minimax-h3-gen@1",
   "outputs": [
     "video/mp4"
   ],
