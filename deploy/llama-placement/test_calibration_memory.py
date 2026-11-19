@@ -205,22 +205,28 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(self.q.retry_pool(100000, 2, self.config, self.measured(), {"deficit_mib": 100}), 94750)
         self.assertEqual(self.q.retry_pool(100000, 2, self.config, self.measured(), {}), 90000)
 
-    def test_confirm_starts_at_measured_pool_and_retries_deficit_once(self):
+    def test_confirm_bisects_to_the_largest_pool_that_loads(self):
+        # 2026-11-19: estimated 125k x4 for gemma-4-31b on the 5090 where 58k
+        # loads; one shrink by the failed allocation never got there.
         m = self.measured()
         m["curve"] = [{"concurrency": 2, "tg": 20}]
         m["stream_cap"] = 2
+        limit = 50000
         calls = []
         def probe(pool, slots, attention):
             calls.append((pool, slots, attention))
-            return {"fits": len(calls) == 2, "deficit_mib": 100, "pool": pool, "slots": slots}
+            return {"fits": pool <= limit, "pool": pool, "slots": slots}
         pool, slots, on, off = self.q.confirm_measured(self.config, m, self.capacities, 200000, 8192, probe)
         expected = self.q.measured_pool_for_slots(self.config, m, self.capacities, 2)
-        self.assertEqual(calls, [(expected, 2, "on"), (expected - 5250, 2, "on")])
-        self.assertEqual((pool, slots), (expected - 5250, 2))
+        self.assertEqual(calls[0], (expected, 2, "on"))
+        self.assertLessEqual(len(calls), 4)
+        self.assertEqual(slots, 2)
         self.assertTrue(on["fits"])
-        self.assertIsNone(off)
+        self.assertLessEqual(pool, limit)
+        self.assertGreater(pool, 16384)  # better than the minimum
+        self.assertIsNone(off)  # the first load did not fit: no off comparison
 
-    def test_confirm_never_exceeds_two_loads_per_slot_even_without_deficit(self):
+    def test_confirm_loads_are_bounded_when_nothing_fits(self):
         m = self.measured()
         calls = []
         def probe(pool, slots, attention):
@@ -228,11 +234,8 @@ class MemoryTests(unittest.TestCase):
             return {"fits": False}
         self.assertEqual(self.q.confirm_measured(self.config, m, self.capacities, 65536, 8192, probe)[0], 0)
         for slots in {c[1] for c in calls}:
-            attempts = [c[0] for c in calls if c[1] == slots]
-            self.assertLessEqual(len(attempts), 2)
-            if len(attempts) == 2:
-                self.assertEqual(attempts[1], int(attempts[0] * .9))
-        self.assertEqual(len(calls), 4)  # two slots and one slot, each tried twice
+            self.assertLessEqual(len([c for c in calls if c[1] == slots]), 4)
+        self.assertLessEqual(len(calls), 8)
 
     def test_successful_confirm_uses_second_load_for_attention_comparison(self):
         calls = []

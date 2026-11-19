@@ -880,11 +880,18 @@ def retry_pool(pool, slots, config, measured, result):
     return max(0, pool - max(reductions)) if reductions else 0
 
 
-def confirm_measured(config, measured, capacities, trained, needed, probe):
-    """At most two real loads per slot count, each starting from measured parts.
+def confirm_measured(config, measured, capacities, trained, needed, probe,
+                     loads_per_slot_count=4, loads_total=8):
+    """Find the largest pool that really loads, per slot count.
 
-    A successful first on load leaves one load for an off comparison. If on
-    needs its deficit retry, that uses the second load and off is skipped.
+    The measured-parts estimate is a starting point, not an upper bound one
+    shrink away from fitting: gemma-4-31b on the 5090 was estimated at 125k x4
+    where 58k loads, and shrinking by the failed allocation (1.2 GB) never got
+    there (2026-11-19). So: load the estimate; if it does not fit, bisect
+    between the route's minimum and the estimate, keeping the largest pool that
+    loads. At most loads_per_slot_count loads per slot count and
+    loads_total in all (a card on a x1 riser takes ~60 s per load). A
+    first load that fits leaves room for the flash-attention off comparison.
     """
     curve = measured.get("curve") or [{"concurrency": 1, "tg": measured.get("tg1", 0)}]
     cap = measured.get("stream_cap", measured.get("server_slots", SERVER_SLOTS))
@@ -892,23 +899,36 @@ def confirm_measured(config, measured, capacities, trained, needed, probe):
                                if p["concurrency"] <= cap))
     if 1 not in counts:
         counts.append(1)
+    loads = 0
     for slots in counts:
-        pool = min(trained, measured_pool_for_slots(config, measured, capacities, slots))
+        estimate_pool = min(trained, measured_pool_for_slots(config, measured, capacities, slots))
         minimum = max(needed, slots * min(TEST_CONTEXT, trained))
-        if pool < minimum:
+        if estimate_pool < minimum or loads >= loads_total:
             continue
-        on = probe(pool, slots, "on")
-        off = None
+        on = probe(estimate_pool, slots, "on")
+        loads += 1
         if on.get("fits"):
-            off = probe(pool, slots, "off")
-        else:
-            smaller = retry_pool(pool, slots, config, measured, on)
-            if smaller < minimum:
-                continue
-            on = probe(smaller, slots, "on")
-            pool = smaller
-        if on.get("fits"):
-            return pool, slots, on, off
+            off = probe(estimate_pool, slots, "off") if loads < loads_total else None
+            loads += off is not None
+            return estimate_pool, slots, on, off
+        lo, hi, best = minimum, estimate_pool, None
+        tried = 1
+        while tried < loads_per_slot_count and loads < loads_total and hi - lo > 1024:
+            mid = max(minimum, (lo + hi) // 2 // 256 * 256)
+            result = probe(mid, slots, "on")
+            tried += 1
+            loads += 1
+            if result.get("fits"):
+                lo, best = mid, (mid, result)
+            else:
+                hi = mid
+        if best is None and tried < loads_per_slot_count and loads < loads_total and lo == minimum:
+            result = probe(minimum, slots, "on")
+            loads += 1
+            if result.get("fits"):
+                best = (minimum, result)
+        if best:
+            return best[0], slots, best[1], None
     return 0, 1, {"fits": False}, None
 
 
