@@ -72,7 +72,7 @@ export type CloudProviderRecent = {
   prompt_tokens:number;cached_tokens:number;completion_tokens:number;cost_micros:number;duration_ms:number;error?:string;
 };
 export type CloudProvider = {
-  id:string;label:string;base_url:string;enabled:boolean;slots:number;models:CloudProviderModel[];daily_cap_usd:number;
+  id:string;label:string;base_url:string;enabled:boolean;slots:number;models:CloudProviderModel[];daily_cap_usd:number;requests_per_minute?:number;requests_per_day?:number;requests_last_minute?:number;requests_started_today?:number;
   key_last4?:string;key_set_at?:string;created_at:string;updated_at:string;
   ready:boolean;not_ready_reason?:string;target_id:string;today:CloudProviderSpend;
   cap_micros:number;reserved_micros:number;remaining_micros:number;in_flight:number;recent:CloudProviderRecent[];

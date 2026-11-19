@@ -98,6 +98,48 @@ func (s *Service) pausedLocked(id string) (string, bool) {
 	return fmt.Sprintf("%s; paused until %s UTC", p.reason, p.until.UTC().Format("15:04")), true
 }
 
+// underRequestLimitsLocked: caller holds s.mu.
+func (s *Service) underRequestLimitsLocked(p domain.CloudProvider) bool {
+	now := s.now()
+	if p.RequestsPerMinute > 0 {
+		recent := s.starts[p.ID][:0]
+		for _, at := range s.starts[p.ID] {
+			if now.Sub(at) < time.Minute {
+				recent = append(recent, at)
+			}
+		}
+		if s.starts == nil {
+			s.starts = make(map[string][]time.Time)
+		}
+		s.starts[p.ID] = recent
+		if len(recent) >= p.RequestsPerMinute {
+			return false
+		}
+	}
+	if p.RequestsPerDay > 0 && s.dayStarts[now.UTC().Format("2006-01-02")+"|"+p.ID] >= p.RequestsPerDay {
+		return false
+	}
+	return true
+}
+
+func (s *Service) countStartLocked(id string) {
+	now := s.now()
+	if s.starts == nil {
+		s.starts = make(map[string][]time.Time)
+	}
+	s.starts[id] = append(s.starts[id], now)
+	day := now.UTC().Format("2006-01-02")
+	if s.dayStarts == nil {
+		s.dayStarts = make(map[string]int)
+	}
+	for k := range s.dayStarts {
+		if !strings.HasPrefix(k, day+"|") {
+			delete(s.dayStarts, k)
+		}
+	}
+	s.dayStarts[day+"|"+id]++
+}
+
 type cachedSpend struct {
 	v  domain.CloudSpend
 	at time.Time
@@ -151,6 +193,8 @@ type Service struct {
 	providers   map[string]domain.CloudProvider
 	recent      map[string][]RequestLog // newest first, in memory only
 	paused      map[string]providerPause
+	starts      map[string][]time.Time // admissions in the last minute, per provider
+	dayStarts   map[string]int         // admissions today (UTC), per provider; key day|id
 	spend       map[string]cachedSpend // day + "|" + provider id; re-read after 15 s so a manual SQL fix shows
 	lbModels    func() []string
 	refreshOnce sync.Once
@@ -260,6 +304,9 @@ func Validate(p domain.CloudProvider) error {
 	if p.Slots < 1 || p.Slots > 64 {
 		return errors.New("slots must be between 1 and 64")
 	}
+	if p.RequestsPerMinute < 0 || p.RequestsPerDay < 0 {
+		return errors.New("request limits must be 0 (no limit) or more")
+	}
 	if p.DailyCapUSD < 0 || p.DailyCapUSD > domain.USD(math.MaxInt64-100*domain.MicrosPerUSD) {
 		return errors.New("daily_cap_usd is out of range")
 	}
@@ -368,15 +415,17 @@ func (s *Service) Disable(ctx context.Context, id string) error {
 
 type Status struct {
 	domain.CloudProvider
-	Ready           bool              `json:"ready"`
-	NotReadyReason  string            `json:"not_ready_reason,omitempty"`
-	TargetID        string            `json:"target_id"`
-	Today           domain.CloudSpend `json:"today"`
-	CapMicros       int64             `json:"cap_micros"`
-	ReservedMicros  int64             `json:"reserved_micros"`
-	InFlight        int               `json:"in_flight"`
-	Recent          []RequestLog      `json:"recent"`
-	RemainingMicros int64             `json:"remaining_micros"`
+	Ready                bool              `json:"ready"`
+	NotReadyReason       string            `json:"not_ready_reason,omitempty"`
+	TargetID             string            `json:"target_id"`
+	Today                domain.CloudSpend `json:"today"`
+	CapMicros            int64             `json:"cap_micros"`
+	ReservedMicros       int64             `json:"reserved_micros"`
+	InFlight             int               `json:"in_flight"`
+	RequestsLastMinute   int               `json:"requests_last_minute"`
+	RequestsStartedToday int               `json:"requests_started_today"`
+	Recent               []RequestLog      `json:"recent"`
+	RemainingMicros      int64             `json:"remaining_micros"`
 }
 
 func (s *Service) Status(ctx context.Context, p domain.CloudProvider) (Status, error) {
@@ -392,12 +441,21 @@ func (s *Service) Status(ctx context.Context, p domain.CloudProvider) (Status, e
 	if why, paused := s.pausedLocked(p.ID); ready && paused {
 		ready, reason = false, why
 	}
-	return Status{CloudProvider: p, Ready: ready, NotReadyReason: reason, TargetID: "cloud-" + p.ID, Today: spend, CapMicros: int64(p.DailyCapUSD), ReservedMicros: reserved, InFlight: s.inFlightLocked(p.ID), Recent: append([]RequestLog{}, s.recent[p.ID]...), RemainingMicros: max(0, safeRemaining(int64(p.DailyCapUSD), spend.GrantedMicros, spend.SpentMicros, reserved))}, nil
+	return Status{CloudProvider: p, Ready: ready, NotReadyReason: reason, TargetID: "cloud-" + p.ID, Today: spend, CapMicros: int64(p.DailyCapUSD), ReservedMicros: reserved, InFlight: s.inFlightLocked(p.ID), RequestsLastMinute: s.lastMinuteLocked(p.ID), RequestsStartedToday: s.dayStarts[s.now().UTC().Format("2006-01-02")+"|"+p.ID], Recent: append([]RequestLog{}, s.recent[p.ID]...), RemainingMicros: max(0, safeRemaining(int64(p.DailyCapUSD), spend.GrantedMicros, spend.SpentMicros, reserved))}, nil
 }
 func safeRemaining(cap, granted, spent, reserved int64) int64 {
 	// Saturating addition prevents wrapping an otherwise unlimited grant history.
 	limit := cap + min(granted, math.MaxInt64-cap)
 	return max(0, limit-spent) - reserved
+}
+func (s *Service) lastMinuteLocked(id string) int {
+	n := 0
+	for _, at := range s.starts[id] {
+		if s.now().Sub(at) < time.Minute {
+			n++
+		}
+	}
+	return n
 }
 func (s *Service) inFlightLocked(id string) int {
 	n := 0
@@ -436,7 +494,10 @@ func (s *Service) checkBudget(ctx context.Context, workID, id, lbModel string, p
 		return 0, false
 	}
 	p, err := s.providerLocked(ctx, id)
-	if err != nil || p.DailyCapUSD <= 0 {
+	if err != nil {
+		return 0, false
+	}
+	if !s.underRequestLimitsLocked(p) {
 		return 0, false
 	}
 	if !version.IsZero() && !p.UpdatedAt.Equal(version) {
@@ -471,11 +532,13 @@ func (s *Service) checkBudget(ctx context.Context, workID, id, lbModel string, p
 	if err != nil {
 		return 0, false
 	}
-	if estimate > safeRemaining(int64(p.DailyCapUSD), spend.GrantedMicros, spend.SpentMicros, s.reserved(id)) {
+	// A free model (price 0) needs no budget; a priced one needs a cap above 0.
+	if estimate > 0 && (p.DailyCapUSD <= 0 || estimate > safeRemaining(int64(p.DailyCapUSD), spend.GrantedMicros, spend.SpentMicros, s.reserved(id))) {
 		return 0, false
 	}
 	if reserve {
 		s.reservations[workID] = reservation{provider: id, micros: estimate, model: model, started: s.now()}
+		s.countStartLocked(id)
 	}
 	return estimate, true
 }

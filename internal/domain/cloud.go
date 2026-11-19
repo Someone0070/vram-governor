@@ -88,23 +88,26 @@ type CloudCatalogModel struct {
 }
 
 type CloudProvider struct {
-	ID             string              `json:"id"`
-	Label          string              `json:"label"`
-	BaseURL        string              `json:"base_url"`
-	Enabled        bool                `json:"enabled"`
-	Slots          int                 `json:"slots"`
-	Models         []CloudModel        `json:"models"`
-	DailyCapUSD    USD                 `json:"daily_cap_usd"`
-	KeyLast4       string              `json:"key_last4"`
-	KeySetAt       *time.Time          `json:"key_set_at,omitempty"`
-	KeyCiphertext  []byte              `json:"-"`
-	KeyNonce       []byte              `json:"-"`
-	CreatedAt      time.Time           `json:"created_at"`
-	UpdatedAt      time.Time           `json:"updated_at"`
-	PricingSource  CloudPricingSource  `json:"pricing_source"`
-	Catalog        []CloudCatalogModel `json:"catalog,omitempty"`
-	CatalogAt      *time.Time          `json:"catalog_at,omitempty"`
-	CatalogBaseURL string              `json:"catalog_base_url,omitempty"`
+	ID          string       `json:"id"`
+	Label       string       `json:"label"`
+	BaseURL     string       `json:"base_url"`
+	Enabled     bool         `json:"enabled"`
+	Slots       int          `json:"slots"`
+	Models      []CloudModel `json:"models"`
+	DailyCapUSD USD          `json:"daily_cap_usd"`
+	// Request quotas (free tiers): 0 means no limit. The day is the UTC day.
+	RequestsPerMinute int                 `json:"requests_per_minute,omitempty"`
+	RequestsPerDay    int                 `json:"requests_per_day,omitempty"`
+	KeyLast4          string              `json:"key_last4"`
+	KeySetAt          *time.Time          `json:"key_set_at,omitempty"`
+	KeyCiphertext     []byte              `json:"-"`
+	KeyNonce          []byte              `json:"-"`
+	CreatedAt         time.Time           `json:"created_at"`
+	UpdatedAt         time.Time           `json:"updated_at"`
+	PricingSource     CloudPricingSource  `json:"pricing_source"`
+	Catalog           []CloudCatalogModel `json:"catalog,omitempty"`
+	CatalogAt         *time.Time          `json:"catalog_at,omitempty"`
+	CatalogBaseURL    string              `json:"catalog_base_url,omitempty"`
 }
 
 type CloudSpend struct {

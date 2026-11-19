@@ -302,3 +302,44 @@ func TestRecentRequestsAndInFlight(t *testing.T) {
 		t.Fatalf("failure reason: %+v", st.Recent[1])
 	}
 }
+
+func TestRequestLimitsAndFreeModels(t *testing.T) {
+	secretEnv(t)
+	ctx := context.Background()
+	s := New(store.NewMemoryStore(), nil)
+	free := providerFixture()
+	free.ID, free.DailyCapUSD, free.RequestsPerMinute, free.RequestsPerDay = "gemini", 0, 2, 3
+	free.Models[0].InputUSDPerM, free.Models[0].CachedUSDPerM, free.Models[0].OutputUSDPerM = 0, 0, 0
+	free, err := s.Put(ctx, free, "gemini-key-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	for _, id := range []string{"a", "b"} {
+		if _, ok := s.Reserve(ctx, id, free.ID, "gemma", 1000, 1000); !ok {
+			t.Fatal("free model with a $0 cap must be allowed:", id)
+		}
+	}
+	if s.Available(ctx, free.ID, "gemma", 1000, 1000) {
+		t.Fatal("per-minute limit not enforced")
+	}
+	now = now.Add(61 * time.Second)
+	if _, ok := s.Reserve(ctx, "c", free.ID, "gemma", 1000, 1000); !ok {
+		t.Fatal("minute window did not roll over")
+	}
+	now = now.Add(61 * time.Second)
+	if s.Available(ctx, free.ID, "gemma", 1000, 1000) {
+		t.Fatal("per-day limit not enforced")
+	}
+	if st, _ := s.Status(ctx, free); st.RequestsStartedToday != 3 {
+		t.Fatalf("started today %d", st.RequestsStartedToday)
+	}
+	// A priced model still needs a cap above 0.
+	paid := providerFixture()
+	paid.DailyCapUSD = 0
+	paid, _ = s.Put(ctx, paid, "paid-key-1234")
+	if s.Available(ctx, paid.ID, "gemma", 1000, 1000) {
+		t.Fatal("priced model ran with a $0 cap")
+	}
+}
