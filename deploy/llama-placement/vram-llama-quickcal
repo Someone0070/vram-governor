@@ -1742,13 +1742,34 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
     baseline_kv = P.kv_cache_bytes(meta, max(needed, pool), options.get("cache-type-k", "f16"),
                                     options.get("cache-type-v", "f16"))
     probes = []
-    for cache_type in ("f16", "q8_0"):
+    baseline_type = options.get("cache-type-k", "f16")
+
+    def scaled_pool(cache_type):
+        """A cache type's pool from the CONFIRMED pool, never from the raw
+        memory estimate: that overshot 2x on the 5090 and a failed probe's
+        size became the record (gemma-4-31b 125k x4 'confirmed' where 102k
+        loads, 2026-11-19). Smaller KV per token stretches the same budget."""
         kv = P.kv_cache_bytes(meta, max(needed, pool), cache_type, cache_type)
-        candidate_pool, candidate_slots = cache_candidate_size(
-            preset, measured, capacities, (kv / baseline_kv if baseline_kv else 1), trained) if pool else (0, 1)
+        ratio = (baseline_kv / kv) if kv else 1
+        return max(pool, min(trained * max(1, slots), int(pool * ratio) // 256 * 256))
+
+    def probe_cache(cache_type, size):
         candidate = dict(preset, **{"cache-type-k": cache_type, "cache-type-v": cache_type,
-                                    "ctx-size": str(candidate_pool), "parallel": str(candidate_slots)})
-        result = confirm_flash_attn_probe(path, candidate, options, port, capacities, speckv=True) if candidate_pool else {"fits": False}
+                                    "ctx-size": str(size), "parallel": str(slots)})
+        return confirm_flash_attn_probe(path, candidate, options, port, capacities, speckv=True)
+
+    for cache_type in ("f16", "q8_0"):
+        if not pool:
+            candidate_pool, candidate_slots, result = 0, 1, {"fits": False}
+        elif cache_type == baseline_type:
+            candidate_pool, candidate_slots = pool, slots  # confirmed: measures speed only
+            result = probe_cache(cache_type, pool)
+        else:
+            candidate_pool, candidate_slots = scaled_pool(cache_type), slots
+            result = probe_cache(cache_type, candidate_pool)
+            if not result.get("fits") and candidate_pool > pool:
+                candidate_pool = (pool + candidate_pool) // 2 // 256 * 256
+                result = probe_cache(cache_type, candidate_pool)
         item = {"cache_type": cache_type, "fits": result.get("fits", False), "pool": candidate_pool,
                 "slots": candidate_slots, "served_tps": result.get("served_tps", 0), "probe": result}
         probes.append(item)
@@ -1757,9 +1778,7 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
               f"pool {candidate_pool} x{candidate_slots}, {'fit' if item['fits'] else result.get('reason', 'failed')}", flush=True)
     winner = choose_speckv_candidate(probes)
     if winner and winner["cache_type"] == "q8_0" and winner.get("fits"):
-        q4_kv = P.kv_cache_bytes(meta, max(needed, pool), "q4_0", "q4_0")
-        q4_pool, q4_slots = cache_candidate_size(preset, measured, capacities,
-                                                 (q4_kv / baseline_kv if baseline_kv else 1), trained)
+        q4_pool, q4_slots = scaled_pool("q4_0"), slots
         q4 = dict(preset, **{"cache-type-k": "q4_0", "cache-type-v": "q4_0",
                              "ctx-size": str(q4_pool),
                              "parallel": str(q4_slots)})
@@ -1774,7 +1793,9 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
         print(f"  speckv {model} cache q4_0: {item['served_tps']:.1f} aggregate tok/s, quality "
               f"{'pass' if quality_ok else 'reject'}, {'fit' if item['fits'] else 'failed'}", flush=True)
         winner = choose_speckv_candidate(probes)
-    winner = winner or next((p for p in probes if p["cache_type"] == "f16"), {})
+    if not winner or not winner.get("fits"):
+        # nothing better loaded: keep the confirmed size and cache type
+        winner = {"cache_type": baseline_type, "pool": pool, "slots": slots, "fits": True}
     cache_preset = dict(preset, **{"cache-type-k": winner.get("cache_type", "f16"),
                                   "cache-type-v": winner.get("cache_type", "f16"),
                                   "ctx-size": str(winner.get("pool", pool)),

@@ -226,6 +226,37 @@ class MemoryTests(unittest.TestCase):
         self.assertGreater(pool, 16384)  # better than the minimum
         self.assertIsNone(off)  # the first load did not fit: no off comparison
 
+    def test_speckv_starts_from_the_confirmed_pool_and_never_records_a_failed_size(self):
+        # 2026-11-19: confirmed 102144 x4 on the 5090, the speckv probes re-derived
+        # 125657 from the raw estimate, failed, and 125657 x4 became the record.
+        q = self.q
+        confirmed, estimate = 102144, 125657
+        calls = []
+        saved = (q.P.read_gguf_metadata, q.P.kv_cache_bytes, getattr(q, "publish_speckv_probe", None),
+                 getattr(q, "confirm_flash_attn_probe", None))
+        try:
+            q.P.read_gguf_metadata = lambda path: {"general.architecture": "x", "x.context_length": 262144}
+            q.P.kv_cache_bytes = lambda meta, n, k, v: n * (2 if k == "f16" else 1)
+            q.publish_speckv_probe = lambda *a, **k: None
+            def probe(path, preset, options, port, capacities, speckv=False):
+                size = int(preset["ctx-size"])
+                calls.append((preset["cache-type-k"], size))
+                limit = confirmed if preset["cache-type-k"] == "f16" else 150000
+                return {"fits": size <= limit, "served_tps": 200 if preset["cache-type-k"] == "f16" else 150}
+            q.confirm_flash_attn_probe = probe
+            chosen, cache, draft = q.measure_speckv("m.gguf", "m", {"device": "CUDA1"}, {}, 1, {}, {}, confirmed, 4, 8192, {})
+            self.assertEqual(calls[0], ("f16", confirmed))  # the confirmed size, not the estimate
+            self.assertNotIn(("f16", estimate), calls)
+            self.assertLessEqual(int(chosen["ctx-size"]), 150000)
+            # nothing loads at all: the confirmed f16 size stays the record
+            q.confirm_flash_attn_probe = lambda *a, **k: {"fits": False}
+            chosen, cache, draft = q.measure_speckv("m.gguf", "m", {"device": "CUDA1"}, {}, 1, {}, {}, confirmed, 4, 8192, {})
+            self.assertEqual((int(chosen["ctx-size"]), int(chosen["parallel"]), chosen["cache-type-k"]), (confirmed, 4, "f16"))
+        finally:
+            q.P.read_gguf_metadata, q.P.kv_cache_bytes = saved[0], saved[1]
+            if saved[2]: q.publish_speckv_probe = saved[2]
+            if saved[3]: q.confirm_flash_attn_probe = saved[3]
+
     def test_confirm_loads_are_bounded_when_nothing_fits(self):
         m = self.measured()
         calls = []
