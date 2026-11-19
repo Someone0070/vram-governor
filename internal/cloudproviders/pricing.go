@@ -17,8 +17,10 @@ import (
 
 func providerDefaults(p *domain.CloudProvider) {
 	u, _ := url.Parse(p.BaseURL)
-	if u != nil && strings.EqualFold(u.Hostname(), "api.inference.wandb.ai") && p.PricingSource.OpenRouterProvider == "" {
-		p.PricingSource.OpenRouterProvider = "CoreWeave"
+	// OpenRouter's provider_name for hosts we know; others are priced by hand.
+	known := map[string]string{"api.inference.wandb.ai": "CoreWeave", "api.deepinfra.com": "DeepInfra"}
+	if u != nil && p.PricingSource.OpenRouterProvider == "" {
+		p.PricingSource.OpenRouterProvider = known[strings.ToLower(u.Hostname())]
 	}
 	for i := range p.Models {
 		if p.Models[i].PriceSource == "" {

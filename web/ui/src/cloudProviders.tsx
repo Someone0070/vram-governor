@@ -15,6 +15,10 @@ type FormState = { id: string; label: string; base_url: string; enabled: boolean
 type CatalogRow = { entry: CloudProviderCatalogEntry; checked: boolean; lbModel: string };
 const notUsed = "not used";
 const newModelRow = (): CloudProviderModel => ({ lb_model: "", provider_model: "", input_usd_per_m: 0, cached_usd_per_m: 0, output_usd_per_m: 0, context_limit: 0 });
+const presets = [
+  { id: "coreweave", label: "CoreWeave", base_url: "https://api.inference.wandb.ai/v1" },
+  { id: "deepinfra", label: "DeepInfra", base_url: "https://api.deepinfra.com/v1/openai" },
+];
 const emptyForm = (): FormState => ({ id: "coreweave", label: "CoreWeave", base_url: "https://api.inference.wandb.ai/v1", enabled: true, slots: 4, daily_cap_usd: 1, api_key: "", models: [] });
 const formFrom = (p: CloudProvider): FormState => ({ id: p.id, label: p.label, base_url: p.base_url, enabled: p.enabled, slots: p.slots, daily_cap_usd: p.daily_cap_usd, api_key: "", models: p.models.map(m => ({ ...m })) });
 const modelFromEntry = (entry: CloudProviderCatalogEntry, lbModel: string): CloudProviderModel => ({
@@ -74,6 +78,7 @@ function ProviderForm({ provider, onClose, onSaved }: { provider: CloudProvider 
 
   return <section className="c-card">
     <div className="c-card-h"><h2>{isNew ? "Add provider" : `Edit ${provider!.label}`}</h2><button className="c-btn ghost" onClick={onClose}>Cancel</button></div>
+    {isNew && <div className="c-ctl-row"><div><b>Provider</b><p>Fills in the ID, label and base URL. Prices come from OpenRouter for CoreWeave and DeepInfra.</p></div><select className="c-select" value={presets.find(x => x.base_url === form.base_url)?.id ?? "custom"} onChange={e => { const x = presets.find(p => p.id === e.target.value); setForm(f => x ? { ...f, id: x.id, label: x.label, base_url: x.base_url } : { ...f, id: "", label: "", base_url: "https://" }); }}>{presets.map(x => <option key={x.id} value={x.id}>{x.label}</option>)}<option value="custom">Other (OpenAI-compatible)</option></select></div>}
     {isNew && <div className="c-ctl-row"><div><b>Provider ID</b><p>Used in the route id (cloud-&lt;id&gt;). Cannot be changed later.</p></div><input value={form.id} onChange={e => set("id", e.target.value.trim().toLowerCase())} /></div>}
     <div className="c-ctl-row"><div><b>Label</b><p>Shown through the console.</p></div><input value={form.label} onChange={e => set("label", e.target.value)} /></div>
     <div className="c-ctl-row"><div><b>Base URL</b><p>OpenAI-compatible endpoint. HTTPS only, no credentials, query or fragment.</p></div><input value={form.base_url} onChange={e => set("base_url", e.target.value)} /></div>

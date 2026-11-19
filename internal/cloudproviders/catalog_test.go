@@ -437,3 +437,16 @@ func TestCloudCatalogRefreshAliasSettings(t *testing.T) {
 		t.Fatalf("alias settings crossed: %+v", p.Models)
 	}
 }
+
+func TestDeepInfraPricedFromOpenRouter(t *testing.T) {
+	p := domain.CloudProvider{BaseURL: "https://api.deepinfra.com/v1/openai"}
+	providerDefaults(&p)
+	if p.PricingSource.OpenRouterProvider != "DeepInfra" {
+		t.Fatalf("pricing source %q", p.PricingSource.OpenRouterProvider)
+	}
+	p = domain.CloudProvider{BaseURL: "https://example.com/v1"}
+	providerDefaults(&p)
+	if p.PricingSource.OpenRouterProvider != "" {
+		t.Fatal("unknown host got a pricing source")
+	}
+}
