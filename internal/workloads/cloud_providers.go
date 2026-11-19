@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 
 	"vram-governor/internal/cloudproviders"
 	"vram-governor/internal/domain"
@@ -250,5 +251,61 @@ func (m *Manager) settleCloud(ctx context.Context, w *domain.Workload, target Ta
 	if w.Plan != nil && w.Execution.Performance != nil {
 		w.Plan.ActualCostMicros = w.Execution.Performance.ActualCostMicros
 	}
+	m.cloudConcurrencySucceeded(target, workloadModel(w))
 	return nil
+}
+
+// Cloud concurrency per provider route and model, AIMD: a provider's real
+// parallel limit is unknown and per model (CoreWeave 429'd Qwen at 10 while
+// gemma ran at 24, 2026-11-19). A 429 halves it; each success adds 1/limit,
+// so it climbs back by about one slot per limit successes, up to the
+// configured slots.
+type cloudConcurrencyState struct {
+	mu     sync.Mutex
+	limits map[string]float64 // target id + "|" + model
+}
+
+func (m *Manager) cloudConcurrency(target Target, model string) int {
+	c := &m.cloudLimits
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v, ok := c.limits[target.ID+"|"+model]; ok {
+		return max(1, min(target.Slots, int(v)))
+	}
+	return max(1, target.Slots)
+}
+
+func (m *Manager) cloudConcurrencySucceeded(target Target, model string) {
+	c := &m.cloudLimits
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := target.ID + "|" + model
+	v, ok := c.limits[key]
+	if !ok {
+		return // never throttled: already at the configured slots
+	}
+	if v += 1 / v; v >= float64(target.Slots) {
+		delete(c.limits, key)
+		return
+	}
+	c.limits[key] = v
+}
+
+func (m *Manager) cloudConcurrencyFailed(target Target, model string, failure error) {
+	var backend *BackendError
+	if !errors.As(failure, &backend) || backend.Status != http.StatusTooManyRequests {
+		return
+	}
+	c := &m.cloudLimits
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.limits == nil {
+		c.limits = make(map[string]float64)
+	}
+	key := target.ID + "|" + model
+	v, ok := c.limits[key]
+	if !ok {
+		v = float64(max(1, target.Slots))
+	}
+	c.limits[key] = max(1, v/2)
 }

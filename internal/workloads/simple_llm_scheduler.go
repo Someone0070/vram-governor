@@ -246,7 +246,11 @@ func (m *Manager) simpleLLMCandidates(ctx context.Context, w *domain.Workload, r
 				continue
 			}
 		}
-		candidates = append(candidates, simpleLLMCandidate{target: target, slots: simpleLLMSlots(target, req.Model), estimatedCost: cost})
+		slots := simpleLLMSlots(target, req.Model)
+		if target.CloudProviderID != "" {
+			slots = m.cloudConcurrency(target, req.Model)
+		}
+		candidates = append(candidates, simpleLLMCandidate{target: target, slots: slots, estimatedCost: cost})
 	}
 	return candidates, possible > 0 && contextFit == 0
 }
@@ -564,11 +568,15 @@ func (m *Manager) requeueSimpleLLM(ctx context.Context, w *domain.Workload, targ
 	retryAt := time.Now().UTC().Add(simpleLLMRouteCooldown)
 	if target.CloudProviderID != "" {
 		retryAt, _ = m.recordProviderFailure(target, failure)
-		m.noteCloudFailure(w.Request.ID, failure, w.CloudAttempts < 2)
-		if w.CloudAttempts >= 2 {
+		m.cloudConcurrencyFailed(target, workloadModel(w), failure)
+		// After its cloud attempts the job still has its local ones: it waits for
+		// a local route instead of failing (candidates skip cloud from here on).
+		localLeft := w.ExecutionAttempts-w.CloudAttempts < simpleLLMMaxAttempts
+		m.noteCloudFailure(w.Request.ID, failure, w.CloudAttempts < 2 || localLeft)
+		if w.CloudAttempts >= 2 && !localLeft {
 			return false
 		}
-	} else if w.ExecutionAttempts >= simpleLLMMaxAttempts {
+	} else if w.ExecutionAttempts-w.CloudAttempts >= simpleLLMMaxAttempts {
 		return false
 	}
 	if target.CloudProviderID == "" {

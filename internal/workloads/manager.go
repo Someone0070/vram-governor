@@ -28,6 +28,7 @@ import (
 type Manager struct {
 	cloudProviders              *cloudproviders.Service
 	cloudApplyMu                sync.Mutex
+	cloudLimits                 cloudConcurrencyState
 	llmScheduler                string
 	simpleLLM                   simpleLLMState
 	dispatchActorConfig         DispatchActorConfig

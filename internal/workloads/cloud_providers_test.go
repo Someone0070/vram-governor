@@ -325,8 +325,53 @@ func TestCloudAttemptLimitAndAsync503Requeue(t *testing.T) {
 	w.Status = domain.WorkloadRunning
 	w.CloudAttempts = 2
 	w, _ = m.replaceWorkloadCAS(context.Background(), w, workloadStatuses(domain.WorkloadWaiting), "")
-	if m.requeueSimpleLLM(context.Background(), w, m.targetByID("cloud-cw"), &BackendError{Status: 503, Retryable: true}) {
+	// Out of cloud attempts: back to the queue for a local route, never cloud again.
+	if !m.requeueSimpleLLM(context.Background(), w, m.targetByID("cloud-cw"), &BackendError{Status: 503, Retryable: true}) {
+		t.Fatal("job failed instead of falling back to local")
+	}
+	w, _ = backing.GetWorkload(context.Background(), w.Request.ID)
+	m.recordProviderSuccess(m.targetByID("cloud-cw"))
+	if candidates, _ := cloudCandidates(t, m, w); len(candidates) != 0 {
 		t.Fatal("more than two cloud attempts allowed")
+	}
+	// Local attempts used up too: now it fails.
+	w.Status = domain.WorkloadRunning
+	w.ExecutionAttempts = w.CloudAttempts + simpleLLMMaxAttempts
+	w, _ = m.replaceWorkloadCAS(context.Background(), w, workloadStatuses(domain.WorkloadWaiting), "")
+	if m.requeueSimpleLLM(context.Background(), w, m.targetByID("cloud-cw"), &BackendError{Status: 503, Retryable: true}) {
+		t.Fatal("requeued with no attempts left")
+	}
+}
+
+func TestCloudConcurrencyHalvesOn429AndRecovers(t *testing.T) {
+	m := &Manager{}
+	target := Target{ID: "cloud-cw", CloudProviderID: "cw", Cloud: true, Slots: 16}
+	if n := m.cloudConcurrency(target, "qwen"); n != 16 {
+		t.Fatalf("start %d", n)
+	}
+	m.cloudConcurrencyFailed(target, "qwen", &BackendError{Status: 503})
+	if n := m.cloudConcurrency(target, "qwen"); n != 16 {
+		t.Fatalf("503 must not shrink concurrency: %d", n)
+	}
+	m.cloudConcurrencyFailed(target, "qwen", &BackendError{Status: 429})
+	m.cloudConcurrencyFailed(target, "qwen", &BackendError{Status: 429})
+	if n := m.cloudConcurrency(target, "qwen"); n != 4 {
+		t.Fatalf("two 429s: %d, want 4", n)
+	}
+	if n := m.cloudConcurrency(target, "gemma"); n != 16 {
+		t.Fatalf("another model was throttled: %d", n)
+	}
+	for i := 0; i < 1000 && m.cloudConcurrency(target, "qwen") < 16; i++ {
+		m.cloudConcurrencySucceeded(target, "qwen")
+	}
+	if n := m.cloudConcurrency(target, "qwen"); n != 16 {
+		t.Fatalf("did not recover: %d", n)
+	}
+	for i := 0; i < 20; i++ {
+		m.cloudConcurrencyFailed(target, "qwen", &BackendError{Status: 429})
+	}
+	if n := m.cloudConcurrency(target, "qwen"); n != 1 {
+		t.Fatalf("floor: %d", n)
 	}
 }
 
