@@ -133,6 +133,26 @@ def miner_pids_on(cards):
     return found
 
 
+def at_full_power(cards):
+    """Every held CUDA card's power limit is at its maximum (or unknown)."""
+    wanted = {card for card in cards if card.startswith("CUDA")}
+    if not wanted:
+        return True
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,power.limit,power.max_limit", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return True
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 3 and "CUDA" + parts[0] in wanted:
+            try:
+                if float(parts[1]) + 1 < float(parts[2]):
+                    return False
+            except ValueError:
+                pass
+    return True
+
+
 def run_holding(cards, fn, *args):
     """Run fn while holding these cards: publish them, wait (<= 60 s) until
     their miners have stopped, then release them when fn returns."""
@@ -143,6 +163,12 @@ def run_holding(cards, fn, *args):
     try:
         deadline = time.time() + 60
         while miner_pids_on(cards) and time.time() < deadline:
+            time.sleep(1)
+        # The miner's stop hook restores the card and sets full power a moment
+        # after the miner exits; the 4090 showed its 300 W mining cap for that
+        # moment (2026-11-19). Start once every held card is at its maximum.
+        deadline = time.time() + 20
+        while not at_full_power(cards) and time.time() < deadline:
             time.sleep(1)
         return fn(*args)
     finally:
