@@ -132,10 +132,12 @@ function deviceCardName(device:string,run:RunCards,node:FleetNode):string{
   return device.split(",").map(t=>resolveDeviceToken(t.trim(),run,node)).filter(Boolean).join(" + ");
 }
 
-type CardRow={key:string;devices:string[];m:CalModel;run:RunCards;startedAt?:string};
+type CardRow={key:string;devices:string[];m:CalModel;run:RunCards;startedAt?:string;live?:boolean};
 type ModelGroup={model:string;cards:CardRow[]};
 /** One card row per model × device set, kept only when it has a measured speed;
  * across the active run and history, the newest measurement for that pair wins.
+ * A model still queued/loading/measuring in the active run gets a live row too,
+ * even with no measurement yet, so the user can watch it from here.
  * Grouped by model for the two-level list. */
 function measuredGroups(active:CalRun|null,history:CalRun[]):ModelGroup[]{
   const byKey=new Map<string,CardRow&{model:string}>();
@@ -154,18 +156,33 @@ function measuredGroups(active:CalRun|null,history:CalRun[]):ModelGroup[]{
   };
   if(active)consider(active);
   for(const run of history)consider(run);
+  const rows:(CardRow&{model:string})[]=[...byKey.values()];
+  // The active run's not-yet-measured models (queued/loading/benchmark) join as live rows.
+  if(active){
+    const runCards:RunCards={card_names:active.card_names,routes:active.routes};
+    for(const m of active.models||[]){
+      if(!m.model||!["queued","loading","benchmark"].includes(m.phase||""))continue;
+      const devices=m.devices?.length?m.devices:(m.placement||[]);
+      rows.push({key:`${m.model}|${[...devices].sort().join(",")}|live`,model:m.model,devices,m,run:runCards,live:true});
+    }
+  }
   const byModel=new Map<string,CardRow[]>();
-  for(const row of byKey.values())byModel.set(row.model,[...(byModel.get(row.model)||[]),row]);
+  for(const row of rows)byModel.set(row.model,[...(byModel.get(row.model)||[]),row]);
   return [...byModel.entries()].map(([model,cards])=>({model,cards:cards.sort((a,b)=>a.key.localeCompare(b.key))})).sort((a,b)=>a.model.localeCompare(b.model));
 }
 
 function CardRowView({row,node}:{row:CardRow;node:FleetNode}){
   const [open,setOpen]=React.useState(false);
+  const cards=row.devices.length?row.devices.map(d=><span className="c-chip" key={d}>{deviceCardName(d,row.run,node)}</span>):<span className="c-mono">–</span>;
+  if(row.live){
+    const [label,tone]=phaseOf(row.m),working=row.m.phase!=="queued";
+    return <tr><td>{cards}</td><td colSpan={3}><span className={`c-pill ${tone}`}>{label}</span>{working&&<LiveNumbers m={row.m}/>}</td><td></td></tr>;
+  }
   const pts=pointsOf(row.m),single=pts.find(p=>p.n===1),aggregate=num(row.m.result?.tok_s);
   const toggle=()=>setOpen(o=>!o);
   return <React.Fragment>
     <tr className="c-click" onClick={toggle}>
-      <td>{row.devices.length?row.devices.map(d=><span className="c-chip" key={d}>{deviceCardName(d,row.run,node)}</span>):<span className="c-mono">–</span>}</td>
+      <td>{cards}</td>
       <td className="c-mono">{single?rate(single.tg):"–"}</td>
       <td className="c-mono">{aggregate!==undefined?<span className="c-tps">{rate(aggregate)}</span>:"–"}</td>
       <td className="c-mono">{row.m.result?.slots??"–"}</td>
@@ -178,12 +195,13 @@ function CardRowView({row,node}:{row:CardRow;node:FleetNode}){
 function ModelRowView({group,node}:{group:ModelGroup;node:FleetNode}){
   const [open,setOpen]=React.useState(false);
   const toggle=()=>setOpen(o=>!o);
-  const singles=group.cards.map(c=>pointsOf(c.m).find(p=>p.n===1)?.tg).filter((v):v is number=>v!==undefined);
+  const finished=group.cards.filter(c=>!c.live),liveCount=group.cards.length-finished.length;
+  const singles=finished.map(c=>pointsOf(c.m).find(p=>p.n===1)?.tg).filter((v):v is number=>v!==undefined);
   const best=singles.length?Math.max(...singles):undefined;
   const cardCount=group.cards.length;
   return <React.Fragment>
     <tr className="c-click" onClick={toggle}>
-      <td><b>{group.model}</b></td>
+      <td><b>{group.model}</b>{liveCount>0&&<span className="c-pill p-wait">Calibrating</span>}</td>
       <td className="c-mono">{best!==undefined?`${rate(best)} single-stream best · `:""}{cardCount} card{cardCount===1?"":"s"}</td>
       <td><button className="c-btn ghost" aria-expanded={open} onClick={e=>{e.stopPropagation();toggle()}}>{open?"Hide":"Cards"}</button></td>
     </tr>
