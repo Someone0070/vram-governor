@@ -907,7 +907,12 @@ def confirm_measured(config, measured, capacities, trained, needed, probe,
     loads = 0
     for slots in counts:
         estimate_pool = min(trained, measured_pool_for_slots(config, measured, capacities, slots))
-        minimum = max(needed, slots * min(TEST_CONTEXT, trained))
+        # kv-unified slots share one pool: room for one full request plus half
+        # a request per extra slot, not slots x TEST_CONTEXT (that held the
+        # 4090 at 2 qwen slots on a 29k pool while the worker's 24 GB cards
+        # run 4 slots on ~29k).
+        request = max(needed, min(TEST_CONTEXT, trained))
+        minimum = request + (slots - 1) * (request // 2)
         # The estimate only overshoots: below the minimum, no load can help.
         if estimate_pool < minimum or loads >= loads_total:
             continue

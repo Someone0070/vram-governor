@@ -283,6 +283,31 @@ class MemoryTests(unittest.TestCase):
         self.q.confirm_measured(self.config, m, self.capacities, 200000, 8192, fast)
         self.assertEqual([c[2] for c in calls], ["on", "off"])  # a fast card still compares attention modes
 
+    def test_role_model_allowlist_limits_a_role_to_its_models(self):
+        import tempfile, json as _json
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "role-models.json")
+            saved = P.ROLE_MODELS
+            try:
+                P.ROLE_MODELS = path
+                self.assertIsNone(P.role_model_allowlist("gpu4"))  # no file: unrestricted
+                with open(path, "w") as f:
+                    _json.dump({"gpu4": ["qwen3.8-27b-q5_k_m"], "gpu14": ["qwen3.8-27b-q5_k_m"]}, f)
+                self.assertEqual(P.role_model_allowlist("gpu14"), {"qwen3.8-27b-q5_k_m"})
+                self.assertIsNone(P.role_model_allowlist("gpu0"))  # unlisted role: unrestricted
+            finally:
+                P.ROLE_MODELS = saved
+
+    def test_shared_pool_allows_more_slots_than_one_full_context_each(self):
+        # qwen on the 4090: a ~29k pool must allow 4 kv-unified slots
+        m = self.measured(rs=150)  # qwen3.8's recurrent state is ~150 MiB per sequence
+        m["curve"] = [{"concurrency": 4, "tg": 140}, {"concurrency": 2, "tg": 96}]
+        m["stream_cap"] = 4
+        def probe(pool, slots, attention):
+            return {"fits": True, "pool": 29440 if pool == "fit" else pool, "slots": slots, "load_s": 61.0}
+        pool, slots, on, off = self.q.confirm_measured(self.config, m, self.capacities, 262144, 8192, probe)
+        self.assertEqual((pool, slots), (29440, 4))
+
     def test_confirm_loads_are_bounded_when_nothing_fits(self):
         m = self.measured()
         calls = []

@@ -84,6 +84,27 @@ CALIBRATION = os.environ.get("VG_LLAMA_CALIBRATION", "/var/lib/vram-governor/lla
 # "gpu1": ["gpu1"], "split": ["gpu0", "gpu1"]}; resolved by PCI at runtime.
 # Without it: gpu0 = first card, gpu1 = second, split = both.
 ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
+# {"gpu4": ["qwen3.8-27b-q5_k_m"], ...}: a role listed here serves only these
+# models. Without it a router took every model calibrated for its card, and the
+# 5090/4090 meant for qwen alone swapped to gemma for the LB (2026-11-19).
+ROLE_MODELS = os.environ.get("VG_LLAMA_ROLE_MODELS", "/etc/vram-governor/llama-role-models.json")
+
+
+def role_model_allowlist(role):
+    """Models a role may serve, or None when the role is not restricted."""
+    try:
+        with open(ROLE_MODELS, encoding="utf-8") as f:
+            table = json.load(f)
+    except FileNotFoundError:
+        return None
+    except ValueError as error:
+        raise ValueError(f"invalid role model list {ROLE_MODELS}: {error}")
+    allowed = table.get(role) if isinstance(table, dict) else None
+    if allowed is None:
+        return None
+    if not isinstance(allowed, list) or not all(isinstance(m, str) for m in allowed):
+        raise ValueError(f"invalid role model list for {role} in {ROLE_MODELS}")
+    return set(allowed)
 GPU_INDEX = os.environ.get("VG_GPU_INDEX_TABLE", "/var/lib/vram-governor/gpu-index.json")
 GPU_RESERVED = os.environ.get("VG_GPU_RESERVED_FILE", "/etc/vram-governor/gpu-reserved.json")
 # no llama.cpp placement or calibration on these cards (ComfyUI/speech only)
@@ -1526,9 +1547,12 @@ def main():
     if role and not resolved_roles.get(role):
         print(f"{role}: absent cards; writing empty model preset", file=sys.stderr)
         sections = {}
+    allowed = role_model_allowlist(role) if role else None
     for model, path in models().items():
         if role and not resolved_roles.get(role):
             break
+        if allowed is not None and model not in allowed:
+            continue
         placed, note = placement(model, path, base, cards, MIN_CONTEXT)
         if role:
             options = base[model] if base.has_section(model) else {}
