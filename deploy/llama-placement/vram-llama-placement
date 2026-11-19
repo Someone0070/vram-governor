@@ -1151,7 +1151,7 @@ TEST_IMAGE = _test_image()
 CONFIRM_HEADROOM_MIB = 256
 
 
-def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_probe=None, port=8098, why=None):
+def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_probe=None, port=8098, why=None, on_failure=None, log_out=None):
     """Start llama-server with these preset keys: healthy with every layer on the GPUs?"""
     # -lv 4: the "offloaded N/M layers" line is debug-level output.
     args = [SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-lv", "4"]
@@ -1271,6 +1271,8 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
             proc.kill()
             proc.wait()
         reader.join(timeout=5)
+    if log_out is not None:
+        log_out.extend(log)
     buffers = {}
     for line in log:
         match = re.search(r"(\S+) (?:(?:SWA|non-SWA) )?(model|KV|RS|compute|output) buffer size = +([0-9.]+) MiB", line)
@@ -1298,7 +1300,10 @@ def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_pro
         reasons.append("layers not all on GPUs: " + (", ".join("/".join(o) for o in offloaded) or "no offload line"))
     if why is not None:
         why.extend(reasons)
-    return healthy and bool(offloaded) and all(a == b for a, b in offloaded)
+    fits = healthy and bool(offloaded) and all(a == b for a, b in offloaded)
+    if not fits and on_failure is not None:
+        on_failure(log)
+    return fits
 
 
 # --- slots ------------------------------------------------------------------

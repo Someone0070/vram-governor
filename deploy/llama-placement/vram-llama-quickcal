@@ -93,7 +93,7 @@ def default_prefetch_cap(meminfo="/proc/meminfo"):
 
 PREFETCH_CAP = int(float(os.environ["QUICKCAL_PREFETCH_GIB"]) * (1 << 30)) if os.environ.get("QUICKCAL_PREFETCH_GIB") else default_prefetch_cap()
 GIB = 1 << 30
-POOL_VERSION = 3  # 2: curve-less records re-measured; 3: SWA/recurrent-state pools and 256 MiB confirm headroom (skips from older formulas are stale)
+POOL_VERSION = 4  # measured per-sequence sizing, 1 GiB safety, bounded confirmation
 # Per-model run bound: N eligible single-card runs plus at most three runs
 # (seed, memory-derived ratio, one perturbation) for each of two card sets.
 MAX_SET_CARDS = 4  # a model needing more cards than this gets no alternatives
@@ -105,6 +105,8 @@ PROGRESS = {"document": None, "path": None, "published": False}
 # each card's miner pauses only while calibration uses that card.
 CARD_HOLDS = {}
 CARD_HOLDS_LOCK = threading.Lock()
+FAILURE_LOG_LOCK = threading.Lock()
+FAILURE_LOG_ROOT = "/var/lib/vram-governor/calibration/logs"
 
 
 def publish_cards_in_use():
@@ -358,39 +360,70 @@ def split_from_memory(memory, devices, capacities):
     return parts
 
 
-def pool_from_kv(memory, context, devices, capacities, safety_mib=None, swa=None, ubatch=512, slots_loaded=None):
-    """Largest pool that fits. Full-attention KV grows per token; a sliding-
-    window cache holds n_swa cells per slot whatever the context (gemma 4
-    31B: counting it per token gave 6741 where 49408 x4 runs in production)."""
-    if safety_mib is None:
-        safety_mib = P.CONFIRM_HEADROOM_MIB
+def memory_parts(memory, context, device, slots, slots_loaded=None, swa=None, ubatch=512, sample=None):
+    """Fixed MiB and growing MiB/token at the requested sequence count.
 
-    def solve(slots):
+    RS is reported for all loaded sequences. SWA reports cells, including
+    rounded working space, so use its measured MiB/cell and target cell count.
+    Without a SWA cell header retain the legacy growing-KV treatment.
+    """
+    kinds = memory.get(device, {})
+    fixed = sum(float(kinds.get(k, 0)) for k in ("model", "compute", "output", "projector"))
+    fixed += float(kinds.get("RS", 0)) * slots / max(1, slots_loaded or slots)
+    kv = float(kinds.get("KV", 0))
+    per_token = kv / context if context > 0 else 0
+    if sample and context != sample["context"] and "KV" in sample["memory"].get(device, {}):
+        other = sample["memory"][device]["KV"]
+        per_token = max(0, (other - kv) / (sample["context"] - context))
+        fixed += max(0, kv - per_token * context)
+    swa_kv = float(kinds.get("SWA_KV", 0))
+    if swa_kv and swa and swa.get("cells") and swa.get("n_swa"):
+        cells = -(-(swa["n_swa"] * slots + ubatch) // 256) * 256
+        fixed += swa_kv / swa["cells"] * cells
+    elif context > 0:
+        per_token += swa_kv / context
+    return fixed, per_token
+
+
+def pool_from_kv(memory, context, devices, capacities, safety_mib=None, swa=None, ubatch=512,
+                 slots_loaded=None, slots=None, sample=None):
+    """Largest pool from measured parts, bounded independently on each card."""
+    if safety_mib is None:
+        safety_mib = SAFETY / (1 << 20)
+
+    def solve(count):
         pools = []
         for device in devices:
-            kinds = memory.get(device, {})
-            kv = float(kinds.get("KV", 0))
-            swa_kv = float(kinds.get("SWA_KV", 0))
-            fixed = sum(float(kinds.get(k, 0)) for k in ("model", "compute", "output", "projector"))
-            # recurrent state (hybrid models such as Qwen3.8 27B) is held per
-            # slot: a 64-slot test server's RS is not overhead at 4 slots
-            rs = float(kinds.get("RS", 0))
-            fixed += rs / slots_loaded * slots if slots_loaded else rs
-            if swa_kv and swa and swa.get("cells") and swa.get("n_swa"):
-                cells = -(-(swa["n_swa"] * slots + ubatch) // 256) * 256
-                fixed += swa_kv / swa["cells"] * cells
-            else:
-                kv += swa_kv
-            if kv > 0 and context > 0:
-                pools.append((float(capacities[device]) - fixed - safety_mib) / (kv / context))
-        return max(0, int(min(pools))) if pools else 0
-    # the confirm load runs min(8, pool // 8192) slots: size SWA for exactly
-    # that many, capping the pool so it cannot imply one slot more
-    for slots in range(8, 1, -1):
-        pool = solve(slots)
-        if pool // 8192 >= slots:
-            return pool if slots == 8 else min(pool, (slots + 1) * 8192 - 1)
-    return min(solve(1), 2 * 8192 - 1)
+            fixed, per_token = memory_parts(memory, context, device, count, slots_loaded, swa, ubatch, sample)
+            room = float(capacities[device]) - fixed - safety_mib
+            pools.append(room / per_token if per_token > 0 else (float("inf") if room >= 0 else 0))
+        limit = min(pools) if pools else 0
+        return max(0, int(limit)) if math.isfinite(limit) else TEST_CONTEXT * 4
+
+    if slots is not None:
+        return solve(slots)
+    for count in range(SERVER_SLOTS, 1, -1):
+        pool = solve(count)
+        if pool // TEST_CONTEXT >= count:
+            return pool if count == SERVER_SLOTS else min(pool, (count + 1) * TEST_CONTEXT - 1)
+    return min(solve(1), 2 * TEST_CONTEXT - 1)
+
+
+def test_stream_cap(measured, devices, capacities, maximum=SERVER_SLOTS, sweep=False):
+    """Largest TEST_CONTEXT parallel that fits, including per-sequence state."""
+    for slots in range(max(1, maximum), 0, -1):
+        context = context_for_streams(slots, 768) if sweep else TEST_CONTEXT
+        fits = True
+        for device in devices:
+            fixed, per_token = memory_parts(measured["memory"], measured["context"], device, slots,
+                                            measured["server_slots"], measured.get("swa"))
+            if fixed + per_token * context + SAFETY / (1 << 20) > capacities[device]:
+                fits = False
+                break
+        if fits:
+            return slots
+    return 1
+
 
 
 def keep_previous(results, key, needed):
@@ -455,7 +488,7 @@ def run_journal_key(model, path, config, options, mtp, build, stable_by_device):
     reboot, renumbering or a driver reporting 2 MiB less reuses the run."""
     stat = os.stat(path)
     devices = ",".join(stable_by_device.get(d, d) for d in config["device"].split(","))
-    return json.dumps([model, stat.st_size, int(stat.st_mtime), build, devices,
+    return json.dumps([4, model, stat.st_size, int(stat.st_mtime), build, devices,
                        config.get("tensor-split", ""), options, mtp], sort_keys=True, default=str)
 
 
@@ -699,6 +732,107 @@ def log_memory(log, projector):
     return memory, swa
 
 
+def error_summary(log, fallback="server not healthy"):
+    """One error line suitable for progress; retain filenames, strip paths."""
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+             for entry in log for line in entry.splitlines() if line.strip()]
+    errors = [line for line in lines if re.search(r"error|failed|failure|out of memory|refused", line, re.I)]
+    line = (errors or [fallback])[-1]
+    # Handle both the Linux server paths and Windows paths in offline tests.
+    line = re.sub(r"([\"'])(?:[A-Za-z]:[\\/]|/).*?\1",
+                  lambda match: match.group(1) + match.group(0)[1:-1].replace("\\", "/").rsplit("/", 1)[-1] + match.group(1), line)
+    line = re.sub(r"(?:[A-Za-z]:[\\/]|/)[^\s\"'<>]+",
+                  lambda match: match.group(0).replace("\\", "/").rsplit("/", 1)[-1], line)
+    return " ".join(line.split())
+
+
+def failed_load(model, device, pool, slots, log, fallback="server not healthy"):
+    """Preserve stderr and publish why this model's last load failed."""
+    document = PROGRESS.get("document") or {}
+    model = PROGRESS.get("models_by_path", {}).get(model, os.path.basename(model))
+    safe = lambda value: re.sub(r"[^A-Za-z0-9_.+-]", "_", str(value)).strip(".") or "unknown"
+    run_id = safe(document.get("run_id", "{}-{}".format(int(time.time()), os.getpid())))
+    name = "{}-{}-{}x{}.log".format(safe(model), safe(device), int(pool), int(slots))
+    summary = error_summary(log, fallback)
+    with FAILURE_LOG_LOCK:
+        try:
+            directory = os.path.join(FAILURE_LOG_ROOT, run_id)
+            os.makedirs(directory, exist_ok=True)
+            # A repeated preset (e.g. attention on/off) keeps both stderr streams.
+            with open(os.path.join(directory, name), "a", encoding="utf-8") as stream:
+                stream.write("".join(line if line.endswith("\n") else line + "\n" for line in log))
+                if not log:
+                    stream.write(fallback + "\n")
+            files = [os.path.join(directory, entry) for entry in os.listdir(directory) if entry.endswith(".log")]
+            for old in sorted(files, key=lambda f: (os.stat(f).st_mtime_ns, f))[:-20]:
+                os.unlink(old)
+        except OSError as error:
+            print("cannot save calibration stderr: " + str(error), file=sys.stderr, flush=True)
+        for row in document.get("models", []):
+            if row.get("model") == model:
+                row["last_error"] = summary
+        if PROGRESS.get("path"):
+            write_progress_document(PROGRESS["path"], document)
+    return summary
+
+
+def oom_deficit_mib(log):
+    """Requested failed allocation, used as a conservative missing-memory bound."""
+    sizes = []
+    for line in log:
+        match = re.search(r"allocating\s+([0-9.]+)\s*(GiB|MiB|KiB|bytes?).*out of memory", line, re.I)
+        if not match:
+            match = re.search(r"failed to allocate.*?buffer of size\s+([0-9.]+)\s*(GiB|MiB|KiB|bytes?)?", line, re.I)
+        if match:
+            unit = (match.group(2) or "bytes").lower()
+            sizes.append(float(match.group(1)) * {"gib": 1024, "mib": 1, "kib": 1 / 1024,
+                                                 "byte": 1 / (1 << 20), "bytes": 1 / (1 << 20)}[unit])
+    return max(sizes) if sizes else None
+
+
+def retry_pool(pool, slots, config, measured, result):
+    deficit = result.get("deficit_mib")
+    if deficit is None:
+        return max(0, int(pool * 0.9))
+    costs = [memory_parts(measured["memory"], measured.get("context", TEST_CONTEXT), device, slots,
+                          measured.get("server_slots", 1), measured.get("swa"),
+                          sample=measured.get("kv_sample"))[1] for device in config["device"].split(",")]
+    reductions = [math.ceil(deficit * 1.05 / cost) for cost in costs if cost > 0]
+    return max(0, pool - max(reductions)) if reductions else 0
+
+
+def confirm_measured(config, measured, capacities, trained, needed, probe):
+    """At most two real loads per slot count, each starting from measured parts.
+
+    A successful first on load leaves one load for an off comparison. If on
+    needs its deficit retry, that uses the second load and off is skipped.
+    """
+    curve = measured.get("curve") or [{"concurrency": 1, "tg": measured.get("tg1", 0)}]
+    cap = measured.get("stream_cap", measured.get("server_slots", SERVER_SLOTS))
+    counts = list(dict.fromkeys(p["concurrency"] for p in sorted(curve, key=lambda p: p["tg"], reverse=True)
+                               if p["concurrency"] <= cap))
+    if 1 not in counts:
+        counts.append(1)
+    for slots in counts:
+        pool = min(trained, measured_pool_for_slots(config, measured, capacities, slots))
+        minimum = max(needed, slots * min(TEST_CONTEXT, trained))
+        if pool < minimum:
+            continue
+        on = probe(pool, slots, "on")
+        off = None
+        if on.get("fits"):
+            off = probe(pool, slots, "off")
+        else:
+            smaller = retry_pool(pool, slots, config, measured, on)
+            if smaller < minimum:
+                continue
+            on = probe(smaller, slots, "on")
+            pool = smaller
+        if on.get("fits"):
+            return pool, slots, on, off
+    return 0, 1, {"fits": False}, None
+
+
 def overcommitted(memory, devices, capacities):
     """Devices whose llama.cpp-reported buffers exceed the card. RADV accepts
     such a load and serves the excess from system RAM (Gemma 4 31B at 16
@@ -744,20 +878,9 @@ def confirmed_flash_attn_record(on, off, needed):
 def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=False):
     """Validate and time a confirmed preset with its requested attention mode.
 
-    P.loads_on_gpus enforces the normal buffer/headroom check. The live server
-    then runs the two prompt requests while buffer and AMD spill evidence is
-    collected; every server is stopped before this function returns.
+    One live server validates offload, measured headroom, prompt requests
+    and AMD spill evidence; it is always stopped before returning.
     """
-    memory = {}
-    why = []
-    try:
-        loaded = P.loads_on_gpus(path, preset, options, memory=memory, capacities=capacities, port=port, why=why)
-    except Exception as error:
-        return {"fits": False, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]),
-                "reason": f"load probe failed: {error}"}
-    if not loaded:
-        return {"fits": False, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]),
-                "reason": "; ".join(why) or "load refused"}
     gtt_before, _ = amd_memory()
     projector = P.mmproj_path(path)
     merged = {k: v for k, v in options.items() if k not in P.OWN_KEYS}
@@ -773,8 +896,15 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=Fal
                 args.append("--no-cache-idle-slots")
         else:
             args += ["--" + key, value]
-    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
     log = []
+    succeeded = False
+    result = {"fits": False, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"])}
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    except OSError as error:
+        result["reason"] = "server launch failed: " + str(error)
+        result["last_error"] = failed_load(path, preset["device"], preset["ctx-size"], preset["parallel"], [], result["reason"])
+        return result
     reader = threading.Thread(target=lambda: log.extend(proc.stderr), daemon=True)
     reader.start()
     try:
@@ -790,7 +920,12 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=Fal
                 break
             time.sleep(0.2)
         if not healthy:
-            return {"fits": False, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]), "reason": "server not healthy"}
+            result["reason"] = "server not healthy"
+            return result
+        if projector:
+            _post(port, "/v1/chat/completions", {"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "Describe this image."},
+                {"type": "image_url", "image_url": {"url": P.TEST_IMAGE}}]}], "max_tokens": 8})
         timings = _post(port, "/completion", {"prompt": _prompt(512, 99), "n_predict": 8, "cache_prompt": False}, timeout=600)["timings"]
         short = _post(port, "/completion", {"prompt": _prompt(128, 128), "n_predict": 128, "cache_prompt": False}, timeout=600)["timings"]
         outputs = []
@@ -809,18 +944,24 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=Fal
         spilled = gtt_after - gtt_before
         time.sleep(0.5)  # allow the stderr reader to collect buffer-size lines
         buffers, _ = log_memory(log, projector)
-        over = overcommitted(buffers, preset["device"].split(","), CARD_CAPACITY)
+        over = [d for d in preset["device"].split(",") if d in capacities and
+                sum(buffers.get(d, {}).values()) + SAFETY / (1 << 20) > capacities[d]]
+        offloaded = [m.groups() for line in log for m in [re.search(r"offloaded (\d+)/(\d+) layers", line)] if m]
+        if not offloaded or not all(a == b for a, b in offloaded):
+            result["reason"] = "layers not all on GPUs"
+            return result
         if over or (vram_full and spilled > SPILL_MIB):
-            return {"fits": False, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]),
-                    "reason": ("buffers exceed " + ", ".join(over)) if over else f"{spilled} MiB spilled to system RAM"}
+            result["reason"] = ("buffers exceed " + ", ".join(over)) if over else f"{spilled} MiB spilled to system RAM"
+            return result
+        succeeded = True
         return {"fits": True, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]),
                 "prompt_per_second": timings.get("prompt_per_second", 0.0),
                 "predicted_per_second": timings.get("predicted_per_second", 0.0),
                 "probe": timings, "short_probe": short,
                 **({"served_tps": served_tps, "greedy_outputs": outputs} if speckv else {})}
     except Exception as error:
-        return {"fits": False, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]),
-                "reason": f"request probe failed: {error}"}
+        result["reason"] = f"request probe failed: {error}"
+        return result
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -830,6 +971,10 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=Fal
                 proc.kill()
                 proc.wait()
         reader.join(timeout=5)
+        if not succeeded:
+            result["deficit_mib"] = oom_deficit_mib(log)
+            result["last_error"] = failed_load(path, preset["device"], preset["ctx-size"], preset["parallel"],
+                                               log, result.get("reason", "load refused"))
 
 
 def flash_attn_curve_point(concurrency, timings, flash_attn):
@@ -905,6 +1050,7 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
                 proc.kill()
                 proc.wait()
                 reader.join(timeout=5)
+                failed_load(model, config["device"], context_for_streams(streams, 768), streams, log)
                 continue
             loaded_context = context_for_streams(streams, 768)
             first = None
@@ -920,8 +1066,10 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
                         proc.terminate()
                         proc.wait()
                         reader.join(timeout=5)
+                        failed_load(model, config["device"], loaded_context, streams, log, "initial request timed out")
                         return None
                     stop_server((proc, reader))
+                    failed_load(model, config["device"], loaded_context, streams, log, "initial request failed")
                     raise
                 if reference_pp and config.get("tensor-split") and first.get("prompt_per_second", 0) < reference_pp / 4:
                     stop_server((proc, reader))
@@ -934,16 +1082,29 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
     if progress: progress("loading", 10)
     # Calibration uses llama.cpp's default flash-attention behavior. The
     # selected route is measured with both settings later, at its confirmed pool.
-    stream_cap = max_streams
-    max_streams = min(max_streams, 64)
-    attempts = sorted({max_streams, 32, 16, SERVER_SLOTS, 4, 2, 1}, reverse=True)
-    attempts = [n for n in attempts if n <= max_streams] or [1]
     active = None
     started = time.time()
     try:
-        active = load_and_probe(attempts)
+        # Measure RS and SWA at one sequence before committing server slots.
+        active = load_and_probe([1])
         if active is None:
             return None
+        memory, swa = log_memory(active["log"], projector)
+        probe_measurement = {"memory": memory, "context": TEST_CONTEXT, "server_slots": 1, "swa": swa}
+        devices = config["device"].split(",")
+        stream_cap = test_stream_cap(probe_measurement, devices, CARD_CAPACITY,
+                                     min(SERVER_SLOTS, max(1, max_streams)))
+        if stream_cap == SERVER_SLOTS and max_streams > SERVER_SLOTS:
+            stream_cap = test_stream_cap(probe_measurement, devices, CARD_CAPACITY,
+                                         min(max_streams, 64), sweep=True)
+        if progress:
+            progress("loading", 20, stream_cap=stream_cap)
+        if stream_cap > 1:
+            stop_server((active["proc"], active["reader"]))
+            active = None
+            active = load_and_probe([stream_cap])
+            if active is None:
+                return None
         first = active["first"]
         max_streams = active["streams"]
         log = active["log"]
@@ -1006,7 +1167,9 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
         if not curve:
             curve = [{"concurrency": 1, "tg": single.get("predicted_per_second", 0.0), "pp": single.get("prompt_per_second", 0.0)}]
         aggregate = next((p["tg"] for p in curve if p["concurrency"] == TEST_SLOTS), curve[-1]["tg"])
-    except Exception:
+    except Exception as error:
+        if active:
+            failed_load(model, config["device"], active["context"], active["streams"], active["log"], str(error))
         return None
     finally:
         if active:
@@ -1214,11 +1377,16 @@ def memory_probe(path, config, measured, options, mtp, trained):
     contexts = [second, TEST_CONTEXT // 2] if second > TEST_CONTEXT else [TEST_CONTEXT // 2]
     for context in contexts:
         preset = dict(config, **mtp)
-        preset.update({"ctx-size": str(context), "parallel": str(SERVER_SLOTS), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
+        preset.update({"ctx-size": str(context), "parallel": str(measured.get("server_slots", 1)), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
         if P.mmproj_path(path):
             preset["mmproj-device"] = projector_device(config)
         memory = {}
-        if P.loads_on_gpus(path, preset, options, memory=memory):
+        if measured_pool_for_slots(config, measured, CARD_CAPACITY, int(preset["parallel"])) < context:
+            continue
+        raw_log = []
+        if P.loads_on_gpus(path, preset, options, memory=memory, log_out=raw_log,
+                           on_failure=lambda log: failed_load(path, config["device"], context, preset["parallel"], log)):
+            memory, _ = log_memory(raw_log, P.mmproj_path(path))
             measured["kv_sample"] = {"context": context, "memory": memory}
             break
 
@@ -1242,35 +1410,41 @@ def served_jobs_per_min(curve, measured, slots):
     return 60 * slots / seconds if seconds else 0.0
 
 
+def measured_pool_for_slots(config, measured, capacities, slots):
+    return pool_from_kv(measured["memory"], measured.get("context", TEST_CONTEXT),
+                        config["device"].split(","), capacities, slots=slots,
+                        slots_loaded=measured.get("server_slots", 1), swa=measured.get("swa"),
+                        sample=measured.get("kv_sample"))
+
+
 def estimate(config, measured, capacities, pool=None):
-    """Rank with fixed + growing KV; only real loads establish the pool."""
-    pools = []
-    sample = measured.get("kv_sample")
-    for device in config["device"].split(","):
-        kinds = measured["memory"].get(device, {})
-        kv = kinds.get("KV", 0)
-        loaded = measured.get("context", TEST_CONTEXT)
-        kv_per_token = kv / loaded
-        fixed = 0
-        if sample and "KV" in sample["memory"].get(device, {}):
-            other = sample["memory"][device]["KV"]
-            kv_per_token = max(0, (other - kv) / (sample["context"] - loaded)) if sample["context"] != loaded else kv_per_token
-            fixed = max(0, kv - kv_per_token * loaded)
-        used = sum(kinds.get(k, 0) for k in ("model", "compute", "output", "RS", "projector", "SWA_KV"))
-        if kv_per_token > 0:
-            pools.append((capacities[device] - used - fixed - SAFETY / (1 << 20)) / kv_per_token)
-        elif kv:
-            pools.append(float("inf") if capacities[device] - used - fixed > SAFETY / (1 << 20) else 0)
-    if pool is None:
-        hint = min(pools) if pools else 0
-        pool = max(0, int(hint)) if math.isfinite(hint) else TEST_CONTEXT * 4
+    """Rank each slot count using its own measured state and KV budget."""
     curve = measured.get("curve") or [{"concurrency": 1, "tg": measured["tg1"], "pp": measured["pp"]}]
-    slots = choose_slots(curve, pool)
+    cap = measured.get("stream_cap", measured.get("server_slots", SERVER_SLOTS))
+    candidates = []
+    for point in curve:
+        slots = point["concurrency"]
+        if slots > cap:
+            continue
+        room = measured_pool_for_slots(config, measured, capacities, slots)
+        candidate_pool = room if pool is None else min(pool, room)
+        if candidate_pool >= slots * TEST_CONTEXT:
+            candidates.append((point, candidate_pool))
+    if candidates:
+        chosen, available = max(candidates, key=lambda item: item[0]["tg"])
+    else:
+        chosen = curve[0]
+        available = measured_pool_for_slots(config, measured, capacities, 1)
+        if pool is not None:
+            available = min(pool, available)
+        chosen = dict(chosen, concurrency=1)
+    slots = chosen["concurrency"]
+    pool = available if pool is None else pool
     tg1, pp = measured["tg1"], measured["pp"]
-    chosen = next((point for point in curve if point["concurrency"] == slots), curve[0])
     per_stream = chosen["tg"] / slots
     seconds = slots * 1024 / pp + 192 / per_stream if pp and per_stream else 0
-    return {"pool": pool, "slots": slots, "tg1": tg1, "tgN": chosen["tg"], "pp": pp, "jobs_per_min": 60 * slots / seconds if seconds else 0.0}
+    return {"pool": pool, "slots": slots, "tg1": tg1, "tgN": chosen["tg"], "pp": pp,
+            "jobs_per_min": 60 * slots / seconds if seconds else 0.0}
 
 
 def _state_mib(path, options, port, mtp, context, slots):
@@ -1284,12 +1458,16 @@ def _state_mib(path, options, port, mtp, context, slots):
             args += ["--" + key, options[key]]
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     total = None
+    log = []
+    healthy = False
     try:
         for line in proc.stderr:
+            log.append(line)
             match = _BUFFER.search(line)
             if match and match.group(2) in ("KV", "RS"):
                 total = (total or 0) + float(match.group(3))
             if "server is listening" in line or "all slots are idle" in line:
+                healthy = True
                 break
     finally:
         proc.terminate()
@@ -1297,6 +1475,10 @@ def _state_mib(path, options, port, mtp, context, slots):
             proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait()
+    if not healthy:
+        failed_load(path, "none", context, slots, log)
+        return None
     return total
 
 
@@ -1431,18 +1613,54 @@ def publish_speckv_probe(model, probe):
         write_progress_document(path, document)
 
 
+def draft_fits(path, draft_path, meta, draft_meta, preset, capacities):
+    """Conservative per-card lower bound for colocated main and draft models."""
+    context = int(preset["ctx-size"])
+    k, v = preset.get("cache-type-k", "f16"), preset.get("cache-type-v", "f16")
+    main = os.path.getsize(path) + P.kv_cache_bytes(meta, context, k, v)
+    draft = os.path.getsize(draft_path) + P.kv_cache_bytes(draft_meta, context, k, v)
+    devices = preset["device"].split(",")
+    shares = [float(x) for x in preset.get("tensor-split", ",".join("1" for _ in devices)).split(",")]
+    if len(shares) != len(devices) or sum(shares) <= 0:
+        return False
+    # llama.cpp's draft defaults to the first device unless explicitly placed.
+    draft_devices = preset.get("device-draft", devices[0]).split(",")
+    for device, share in zip(devices, shares):
+        need = main * share / sum(shares) + (draft if device in draft_devices else 0)
+        if need + SAFETY > capacities.get(device, 0) * (1 << 20):
+            return False
+    return all(d in capacities and draft + SAFETY <= capacities[d] * (1 << 20) for d in draft_devices)
+
+
+def cache_candidate_size(preset, measured, capacities, ratio, trained):
+    """Resize KV while preserving measured per-sequence RS and SWA budgets."""
+    scaled = dict(measured)
+    scaled["memory"] = {device: {kind: value * ratio if kind in ("KV", "SWA_KV") else value
+                                  for kind, value in kinds.items()}
+                        for device, kinds in measured["memory"].items()}
+    if measured.get("kv_sample"):
+        sample = measured["kv_sample"]
+        scaled["kv_sample"] = dict(sample, memory={device: {kind: value * ratio if kind in ("KV", "SWA_KV") else value
+                                                            for kind, value in kinds.items()}
+                                                  for device, kinds in sample["memory"].items()})
+    score = estimate(preset, scaled, capacities, pool=trained)
+    slots = score["slots"]
+    pool = min(trained, measured_pool_for_slots(preset, scaled, capacities, slots))
+    return pool, slots
+
+
 def measure_speckv(path, model, preset, options, port, capacities, measured, pool, slots, needed, models):
     """Confirm cache candidates at the pool/slot count each cache type supports,
     then compare an external draft on the winning cache preset."""
     meta = P.read_gguf_metadata(path)
-    curve = measured.get("curve", [])
-    f16_kv = P.kv_cache_bytes(meta, max(needed, pool), "f16", "f16")
+    trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
+    baseline_kv = P.kv_cache_bytes(meta, max(needed, pool), options.get("cache-type-k", "f16"),
+                                    options.get("cache-type-v", "f16"))
     probes = []
     for cache_type in ("f16", "q8_0"):
         kv = P.kv_cache_bytes(meta, max(needed, pool), cache_type, cache_type)
-        candidate_pool = int(pool * (f16_kv / max(1, kv))) if pool else 0
-        candidate_pool = max(min(needed, pool), candidate_pool)
-        candidate_slots = max(1, choose_slots(curve, candidate_pool) if curve else slots)
+        candidate_pool, candidate_slots = cache_candidate_size(
+            preset, measured, capacities, (kv / baseline_kv if baseline_kv else 1), trained) if pool else (0, 1)
         candidate = dict(preset, **{"cache-type-k": cache_type, "cache-type-v": cache_type,
                                     "ctx-size": str(candidate_pool), "parallel": str(candidate_slots)})
         result = confirm_flash_attn_probe(path, candidate, options, port, capacities, speckv=True) if candidate_pool else {"fits": False}
@@ -1455,10 +1673,11 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
     winner = choose_speckv_candidate(probes)
     if winner and winner["cache_type"] == "q8_0" and winner.get("fits"):
         q4_kv = P.kv_cache_bytes(meta, max(needed, pool), "q4_0", "q4_0")
-        q4_pool = max(min(needed, pool), int(pool * (f16_kv / max(1, q4_kv))))
+        q4_pool, q4_slots = cache_candidate_size(preset, measured, capacities,
+                                                 (q4_kv / baseline_kv if baseline_kv else 1), trained)
         q4 = dict(preset, **{"cache-type-k": "q4_0", "cache-type-v": "q4_0",
                              "ctx-size": str(q4_pool),
-                             "parallel": str(max(1, choose_slots(curve, q4_pool) if curve else slots))})
+                             "parallel": str(q4_slots)})
         result = confirm_flash_attn_probe(path, q4, options, port, capacities, speckv=True)
         baseline_outputs = next((p["probe"].get("greedy_outputs", []) for p in probes if p["cache_type"] == "f16"), [])
         quality_ok = bool(result.get("greedy_outputs")) and result.get("greedy_outputs") == baseline_outputs
@@ -1484,6 +1703,11 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
         except Exception:
             continue
         if not tokenizer_compatible(meta, draft_meta):
+            continue
+        if not draft_fits(path, draft_path, meta, draft_meta, cache_preset, capacities):
+            draft_probe = {"draft": draft_path, "skipped": True, "reason": "draft does not fit"}
+            publish_speckv_probe(model, {"candidates": probes, "draft_probe": draft_probe})
+            print(f"  speckv {model} draft {draft_name}: draft does not fit", flush=True)
             continue
         without = confirm_flash_attn_probe(path, cache_preset, options, port, capacities, speckv=True)
         with_preset = dict(cache_preset, **{"model-draft": draft_path, "draft-max": "4", "draft-min": "1", "draft-p-min": "0.8"})
@@ -1679,6 +1903,7 @@ def main():
         return
     speckv = speckv_enabled()
     work, cards, roles, routes = plan(missing_only, only, speckv)
+    PROGRESS["models_by_path"] = {path: model for model, path, *_ in work}
     progress["cards"] = sorted(device for device, _ in cards)
     labels = P.device_labels() if hasattr(P, "device_labels") else {}
     progress["card_names"] = {device: labels[device] for device, _ in cards if device in labels}
@@ -1911,7 +2136,7 @@ def main():
         confirm_port_lock = threading.Lock()
 
         def confirm(config, measured, est, route):
-            """Find a safe measured pool; an estimate never rejects a route."""
+            """Confirm measured budgets with at most two loads per slot count."""
             key = (config["device"], config.get("tensor-split"))
             if key not in confirmed:
                 preset = dict(config, **mtp)
@@ -1922,101 +2147,25 @@ def main():
                 with confirm_port_lock:
                     port = next(confirm_ports)
 
-                def fits(pool, slots=None):
-                    parallel = slots if slots else max(1, min(8, pool // 8192))
-                    preset.update({"ctx-size": str(pool), "parallel": str(parallel), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
-                    why = []
-                    gtt_before, _ = amd_memory()
-                    # logged before the load: a load that takes the machine down names itself
-                    print(f"confirm load: {model} on {preset.get('device')} pool {pool} x{parallel}", flush=True)
-                    ok = P.loads_on_gpus(path, preset, options, capacities=capacities, port=port, why=why)
-                    gtt_after, vram_full = amd_memory()
-                    spilled = gtt_after - gtt_before
-                    if ok and vram_full and spilled > SPILL_MIB:
-                        ok = False
-                        why.append(f"{spilled} MiB spilled to system RAM with VRAM full")
-                    if not ok:
-                        print(f"  {model} {config['device']} pool {pool} x{preset['parallel']}: load refused: {'; '.join(why) or 'unknown'}", flush=True)
-                    return ok
+                def probe(pool, slots, attention):
+                    preset.update({"ctx-size": str(pool), "parallel": str(slots), "kv-unified": "1",
+                                   "n-gpu-layers": "99", "fit": "off", "flash-attn": attention})
+                    print(f"confirm load: {model} on {preset.get('device')} pool {pool} x{slots} fa {attention}", flush=True)
+                    result = confirm_flash_attn_probe(path, preset, options, port, capacities)
+                    if not result.get("fits"):
+                        print(f"  {model} {config['device']} pool {pool} x{slots}: load refused: "
+                              + result.get("last_error", result.get("reason", "unknown")), flush=True)
+                    return result
 
-                # This memory map and KV sample were loaded with the chosen
-                # flash-attention setting, so its compute-buffer size is included.
-                pool = pool_from_kv(measured["memory"], measured.get("context", TEST_CONTEXT), config["device"].split(","), capacities, swa=measured.get("swa"), slots_loaded=measured.get("server_slots"))
-                pool = min(trained, pool)
-                # An estimate below what a route needs is checked by a real
-                # load at that size, not trusted (Gemma 4 31B on the 7900 XT:
-                # estimated 2682 tokens from an overfull probe load).
-                pool = max(pool, min(needed, trained))
-                # A single measured verification load validates the memory
-                # estimate. Step down only when this predicted pool fails.
-                # Verify each candidate pool at the slots it would serve (from
-                # the measured curve), not at a fixed min(8, pool/8192): Gemma 4
-                # 31B on the RTX 5090 had 71757 and 79730 refused at 8 slots and
-                # kept 64581 with ~5 GB of VRAM unused at the 4 slots served.
-                def pool_fits(candidate):
-                    want = estimate(config, measured, capacities, pool=candidate)["slots"]
-                    # half the curve's peak still uses the pool well; the
-                    # served-slot check below settles the final count
-                    return fits(candidate, want) or (want > 2 and fits(candidate, want // 2))
-                while pool >= TEST_CONTEXT and not pool_fits(pool):
-                    pool = max(0, int(pool * 0.9))
+                pool, slots, flash_on, flash_off = confirm_measured(
+                    config, measured, capacities, trained, needed, probe)
                 score = estimate(config, measured, capacities, pool=pool)
-                # The preset serves score["slots"]; per-slot state (recurrent
-                # "rs cache") grows with it: Qwen3.8 27B written at 12 slots
-                # needed 5.4 GB more than the load that verified the pool and
-                # never loaded on the RTX 5090. Verify the served slots; when
-                # they do not fit, measure both ways out (same slots on a
-                # smaller pool, or fewer slots on this pool) and keep the one
-                # with more jobs per minute.
-                if pool and not fits(pool, score["slots"]):
-                    curve_points = measured.get("curve") or []
-                    options_found = []
-                    smaller = pool
-                    while True:
-                        smaller = int(smaller * 0.85)
-                        if smaller < min(needed, trained):
-                            break
-                        if fits(smaller, score["slots"]):
-                            options_found.append((smaller, score["slots"]))
-                            break
-                    # largest slot count that loads on the full pool (binary search)
-                    lo, hi = 0, score["slots"] - 1
-                    while lo < hi:
-                        mid = (lo + hi + 1) // 2
-                        if fits(pool, mid):
-                            lo = mid
-                        else:
-                            hi = mid - 1
-                    if lo >= 1:
-                        options_found.append((pool, lo))
-                    if options_found:
-                        pool, chosen = max(options_found, key=lambda o: served_jobs_per_min(curve_points, measured, o[1]))
-                        score = estimate(config, measured, capacities, pool=pool)
-                        score["slots"] = chosen
-                    else:
-                        pool = 0
-                flash_on_preset = dict(config, **mtp)
-                if P.mmproj_path(path):
-                    flash_on_preset["mmproj-device"] = projector_device(config)
-                flash_on_preset.update({"ctx-size": str(pool), "parallel": str(score["slots"]),
-                                        "kv-unified": "1", "n-gpu-layers": "99", "fit": "off", "flash-attn": "on"})
-                flash_on = confirm_flash_attn_probe(path, flash_on_preset, options, port, capacities) if pool else {"fits": False, "pool": pool, "slots": score["slots"]}
-                flash_off = None
-                off_pool = pool
-                # at most three off loads: the full pool, then two smaller ones
-                for _ in range(3 if pool >= needed else 0):
-                    flash_off_preset = dict(flash_on_preset, **{"ctx-size": str(off_pool),
-                                              "parallel": str(min(score["slots"], max(1, min(8, off_pool // 8192)))),
-                                              "flash-attn": "off"})
-                    flash_off = confirm_flash_attn_probe(path, flash_off_preset, options, port, capacities)
-                    if flash_off.get("fits"):
-                        break
-                    next_pool = max(needed, off_pool - max(8192, off_pool // 10))
-                    if next_pool == off_pool:
-                        break
-                    off_pool = next_pool
-                if flash_off is None:
-                    flash_off = {"fits": False, "pool": pool, "slots": score["slots"], "reason": "below required pool"}
+                score["slots"] = slots
+                score["tgN"] = next((p["tg"] for p in measured.get("curve", [])
+                                         if p["concurrency"] == slots), measured["tg1"])
+                score["jobs_per_min"] = served_jobs_per_min(measured.get("curve") or [], measured, slots)
+                flash_off = flash_off or {"fits": False, "pool": pool, "slots": slots,
+                                          "reason": "confirmation load budget exhausted"}
                 flash_record = confirmed_flash_attn_record(flash_on, flash_off, needed)
                 selected_flash_attn = flash_record.get("flash-attn")
                 chosen_probe = {"on": flash_on, "off": flash_off}.get(selected_flash_attn) or {}
@@ -2027,7 +2176,7 @@ def main():
                                      ("cache-type-k", "cache-type-v", "speckv_probe", "draft_probe", "model-draft", "draft-max", "draft-min", "draft-p-min")
                                      if field in prior_speckv}
                 if speckv and pool:
-                    speckv_preset = dict(flash_on_preset)
+                    speckv_preset = dict(preset)
                     if selected_flash_attn:
                         speckv_preset["flash-attn"] = selected_flash_attn
                     speckv_preset.update({"ctx-size": str(chosen_probe.get("pool", pool)),

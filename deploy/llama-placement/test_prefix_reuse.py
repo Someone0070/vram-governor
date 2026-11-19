@@ -154,15 +154,20 @@ class PrefixTests(unittest.TestCase):
         self.assertTrue(P.prefix_changed(self.flags, {}, {}))
         self.assertFalse(P.prefix_changed(self.flags, {}, self.flags))
 
-    def test_autocal_requests_regeneration_only_changed_idle_fenced(self):
+    @unittest.skipIf(os.name == "nt", "POSIX shell integration requires Unix")
+    def test_autocal_prefix_predicate_in_shell(self):
         text = (HERE / "vram-llama-autocal").read_text()
         function = re.search(r"prefix_regeneration_needed\(\) \{.*?^\}", text, re.M | re.S).group()
         bash = shutil.which("bash")
-        self.assertIsNotNone(bash)
+        if not bash:
+            self.skipTest("bash is unavailable")
         for status, stopped, ack, expected in [(10, " router", "token", 0), (0, " router", "token", 1), (10, "", "token", 1), (10, " router", "stale", 1)]:
             script = function + '\ncat() { echo "$ACK"; }\nprefix_regeneration_needed "$STATUS" router\n'
             env = dict(os.environ, STATUS=str(status), stopped=stopped, ACK=ack, token="token", MAINTENANCE="unused")
             self.assertEqual(subprocess.call([bash, "-c", script], env=env), expected)
+
+    def test_autocal_requests_regeneration_only_changed_idle_fenced(self):
+        text = (HERE / "vram-llama-autocal").read_text()
         self.assertLess(text.index('idle || { echo "router became busy before calibration'), text.index('systemctl stop "$unit"'))
         self.assertLess(text.index('systemctl stop "$unit"'), text.index('--calibrate-prefix &'))
         # the decisive check runs under the acknowledged fence; an earlier

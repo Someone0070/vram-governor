@@ -11,7 +11,7 @@ names = {"sweep_concurrencies", "should_continue_sweep", "choose_slots", "job_ca
          "_job_priority", "schedule_lanes", "context_for_streams", "sweep_stop",
          "yield_requested", "budget_allows", "measured_run_seconds", "save_incrementally", "slot_file_identity",
          "slot_cost_cached", "import_slot_cost_records", "split_from_memory",
-         "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
+         "memory_parts", "pool_from_kv", "keep_previous", "previous_is_larger", "confirmation_batches", "route_run_cap", "candidate_sets_weight",
          "mixed_gpu_cards", "simulated_jobs", "print_simulated_timeline", "memory_limited_curve",
          "split_perturbation", "available_calibration_port", "route_for", "write_progress_document", "finish_progress", "amd_memory", "log_memory", "overcommitted",
          "choose_flash_attn", "prefetch_room", "default_prefetch_cap", "served_jobs_per_min", "select_confirm_flash_attn", "confirmed_flash_attn_record",
@@ -23,6 +23,7 @@ module = ast.Module(body=[node for node in tree.body if isinstance(node, ast.Fun
 quickcal = types.ModuleType("quickcal")
 quickcal.TEST_CONTEXT = 8192
 quickcal.SERVER_SLOTS = 8
+quickcal.math = __import__("math")
 quickcal.PREFETCH_RESERVE = 8 << 30
 quickcal.CALIBRATION_PORT_BASE = 8191
 quickcal.RUN_CAP_FORMULA = "N + 3 * (MAX_SET_CARDS + 2)"
