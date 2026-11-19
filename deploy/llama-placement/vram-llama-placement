@@ -227,7 +227,19 @@ def devices():
             continue
         cards.append((name, card, total))
     cards = drop_integrated_vulkan(cards, integrated_vulkan_names())
+    global _DEVICE_LABELS
+    _DEVICE_LABELS = {name: label for name, label, _ in cards}
     return filter_reserved_devices([(name, total) for name, _, total in cards])
+
+
+_DEVICE_LABELS = {}
+
+
+def device_labels():
+    """{llama.cpp device name: card name} from the last devices() call, e.g.
+    {"CUDA1": "NVIDIA GeForce RTX 5090"}. Device numbers change when cards are
+    added or moved, so anything shown to people names the card, not the number."""
+    return dict(_DEVICE_LABELS)
 
 
 _ONBOARD = []

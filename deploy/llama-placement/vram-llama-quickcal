@@ -1633,6 +1633,8 @@ def main():
     speckv = speckv_enabled()
     work, cards, roles, routes = plan(missing_only, only, speckv)
     progress["cards"] = sorted(device for device, _ in cards)
+    labels = P.device_labels() if hasattr(P, "device_labels") else {}
+    progress["card_names"] = {device: labels[device] for device, _ in cards if device in labels}
     progress["routes"] = [{"route": role, "devices": devices} for role, devices in routes.items()]
     progress["models"] = [{"model": model, "placement": sorted(set([c["device"] for c in single] + [d for group in multi.values() for c in group for d in c["device"].split(",")])), "devices": sorted(set([d for d in [c["device"] for c in single] + [c["device"] for group in multi.values() for c in group] for d in d.split(",")])), "phase": "queued", "progress": 0} for model, _, _, _, single, multi in work]
     progress["models"] += [unfit_progress_row(row)

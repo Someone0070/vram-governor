@@ -1,6 +1,6 @@
 import React from "react";
 import { usePoll } from "./common";
-import { clock, timeOf, tps, when } from "./helpers";
+import { clock, gpuName, tps } from "./helpers";
 import type { FleetNode } from "./types";
 
 // Calibration runs as the node agent reports them (GET /admin/api/nodes/{id}/calibrations).
@@ -9,27 +9,15 @@ export type CalResult = {fits?:boolean;slots?:number|null;tok_s?:number|null;pla
 /** One load point: N parallel requests and their summed output (tg) and prompt (pp) tok/s. */
 export type CalPoint = {concurrency?:number;tg?:number;pp?:number};
 export type CalModel = {model?:string;placement?:string[];devices?:string[];phase?:string;progress?:number;result?:CalResult;live?:CalPoint&{device?:string};curve?:CalPoint[]};
-export type CalRun = {run_id?:string;started_at?:string;trigger?:string;routes?:{route?:string;devices?:string[]}[];cards?:string[];models?:CalModel[];finished_at?:string;outcome?:string;error?:string};
+export type CalRun = {run_id?:string;started_at?:string;trigger?:string;routes?:{route?:string;devices?:string[]}[];cards?:string[];card_names?:Record<string,string>;models?:CalModel[];finished_at?:string;outcome?:string;error?:string};
 /** The fleet payload's active_calibrations: one running run per node id. */
 export type ActiveCalibrations = Record<string,CalRun>;
 
 const phases:Record<string,[string,string]>={queued:["Waiting","p-idle"],loading:["Loading","p-wait"],benchmark:["Measuring speed","p-wait"],done:["Done","p-run"],failed:["Failed","p-fail"],skipped:["Skipped","p-idle"],"does not fit":["Does not fit","p-idle"],interrupted:["Interrupted","p-idle"]};
-const outcomes:Record<string,[string,string]>={running:["Calibrating","p-wait"],completed:["Completed","p-run"],partial:["Partial","p-wait"],interrupted:["Interrupted","p-idle"],failed:["Failed","p-fail"]};
 const triggers:Record<string,string>={autocal:"automatic",manual:"started by hand"};
 const phaseOf=(m:CalModel)=>phases[m.phase||""]||[m.phase?m.phase.replaceAll("_"," "):"Unknown","p-idle"];
-const outcomeOf=(run:CalRun)=>outcomes[run.outcome||""]||[run.outcome?run.outcome.replaceAll("_"," "):"Unknown","p-idle"];
 const triggerOf=(run:CalRun)=>triggers[run.trigger||""]||"trigger not reported";
 const since=(from?:string,to=Date.now())=>from&&!isNaN(new Date(from).getTime())?Math.max(0,(to-new Date(from).getTime())/1000):undefined;
-
-/** The agent's error text in plain words; unknown text is shown shortened. */
-export function plainCalError(text?:string|null){
-  if(!text)return "";
-  if(/out of memory|cudaMalloc|failed to allocate|ErrorOutOfDeviceMemory/i.test(text))return "ran out of VRAM while loading";
-  if(/timed? ?out|deadline exceeded/i.test(text))return "timed out";
-  if(/no such file|not found/i.test(text))return "model file not found on the rig";
-  if(/interrupt|cancel/i.test(text))return "stopped before it finished";
-  return text.length>140?`${text.slice(0,140)}…`:text;
-}
 
 /** The model being worked on now, else the next one waiting. */
 function currentModel(run:CalRun){
@@ -120,30 +108,54 @@ export function CalibrationActivity({active,nodes,now,go,only}:{active:ActiveCal
 
 type CalResponse={active?:CalRun|null;history?:CalRun[]|null};
 
-function ModelTable({run,live}:{run:CalRun;live?:boolean}){
-  const models=run.models||[];
-  const [open,setOpen]=React.useState<Record<number,boolean>>({});
-  if(!models.length)return <div className="c-empty">This run did not report its models.</div>;
-  const current=live?currentModel(run):undefined;
-  return <div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model</th><th>Cards</th><th className="c-wide">Status</th><th>Speed</th><th>Slots</th><th>Placement</th><th>Note</th><th>Curve</th></tr></thead><tbody>
-    {models.map((m,i)=>{const [label,tone]=phaseOf(m),r=m.result,running=m.phase==="loading"||m.phase==="benchmark";
-      const note=m.phase==="does not fit"||r?.fits===false?plainCalError(r?.error)||"does not fit on these cards":plainCalError(r?.error);
-      // The model being measured shows its curve below the table; finished ones expand in place.
-      const canOpen=!running&&pointsOf(m).length>0,isOpen=canOpen&&open[i];
-      const toggle=()=>setOpen(o=>({...o,[i]:!o[i]}));
-      return <React.Fragment key={`${m.model}-${i}`}><tr className={canOpen?"c-click":undefined} onClick={canOpen?toggle:undefined}><td><b>{m.model||"–"}</b></td>
-        <td>{m.devices?.length?m.devices.map(d=><span className="c-chip" key={d}>{d}</span>):<span className="c-mono">–</span>}</td>
-        <td><span className={`c-pill ${tone}`}>{label}</span>{running&&<><LiveNumbers m={m}/><div className="c-step">{Math.round(m.progress||0)}% of this model</div><div className="c-bar"><i className="a" style={{width:`${Math.max(0,Math.min(100,m.progress||0))}%`}}/></div></>}</td>
-        <td className={r?.tok_s?"c-tps":"c-mono"}>{r?.tok_s?`${tps(r.tok_s)} tok/s`:"–"}</td>
-        <td className="c-mono">{r?.slots??"–"}</td>
-        <td className="c-mono">{r?.placement||(m.placement?.length?m.placement.join(", "):"–")}</td>
-        <td className={note&&m.phase==="failed"?"c-step bad":"c-mono"}>{note||"–"}</td>
-        <td>{canOpen?<button className="c-btn ghost" aria-expanded={isOpen} onClick={e=>{e.stopPropagation();toggle()}}>{isOpen?"Hide":"Show"}</button>:running&&m===current?<span className="c-mono">shown below</span>:<span className="c-mono">–</span>}</td></tr>
-        {isOpen&&<tr className="c-expand"><td colSpan={8}><SpeedCurve m={m} hi="peak"/></td></tr>}</React.Fragment>})}
-  </tbody></table></div>;
+/** The run's device string ("CUDA1"…) is llama.cpp's PCI-order index at that run,
+ * never the agent's stable gpu index (they can and do differ), so it is never looked
+ * up against node.accelerators. Only the run's own card_names identifies the card;
+ * older runs without it show the raw device string. */
+function deviceCardName(device:string,cardNames?:Record<string,string>):string{
+  const name=cardNames?.[device];
+  return name?gpuName(name):device;
 }
 
-/** Rig tab: the active run live, then recent runs with per-model results. */
+type MeasuredRow={key:string;model:string;devices:string[];m:CalModel;cardNames?:Record<string,string>;startedAt?:string};
+/** One row per model × device set, kept only when it has a measured speed;
+ * across the active run and history, the newest measurement for that pair wins. */
+function measuredRows(active:CalRun|null,history:CalRun[]):MeasuredRow[]{
+  const byKey=new Map<string,MeasuredRow>();
+  const consider=(run:CalRun)=>{
+    for(const m of run.models||[]){
+      const tokS=num(m.result?.tok_s);
+      if(!m.model||tokS===undefined||tokS<=0)continue; // skipped, failed, does-not-fit or never measured
+      const devices=m.devices?.length?m.devices:(m.placement||[]);
+      const key=`${m.model}|${[...devices].sort().join(",")}`;
+      const existing=byKey.get(key);
+      const started=run.started_at;
+      const newer=!existing||(started&&(!existing.startedAt||new Date(started).getTime()>new Date(existing.startedAt).getTime()));
+      if(newer)byKey.set(key,{key,model:m.model,devices,m,cardNames:run.card_names,startedAt:started});
+    }
+  };
+  if(active)consider(active);
+  for(const run of history)consider(run);
+  return [...byKey.values()].sort((a,b)=>a.model.localeCompare(b.model)||a.key.localeCompare(b.key));
+}
+
+function CalibrationRowView({row}:{row:MeasuredRow}){
+  const [open,setOpen]=React.useState(false);
+  const pts=pointsOf(row.m),single=pts.find(p=>p.n===1),aggregate=num(row.m.result?.tok_s);
+  const toggle=()=>setOpen(o=>!o);
+  return <React.Fragment>
+    <tr className="c-click" onClick={toggle}>
+      <td><b>{row.model}</b></td>
+      <td>{row.devices.length?row.devices.map(d=><span className="c-chip" key={d}>{deviceCardName(d,row.cardNames)}</span>):<span className="c-mono">–</span>}</td>
+      <td className="c-mono">{single?<div>{rate(single.tg)} single-stream</div>:null}{aggregate!==undefined&&<div className="c-tps">{rate(aggregate)} aggregate</div>}</td>
+      <td className="c-mono">{row.m.result?.slots??"–"}</td>
+      <td><button className="c-btn ghost" aria-expanded={open} onClick={e=>{e.stopPropagation();toggle()}}>{open?"Hide":"Graph"}</button></td>
+    </tr>
+    {open&&<tr className="c-expand"><td colSpan={5}><SpeedCurve m={row.m} hi="peak"/></td></tr>}
+  </React.Fragment>;
+}
+
+/** Rig tab: every model that has a measured speed on this rig, newest result per model × GPU. */
 export function CalibrationTab({node,now}:{node:FleetNode;now:number}){
   const path=`/admin/api/nodes/${encodeURIComponent(node.id)}/calibrations`;
   // Every 5 s while a run is active, every 30 s otherwise.
@@ -151,24 +163,13 @@ export function CalibrationTab({node,now}:{node:FleetNode;now:number}){
   const {data,error}=usePoll<CalResponse>(path,{active:null,history:[]},fast?5000:30000);
   React.useEffect(()=>setFast(Boolean(data.active)),[data.active]);
   const active=data.active||null;
-  const history=[...(data.history||[])].filter(r=>r&&r.run_id!==active?.run_id).reverse();
-  const elapsed=since(active?.started_at,now);
+  const history=(data.history||[]).filter(r=>r&&r.run_id!==active?.run_id);
+  const rows=measuredRows(active,history);
   return <>
     {error&&<p className="c-bad banner">{error==="calibration history unavailable"?"Calibration history is not available: the controller has no history store.":error}</p>}
-    <section className="c-card"><div className="c-card-h"><h2>Active run</h2>{active?<span className="c-pill p-wait">Calibrating</span>:<span className="c-sub">checked every 30 s</span>}</div>
-      {active?<>
-        <div className="c-kv"><span>Started</span><b>{when(active.started_at)}</b><span>Running for</span><b>{elapsed!==undefined?clock(elapsed):"not reported"}</b><span>Trigger</span><b>{triggerOf(active)}</b><span>Cards</span><b>{active.cards?.length?active.cards.join(", "):"not reported"}</b><span>Models</span><b>{finishedCount(active)} of {active.models?.length||0} finished</b></div>
-        <ModelTable run={active} live/>
-        {(()=>{const m=currentModel(active);return m&&m.phase!=="queued"?<SpeedCurve m={m} hi="latest" title={m.model}/>:null})()}
-        <div className="c-card-f"><span>Updated every 5 s. New jobs for these cards wait until the run ends.</span></div></>
-      :<div className="c-empty">No calibration running on {node.name}. Runs start at the next idle window, or when started by hand.</div>}</section>
-    <section className="c-card"><div className="c-card-h"><h2>Recent runs</h2><span className="c-sub">{history.length} run{history.length===1?"":"s"} · newest first</span></div>
-      {history.length?<div className="c-scroll"><table className="c-tbl"><thead><tr><th>Started</th><th>Trigger</th><th>Cards</th><th>Took</th><th>Models</th><th>Outcome</th></tr></thead><tbody>
-        {history.map((run,i)=>{const [label,tone]=outcomeOf(run),took=run.finished_at?since(run.started_at,new Date(run.finished_at).getTime()):undefined;const ok=(run.models||[]).filter(m=>m.phase==="done").length;
-          return <tr key={run.run_id||i}><td>{when(run.started_at)}</td><td>{triggerOf(run)}</td><td>{run.cards?.length?run.cards.map(c=><span className="c-chip" key={c}>{c}</span>):<span className="c-mono">–</span>}</td>
-            <td className="c-mono">{took!==undefined?clock(took):"–"}</td><td className="c-mono">{ok} of {run.models?.length||0} measured</td>
-            <td><span className={`c-pill ${tone}`}>{label}</span>{run.error&&<div className="c-step bad">{plainCalError(run.error)}</div>}</td></tr>})}
-      </tbody></table></div>:<div className="c-empty">No calibration runs recorded on this rig yet. They appear here after the next run.</div>}</section>
-    {history.map((run,i)=><details className="c-card c-details" key={run.run_id||i} open={i===0}><summary><h2>Run of {when(run.started_at)}</h2><span className="c-sub">{outcomeOf(run)[0].toLowerCase()} · {triggerOf(run)}{run.finished_at?` · ended ${timeOf(run.finished_at)}`:""}</span></summary><ModelTable run={run}/></details>)}
+    <section className="c-card"><div className="c-card-h"><h2>Calibration</h2><span className="c-sub">measured speed per model on this rig</span></div>
+      {rows.length?<div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model</th><th>GPU</th><th>Speed</th><th>Slots</th><th></th></tr></thead><tbody>
+        {rows.map(row=><CalibrationRowView row={row} key={row.key}/>)}
+      </tbody></table></div>:<div className="c-empty">No measured models yet on {node.name}. Runs start at the next idle window, or when started by hand.</div>}</section>
   </>;
 }

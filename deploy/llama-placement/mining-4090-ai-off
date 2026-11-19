@@ -1,0 +1,4 @@
+#!/bin/bash
+# Filler stop hook for the RTX 4090: restore the pre-mining state, then full power for AI work.
+/usr/local/sbin/mining-4090-profile off
+exec /usr/local/sbin/gpu-ai-power GPU-0b56e88e-d602-fb00-c4e1-0e2911b84a09
