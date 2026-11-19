@@ -215,11 +215,13 @@ class MemoryTests(unittest.TestCase):
         calls = []
         def probe(pool, slots, attention):
             calls.append((pool, slots, attention))
+            if pool == "fit":
+                return {"fits": False}  # fit load unavailable: fall back to the search
             return {"fits": pool <= limit, "pool": pool, "slots": slots}
         pool, slots, on, off = self.q.confirm_measured(self.config, m, self.capacities, 200000, 8192, probe)
         expected = self.q.measured_pool_for_slots(self.config, m, self.capacities, 2)
-        self.assertEqual(calls[0], (expected, 2, "on"))
-        self.assertLessEqual(len(calls), 4)
+        self.assertEqual(calls[:2], [("fit", 2, "on"), (expected, 2, "on")])
+        self.assertLessEqual(len(calls), 5)
         self.assertEqual(slots, 2)
         self.assertTrue(on["fits"])
         self.assertLessEqual(pool, limit)
@@ -239,10 +241,10 @@ class MemoryTests(unittest.TestCase):
             q.P.kv_cache_bytes = lambda meta, n, k, v: n * (2 if k == "f16" else 1)
             q.publish_speckv_probe = lambda *a, **k: None
             def probe(path, preset, options, port, capacities, speckv=False):
-                size = int(preset["ctx-size"])
-                calls.append((preset["cache-type-k"], size))
                 limit = confirmed if preset["cache-type-k"] == "f16" else 150000
-                return {"fits": size <= limit, "served_tps": 200 if preset["cache-type-k"] == "f16" else 150}
+                size = limit if preset["ctx-size"] == "fit" else int(preset["ctx-size"])
+                calls.append((preset["cache-type-k"], preset["ctx-size"] if preset["ctx-size"] == "fit" else size))
+                return {"fits": size <= limit, "pool": size, "served_tps": 200 if preset["cache-type-k"] == "f16" else 150}
             q.confirm_flash_attn_probe = probe
             chosen, cache, draft = q.measure_speckv("m.gguf", "m", {"device": "CUDA1"}, {}, 1, {}, {}, confirmed, 4, 8192, {})
             self.assertEqual(calls[0], ("f16", confirmed))  # the confirmed size, not the estimate
@@ -257,6 +259,30 @@ class MemoryTests(unittest.TestCase):
             if saved[2]: q.publish_speckv_probe = saved[2]
             if saved[3]: q.confirm_flash_attn_probe = saved[3]
 
+    def test_fit_load_context_is_read_from_the_log(self):
+        self.assertEqual(self.q.fitted_context(["llama_context:          n_ctx         = 102144"]), 102144)
+        self.assertEqual(self.q.fitted_context(["srv load_model: initializing, n_slots = 8, n_ctx_slot = 16384, kv_unified = 'true'"]), 131072)
+        self.assertIsNone(self.q.fitted_context(["nothing here"]))
+
+    def test_confirm_takes_one_fit_load_and_skips_off_on_a_slow_link(self):
+        # the 4090 on a PCIe gen2 x1 riser: ~60 s per load
+        m = self.measured()
+        calls = []
+        def probe(pool, slots, attention):
+            calls.append((pool, slots, attention))
+            return {"fits": True, "pool": 50000 if pool == "fit" else pool, "slots": slots, "load_s": 61.0}
+        pool, slots, on, off = self.q.confirm_measured(self.config, m, self.capacities, 200000, 8192, probe)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "fit")
+        self.assertEqual(pool, 50000)
+        self.assertIsNone(off)
+        calls[:] = []
+        def fast(pool, slots, attention):
+            calls.append((pool, slots, attention))
+            return {"fits": True, "pool": 50000 if pool == "fit" else pool, "slots": slots, "load_s": 8.0}
+        self.q.confirm_measured(self.config, m, self.capacities, 200000, 8192, fast)
+        self.assertEqual([c[2] for c in calls], ["on", "off"])  # a fast card still compares attention modes
+
     def test_confirm_loads_are_bounded_when_nothing_fits(self):
         m = self.measured()
         calls = []
@@ -265,14 +291,14 @@ class MemoryTests(unittest.TestCase):
             return {"fits": False}
         self.assertEqual(self.q.confirm_measured(self.config, m, self.capacities, 65536, 8192, probe)[0], 0)
         for slots in {c[1] for c in calls}:
-            self.assertLessEqual(len([c for c in calls if c[1] == slots]), 4)
+            self.assertLessEqual(len([c for c in calls if c[1] == slots]), 4)  # fit load included
         self.assertLessEqual(len(calls), 8)
 
     def test_successful_confirm_uses_second_load_for_attention_comparison(self):
         calls = []
         def probe(pool, slots, attention):
             calls.append((pool, slots, attention))
-            return {"fits": attention == "on", "pool": pool, "slots": slots}
+            return {"fits": attention == "on", "pool": 30000 if pool == "fit" else pool, "slots": slots}
         result = self.q.confirm_measured(self.config, self.measured(), self.capacities, 65536, 8192, probe)
         self.assertEqual([c[2] for c in calls], ["on", "off"])
         self.assertTrue(result[2]["fits"])
@@ -384,7 +410,7 @@ class MemoryTests(unittest.TestCase):
         calls = []
         def probe(pool, slots, attention):
             calls.append((pool, slots, attention))
-            return {"fits": True, "pool": pool, "slots": slots}
+            return {"fits": True, "pool": 4096 if pool == "fit" else pool, "slots": slots}
         result = self.q.confirm_measured(self.config, self.measured(), self.capacities, 4096, 4096, probe)
         self.assertEqual(result[:2], (4096, 1))
         self.assertEqual(len(calls), 2)

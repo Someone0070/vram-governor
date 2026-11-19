@@ -903,8 +903,20 @@ def confirm_measured(config, measured, capacities, trained, needed, probe,
     for slots in counts:
         estimate_pool = min(trained, measured_pool_for_slots(config, measured, capacities, slots))
         minimum = max(needed, slots * min(TEST_CONTEXT, trained))
+        # The estimate only overshoots: below the minimum, no load can help.
         if estimate_pool < minimum or loads >= loads_total:
             continue
+        # One --fit load: llama.cpp picks the largest context that fits.
+        fit = probe("fit", slots, "on")
+        loads += 1
+        if fit.get("fits") and fit.get("pool", 0) >= minimum:
+            pool = min(fit["pool"], trained * slots)
+            slow = fit.get("load_s", 0) > 20  # skip the off comparison on a slow link
+            off = None if slow or loads >= loads_total else probe(pool, slots, "off")
+            loads += off is not None
+            return pool, slots, fit, off
+        if fit.get("fits"):
+            continue  # fits, but not even the route minimum at this slot count
         on = probe(estimate_pool, slots, "on")
         loads += 1
         if on.get("fits"):
@@ -912,7 +924,7 @@ def confirm_measured(config, measured, capacities, trained, needed, probe,
             loads += off is not None
             return estimate_pool, slots, on, off
         lo, hi, best = minimum, estimate_pool, None
-        tried = 1
+        tried = 2  # the fit load and the estimate
         while tried < loads_per_slot_count and loads < loads_total and hi - lo > 1024:
             mid = max(minimum, (lo + hi) // 2 // 256 * 256)
             result = probe(mid, slots, "on")
@@ -974,6 +986,23 @@ def confirmed_flash_attn_record(on, off, needed):
     return record
 
 
+def fitted_context(log):
+    """Total context llama.cpp chose for a --fit load: llama_context's n_ctx,
+    else n_slots x n_ctx_slot from the server's slot line."""
+    total = None
+    for line in log:
+        m = re.search(r"llama_context:\s+n_ctx\s*=\s*(\d+)", line)
+        if m:
+            total = int(m.group(1))
+    if total:
+        return total
+    for line in log:
+        m = re.search(r"n_slots = (\d+), n_ctx_slot = (\d+)", line)
+        if m:
+            total = int(m.group(1)) * int(m.group(2))
+    return total
+
+
 def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=False):
     """Validate and time a confirmed preset with its requested attention mode.
 
@@ -984,6 +1013,14 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=Fal
     projector = P.mmproj_path(path)
     merged = {k: v for k, v in options.items() if k not in P.OWN_KEYS}
     merged.update(preset)
+    # ctx-size "fit": llama.cpp sizes the context itself in this one load
+    # (--fit on adjusts unset arguments to device memory). The 4090 on a PCIe
+    # gen2 x1 riser needs ~60 s per load, so guessing pools and reloading cost
+    # minutes per model (2026-11-19).
+    fitting = preset.get("ctx-size") == "fit"
+    if fitting:
+        merged.pop("ctx-size", None)
+        merged.update({"fit": "on", "fit-target": str(int(SAFETY / (1 << 20)) + 256)})
     args = [P.SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-lv", "4"]
     if projector:
         args += ["--mmproj", projector]
@@ -997,7 +1034,8 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=Fal
             args += ["--" + key, value]
     log = []
     succeeded = False
-    result = {"fits": False, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"])}
+    result = {"fits": False, "pool": 0 if fitting else int(preset["ctx-size"]), "slots": int(preset["parallel"])}
+    launched = time.time()
     try:
         proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
     except OSError as error:
@@ -1008,9 +1046,17 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=Fal
     reader.start()
     try:
         healthy = wait_healthy(proc, port, path)
+        load_s = time.time() - launched
         if not healthy:
             result["reason"] = "server not healthy"
             return result
+        if fitting:
+            time.sleep(0.5)  # the stderr reader may still hold the context lines
+            pool = fitted_context(log)
+            if not pool:
+                result["reason"] = "fit load did not report its context size"
+                return result
+            result["pool"] = pool
         if projector:
             _post(port, "/v1/chat/completions", {"messages": [{"role": "user", "content": [
                 {"type": "text", "text": "Describe this image."},
@@ -1043,7 +1089,7 @@ def confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=Fal
             result["reason"] = ("buffers exceed " + ", ".join(over)) if over else f"{spilled} MiB spilled to system RAM"
             return result
         succeeded = True
-        return {"fits": True, "pool": int(preset["ctx-size"]), "slots": int(preset["parallel"]),
+        return {"fits": True, "pool": result["pool"], "slots": int(preset["parallel"]), "load_s": round(load_s, 1),
                 "prompt_per_second": timings.get("prompt_per_second", 0.0),
                 "predicted_per_second": timings.get("predicted_per_second", 0.0),
                 "probe": timings, "short_probe": short,
@@ -1734,7 +1780,7 @@ def cache_candidate_size(preset, measured, capacities, ratio, trained):
     return pool, slots
 
 
-def measure_speckv(path, model, preset, options, port, capacities, measured, pool, slots, needed, models):
+def measure_speckv(path, model, preset, options, port, capacities, measured, pool, slots, needed, models, baseline=None):
     """Confirm cache candidates at the pool/slot count each cache type supports,
     then compare an external draft on the winning cache preset."""
     meta = P.read_gguf_metadata(path)
@@ -1761,15 +1807,18 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
     for cache_type in ("f16", "q8_0"):
         if not pool:
             candidate_pool, candidate_slots, result = 0, 1, {"fits": False}
+        elif cache_type == baseline_type and baseline and baseline.get("fits") and "served_tps" in baseline:
+            # the confirm load already measured this cache type: no reload
+            candidate_pool, candidate_slots, result = pool, slots, baseline
         elif cache_type == baseline_type:
             candidate_pool, candidate_slots = pool, slots  # confirmed: measures speed only
             result = probe_cache(cache_type, pool)
         else:
-            candidate_pool, candidate_slots = scaled_pool(cache_type), slots
-            result = probe_cache(cache_type, candidate_pool)
-            if not result.get("fits") and candidate_pool > pool:
-                candidate_pool = (pool + candidate_pool) // 2 // 256 * 256
-                result = probe_cache(cache_type, candidate_pool)
+            # one --fit load: llama.cpp sizes this cache type's context itself
+            result = probe_cache(cache_type, "fit")
+            candidate_pool, candidate_slots = min(result.get("pool", 0), trained * max(1, slots)), slots
+            if not result.get("fits"):
+                candidate_pool = scaled_pool(cache_type)
         item = {"cache_type": cache_type, "fits": result.get("fits", False), "pool": candidate_pool,
                 "slots": candidate_slots, "served_tps": result.get("served_tps", 0), "probe": result}
         probes.append(item)
@@ -1778,11 +1827,11 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
               f"pool {candidate_pool} x{candidate_slots}, {'fit' if item['fits'] else result.get('reason', 'failed')}", flush=True)
     winner = choose_speckv_candidate(probes)
     if winner and winner["cache_type"] == "q8_0" and winner.get("fits"):
-        q4_pool, q4_slots = scaled_pool("q4_0"), slots
+        q4_slots = slots
         q4 = dict(preset, **{"cache-type-k": "q4_0", "cache-type-v": "q4_0",
-                             "ctx-size": str(q4_pool),
-                             "parallel": str(q4_slots)})
+                             "ctx-size": "fit", "parallel": str(q4_slots)})
         result = confirm_flash_attn_probe(path, q4, options, port, capacities, speckv=True)
+        q4["ctx-size"] = str(min(result.get("pool", 0), trained * max(1, slots)) or scaled_pool("q4_0"))
         baseline_outputs = next((p["probe"].get("greedy_outputs", []) for p in probes if p["cache_type"] == "f16"), [])
         quality_ok = bool(result.get("greedy_outputs")) and result.get("greedy_outputs") == baseline_outputs
         item = {"cache_type": "q4_0", "fits": result.get("fits", False), "quality_ok": quality_ok,
@@ -2260,7 +2309,7 @@ def main():
                     preset.update({"ctx-size": str(pool), "parallel": str(slots), "kv-unified": "1",
                                    "n-gpu-layers": "99", "fit": "off", "flash-attn": attention})
                     print(f"confirm load: {model} on {preset.get('device')} pool {pool} x{slots} fa {attention}", flush=True)
-                    result = confirm_flash_attn_probe(path, preset, options, port, capacities)
+                    result = confirm_flash_attn_probe(path, preset, options, port, capacities, speckv=speckv)
                     if not result.get("fits"):
                         print(f"  {model} {config['device']} pool {pool} x{slots}: load refused: "
                               + result.get("last_error", result.get("reason", "unknown")), flush=True)
@@ -2292,7 +2341,8 @@ def main():
                                           "parallel": str(chosen_probe.get("slots", score["slots"]))})
                     chosen_speckv, cache_probe, draft_probe = measure_speckv(
                         path, model, speckv_preset, options, port, capacities, measured,
-                        chosen_probe.get("pool", pool), chosen_probe.get("slots", score["slots"]), needed, P.models())
+                        chosen_probe.get("pool", pool), chosen_probe.get("slots", score["slots"]), needed, P.models(),
+                        baseline=chosen_probe)
                     pool = int(chosen_speckv.get("ctx-size", pool))
                     speckv_fields = {"cache-type-k": chosen_speckv.get("cache-type-k", "f16"),
                                      "cache-type-v": chosen_speckv.get("cache-type-v", "f16"),
