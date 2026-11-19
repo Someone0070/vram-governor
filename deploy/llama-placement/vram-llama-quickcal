@@ -162,13 +162,15 @@ def run_holding(cards, fn, *args):
         publish_cards_in_use()
     try:
         deadline = time.time() + 60
-        while miner_pids_on(cards) and time.time() < deadline:
+        mined = bool(miner_pids_on(cards))
+        while mined and miner_pids_on(cards) and time.time() < deadline:
             time.sleep(1)
-        # The miner's stop hook restores the card and sets full power a moment
+        # Only cards a miner just left: a card capped on purpose (the worker's
+        # 3090 runs 175 W for its fan) must not wait. The miner's stop hook restores the card and sets full power a moment
         # after the miner exits; the 4090 showed its 300 W mining cap for that
         # moment (2026-11-19). Start once every held card is at its maximum.
         deadline = time.time() + 20
-        while not at_full_power(cards) and time.time() < deadline:
+        while mined and not at_full_power(cards) and time.time() < deadline:
             time.sleep(1)
         return fn(*args)
     finally:
