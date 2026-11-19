@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"vram-governor/internal/cloudproviders"
 	"vram-governor/internal/domain"
@@ -173,10 +174,22 @@ func cloudBackendError(target Target, err error, status int) error {
 	if errors.As(err, &backend) {
 		status = backend.Status
 	}
-	retryable := status == 0 || status == http.StatusTooManyRequests || status >= 500
+	// 401/402/403 are about the account (key, billing), not the request: the
+	// job goes back to the queue for a local route and the provider pauses.
+	// Failing them outright lost 273 jobs to a CoreWeave 402 (2026-11-19).
+	account := status == http.StatusUnauthorized || status == http.StatusPaymentRequired || status == http.StatusForbidden
+	retryable := status == 0 || status == http.StatusTooManyRequests || status >= 500 || account
 	message := "cloud provider connection failed or timed out"
 	if status != 0 {
 		message = fmt.Sprintf("cloud provider returned HTTP %d", status)
+	}
+	switch status {
+	case http.StatusUnauthorized:
+		message += " (API key rejected)"
+	case http.StatusPaymentRequired:
+		message += " (payment required: check the provider account's billing)"
+	case http.StatusForbidden:
+		message += " (access denied for this key or model)"
 	}
 	return &BackendError{TargetID: target.ID, Status: status, Retryable: retryable, Message: message}
 }
@@ -219,12 +232,32 @@ func cloudEstimateTokens(w *domain.Workload, req Requirements) (int64, int64) {
 	}
 	return int64(max(0, req.ContextTokens-req.OutputTokens)), output
 }
+
+// cloudAccountPause is how long a provider rests after an account error.
+const cloudAccountPause = 10 * time.Minute
+
+func cloudAccountError(failure error) (*BackendError, bool) {
+	var backend *BackendError
+	if errors.As(failure, &backend) && (backend.Status == http.StatusUnauthorized || backend.Status == http.StatusPaymentRequired || backend.Status == http.StatusForbidden) {
+		return backend, true
+	}
+	return nil, false
+}
+
 func (m *Manager) noteCloudFailure(id string, failure error, retried bool) {
 	m.mu.RLock()
 	service := m.cloudProviders
 	m.mu.RUnlock()
 	if service != nil && failure != nil {
 		service.NoteFailure(id, failure.Error(), retried)
+	}
+}
+func (m *Manager) pauseCloudProvider(target Target, reason string, until time.Time) {
+	m.mu.RLock()
+	service := m.cloudProviders
+	m.mu.RUnlock()
+	if service != nil {
+		service.Pause(target.CloudProviderID, reason, until)
 	}
 }
 func (m *Manager) releaseCloud(id string) {

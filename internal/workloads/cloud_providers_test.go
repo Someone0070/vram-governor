@@ -230,7 +230,7 @@ func TestCloudLiveStreamRetryAndNoRetryAfterOutput(t *testing.T) {
 		status  int
 		partial bool
 		retry   bool
-	}{{"503 before output", 503, false, true}, {"429 before output", 429, false, true}, {"401", 401, false, false}, {"408", 408, false, false}, {"disconnect after output", 200, true, false}, {"success", 200, false, false}} {
+	}{{"503 before output", 503, false, true}, {"429 before output", 429, false, true}, {"401 goes back to the queue", 401, false, true}, {"402 goes back to the queue", 402, false, true}, {"408", 408, false, false}, {"disconnect after output", 200, true, false}, {"success", 200, false, false}} {
 		t.Run(test.name, func(t *testing.T) {
 			var calls atomic.Int64
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -431,5 +431,40 @@ func TestCloudDisabledModelGetsNoRequests(t *testing.T) {
 	stored, _ := s.Get(ctx, p.ID)
 	if len(stored.Models) != 1 || !stored.Models[0].Disabled || stored.Models[0].ProviderModel != "provider/gemma" {
 		t.Fatal("disabling lost the mapping")
+	}
+}
+
+// A 402 (billing) is about the account: the job goes back to the queue for a
+// local route and the provider pauses with the reason on its status.
+func TestCloudPaymentRequiredRequeuesAndPausesProvider(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); http.Error(w, "insufficient credits", 402) }))
+	defer server.Close()
+	backing := store.NewMemoryStore()
+	m := newSimpleSchedulerManager(t, backing)
+	s, p := managedCloud(t, backing, m, server.URL+"/v1", server.Client())
+	createSimpleQueued(t, backing, "billing", "gemma", time.Now(), domain.WorkloadQueued)
+	w, _ := backing.GetWorkload(context.Background(), "billing")
+	w.Request.Egress = domain.EgressAllowed
+	w.Status = domain.WorkloadRunning
+	w.CloudAttempts, w.ExecutionAttempts = 1, 1
+	w.Plan = &domain.ExecutionPlan{ID: "p", TargetID: "cloud-cw"}
+	w, _ = m.replaceWorkloadCAS(context.Background(), w, workloadStatuses(domain.WorkloadQueued), "")
+	_, _ = s.Reserve(context.Background(), w.Request.ID, p.ID, "gemma", 100, 200)
+	m.executeSimpleLLM(context.Background(), w.Request.ID, m.targetByID("cloud-cw"))
+	w, _ = backing.GetWorkload(context.Background(), w.Request.ID)
+	if w.Status != domain.WorkloadWaiting || calls.Load() != 1 {
+		t.Fatalf("402 must requeue, not fail: status=%s err=%q calls=%d", w.Status, w.Error, calls.Load())
+	}
+	if s.Available(context.Background(), p.ID, "gemma", 100, 100) {
+		t.Fatal("provider not paused after 402")
+	}
+	status, _ := s.Status(context.Background(), p)
+	if status.Ready || !strings.Contains(status.NotReadyReason, "payment required") || !strings.Contains(status.NotReadyReason, "paused until") {
+		t.Fatalf("status reason: ready=%v %q", status.Ready, status.NotReadyReason)
+	}
+	s.Pause(p.ID, "x", time.Now().Add(-time.Second)) // pause over
+	if !s.Available(context.Background(), p.ID, "gemma", 100, 100) {
+		t.Fatal("provider did not come back after the pause")
 	}
 }

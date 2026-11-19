@@ -72,6 +72,32 @@ func (c *Cipher) Decrypt(id string, ciphertext, nonce []byte) (string, error) {
 	return string(plain), nil
 }
 
+type providerPause struct {
+	until  time.Time
+	reason string
+}
+
+// Pause keeps a provider out of admissions until a time, after an account
+// error (401/402/403). Its route stays, so it comes back by itself.
+func (s *Service) Pause(id, reason string, until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.paused == nil {
+		s.paused = make(map[string]providerPause)
+	}
+	s.paused[id] = providerPause{until, reason}
+}
+
+// pausedLocked: caller holds s.mu.
+func (s *Service) pausedLocked(id string) (string, bool) {
+	p, ok := s.paused[id]
+	if !ok || !s.now().Before(p.until) {
+		delete(s.paused, id)
+		return "", false
+	}
+	return fmt.Sprintf("%s; paused until %s UTC", p.reason, p.until.UTC().Format("15:04")), true
+}
+
 type cachedSpend struct {
 	v  domain.CloudSpend
 	at time.Time
@@ -124,7 +150,8 @@ type Service struct {
 	// scheduler pass is what made the controller CPU-bound (2026-11-18).
 	providers   map[string]domain.CloudProvider
 	recent      map[string][]RequestLog // newest first, in memory only
-	spend       map[string]cachedSpend  // day + "|" + provider id; re-read after 15 s so a manual SQL fix shows
+	paused      map[string]providerPause
+	spend       map[string]cachedSpend // day + "|" + provider id; re-read after 15 s so a manual SQL fix shows
 	lbModels    func() []string
 	refreshOnce sync.Once
 	pricingURL  string
@@ -362,6 +389,9 @@ func (s *Service) Status(ctx context.Context, p domain.CloudProvider) (Status, e
 	}
 	reserved := s.reserved(p.ID)
 	ready, reason := s.Ready(p)
+	if why, paused := s.pausedLocked(p.ID); ready && paused {
+		ready, reason = false, why
+	}
 	return Status{CloudProvider: p, Ready: ready, NotReadyReason: reason, TargetID: "cloud-" + p.ID, Today: spend, CapMicros: int64(p.DailyCapUSD), ReservedMicros: reserved, InFlight: s.inFlightLocked(p.ID), Recent: append([]RequestLog{}, s.recent[p.ID]...), RemainingMicros: max(0, safeRemaining(int64(p.DailyCapUSD), spend.GrantedMicros, spend.SpentMicros, reserved))}, nil
 }
 func safeRemaining(cap, granted, spent, reserved int64) int64 {
@@ -413,6 +443,9 @@ func (s *Service) checkBudget(ctx context.Context, workID, id, lbModel string, p
 		return 0, false
 	}
 	if ready, _ := s.Ready(p); !ready {
+		return 0, false
+	}
+	if _, paused := s.pausedLocked(id); paused {
 		return 0, false
 	}
 	var model domain.CloudModel

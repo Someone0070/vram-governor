@@ -8494,6 +8494,9 @@ func (m *Manager) recordProviderFailure(target Target, failure error) (time.Time
 			delay *= 2
 		}
 		delay = min(delay, 5*time.Minute)
+		if _, account := cloudAccountError(failure); account {
+			delay = cloudAccountPause
+		}
 	}
 	circuit.OpenUntil = time.Now().UTC().Add(delay)
 	m.providerCircuits[target.ID] = circuit

@@ -569,6 +569,9 @@ func (m *Manager) requeueSimpleLLM(ctx context.Context, w *domain.Workload, targ
 	if target.CloudProviderID != "" {
 		retryAt, _ = m.recordProviderFailure(target, failure)
 		m.cloudConcurrencyFailed(target, workloadModel(w), failure)
+		if backend, account := cloudAccountError(failure); account {
+			m.pauseCloudProvider(target, backend.Message, retryAt)
+		}
 		// After its cloud attempts the job still has its local ones: it waits for
 		// a local route instead of failing (candidates skip cloud from here on).
 		localLeft := w.ExecutionAttempts-w.CloudAttempts < simpleLLMMaxAttempts
