@@ -93,7 +93,7 @@ def default_prefetch_cap(meminfo="/proc/meminfo"):
 
 PREFETCH_CAP = int(float(os.environ["QUICKCAL_PREFETCH_GIB"]) * (1 << 30)) if os.environ.get("QUICKCAL_PREFETCH_GIB") else default_prefetch_cap()
 GIB = 1 << 30
-POOL_VERSION = 4  # measured per-sequence sizing, 1 GiB safety, bounded confirmation
+POOL_VERSION = 5  # 5: fit-load confirms, speckv probes from the confirmed pool (4: per-sequence sizing, bounded confirmation)
 # Per-model run bound: N eligible single-card runs plus at most three runs
 # (seed, memory-derived ratio, one perturbation) for each of two card sets.
 MAX_SET_CARDS = 4  # a model needing more cards than this gets no alternatives
@@ -490,7 +490,12 @@ def previous_is_larger(results, key, record):
     production: the probe can be refused for reasons that do not affect the
     router (gemma split was confirmed at 23886 x2 while 49408 x4 ran fine)."""
     previous = results.get(key) or {}
-    return bool(record) and not previous.get("skip") and previous.get("pool", 0) > record.get("pool", 0)
+    # Only a record from this pool sizing can outrank a new confirm: a 2026-11-19
+    # record (qwen3.8 at 31685 x2 on the 4090) had been written from a failed
+    # probe's size and kept the confirmed 29440 out.
+    sizing = globals().get("POOL_VERSION")
+    same_sizing = sizing is not None and previous.get("sizing") == sizing
+    return bool(record) and same_sizing and not previous.get("skip") and previous.get("pool", 0) > record.get("pool", 0)
 
 
 def confirmation_batches(jobs):
@@ -2362,7 +2367,7 @@ def main():
                     for draft_key in ("model-draft", "draft-max", "draft-min", "draft-p-min"):
                         if draft_key in chosen_speckv:
                             speckv_fields[draft_key] = chosen_speckv[draft_key]
-                confirmed[key] = dict(config, build=build, projector=bool(P.mmproj_path(path)), projector_device=projector_device(config) if P.mmproj_path(path) else "",
+                confirmed[key] = dict(config, build=build, sizing=POOL_VERSION, projector=bool(P.mmproj_path(path)), projector_device=projector_device(config) if P.mmproj_path(path) else "",
                                       pool=pool if speckv else chosen_probe.get("pool", pool), slots=int(chosen_speckv.get("parallel", score["slots"])) if speckv and pool else chosen_probe.get("slots", score["slots"]), tg1=measured["tg1"], pp=measured["pp"], tgN=selected_tgn if speckv and pool else score["tgN"], curve=measured.get("curve", []), **speckv_fields,
                                       **flash_record,
                                       sweep_limit=measured.get("sweep_limit", 1), stream_limit=measured.get("stream_limit", SERVER_SLOTS),

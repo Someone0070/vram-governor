@@ -375,8 +375,11 @@ class SweepTests(unittest.TestCase):
         self.assertIn('"--port", str(port)', body)
 
     def test_smaller_confirm_keeps_larger_production_record(self):
-        results = {"k": {"pool": 49408, "slots": 4}, "s": {"skip": True}}
+        quickcal.POOL_VERSION = 5
+        results = {"k": {"pool": 49408, "slots": 4, "sizing": 5}, "s": {"skip": True},
+                   "old": {"pool": 31685, "slots": 2}}  # written before the sizing fixes
         self.assertTrue(quickcal.previous_is_larger(results, "k", {"pool": 23886}))
+        self.assertFalse(quickcal.previous_is_larger(results, "old", {"pool": 29440}))
         self.assertFalse(quickcal.previous_is_larger(results, "k", {"pool": 60000}))
         self.assertFalse(quickcal.previous_is_larger(results, "s", {"pool": 100}))
         self.assertFalse(quickcal.previous_is_larger(results, "missing", {"pool": 100}))
