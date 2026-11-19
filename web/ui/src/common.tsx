@@ -19,12 +19,23 @@ export type Workload = {
   error?:string;
 };
 
-export async function api<T>(path:string, init:RequestInit = {}):Promise<T> {
+export async function api<T>(path:string, init:RequestInit = {}, retried = false):Promise<T> {
   const csrf = path.startsWith("/admin/") ? sessionStorage.getItem("vg_csrf_admin") : sessionStorage.getItem("vg_csrf_admin") || sessionStorage.getItem("vg_csrf_ui");
   const headers = new Headers(init.headers);
   if (csrf && init.method && init.method !== "GET") headers.set("X-CSRF-Token", csrf);
   const response = await fetch(path, {...init, credentials:"same-origin", headers});
   const body = await response.json().catch(() => ({}));
+  // Another tab that opened a new session replaced the cookie, so this tab's
+  // token is stale: take a fresh session (passwordless admin) and retry once.
+  if (response.status === 403 && body.error === "csrf_validation_failed" && !retried) {
+    const kind = sessionStorage.getItem("vg_csrf_admin") ? "admin" : "ui";
+    const renewed = await fetch("/auth/session", {method:"POST", credentials:"same-origin", headers:{"Content-Type":"application/json"}, body:JSON.stringify({token:"", kind})});
+    const session = await renewed.json().catch(() => ({}));
+    if (renewed.ok && session.csrf_token) {
+      sessionStorage.setItem(kind === "admin" ? "vg_csrf_admin" : "vg_csrf_ui", session.csrf_token);
+      return api<T>(path, init, true);
+    }
+  }
   if (!response.ok) throw new Error(body.error?.message || body.error || `Request failed (${response.status})`);
   return body as T;
 }
