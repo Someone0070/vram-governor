@@ -2212,7 +2212,10 @@ def main():
             if config.get("tensor-split") and cliff(measured, same):
                 continue
             candidate_config = dict(config)
-            memory_probe(path, candidate_config, measured, options, mtp, trained)
+            # A probe load holds its cards like every other load: unheld, the
+            # card looked free and its miner ran beside a 22 GB probe (2026-11-19).
+            run_holding(sorted(set(candidate_config["device"].split(","))),
+                        memory_probe, path, candidate_config, measured, options, mtp, trained)
             est = estimate(candidate_config, measured, capacities)
             extra = {"n-gpu-layers": "99", "fit": "off"}
             candidates.append((dict(candidate_config, **extra), measured, est))
