@@ -50,7 +50,57 @@ def log(message):
     print(time.strftime("%H:%M:%S"), message, flush=True)
 
 
-def calibrating():
+PROGRESS_FILE = os.environ.get("QUICKCAL_PROGRESS_FILE", "/run/vram-governor/calibration.json")
+
+
+def card_cuda_name(uuid):
+    """llama.cpp's name for this card ("CUDA5"): nvidia-smi lists cards in PCI
+    order, which is the order every llama-server here uses (PCI_BUS_ID)."""
+    if not uuid.startswith("GPU-"):
+        return None
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"], capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        index, _, card = line.partition(",")
+        if card.strip() == uuid:
+            return "CUDA" + index.strip()
+    return None
+
+
+def calibration_holds(card, path=None):
+    """Whether a running calibration uses this card. A calibration that
+    publishes cards_in_use holds only those cards, so a card it is done with
+    mines again (the 5090 sat idle while the 4090 finished, 2026-11-19); one
+    that does not publish it (or an unknown card) holds every card."""
+    try:
+        with open(path or PROGRESS_FILE) as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return True
+    if doc.get("outcome") != "running" or "cards_in_use" not in doc or not card:
+        return True
+    return card in doc["cards_in_use"]
+
+
+def targets_other_card(pid, card, proc="/proc"):
+    """A starting llama-server pinned (--device/-dev) to other cards does not
+    need this card's memory; one without a device list may use any card."""
+    if not card:
+        return False
+    try:
+        with open(os.path.join(proc, str(pid), "cmdline"), "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\0")]
+    except OSError:
+        return False
+    for i, arg in enumerate(args[:-1]):
+        if arg in ("--device", "-dev"):
+            return card not in args[i + 1].split(",")
+    return False
+
+
+def calibrating(card=None):
     """True only while calibration actually benchmarks on the GPU: the
     controller acknowledged autocal's maintenance fence (ack == marker token),
     or a quickcal run that loads models is alive. Holding the autocal lock is
@@ -69,7 +119,7 @@ def calibrating():
             return True
     except OSError:
         pass
-    return quickcal_benchmarking()
+    return quickcal_benchmarking() and calibration_holds(card)
 
 
 def quickcal_benchmarking(proc="/proc"):
@@ -207,6 +257,7 @@ def main():
     pci = cfg.get("FILLER_GPU") or cfg.get("FILLER_PCI", "")  # FILLER_GPU=GPU-<uuid> preferred
     resume_s = float(cfg.get("FILLER_RESUME_S", "30"))
     proc, frozen, idle_since, known = None, False, time.time(), set()
+    cuda = card_cuda_name(pci)
 
     def stop(reason):
         nonlocal proc, frozen
@@ -227,7 +278,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: (stop("service stopping"), sys.exit(0)))
     while True:
         now = time.time()
-        if calibrating():
+        if calibrating(cuda):
             if proc:
                 stop("calibration running")
             idle_since = now
@@ -236,7 +287,7 @@ def main():
         on_card = card_llama_pids(pci) if pci else set()
         children = llama_children()
         card_ports = [port for pid, port in children.items() if pid in on_card]
-        new = set(children) - known
+        new = {pid for pid in set(children) - known if not targets_other_card(pid, cuda)}
         known = set(children)
         if new and proc:
             # a model is loading somewhere; it may need this card's memory

@@ -101,6 +101,53 @@ RUN_CAP_FORMULA = "N + 3 * (MAX_SET_CARDS + 2)"
 
 UNFIT = []  # models plan() found no card or card set for, with the reason
 PROGRESS = {"document": None, "path": None, "published": False}
+# Cards a job holds right now (count per card). Published as cards_in_use so
+# each card's miner pauses only while calibration uses that card.
+CARD_HOLDS = {}
+CARD_HOLDS_LOCK = threading.Lock()
+
+
+def publish_cards_in_use():
+    document, path = PROGRESS.get("document"), PROGRESS.get("path")
+    if document is None or not path:
+        return
+    document["cards_in_use"] = sorted(card for card, n in CARD_HOLDS.items() if n > 0)
+    write_progress_document(path, document)
+
+
+def miner_pids_on(cards):
+    """PIDs of miners on these llama.cpp CUDA cards (nvidia-smi PCI order)."""
+    try:
+        index = dict(line.split(", ") for line in subprocess.run(["nvidia-smi", "--query-gpu=uuid,index", "--format=csv,noheader"], capture_output=True, text=True, timeout=15).stdout.splitlines() if ", " in line)
+        apps = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,process_name", "--format=csv,noheader"], capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return set()
+    wanted = {card for card in cards if card.startswith("CUDA")}
+    found = set()
+    for line in apps.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 3 and "CUDA" + index.get(parts[1], "?") in wanted and "miner" in parts[2].lower():
+            found.add(parts[0])
+    return found
+
+
+def run_holding(cards, fn, *args):
+    """Run fn while holding these cards: publish them, wait (<= 60 s) until
+    their miners have stopped, then release them when fn returns."""
+    with CARD_HOLDS_LOCK:
+        for card in cards:
+            CARD_HOLDS[card] = CARD_HOLDS.get(card, 0) + 1
+        publish_cards_in_use()
+    try:
+        deadline = time.time() + 60
+        while miner_pids_on(cards) and time.time() < deadline:
+            time.sleep(1)
+        return fn(*args)
+    finally:
+        with CARD_HOLDS_LOCK:
+            for card in cards:
+                CARD_HOLDS[card] = CARD_HOLDS.get(card, 1) - 1
+            publish_cards_in_use()
 
 
 def finish_progress(outcome, error=None):
@@ -494,7 +541,7 @@ def run_continuously(jobs, worker, slots, budget_seconds=None, started=None):
                 cards = job_cards(job)
                 busy.update(cards)
                 port = available_calibration_port([entry[1] for entry in running.values()], slots)
-                future = pool.submit(worker, job, port, [j["path"] for j in pending[:4] if j.get("path")])
+                future = pool.submit(run_holding, sorted(cards), worker, job, port, [j["path"] for j in pending[:4] if j.get("path")])
                 running[future] = (job, port, cards, max(1.0, float(job.get("duration", 1))))
                 did_start = started_any = True
             if running:
@@ -1583,7 +1630,7 @@ def main():
     started = time.time()
     progress_path = os.environ.get("QUICKCAL_PROGRESS_FILE", "/run/vram-governor/calibration.json")
     progress = {"run_id": f"{int(started)}-{os.getpid()}", "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
-                "trigger": os.environ.get("QUICKCAL_TRIGGER", "manual"), "routes": [], "cards": [], "models": [], "outcome": "running"}
+                "trigger": os.environ.get("QUICKCAL_TRIGGER", "manual"), "routes": [], "cards": [], "models": [], "outcome": "running", "cards_in_use": []}
     progress_lock = threading.Lock()
     PROGRESS.update(document=progress, path=progress_path)
     def save_progress():
@@ -2030,7 +2077,7 @@ def main():
         single_confirmations = {}
         for batch in confirmation_batches(single_jobs):
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as executor:
-                futures = {executor.submit(confirm, *job["candidate"], job["role"]): job["role"] for job in batch}
+                futures = {executor.submit(run_holding, sorted(job_cards(job)), confirm, *job["candidate"], job["role"]): job["role"] for job in batch}
                 for future in concurrent.futures.as_completed(futures):
                     single_confirmations[futures[future]] = future.result()
         for device, role in single_roles.items():
@@ -2067,7 +2114,7 @@ def main():
         route_confirmations = {}
         for batch in confirmation_batches(route_jobs):
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as executor:
-                futures = {executor.submit(confirm, *job["candidate"], job["role"]): job["role"] for job in batch}
+                futures = {executor.submit(run_holding, sorted(job_cards(job)), confirm, *job["candidate"], job["role"]): job["role"] for job in batch}
                 for future in concurrent.futures.as_completed(futures):
                     route_confirmations[futures[future]] = future.result()
         for role in multi:

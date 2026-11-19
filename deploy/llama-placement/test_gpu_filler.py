@@ -54,6 +54,36 @@ class FillerCalibrationSignalTests(unittest.TestCase):
                 f.write("tok-1\n")
             self.assertTrue(filler.calibrating())
 
+    def test_calibration_holds_only_the_cards_it_uses(self):
+        # 2026-11-19: the 5090 finished calibrating and sat idle, not mining,
+        # until the 4090 was done too.
+        filler = load({"calibration_holds"})
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "calibration.json")
+            def write(doc):
+                with open(path, "w") as f:
+                    __import__("json").dump(doc, f)
+            write({"outcome": "running", "cards_in_use": ["CUDA5"]})
+            self.assertFalse(filler.calibration_holds("CUDA1", path))
+            self.assertTrue(filler.calibration_holds("CUDA5", path))
+            write({"outcome": "running"})  # an older quickcal: every card held
+            self.assertTrue(filler.calibration_holds("CUDA1", path))
+            write({"outcome": "running", "cards_in_use": []})
+            self.assertTrue(filler.calibration_holds(None, path))  # unknown card: held
+            os.remove(path)
+            self.assertTrue(filler.calibration_holds("CUDA1", path))  # unreadable: held
+
+    def test_load_pinned_to_another_card_does_not_stop_this_miner(self):
+        filler = load({"targets_other_card"})
+        with tempfile.TemporaryDirectory() as root:
+            self.proc(root, 20, "llama-server", "--port", "1", "-dev", "CUDA5")
+            self.proc(root, 21, "llama-server", "--device", "CUDA1,CUDA5")
+            self.proc(root, 22, "llama-server", "--models-dir", "/x")
+            self.assertTrue(filler.targets_other_card(20, "CUDA1", root))
+            self.assertFalse(filler.targets_other_card(21, "CUDA1", root))
+            self.assertFalse(filler.targets_other_card(22, "CUDA1", root))  # no device list: may use any card
+            self.assertFalse(filler.targets_other_card(20, None, root))
+
 
 if __name__ == "__main__":
     unittest.main()
