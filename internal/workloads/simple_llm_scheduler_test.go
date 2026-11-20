@@ -412,3 +412,26 @@ func TestAcceleratorModelListLimitsWhatACardServes(t *testing.T) {
 		t.Fatalf("an empty list must mean any model: %d candidates", len(candidates))
 	}
 }
+
+// A card reserved for mining (or ComfyUI) takes no simple-scheduler LLM work;
+// the check was missing, so Mining only cards kept taking jobs (2026-11-20).
+func TestSimpleSchedulerSkipsReservedCards(t *testing.T) {
+	backing := store.NewMemoryStore()
+	a := simpleTestTarget("a", "http://127.0.0.1:1", "qwen", []string{"qwen"}, 2)
+	b := simpleTestTarget("b", "http://127.0.0.1:2", "qwen", []string{"qwen"}, 2)
+	m := newSimpleSchedulerManager(t, backing, a, b)
+	for _, reservedFor := range []string{"mining", "comfy"} {
+		m.SetAcceleratorReservations([]*store.AcceleratorReservation{{AcceleratorID: "a-gpu", ReservedFor: reservedFor}})
+		id := "w-" + reservedFor
+		createSimpleQueued(t, backing, id, "qwen", time.Now(), domain.WorkloadQueued)
+		w, _ := backing.GetWorkload(context.Background(), id)
+		req, err := m.adapters["llamacpp"].Requirements(context.Background(), w.Request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidates, _ := m.simpleLLMCandidates(context.Background(), w, req)
+		if len(candidates) != 1 || candidates[0].target.ID != "b" {
+			t.Fatalf("%s: want only b, got %d candidates", reservedFor, len(candidates))
+		}
+	}
+}

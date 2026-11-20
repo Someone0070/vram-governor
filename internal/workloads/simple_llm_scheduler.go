@@ -213,6 +213,9 @@ func (m *Manager) simpleLLMCandidates(ctx context.Context, w *domain.Workload, r
 		if serves, _ := m.targetServesModel(target, req.Model); !serves {
 			continue // the card's "Serves" list excludes this model
 		}
+		if !target.Cloud && m.reservationBlocker(target, "llm") != "" {
+			continue // the card is reserved for ComfyUI or mining
+		}
 		if target.CloudProviderID != "" {
 			if w.CloudAttempts >= 2 || req.RuntimeProtocol != "" || w.Request.WorkloadType != "llm.chat" && w.Request.WorkloadType != "" {
 				continue
