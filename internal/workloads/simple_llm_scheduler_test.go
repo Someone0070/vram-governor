@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -370,5 +372,43 @@ func TestSimpleLLMSchedulerPriorityThenAgeOrdering(t *testing.T) {
 	order := probe.requestOrder()
 	if len(order) != 3 || order[0] != "old-high" || order[1] != "young-high" || order[2] != "young-low" {
 		t.Fatalf("priority/age order was not honored: %v", order)
+	}
+}
+
+// A card's "Serves" list keeps other models off it; other cards still take
+// them, and an empty list means any model (2026-11-20).
+func TestAcceleratorModelListLimitsWhatACardServes(t *testing.T) {
+	backing := store.NewMemoryStore()
+	a := simpleTestTarget("a", "http://127.0.0.1:1", "qwen", []string{"qwen", "gemma"}, 2)
+	b := simpleTestTarget("b", "http://127.0.0.1:2", "gemma", []string{"qwen", "gemma"}, 2)
+	m := newSimpleSchedulerManager(t, backing, a, b)
+	routes := func(model string) []string {
+		createSimpleQueued(t, backing, "w-"+model, model, time.Now(), domain.WorkloadQueued)
+		w, _ := backing.GetWorkload(context.Background(), "w-"+model)
+		req, err := m.adapters["llamacpp"].Requirements(context.Background(), w.Request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidates, _ := m.simpleLLMCandidates(context.Background(), w, req)
+		var ids []string
+		for _, c := range candidates {
+			ids = append(ids, c.target.ID)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+	m.SetAcceleratorModels([]*store.AcceleratorModels{{AcceleratorID: "a-gpu", Models: []string{"qwen"}}})
+	if got := routes("gemma"); strings.Join(got, ",") != "b" {
+		t.Fatalf("gemma routes %v, want only b (a serves qwen only)", got)
+	}
+	if got := routes("qwen"); strings.Join(got, ",") != "a,b" {
+		t.Fatalf("qwen routes %v, want a,b", got)
+	}
+	m.SetAcceleratorModels([]*store.AcceleratorModels{{AcceleratorID: "a-gpu", Models: nil}})
+	createSimpleQueued(t, backing, "w-gemma2", "gemma", time.Now(), domain.WorkloadQueued)
+	w, _ := backing.GetWorkload(context.Background(), "w-gemma2")
+	req, _ := m.adapters["llamacpp"].Requirements(context.Background(), w.Request)
+	if candidates, _ := m.simpleLLMCandidates(context.Background(), w, req); len(candidates) != 2 {
+		t.Fatalf("an empty list must mean any model: %d candidates", len(candidates))
 	}
 }

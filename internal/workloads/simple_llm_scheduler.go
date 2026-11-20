@@ -210,6 +210,9 @@ func (m *Manager) simpleLLMCandidates(ctx context.Context, w *domain.Workload, r
 		if !containsString(target.Models, req.Model) || !m.simpleLLMNodeConnected(ctx, target) || !target.Cloud && m.CalibrationActive(target.NodeID) {
 			continue
 		}
+		if serves, _ := m.targetServesModel(target, req.Model); !serves {
+			continue // the card's "Serves" list excludes this model
+		}
 		if target.CloudProviderID != "" {
 			if w.CloudAttempts >= 2 || req.RuntimeProtocol != "" || w.Request.WorkloadType != "llm.chat" && w.Request.WorkloadType != "" {
 				continue

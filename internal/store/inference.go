@@ -105,8 +105,13 @@ func (m *MemoryStore) CountHeldInference(ctx context.Context, now time.Time) (in
 	}
 	return count, nil
 }
+
+// ListInferenceRetention reads held and edge-attached rows. Each half of the
+// UNION matches one partial index (held_until, active status); one OR across
+// both made the planner scan the whole 7.5 GB table: 45 s per call on the
+// scheduler loop, so admission ran only every ~42 s (2026-11-20). 10 ms now.
 func (p *PostgresWorkloadStore) ListInferenceRetention(ctx context.Context) ([]*domain.Workload, error) {
-	rows, err := p.db.QueryContext(ctx, `SELECT jsonb_build_object('request', jsonb_build_object('id', id, 'edge_request_id', body->'request'->>'edge_request_id'), 'status', status, 'created_at', created_at, 'held_until', body->'held_until', 'held_consumed', body->'held_consumed') FROM workloads WHERE body->>'held_until' IS NOT NULL OR (status IN ('queued','waiting','running') AND COALESCE(body->'request'->>'edge_request_id','') <> '')`)
+	rows, err := p.db.QueryContext(ctx, `SELECT jsonb_build_object('request', jsonb_build_object('id', id, 'edge_request_id', body->'request'->>'edge_request_id'), 'status', status, 'created_at', created_at, 'held_until', body->'held_until', 'held_consumed', body->'held_consumed') FROM workloads WHERE body->>'held_until' IS NOT NULL UNION SELECT jsonb_build_object('request', jsonb_build_object('id', id, 'edge_request_id', body->'request'->>'edge_request_id'), 'status', status, 'created_at', created_at, 'held_until', body->'held_until', 'held_consumed', body->'held_consumed') FROM workloads WHERE status IN ('queued','waiting','running') AND body->'request'->>'edge_request_id' IS NOT NULL AND COALESCE(body->'request'->>'edge_request_id','') <> ''`)
 	if err != nil {
 		return nil, err
 	}

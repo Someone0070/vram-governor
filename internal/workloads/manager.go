@@ -62,6 +62,8 @@ type Manager struct {
 	log                         *slog.Logger
 	store                       store.WorkloadStore
 	acceleratorReservations     map[string]store.AcceleratorReservation
+	acceleratorModels           map[string]map[string]bool // accelerator -> models it may serve; absent = any
+	inferenceSweeping           atomic.Bool
 	reservationStateUnavailable bool
 	nodes                       store.NodeStore
 	leaseTTL                    time.Duration
@@ -361,6 +363,13 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 	}
 	m.loadCapabilitySpeeds()
 	m.loadPlannerState(context.Background())
+	if allowlists, ok := backing.(store.AcceleratorModelsStore); ok {
+		if rows, err := allowlists.ListAcceleratorModels(context.Background()); err == nil {
+			m.SetAcceleratorModels(rows)
+		} else {
+			m.log.Warn("accelerator model lists unavailable; every card may serve any model until they load", "error", err)
+		}
+	}
 	if reservations, ok := backing.(store.AcceleratorReservationStore); ok {
 		if rows, err := reservations.ListAcceleratorReservations(context.Background()); err == nil {
 			m.SetAcceleratorReservations(rows)
@@ -375,6 +384,39 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 }
 
 // SetAcceleratorReservations refreshes the scheduler's reservation snapshot.
+// SetAcceleratorModels replaces the per-GPU model lists ("Serves"): a card with a
+// non-empty list serves only those models.
+func (m *Manager) SetAcceleratorModels(rows []*store.AcceleratorModels) {
+	lists := make(map[string]map[string]bool, len(rows))
+	for _, row := range rows {
+		if row == nil || len(row.Models) == 0 {
+			continue
+		}
+		allowed := make(map[string]bool, len(row.Models))
+		for _, model := range row.Models {
+			allowed[model] = true
+		}
+		lists[row.AcceleratorID] = allowed
+	}
+	m.mu.Lock()
+	m.acceleratorModels = lists
+	m.mu.Unlock()
+	m.signal()
+}
+
+// targetServesModel reports whether every accelerator of the target may serve
+// the model, and else the first one that may not.
+func (m *Manager) targetServesModel(target Target, model string) (bool, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, id := range append([]string{target.AcceleratorID}, target.CompanionAcceleratorIDs...) {
+		if allowed, listed := m.acceleratorModels[id]; id != "" && listed && !allowed[model] {
+			return false, id
+		}
+	}
+	return true, ""
+}
+
 func (m *Manager) SetAcceleratorReservations(rows []*store.AcceleratorReservation) {
 	m.mu.Lock()
 	m.acceleratorReservations = make(map[string]store.AcceleratorReservation, len(rows))
@@ -4500,7 +4542,14 @@ func (m *Manager) loop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			m.logCacheSummary(time.Now())
-			m.sweepInference(ctx, time.Now())
+			// Off the loop: a slow sweep (a 45 s retention query, 2026-11-20)
+			// held up every admission pass, so freed slots waited ~42 s.
+			if m.inferenceSweeping.CompareAndSwap(false, true) {
+				go func() {
+					defer m.inferenceSweeping.Store(false)
+					m.sweepInference(ctx, time.Now())
+				}()
+			}
 			m.retryBudgetIntents(ctx)
 			m.retryAcceleratorLeaseCleanupIntents(ctx)
 			m.retryInMemoryLeaseReleases(ctx)

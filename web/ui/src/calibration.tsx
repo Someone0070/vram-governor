@@ -171,22 +171,30 @@ function measuredGroups(active:CalRun|null,history:CalRun[]):ModelGroup[]{
   return [...byModel.entries()].map(([model,cards])=>({model,cards:cards.sort((a,b)=>a.key.localeCompare(b.key))})).sort((a,b)=>a.model.localeCompare(b.model));
 }
 
+/** The graph is shown by default; a per-card toggle hides it (component state only, not remembered). */
 function CardRowView({row,node}:{row:CardRow;node:FleetNode}){
-  const [open,setOpen]=React.useState(false);
+  const [open,setOpen]=React.useState(true);
   const cards=row.devices.length?row.devices.map(d=><span className="c-chip" key={d}>{deviceCardName(d,row.run,node)}</span>):<span className="c-mono">–</span>;
+  const toggle=()=>setOpen(o=>!o);
   if(row.live){
-    const [label,tone]=phaseOf(row.m),working=row.m.phase!=="queued";
-    return <tr><td>{cards}</td><td colSpan={3}><span className={`c-pill ${tone}`}>{label}</span>{working&&<LiveNumbers m={row.m}/>}</td><td></td></tr>;
+    const [label,tone]=phaseOf(row.m),working=row.m.phase!=="queued",pts=working?livePointsOf(row.m):[],showGraph=working&&pts.length>1;
+    return <React.Fragment>
+      <tr>
+        <td>{cards}</td>
+        <td colSpan={3}><span className={`c-pill ${tone}`}>{label}</span>{working&&<LiveNumbers m={row.m}/>}</td>
+        <td>{showGraph&&<button className="c-btn ghost" aria-expanded={open} onClick={toggle}>{open?"Hide graph":"Show graph"}</button>}</td>
+      </tr>
+      {showGraph&&open&&<tr className="c-expand"><td colSpan={5}><SpeedCurve m={row.m} hi="latest"/></td></tr>}
+    </React.Fragment>;
   }
   const pts=pointsOf(row.m),single=pts.find(p=>p.n===1),aggregate=num(row.m.result?.tok_s);
-  const toggle=()=>setOpen(o=>!o);
   return <React.Fragment>
-    <tr className="c-click" onClick={toggle}>
+    <tr>
       <td>{cards}</td>
       <td className="c-mono">{single?rate(single.tg):"–"}</td>
       <td className="c-mono">{aggregate!==undefined?<span className="c-tps">{rate(aggregate)}</span>:"–"}</td>
       <td className="c-mono">{row.m.result?.slots??"–"}</td>
-      <td><button className="c-btn ghost" aria-expanded={open} onClick={e=>{e.stopPropagation();toggle()}}>{open?"Hide":"Graph"}</button></td>
+      <td><button className="c-btn ghost" aria-expanded={open} onClick={toggle}>{open?"Hide graph":"Show graph"}</button></td>
     </tr>
     {open&&<tr className="c-expand"><td colSpan={5}><SpeedCurve m={row.m} hi="peak"/></td></tr>}
   </React.Fragment>;

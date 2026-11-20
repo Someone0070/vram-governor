@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { api, ConfirmDialog, usePoll } from "./common";
 import { clock, gpuIndex, gpuName, routeName, shortId, targetGPUs, when } from "./helpers";
-import type { FleetNode, NodePower, Overview } from "./types";
+import type { AcceleratorModels, AcceleratorModelsDetail, FleetNode, NodePower, Overview } from "./types";
 
 // Power, hang recovery and card reservations for one rig. Rendered on the
 // rig page's "Power & control" tab; the farm card only shows PowerChip.
@@ -167,5 +167,50 @@ export function ReservationsCard({node,data,refresh}:{node:FleetNode;data:Overvi
       <select className="c-select" value={value} disabled={busy} aria-label={`Reserve ${gpuLabel(g.id)} for`} onChange={e=>{setError("");setPending({card:g.id,to:e.target.value as Reservation,key:crypto.randomUUID()})}}>{(Object.keys(reservationLabel) as Reservation[]).map(v=><option value={v} key={v}>{reservationLabel[v]}</option>)}</select></div>})}
     {!node.accelerators.length&&<div className="c-empty">No GPUs reported.</div>}
     {pending&&<ConfirmDialog title={pending.to==="none"?`Release the reservation on ${gpuLabel(pending.card)}?`:`Reserve ${gpuLabel(pending.card)} for ${pending.to==="comfy"?"ComfyUI":"LLMs"}?`} confirmLabel={pending.to==="none"?"Release":"Reserve"} busy={busy} error={error} onConfirm={()=>void save()} onCancel={()=>{setPending(null);setError("")}}>{impact}</ConfirmDialog>}
+  </section>;
+}
+
+type ServesEdit={card:string;offered:string[];selected:string[];all:boolean};
+type ServesPending={card:string;models:string[];key:string};
+
+/** Which LB models may load on each card; a card with no row, or an empty list, serves all models its routes offer. */
+export function ServesCard({node,refresh}:{node:FleetNode;refresh:()=>void}){
+  const {data:list,error:listError,refresh:refreshList}=usePoll<AcceleratorModels[]>("/admin/api/accelerator-models",[],15000);
+  const [editing,setEditing]=useState<ServesEdit|null>(null),[openError,setOpenError]=useState("");
+  const [pending,setPending]=useState<ServesPending|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
+  const gpuLabel=(card:string)=>{const g=node.accelerators.find(a=>a.id===card);return g?`gpu${gpuIndex(g)} (${gpuName(g.model)})`:card};
+  const current=(card:string)=>list.find(r=>r.accelerator_id===card)?.models||[];
+  async function openEdit(card:string){
+    setOpenError("");
+    try{const detail=await api<AcceleratorModelsDetail>(`/admin/api/accelerators/${encodeURIComponent(card)}/models`);setEditing({card,offered:detail.offered||[],selected:detail.models||[],all:!(detail.models&&detail.models.length)})}
+    catch(e){setOpenError((e as Error).message)}
+  }
+  function toggleModel(m:string){setEditing(e=>e&&({...e,all:false,selected:e.selected.includes(m)?e.selected.filter(x=>x!==m):[...e.selected,m]}))}
+  function setAll(all:boolean){setEditing(e=>e&&({...e,all,selected:all?[]:e.selected}))}
+  function openSave(){if(editing)setPending({card:editing.card,models:editing.all?[]:editing.selected,key:crypto.randomUUID()})}
+  async function save(){
+    if(!pending)return;setBusy(true);setError("");
+    try{await api(`/admin/api/accelerators/${encodeURIComponent(pending.card)}/models`,{method:"PUT",headers:{"Content-Type":"application/json","Idempotency-Key":pending.key},body:JSON.stringify({models:pending.models})});setPending(null);setEditing(null);refreshList();refresh()}
+    catch(e){setError((e as Error).message)}finally{setBusy(false)}
+  }
+  return <section className="c-card"><div className="c-card-h"><h2>Serves</h2><span className="c-sub">limit which models load on a card</span></div>
+    {listError&&<p className="c-bad c-pad">{listError}</p>}
+    {node.accelerators.map(g=>{
+      const models=current(g.id),isEditing=editing?.card===g.id;
+      return <React.Fragment key={g.id}>
+        <div className="c-ctl-row"><div><b>{gpuLabel(g.id)}</b><p>{models.length?`Serves: ${models.join(", ")}`:"Serves: all models"}</p></div>
+          <button className="c-btn ghost" disabled={busy} onClick={()=>isEditing?setEditing(null):void openEdit(g.id)}>{isEditing?"Cancel":"Edit"}</button></div>
+        {isEditing&&editing&&<div className="c-pad">
+          {openError&&<p className="c-bad">{openError}</p>}
+          <label className="c-pick"><input type="checkbox" checked={editing.all} onChange={e=>setAll(e.target.checked)}/>All models</label>
+          {!editing.all&&(editing.offered.length?editing.offered.map(m=><label className="c-pick" key={m}><input type="checkbox" checked={editing.selected.includes(m)} onChange={()=>toggleModel(m)}/>{m}</label>):<div className="c-sub">This card's routes report no models yet.</div>)}
+          <div className="c-actions"><button className="c-btn" onClick={openSave}>Save</button></div>
+        </div>}
+      </React.Fragment>;
+    })}
+    {!node.accelerators.length&&<div className="c-empty">No GPUs reported.</div>}
+    {pending&&<ConfirmDialog title={pending.models.length?`Limit ${gpuLabel(pending.card)} to ${pending.models.length} model${pending.models.length===1?"":"s"}?`:`Let ${gpuLabel(pending.card)} serve all models?`} confirmLabel="Save" busy={busy} error={error} onConfirm={()=>void save()} onCancel={()=>{setPending(null);setError("")}}>
+      <p><b>{pending.models.length?`Only ${pending.models.join(", ")} can load on this card from now on.`:"Any model offered by this card's routes can load on it again."}</b></p>
+    </ConfirmDialog>}
   </section>;
 }
