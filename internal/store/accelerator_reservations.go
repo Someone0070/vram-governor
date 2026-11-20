@@ -35,7 +35,7 @@ func validateAcceleratorReservation(row *AcceleratorReservation) error {
 		return errors.New("set_by is required")
 	}
 	switch strings.ToLower(strings.TrimSpace(row.ReservedFor)) {
-	case "none", "comfy", "llm":
+	case "none", "comfy", "llm", "mining":
 	default:
 		return errors.New("reserved_for must be comfy, llm, or none")
 	}

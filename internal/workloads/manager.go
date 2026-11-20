@@ -458,8 +458,11 @@ func (m *Manager) reservationBlocker(target Target, class string) string {
 	for _, id := range targetAccelerators(target) {
 		if reservation, ok := m.acceleratorReservations[id]; ok && reservation.ReservedFor != class {
 			reservedFor := "ComfyUI"
-			if reservation.ReservedFor == "llm" {
+			switch reservation.ReservedFor {
+			case "llm":
 				reservedFor = "LLM"
+			case "mining":
+				reservedFor = "mining (no LB work)"
 			}
 			return fmt.Sprintf("card %s is reserved for %s", id, reservedFor)
 		}

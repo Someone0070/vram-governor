@@ -186,6 +186,14 @@
 .c-ctl-row:last-of-type{border-bottom:0}
 .c-ctl-row p{margin:2px 0 0;color:var(--muted);font-size:12px;max-width:60ch}
 .c-ctl-row b{font-size:14px}
+/* card use (power.tsx): one row per GPU, reservation select plus optional model chips */
+.c-use-row{border-bottom:1px solid var(--line)}
+.c-use-row:last-child{border-bottom:0}
+.c-use-row .c-ctl-row{border-bottom:0}
+.c-use-chips{display:flex;flex-wrap:wrap;gap:6px;padding:0 16px 14px}
+.c-mchip{font-size:10px;padding:3px 9px;border:1px solid var(--line);border-radius:5px;background:transparent;color:var(--quiet);cursor:pointer}
+.c-mchip:hover{border-color:var(--quiet)}
+.c-root .c-mchip.on{background:var(--indigo);border-color:var(--indigo);color:#fff}
 /* set up tab (setup.tsx): progress under a card header, model picker, join command */
 .c-prog{display:grid;gap:6px;padding:14px 16px;border-bottom:1px solid var(--line)}
 .c-pick{display:flex;align-items:center;gap:8px;cursor:pointer}

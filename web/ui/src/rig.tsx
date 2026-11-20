@@ -3,7 +3,7 @@ import { api, Status, usePoll } from "./common";
 import { RuntimeControlCard } from "./controls";
 import { clock, duration, gb, gpuChip, gpuIndex, gpuName, kTokens, median, nodeJobs, nodeTargets, rate, routeName, sum, targetGPUs, timeOf, tps, waitingStatuses, when } from "./helpers";
 import { describeJob, JobTable, type Typical } from "./jobs";
-import { emptyPower, PowerCard, powerPath, RecoveryCard, ReservationsCard, ServesCard } from "./power";
+import { CardUseCard, emptyPower, PowerCard, powerPath, RecoveryCard } from "./power";
 import { SetupTab } from "./setup";
 import { CalibrationActivity, CalibrationTab, type CalRun } from "./calibration";
 import type { Accelerator, FleetNode, NodePower, Overview, SmartPlug, TelemetryHistory, TelemetrySnapshot } from "./types";
@@ -199,8 +199,7 @@ function PowerTab({node,data,plug,now,refresh}:{node:FleetNode;data:Overview;plu
       <div className="c-ctl-row"><div><b>Refresh agent</b><p>Re-reads GPUs, models, ComfyUI nodes and runtimes on this rig.</p></div><button className="c-btn ghost" disabled={Boolean(busy)||node.observed.connectivity!=="connected"} onClick={()=>run("refresh",async()=>{const r=await post(`/admin/api/nodes/${node.id}/commands`,{command:"refresh_capabilities",ttl_seconds:120});return `Agent refresh ${r.status}`})}>{busy==="refresh"?"Contacting…":"Refresh"}</button></div>
       {message&&<p className={`${message.ok?"c-good":"c-bad"} c-pad`}>{message.text}</p>}
     </section>
-    <ReservationsCard node={node} data={data} refresh={refresh}/>
-    <ServesCard node={node} refresh={refresh}/>
+    <CardUseCard node={node} data={data} refresh={refresh}/>
     <RecoveryCard power={power}/>
     <section className="c-card"><div className="c-card-h"><h2>Wall plug</h2>{plug?<span className={`c-pill ${plug.reachable?(plug.power==="ON"?"p-run":"p-idle"):"p-fail"}`}>{plug.reachable?plug.power:"Unreachable"}</span>:<span className="c-sub">none mapped</span>}</div>
       {plug?<div className="c-kv">{kv("Power now",plug.active_power_w," W")}{kv("Voltage",plug.voltage_v," V")}{kv("Current",plug.current_a," A")}{kv("Power factor",plug.power_factor)}{kv("Today",plug.energy_today_kwh," kWh")}{kv("Yesterday",plug.energy_yesterday_kwh," kWh")}{kv("Total",plug.energy_total_kwh," kWh")}</div>:<div className="c-empty">Map a Tasmota plug to this rig in the controller config to see wall power and switch it.</div>}
