@@ -56,11 +56,15 @@ func (s *Server) handleAdminDisk(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{"disk_mode": mode, "nodes": out})
 }
+const diskReplanInterval = 30 * time.Second
+
 func (s *Server) diskLoop() {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	sent := map[string]string{}
 	at := map[string]time.Time{}
+	var desired map[string]wsproto.DiskSync
+	var plannedAt time.Time
 	for {
 		select {
 		case <-s.recoveryCtx.Done():
@@ -70,19 +74,25 @@ func (s *Server) diskLoop() {
 		if s.workloads == nil {
 			continue
 		}
-		s.telemetryMu.RLock()
-		hints := map[string]wsproto.WarmHintPayload{}
-		for n, h := range s.ramHints {
-			hints[n] = h
+		// The disk plan search cost ~27% of controller CPU at a 3 s cadence
+		// (2026-11-22). Which files a node keeps changes slowly: replan every
+		// diskReplanInterval and keep renewing the 30 s leases from that plan.
+		if desired == nil || time.Since(plannedAt) >= diskReplanInterval {
+			s.telemetryMu.RLock()
+			hints := map[string]wsproto.WarmHintPayload{}
+			for n, h := range s.ramHints {
+				hints[n] = h
+			}
+			s.telemetryMu.RUnlock()
+			next, plan, e := s.workloads.DiskPlans(s.recoveryCtx, hints)
+			if e != nil {
+				continue
+			}
+			desired, plannedAt = next, time.Now()
+			s.telemetryMu.Lock()
+			s.diskPlan = plan
+			s.telemetryMu.Unlock()
 		}
-		s.telemetryMu.RUnlock()
-		desired, plan, e := s.workloads.DiskPlans(s.recoveryCtx, hints)
-		if e != nil {
-			continue
-		}
-		s.telemetryMu.Lock()
-		s.diskPlan = plan
-		s.telemetryMu.Unlock()
 		s.nodeConnMu.RLock()
 		connections := map[string]*nodeConnection{}
 		for n, c := range s.nodeConnections {
@@ -109,6 +119,7 @@ func (s *Server) diskLoop() {
 			// replays an obsolete fetch list from the generic mutation journal.
 			command := wsproto.CommandPayload{ID: "disk-sync:" + newCommandID(), IdempotencyKey: newCommandID(), NodeID: node, Command: "disk_sync", IssuedAt: now, ExpiresAt: now.Add(15 * time.Second)}
 			_ = json.Unmarshal(b, &command.Args)
+			var e error
 			command.Signature, e = wsproto.SignCommand(command, s.commandSecret)
 			if e != nil {
 				continue
