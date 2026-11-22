@@ -212,10 +212,65 @@ def kv_cache_bytes(meta, context, k_type, v_type):
     return int(sum(h * (head_dim * k + value_dim * v) for h in per_layer) * context)
 
 
-def mtp_settings(meta, weights, options):
+MTP_SUPPORT = os.environ.get("VG_LLAMA_MTP_SUPPORT", "/var/lib/vram-governor/mtp-support.json")
+
+
+def mtp_supported(path):
+    """Whether this llama.cpp build can draft with the model's MTP layers.
+
+    Having nextn layers is not enough: the 2026-11 fleet build ignores GLM-OCR's
+    (unused tensor blk.16.nextn.*) and every MTP load failed with "failed to
+    create MTP context", so glm-ocr could not load at all (2026-11-22). One
+    CPU-only load (no VRAM, 512 tokens, one slot) answers it per model file and
+    build; only that exact message counts as unsupported."""
+    if not path or not os.path.isfile(path):
+        return True
+    try:
+        build = subprocess.run([SERVER, "--version"], capture_output=True, text=True, timeout=15)
+        stat = os.stat(path)
+        key = json.dumps([os.path.realpath(path), stat.st_size, int(stat.st_mtime), build.stdout + build.stderr])
+        try:
+            with open(MTP_SUPPORT) as f:
+                cache = json.load(f)
+        except (OSError, ValueError):
+            cache = {}
+        if key in cache:
+            return bool(cache[key])
+        port = 31000 + os.getpid() % 1000
+        proc = subprocess.Popen([SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui",
+                                 "-dev", "none", "-ngl", "0", "-c", "512", "-np", "1",
+                                 "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        supported, deadline = None, time.time() + 90
+        for line in proc.stdout:
+            if "failed to create MTP context" in line:
+                supported = False
+                break
+            if "server is listening" in line or "listening on http" in line:
+                supported = True
+                break
+            if time.time() > deadline:
+                break
+        proc.kill()
+        proc.wait(timeout=10)
+        if supported is None:
+            return True  # inconclusive (other load error): keep today's behaviour
+        cache[key] = supported
+        tmp = MTP_SUPPORT + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(cache, f)
+        os.replace(tmp, MTP_SUPPORT)
+        return supported
+    except Exception:
+        return True
+
+
+def mtp_settings(meta, weights, options, path=None):
     """Speculative-decoding keys for a model with MTP layers, else {}."""
     arch = meta.get("general.architecture", "")
     if options.get("mtp") in ("0", "off", "false", "no") or not meta.get(f"{arch}.nextn_predict_layers"):
+        return {}
+    if path and not mtp_supported(path):
         return {}
     # Drafting 3 tokens is fastest on the small model; on the 27B split 2 is
     # as fast and steadier (prose 30.7 / code 32.6 vs 31.1 / 28.7 at 3).
@@ -774,7 +829,7 @@ def with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra):
     options = base[model] if base.has_section(model) else {}
     meta = read_gguf_metadata(path)
     trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
-    mtp = mtp_settings(meta, os.path.getsize(path), options)
+    mtp = mtp_settings(meta, os.path.getsize(path), options, path)
     if placed.get("n-gpu-layers", "99") != "99":
         return pool, slots, max_request, extra, ""
     cached = load_calibration().get(mtp_key(model, path, cards, placed))
@@ -985,7 +1040,7 @@ def calibrate(base, cards, context):
                 candidate = dict(placed, **{"tensor-split": r["tensor_split"]})
                 hint, slots, _, extra = context_pool(model, path, candidate, base, cards)
                 trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
-                mtp = mtp_settings(meta, weights, options)
+                mtp = mtp_settings(meta, weights, options, path)
 
                 def fits(size):
                     preset = dict(candidate, **mtp)
@@ -1008,7 +1063,7 @@ def calibrate(base, cards, context):
         options = base[model] if base.has_section(model) else {}
         if options.get("embeddings") in ("1", "true", "on"):
             continue
-        mtp = mtp_settings(read_gguf_metadata(path), os.path.getsize(path), options)
+        mtp = mtp_settings(read_gguf_metadata(path), os.path.getsize(path), options, path)
         placed, _ = placement(model, path, base, cards, MIN_CONTEXT)
         pool, slots, _, extra = context_pool(model, path, placed, base, cards)
         if placed.get("n-gpu-layers", "99") != "99":
@@ -1098,7 +1153,7 @@ def sweep(base, cards, only):
         if options.get("embeddings") in ("1", "true", "on"):
             continue
         meta = read_gguf_metadata(path)
-        mtp = mtp_settings(meta, os.path.getsize(path), options)
+        mtp = mtp_settings(meta, os.path.getsize(path), options, path)
         tried = []
         for placed in sweep_candidates(model, path, base, cards):
             label = placed["device"] + (" " + placed["tensor-split"] if placed.get("tensor-split") else "")
@@ -1583,7 +1638,7 @@ def main():
             if swept:
                 meta = read_gguf_metadata(path)
                 trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
-                mtp = mtp_settings(meta, os.path.getsize(path), base[model] if base.has_section(model) else {})
+                mtp = mtp_settings(meta, os.path.getsize(path), base[model] if base.has_section(model) else {}, path)
                 pool, slots = sized_slots(model, path, swept["pool"], swept["slots"], min(trained, swept["pool"]), mtp)
                 max_request, extra = min(trained, pool), dict(mtp)
                 mtp_note = "; MTP" if mtp else ""
