@@ -122,7 +122,7 @@ func (m *Manager) orderSimpleLLMModels(queue []*domain.Workload, adapter Adapter
 	}
 	demands := make(map[string]*simpleLLMModelDemand)
 	for _, w := range queue {
-		req, err := adapter.Requirements(context.Background(), w.Request)
+		req, err := m.simpleLLMRequirements(context.Background(), adapter, w.Request)
 		if err != nil || req.Model == "" {
 			continue
 		}
@@ -174,7 +174,7 @@ func (m *Manager) orderSimpleLLMModels(queue []*domain.Workload, adapter Adapter
 
 	groups := make(map[string][]*domain.Workload)
 	for _, w := range queue {
-		req, err := adapter.Requirements(context.Background(), w.Request)
+		req, err := m.simpleLLMRequirements(context.Background(), adapter, w.Request)
 		if err == nil {
 			groups[req.Model] = append(groups[req.Model], w)
 		}
@@ -213,7 +213,7 @@ func (m *Manager) preplanSimpleLLMSwaps(ctx context.Context, queue []*domain.Wor
 	priority := make(map[string]int)
 	oldest := make(map[string]time.Time)
 	for _, w := range queue {
-		req, err := adapter.Requirements(ctx, w.Request)
+		req, err := m.simpleLLMRequirements(ctx, adapter, w.Request)
 		if err != nil {
 			continue
 		}

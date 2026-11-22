@@ -69,9 +69,10 @@ type Manager struct {
 	leaseTTL                    time.Duration
 	startedAt                   time.Time
 
-	mu       sync.RWMutex
-	adapters map[string]Adapter
-	targets  map[string]Target
+	mu            sync.RWMutex
+	adapters      map[string]Adapter
+	targets       map[string]Target
+	simpleLLMReqs simpleLLMRequirementsCache
 	// retiredTargets retains immutable cleanup metadata after an authoritative
 	// node refresh removes a route. Retired targets are never returned by
 	// selection or targetByID, even while their old reservation is unwinding.

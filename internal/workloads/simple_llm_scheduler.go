@@ -596,7 +596,7 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 			continue
 		}
 		queue = append(queue, w)
-		if req, err := adapter.Requirements(ctx, w.Request); err == nil {
+		if req, err := m.simpleLLMRequirements(ctx, adapter, w.Request); err == nil {
 			queuedModels[req.Model]++
 		}
 	}
@@ -630,7 +630,7 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 			m.simpleLLMWaiting(ctx, w, fmt.Sprintf("principal concurrency limit %d reached", w.Request.ConcurrencyLimit), false)
 			continue
 		}
-		req, err := adapter.Requirements(ctx, w.Request)
+		req, err := m.simpleLLMRequirements(ctx, adapter, w.Request)
 		if err != nil {
 			m.fail(ctx, w, err.Error())
 			continue
