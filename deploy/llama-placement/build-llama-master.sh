@@ -16,6 +16,7 @@ NVCC=$(ls -d /usr/local/cuda-*/bin/nvcc 2>/dev/null | sort -V | tail -1)
   export PATH=$(dirname "$NVCC"):$PATH &&
   cmake -B build -DCMAKE_CUDA_COMPILER="$NVCC" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON \
     -DGGML_VULKAN=ON -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_HTML=OFF -DLLAMA_BUILD_TESTS=OFF \
+    -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
     "-DCMAKE_CUDA_ARCHITECTURES=75;86;89;120" &&
   cmake --build build -j"$(nproc)" --target llama-server llama-bench llama-batched-bench llama-fit-params &&
   # Swap in only a finished build: running routers keep the old files until restart.
