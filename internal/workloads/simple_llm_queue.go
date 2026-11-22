@@ -3,7 +3,6 @@ package workloads
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"sort"
 	"time"
 
@@ -344,7 +343,11 @@ func (m *Manager) simpleLLMBlocker(model, fallback string) string {
 			return "waiting for " + model + " model load on route"
 		}
 		if state.currentModel == model && state.inFlight > 0 {
-			return fmt.Sprintf("waiting for loaded %s route capacity (%s: %d jobs hold %d tokens; typical output %d)", model, route, state.inFlight, m.simpleLLM.reservedTokensLocked(route), m.simpleLLM.expectedOutputLocked(model, 0))
+			// The blocker is persisted for every waiting job whenever it changes:
+			// live token counts here rewrote ~300 rows per pass and slowed
+			// refills to 3-4 s (2026-11-22). Keep it stable; numbers go to debug.
+			m.log.Debug("simple llm route full", "route", route, "model", model, "jobs", state.inFlight, "reserved_tokens", m.simpleLLM.reservedTokensLocked(route), "typical_output", m.simpleLLM.expectedOutputLocked(model, 0))
+			return "waiting for loaded " + model + " route capacity (context pool full)"
 		}
 	}
 	return fallback
