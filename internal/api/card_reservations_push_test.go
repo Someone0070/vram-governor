@@ -36,6 +36,7 @@ func TestCardReservationsPushOnConnectAndChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	server.invalidateCardReservationInputs() // what the admin write path does
 	if err := server.pushCardReservations(ctx, "node", connection); err != nil { // reservation update
 		t.Fatal(err)
 	}

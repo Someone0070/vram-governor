@@ -34,6 +34,7 @@ import (
 // Server wires together the controller's HTTP API, the node<->controller
 // websocket endpoint, the node registry (store), and the liveness monitor.
 type Server struct {
+	reservationCache     reservationInputs
 	cloudProviders       *cloudproviders.Service
 	cloudMutationMu      sync.Mutex
 	controllerHistory    controllerHistoryStatus

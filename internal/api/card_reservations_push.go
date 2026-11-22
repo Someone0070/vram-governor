@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"vram-governor/internal/domain"
@@ -15,6 +16,52 @@ import (
 )
 
 var gpuReservationID = regexp.MustCompile(`-gpu([0-9]+)$`)
+
+// Every node message and each node's 1 s watcher listed all nodes (with
+// their large telemetry snapshots) and all reservations: ~9% of controller
+// CPU (2026-11-22). The inputs are shared for reservationInputsTTL; an edit
+// still reaches nodes within ~3 s.
+const reservationInputsTTL = 2 * time.Second
+
+type reservationInputs struct {
+	mu           sync.Mutex
+	at           time.Time
+	nodes        []*domain.Node
+	reservations []*store.AcceleratorReservation
+}
+
+func (s *Server) cardReservationInputs(ctx context.Context) ([]*domain.Node, []*store.AcceleratorReservation, error) {
+	backend, ok := s.workloadStore.(store.AcceleratorReservationStore)
+	if !ok {
+		return nil, nil, errNoReservationStore
+	}
+	c := &s.reservationCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && time.Since(c.at) < reservationInputsTTL {
+		return c.nodes, c.reservations, nil
+	}
+	reservations, err := backend.ListAcceleratorReservations(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list accelerator reservations: %w", err)
+	}
+	nodes, err := s.nodes.ListNodes(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list nodes for accelerator reservations: %w", err)
+	}
+	c.at, c.nodes, c.reservations = time.Now(), nodes, reservations
+	return nodes, reservations, nil
+}
+
+var errNoReservationStore = fmt.Errorf("no accelerator reservation store")
+
+// invalidateCardReservationInputs makes the next push re-read reservations;
+// every reservation write calls it so edits are not delayed by the cache.
+func (s *Server) invalidateCardReservationInputs() {
+	s.reservationCache.mu.Lock()
+	s.reservationCache.at = time.Time{}
+	s.reservationCache.mu.Unlock()
+}
 
 // cardReservationsForNode returns the node-local stable IDs used by the
 // calibration scripts. Unreserved cards are included so every push replaces
@@ -70,17 +117,12 @@ func reservedCardsFromPayload(cards map[string]string) []string {
 }
 
 func (s *Server) cardReservationsSnapshot(ctx context.Context, nodeID string) (wsproto.CardReservationsPayload, error) {
-	backend, ok := s.workloadStore.(store.AcceleratorReservationStore)
-	if !ok {
+	nodes, reservations, err := s.cardReservationInputs(ctx)
+	if err == errNoReservationStore {
 		return wsproto.CardReservationsPayload{}, nil
 	}
-	reservations, err := backend.ListAcceleratorReservations(ctx)
 	if err != nil {
-		return wsproto.CardReservationsPayload{}, fmt.Errorf("list accelerator reservations: %w", err)
-	}
-	nodes, err := s.nodes.ListNodes(ctx)
-	if err != nil {
-		return wsproto.CardReservationsPayload{}, fmt.Errorf("list nodes for accelerator reservations: %w", err)
+		return wsproto.CardReservationsPayload{}, err
 	}
 	payload, _ := cardReservationsForNode(nodeID, nodes, reservations)
 	return payload, nil
@@ -124,15 +166,7 @@ func (s *Server) watchCardReservations(ctx context.Context, nodeID string, conne
 }
 
 func (s *Server) reservedCardsForNode(ctx context.Context, nodeID string) ([]string, int, bool) {
-	backend, ok := s.workloadStore.(store.AcceleratorReservationStore)
-	if !ok {
-		return nil, 0, false
-	}
-	reservations, err := backend.ListAcceleratorReservations(ctx)
-	if err != nil {
-		return nil, 0, false
-	}
-	nodes, err := s.nodes.ListNodes(ctx)
+	nodes, reservations, err := s.cardReservationInputs(ctx)
 	if err != nil {
 		return nil, 0, false
 	}

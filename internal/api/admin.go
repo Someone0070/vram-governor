@@ -144,6 +144,7 @@ func (s *Server) handleAdminPutAcceleratorReservation(w http.ResponseWriter, r *
 		body.ReservedFor = "none"
 	}
 	row, err := backend.PutAcceleratorReservation(r.Context(), &store.AcceleratorReservation{AcceleratorID: id, ReservedFor: body.ReservedFor, SetBy: principal.ID, SetAt: time.Now().UTC()}, key)
+	s.invalidateCardReservationInputs()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
