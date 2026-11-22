@@ -494,6 +494,52 @@ def speech_device_dropin(gpus, table, cuda_devices=None, vulkan_devices=None):
             f"Environment=VG_VULKAN_DEVICES={vulkan}\n")
 
 
+def speech_runtime_targets(agent, gpus, table):
+    """One truthful speech runtime observation target per usable physical card."""
+    node_id = str(agent.get("node_id") or agent.get("node_name") or "node")
+    prefix = str(agent.get("node_name") or node_id)
+    targets = []
+    for pci, _, _, uuid in gpus:
+        index = table.get(uuid_key(uuid), table.get(pci))
+        if index is None:
+            continue
+        accelerator = f"{node_id}-gpu{index}"
+        targets.append({"target_id": f"{prefix}-speech-gpu{index}",
+                        "unit": "vram-governor-speech.service",
+                        "accelerator_id": accelerator})
+    return targets
+
+
+def update_speech_runtime_targets(agent_text, agent, gpus, table):
+    """Replace only speech entries in runtime_targets; retain unrelated runtimes."""
+    desired = speech_runtime_targets(agent, gpus, table)
+    lines = agent_text.splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines) if line.startswith("runtime_targets:")), None)
+    if start is None:
+        return agent_text, False
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].strip() and not lines[i].startswith((" ", "\t", "#"))), len(lines))
+    starts = [i for i in range(start + 1, end) if re.match(r"^\s+-\s", lines[i])]
+    chunks = []
+    for position, chunk_start in enumerate(starts):
+        chunk_end = starts[position + 1] if position + 1 < len(starts) else end
+        chunks.append("".join(lines[chunk_start:chunk_end]))
+    retained = []
+    for chunk in chunks:
+        if not re.search(r"(?m)^\s+unit:\s*[\"']?vram-governor-speech\.service", chunk):
+            retained.append(chunk)
+    indent = "  "
+    rendered = []
+    for target in desired:
+        rendered.append(f"{indent}- target_id: {target['target_id']}\n"
+                        f"{indent}  unit: {target['unit']}\n"
+                        f"{indent}  accelerator_id: {target['accelerator_id']}\n")
+    replacement = retained + rendered
+    updated = lines[:start + 1] + replacement + lines[end:]
+    text = "".join(updated)
+    return text, text != agent_text
+
+
 def comfy_device_dropin(agent, available_gpus, table):
     """Bind ComfyUI to its stable card; 2026-10-28 showed shared visibility was unsafe."""
     comfy = agent.get("comfyui") or {}
@@ -677,6 +723,8 @@ def update_agent_gpu_bindings(agent_text, agent, present_ids):
         next_start = next((candidate for candidate in starts if candidate > block_start), end)
         chunk = "".join(lines[block_start:next_start])
         target = re.search(r"target_id:\s*[\"']?([^,}\s\"']+)", chunk)
+        # Speech routes too: a per-card route on a present card keeps its card; one
+        # bound to a card that is gone (or the legacy unsuffixed route) moves.
         if target and any(name in target.group(1).lower() for name in ("speech", "comfy", "video-managed")):
             target_card = re.search(r"-gpu(\d+)$", target.group(1))
             current = re.search(r"accelerator_id:\s*[\"']?([^,}\s\"']+)", chunk)
@@ -898,15 +946,7 @@ def main():
     import yaml
     agent_text = open(AGENT).read()
     agent = yaml.safe_load(agent_text)
-    speech_targets = agent.get("process_vram_targets") or []
-    if isinstance(speech_targets, dict):
-        speech_targets = speech_targets.values()
-    for target in speech_targets:
-        if isinstance(target, dict) and str(target.get("unit", "")).endswith("vram-governor-speech.service"):
-            accelerator_id = target.get("accelerator_id", "")
-            match = re.search(r"-gpu(\d+)$", accelerator_id)
-            if match and f"gpu{match.group(1)}" not in set(index_of):
-                log(f"WARNING: speech target card {accelerator_id} is absent or reserved; speech will not be bound to it")
+    agent_text, speech_targets_changed = update_speech_runtime_targets(agent_text, agent, available_gpus, table)
     speech_dropin = speech_device_dropin(available_gpus, table)
     try:
         with open(SPEECH_DROPIN, encoding="utf-8") as current:
@@ -927,7 +967,7 @@ def main():
     agent_text, agent_gpu_bindings_changed = update_agent_gpu_bindings(agent_text, agent, set(index_of))
     if agent_gpu_bindings_changed:
         agent = yaml.safe_load(agent_text)
-    restart_agent, restart_tunnel = agent_gpu_bindings_changed, tunnel_dependencies_changed
+    restart_agent, restart_tunnel = speech_targets_changed or agent_gpu_bindings_changed, tunnel_dependencies_changed
     comfy_text, comfy_error = comfy_device_dropin(agent, available_gpus, table)
     restart_comfy, comfy_dropin_changed = False, False
     if comfy_error:

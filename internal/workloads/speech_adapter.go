@@ -64,6 +64,7 @@ type SpeechAdapter struct {
 	mu        sync.Mutex
 	runs      map[string]*speechRun
 	speeds    map[string]*speechSpeed // target + model -> learned speed
+	busyUntil map[string]time.Time
 }
 
 // speechSpeed is a moving average of seconds of media handled per second of
@@ -146,7 +147,13 @@ func speechSpeedPreference(ranker SpeedRanker, left, right Target, model string)
 
 func NewSpeechAdapter(store artifacts.Store) *SpeechAdapter {
 	// No whole-request timeout: an hour of audio takes minutes. Cancel stops it.
-	return &SpeechAdapter{client: &http.Client{}, artifacts: store, runs: make(map[string]*speechRun), speeds: make(map[string]*speechSpeed)}
+	return &SpeechAdapter{client: &http.Client{}, artifacts: store, runs: make(map[string]*speechRun), speeds: make(map[string]*speechSpeed), busyUntil: make(map[string]time.Time)}
+}
+
+func (a *SpeechAdapter) targetBusy(targetID string, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.busyUntil[targetID].After(now)
 }
 
 func (a *SpeechAdapter) Name() string    { return "speech" }
@@ -286,7 +293,16 @@ func (a *SpeechAdapter) execute(ctx context.Context, body SpeechRequest, target 
 			message = failure.Error.Message
 		}
 		// A full GPU (another runtime still holding VRAM) is worth a retry.
-		retryable := response.StatusCode >= 500 && strings.Contains(message, "out of memory")
+		lowerMessage := strings.ToLower(message)
+		retryable := response.StatusCode >= 500 && (strings.Contains(lowerMessage, "out of memory") || strings.Contains(lowerMessage, "gpu busy"))
+		if retryable && (strings.Contains(lowerMessage, "out of memory") || strings.Contains(lowerMessage, "gpu busy")) {
+			a.mu.Lock()
+			if a.busyUntil == nil {
+				a.busyUntil = make(map[string]time.Time)
+			}
+			a.busyUntil[target.ID] = time.Now().Add(5 * time.Second)
+			a.mu.Unlock()
+		}
 		return nil, &BackendError{TargetID: target.ID, Status: response.StatusCode, Retryable: retryable, RetryAfter: 5 * time.Second, Message: fmt.Sprintf("speech server returned %d: %s", response.StatusCode, truncate([]byte(message), 512))}
 	}
 	if !json.Valid(data) {
