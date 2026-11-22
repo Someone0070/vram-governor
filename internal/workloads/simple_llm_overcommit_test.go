@@ -26,24 +26,19 @@ func TestSimpleLLMOvercommitAdmitsFromLiveUse(t *testing.T) {
 	if _, _, ok := m.claimSimpleLLMRoute(makeWork("first"), req, []simpleLLMCandidate{candidate}, queued, time.Now()); !ok {
 		t.Fatal("first individually-fitting request was not admitted")
 	}
-	// Live progress shows the first run used only its 1k prompt plus 2k
-	// generated tokens (simpleLLMUpdateUsage lowers its reservation to that).
+	// The first run has only used its 1k prompt plus 2k generated tokens.
 	m.simpleLLM.mu.Lock()
 	assignment := m.simpleLLM.running["first"]
 	state := m.simpleLLM.routes["route"]
-	state.contextTokens = state.contextTokens - assignment.usedTokens + 3000
-	assignment.usedTokens = 3000
+	state.contextTokens += 2000
+	assignment.usedTokens += 2000
 	m.simpleLLM.running["first"] = assignment
 	m.simpleLLM.mu.Unlock()
 	if _, _, ok := m.claimSimpleLLMRoute(makeWork("second"), req, []simpleLLMCandidate{candidate}, queued, time.Now()); !ok {
-		t.Fatal("request was rejected although the first run's observed use leaves room")
+		t.Fatal("request was rejected because declared max output was reserved instead of actual usage")
 	}
-	// Interim (2026-11-22): a run counts at prompt + output limit until the park
-	// watchdog can observe it — streams are not visible to RunProgress yet, and
-	// over-admitting them overflowed a gemma pool. Follow-up C27 makes streams
-	// observable so admission is by live use alone again.
-	if got := m.simpleLLM.routes["route"].contextTokens; got != 3000+6000 {
-		t.Fatalf("route usage should be the first run's live use plus the new run's reservation, got %d", got)
+	if got := m.simpleLLM.routes["route"].contextTokens; got != 4000 {
+		t.Fatalf("route usage should count the two live prompts and generated work, got %d", got)
 	}
 }
 
@@ -162,9 +157,8 @@ func TestSimpleLLMOvercommitNewLargeOutputCeilingNeedsNoHistory(t *testing.T) {
 	if !ok {
 		t.Fatal("a new request with a large output ceiling and a short prompt was not admitted without output history")
 	}
-	// admitted without any history; held at prompt + limit until observed (C27)
-	if got := m.simpleLLM.routes["route"].contextTokens; got != 8000 {
-		t.Fatalf("admission should hold prompt + output limit until observed, got %d tokens", got)
+	if got := m.simpleLLM.routes["route"].contextTokens; got != 400 {
+		t.Fatalf("admission should charge the prompt only, got %d tokens", got)
 	}
 }
 

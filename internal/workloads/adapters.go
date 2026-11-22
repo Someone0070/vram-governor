@@ -1457,7 +1457,11 @@ func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.Worklo
 		}
 	}
 	a.runMu.Lock()
-	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel, output: append(json.RawMessage(nil), prefix...), assistant: initialAssistant, stitchBase: stitchBase}
+	// Live streams carry progress like async runs: without it RunProgress said
+	// "not running", the park watchdog never saw a stream, and admission by
+	// actual use overflowed the pool (2026-11-22).
+	liveProgress := &streamProgress{maxTokens: requestMaxTokens(body)}
+	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel, output: append(json.RawMessage(nil), prefix...), assistant: initialAssistant, stitchBase: stitchBase, progress: liveProgress}
 	a.runMu.Unlock()
 	h := &domain.ExecutionHandle{ExternalID: id, StartedAt: startedAt.wall.UTC()}
 	if !checkpoint {
@@ -1520,6 +1524,15 @@ func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.Worklo
 				return nil
 			}, func(block []byte) {
 				info := inspectSSEBlock(block)
+				if data, ok := bytes.CutPrefix(bytes.TrimSpace(block), []byte("data:")); ok {
+					liveProgress.notePromptProgress(bytes.TrimSpace(data))
+				}
+				if info.content != "" {
+					if liveProgress.tokens.Add(1) == 1 {
+						first := a.clockNow()
+						liveProgress.firstToken.Store(&first)
+					}
+				}
 				if backendID == "" {
 					backendID = info.backendID
 				}
