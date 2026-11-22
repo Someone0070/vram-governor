@@ -91,10 +91,15 @@ class MemoryTests(unittest.TestCase):
             for slots in (1, 2, 4, 8):
                 expected = max(0, int((24080 - 19783.68 - 512 - 32 - 16 - 600 * slots - 1024) / .02))
                 self.assertEqual(self.q.measured_pool_for_slots(self.config, measured, self.capacities, slots), expected)
+        # A pool needs one full test request plus a working margin per extra
+        # stream (the LB admits by actual use), not 8192 tokens per slot: 4 now
+        # fit where the worst-case rule allowed 2 (2026-11-22).
         est = self.q.estimate(self.config, self.measured(parallel=64), self.capacities)
-        self.assertEqual(est["slots"], 2)
-        self.assertEqual(est["pool"], self.q.measured_pool_for_slots(self.config, self.measured(), self.capacities, 2))
-        self.assertEqual(self.q.estimate(self.config, self.measured(parallel=64), self.capacities, pool=20000)["slots"], 2)
+        self.assertEqual(est["slots"], 4)
+        self.assertEqual(est["pool"], self.q.measured_pool_for_slots(self.config, self.measured(), self.capacities, 4))
+        self.assertEqual(self.q.estimate(self.config, self.measured(parallel=64), self.capacities, pool=20000)["slots"], 4)
+        # the old worst-case rule is still available: a margin of a full request per slot
+        self.assertEqual(self.q.estimate(self.config, self.measured(parallel=64), self.capacities, working_margin=8192)["slots"], 2)
 
     def test_test_cap_is_largest_fit_and_at_least_one(self):
         self.assertEqual(self.q.test_stream_cap(self.measured(parallel=8), ["CUDA5"], self.capacities), 4)
@@ -501,7 +506,7 @@ class MemoryTests(unittest.TestCase):
         measured = self.measured(parallel=4)
         original = json.loads(json.dumps(measured))
         pool, slots = self.q.cache_candidate_size(self.config, measured, self.capacities, .5, 200000)
-        self.assertEqual(slots, 2)
+        self.assertEqual(slots, 4)  # one full request + a margin per extra stream (2026-11-22)
         self.assertAlmostEqual(pool, self.q.measured_pool_for_slots(self.config, measured, self.capacities, slots) * 2, delta=1)
         self.assertEqual(measured, original)
         pool, slots = self.q.cache_candidate_size(self.config, measured, self.capacities, .5, 4096)

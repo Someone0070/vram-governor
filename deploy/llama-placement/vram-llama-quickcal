@@ -93,7 +93,7 @@ def default_prefetch_cap(meminfo="/proc/meminfo"):
 
 PREFETCH_CAP = int(float(os.environ["QUICKCAL_PREFETCH_GIB"]) * (1 << 30)) if os.environ.get("QUICKCAL_PREFETCH_GIB") else default_prefetch_cap()
 GIB = 1 << 30
-POOL_VERSION = 5  # 5: fit-load confirms, speckv probes from the confirmed pool (4: per-sequence sizing, bounded confirmation)
+POOL_VERSION = 6  # 6: slots from throughput with one-request + margin pools (LB admits by actual use); 5: fit-load confirms, speckv probes from the confirmed pool (4: per-sequence sizing, bounded confirmation)
 # Per-model run bound: N eligible single-card runs plus at most three runs
 # (seed, memory-derived ratio, one perturbation) for each of two card sets.
 MAX_SET_CARDS = 4  # a model needing more cards than this gets no alternatives
@@ -1648,7 +1648,7 @@ def measured_pool_for_slots(config, measured, capacities, slots):
                         sample=measured.get("kv_sample"))
 
 
-def estimate(config, measured, capacities, pool=None):
+def estimate(config, measured, capacities, pool=None, working_margin=2048):
     """Rank each slot count using its own measured state and KV budget."""
     curve = measured.get("curve") or [{"concurrency": 1, "tg": measured["tg1"], "pp": measured["pp"]}]
     cap = measured.get("stream_cap", measured.get("server_slots", SERVER_SLOTS))
@@ -1659,7 +1659,13 @@ def estimate(config, measured, capacities, pool=None):
             continue
         room = measured_pool_for_slots(config, measured, capacities, slots)
         candidate_pool = room if pool is None else min(pool, room)
-        if candidate_pool >= slots * TEST_CONTEXT:
+        # The LB admits by context actually in use and parks jobs before the
+        # pool overflows (controller overcommit), so a pool needs room for one
+        # full test request plus a working margin per extra stream — not a
+        # whole request per slot, which held 24 GB cards to 2 qwen slots;
+        # working_margin is per extra slot: room for a typical prompt
+        # (owner: "why so little slots? im sure we can do more", 2026-11-22).
+        if candidate_pool >= TEST_CONTEXT + (slots - 1) * working_margin:
             candidates.append((point, candidate_pool))
     if candidates:
         chosen, available = max(candidates, key=lambda item: item[0]["tg"])
