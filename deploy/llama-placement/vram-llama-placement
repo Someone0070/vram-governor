@@ -1440,9 +1440,12 @@ def sized_slots(model, path, pool, slots, max_request, mtp=None):
         return pool, slots  # not measured yet: keep the calibrated point
     per_slot = cost.get("slot_tokens", 0)
     sizes = sorted(job_sizes().get(os.path.realpath(path), [])[-500:])
-    # the typical job: median of what was served; before any, the calibrated
-    # point's share of the pool
-    job = sizes[len(sizes) // 2] if len(sizes) >= 20 else max(1, pool // max(1, slots))
+    # the typical job: what was served (see below); before any, the
+    # calibrated point's share of the pool
+    # the 80th percentile, not the median: sizing for the median job put gemma
+    # 31B at 5 slots on an 11.7k pool, and every larger-than-median job pushed
+    # the pool over ("Context size has been exceeded", 2026-11-22)
+    job = sizes[(len(sizes) * 4) // 5] if len(sizes) >= 20 else max(1, pool // max(1, slots))
     job = max(job, 256)
     # slots never squeeze out long jobs: a route sized for the typical job
     # keeps twice the largest one served (Gemma 4 31B served 10.4k-token jobs
