@@ -3,6 +3,7 @@ package workloads
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sort"
 	"time"
 
@@ -343,7 +344,7 @@ func (m *Manager) simpleLLMBlocker(model, fallback string) string {
 			return "waiting for " + model + " model load on route"
 		}
 		if state.currentModel == model && state.inFlight > 0 {
-			return "waiting for loaded " + model + " route capacity"
+			return fmt.Sprintf("waiting for loaded %s route capacity (%s: %d jobs hold %d tokens; typical output %d)", model, route, state.inFlight, m.simpleLLM.reservedTokensLocked(route), m.simpleLLM.expectedOutputLocked(model, 0))
 		}
 	}
 	return fallback

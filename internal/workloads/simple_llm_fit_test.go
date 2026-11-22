@@ -11,7 +11,7 @@ import (
 )
 
 // A card takes only the jobs its pool holds to the end (prompt plus the
-// model's 90th-percentile output), and a finished job's slot refills at once.
+// model's median output), and a finished job's slot refills at once.
 func TestSimpleLLMAdmitsWhatFitsAndRefillsOnRelease(t *testing.T) {
 	m := NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)), store.NewMemoryStore(), time.Second)
 	now := time.Now()
@@ -19,8 +19,14 @@ func TestSimpleLLMAdmitsWhatFitsAndRefillsOnRelease(t *testing.T) {
 		ModelPools: map[string]ModelPool{"qwen": {PoolTokens: 19456, Slots: 4, MaxRequestTokens: 19456, DecodeTPS: 30, PromptTPS: 1000}}}, slots: 4}
 	candidates := []simpleLLMCandidate{card}
 	m.simpleLLM.mu.Lock()
+	// mostly ~3000-token answers with a long tail: the median, not the tail,
+	// sizes each reservation
 	for i := 0; i < 20; i++ {
-		m.simpleLLM.recordOutputLocked("qwen", 3000)
+		out := 3000
+		if i%4 == 0 {
+			out = 7900
+		}
+		m.simpleLLM.recordOutputLocked("qwen", out)
 	}
 	m.simpleLLM.mu.Unlock()
 	job := func(id string) *domain.Workload { return &domain.Workload{Request: domain.WorkloadRequest{ID: id}} }

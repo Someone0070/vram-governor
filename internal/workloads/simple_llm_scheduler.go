@@ -66,8 +66,10 @@ type simpleLLMState struct {
 	running map[string]simpleLLMAssignment
 	parked  map[string]simpleLLMAssignment
 	// outputs holds recent finished output lengths per model. Admission
-	// reserves their 90th percentile for every job so a card only takes the
-	// jobs its context pool can hold to the end (no over-admission).
+	// reserves their median for every job: across 2-4 jobs on a card the long
+	// and short ones even out (the 90th percentile held the 3090 to one ~6k
+	// prompt job in a 19k pool, 2026-11-22). The park watchdog stays as the
+	// brake for the rare pool that still runs full.
 	outputs map[string][]int
 }
 
@@ -82,7 +84,7 @@ func (s *simpleLLMState) expectedOutputLocked(model string, maxOutput int) int {
 	if samples := s.outputs[model]; len(samples) >= 8 {
 		sorted := append([]int(nil), samples...)
 		sort.Ints(sorted)
-		expected = sorted[len(sorted)*9/10]
+		expected = sorted[len(sorted)/2]
 	}
 	expected = max(expected, simpleLLMMinOutputGuess)
 	if maxOutput > 0 {
