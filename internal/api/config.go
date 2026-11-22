@@ -24,6 +24,7 @@ import (
 type WorkloadRetentionConfig struct {
 	PayloadDays         *int `yaml:"payload_days"`
 	PlannerDecisionDays *int `yaml:"planner_decision_days"`
+	HistoryDays         *int `yaml:"history_days"`
 }
 
 func (c *WorkloadRetentionConfig) UnmarshalYAML(node *yaml.Node) error {
@@ -34,7 +35,7 @@ func (c *WorkloadRetentionConfig) UnmarshalYAML(node *yaml.Node) error {
 	}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, value := node.Content[i].Value, node.Content[i+1]
-		if key != "payload_days" && key != "planner_decision_days" {
+		if key != "payload_days" && key != "planner_decision_days" && key != "history_days" {
 			continue
 		}
 		parsed, err := strconv.Atoi(value.Value)
@@ -42,10 +43,13 @@ func (c *WorkloadRetentionConfig) UnmarshalYAML(node *yaml.Node) error {
 			parsed = -1
 		}
 		valueCopy := parsed
-		if key == "payload_days" {
+		switch key {
+		case "payload_days":
 			c.PayloadDays = &valueCopy
-		} else {
+		case "planner_decision_days":
 			c.PlannerDecisionDays = &valueCopy
+		case "history_days":
+			c.HistoryDays = &valueCopy
 		}
 	}
 	return nil
@@ -238,6 +242,10 @@ func LoadConfig(path string) (*Config, error) {
 	var c Config
 	if err := yaml.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if c.Workloads.Retention.HistoryDays == nil {
+		defaultHistoryDays := 7
+		c.Workloads.Retention.HistoryDays = &defaultHistoryDays
 	}
 	if value := os.Getenv("VG_ALERT_WEBHOOK"); value != "" {
 		c.Alerts.WebhookURL = value

@@ -26,6 +26,16 @@ type WorkloadPayloadRetentionStore interface {
 	PrunePlannerDecisions(context.Context, time.Time, int) (int, error)
 }
 
+// WorkloadHistoryRetentionStore removes expired terminal aggregates in small
+// batches. The controller supplies the policy cutoff; stores enforce the
+// terminal and live-reference guards again at deletion time.
+type WorkloadHistoryRetentionStore interface {
+	PruneFinishedWorkloads(context.Context, time.Time, int) (int, error)
+	PrunePlannerActions(context.Context, time.Time, int) (int, error)
+	PrunePlannerDecisions(context.Context, time.Time, int) (int, error)
+	PruneControllerHistory(context.Context, time.Time, int) (ControllerRetentionResult, error)
+}
+
 func payloadRetentionLimit(limit int) int {
 	if limit <= 0 || limit > WorkloadPayloadRetentionBatchLimit {
 		return WorkloadPayloadRetentionBatchLimit
