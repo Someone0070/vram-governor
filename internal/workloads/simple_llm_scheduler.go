@@ -622,6 +622,7 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 	}
 	queue = fairSimpleLLMOrder(queue, running)
 	queue = m.orderSimpleLLMModels(queue, adapter, running)
+	m.publishSimpleLLMOrder(queue)
 	m.clearStaleSimpleLLMReservations(queuedModels)
 	m.preplanSimpleLLMSwaps(ctx, queue, adapter)
 	ctx = context.WithValue(ctx, simpleLLMNodesKey{}, &simpleLLMNodes{})
@@ -1385,4 +1386,24 @@ func (m *Manager) clearStaleSimpleLLMReservations(queued map[string]int) {
 			state.reservedFor = ""
 		}
 	}
+}
+
+// publishSimpleLLMOrder records the dispatch order of this pass (grouped by
+// model, swap-minimizing) so the console lists the queue as it will run,
+// not by arrival time (owner, 2026-11-22: "the queue isn't getting
+// reordered by model").
+func (m *Manager) publishSimpleLLMOrder(queue []*domain.Workload) {
+	order := make(map[string]int, len(queue))
+	for i, w := range queue {
+		order[w.Request.ID] = i + 1
+	}
+	m.simpleLLMOrder.Store(&order)
+}
+
+// QueueOrder is each waiting LLM job's 1-based place in the dispatch order.
+func (m *Manager) QueueOrder() map[string]int {
+	if order := m.simpleLLMOrder.Load(); order != nil {
+		return *order
+	}
+	return map[string]int{}
 }

@@ -51,6 +51,8 @@ export type Overview = {
   node_commands:{id:string;node_id:string;command:string;args?:Record<string,unknown>;issued_by:string;status:string;created_at:string;completed_at?:string;result?:unknown;error?:string}[];
   incidents:Incident[];incident_counts?:{total:number;unresolved?:number};notifications:{id:string;event_type:string;attempts:number;last_error?:string;delivered_at?:string}[];
   accelerator_reservations?:{accelerator_id:string;reserved_for:"comfy"|"llm"|"mining"|"none";set_by?:string;set_at?:string}[];
+  /** each waiting LLM job's 1-based place in the scheduler's dispatch order */
+  queue_order?:Record<string,number>;
 };
 export type TelemetrySnapshot = {timestamp:string;system:SystemTelemetry;accelerators:Accelerator[]};
 export type TelemetryHistory = {node_id:string;range_minutes:number;samples:TelemetrySnapshot[]};

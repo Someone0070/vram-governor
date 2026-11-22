@@ -475,7 +475,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	incidents = jsonSlice(incidents)
 	performanceProfiles = jsonSlice(performanceProfiles)
 	nodeCommands = jsonSlice(nodeCommands)
-	writeJSON(w, http.StatusOK, map[string]any{"principal": p.ID, "readiness": readiness, "nodes": nodes, "targets": targets, "workloads": workloads, "events": events, "model_residencies": residencies, "residency_transitions": transitions, "notifications": notifications, "budget_reservations": budgets, "scheduler_learning_samples": learning, "interference_profiles": profiles, "performance_profiles": performanceProfiles, "transition_plans": transitionPlans, "node_commands": nodeCommands, "accelerator_reservations": jsonSlice(acceleratorReservations), "incidents": incidents, "incident_counts": incidentCounts})
+	writeJSON(w, http.StatusOK, map[string]any{"principal": p.ID, "readiness": readiness, "nodes": nodes, "targets": targets, "workloads": workloads, "events": events, "model_residencies": residencies, "residency_transitions": transitions, "notifications": notifications, "budget_reservations": budgets, "scheduler_learning_samples": learning, "interference_profiles": profiles, "performance_profiles": performanceProfiles, "transition_plans": transitionPlans, "node_commands": nodeCommands, "accelerator_reservations": jsonSlice(acceleratorReservations), "incidents": incidents, "incident_counts": incidentCounts, "queue_order": s.workloads.QueueOrder()})
 }
 
 const (

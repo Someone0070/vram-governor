@@ -6,7 +6,7 @@ import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTarget
 import { describeJob, interrupted, JobTable, plainBlocker, typicalByModel } from "./jobs";
 import { CalibrationActivity, type ActiveCalibrations } from "./calibration";
 import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
-import type { CloudProvider, FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target } from "./types";
+import type { CloudProvider, FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target, Workload } from "./types";
 import { PowerChip } from "./power";
 import { FleetPage } from "./fleet";
 import { AddRigCard } from "./setup";
@@ -64,7 +64,9 @@ function attentionItems(data:Overview,now:number):Attention[]{
 function FarmPage({data,plugs,typical,calibrations,now,go,cloudProviders}:{data:Overview;plugs:SmartPlug[];typical:ReturnType<typeof typicalByModel>;calibrations:ActiveCalibrations;now:number;go:(h:string)=>void;cloudProviders:CloudProvider[]}){
   const gpus=data.nodes.flatMap(n=>n.accelerators),online=data.nodes.filter(n=>n.observed.connectivity==="connected").flatMap(n=>n.accelerators).length;
   const live=new Map(data.nodes.map(n=>[n.id,rigLiveTPS(n,data,typical,now)]));
-  const active=data.workloads.filter(j=>j.status==="running"||waitingStatuses.has(j.status)).sort((a,b)=>(a.status==="running"?0:1)-(b.status==="running"?0:1)||new Date(a.created_at).getTime()-new Date(b.created_at).getTime());
+  // waiting jobs in the scheduler's dispatch order (grouped by model), not arrival order
+  const place=(j:Workload)=>data.queue_order?.[j.request.id]??Number.MAX_SAFE_INTEGER;
+  const active=data.workloads.filter(j=>j.status==="running"||waitingStatuses.has(j.status)).sort((a,b)=>(a.status==="running"?0:1)-(b.status==="running"?0:1)||place(a)-place(b)||new Date(a.created_at).getTime()-new Date(b.created_at).getTime());
   const attention=attentionItems(data,now);
   const wall=sum(plugs.filter(p=>p.reachable).map(p=>p.active_power_w||0));
   return <>
