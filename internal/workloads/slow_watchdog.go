@@ -96,7 +96,8 @@ func (m *Manager) checkSlowTargets(ctx context.Context, now time.Time) {
 	}
 	var fire []string
 	for targetID, jobs := range byTarget {
-		if now.Sub(w.lastFired[targetID]) < slowWatchdogCooldown || !slowTarget(m.targetByID(targetID), jobs) {
+		target := m.targetByID(targetID)
+		if now.Sub(w.lastFired[targetID]) < slowWatchdogCooldown || !m.slowTargetAtConcurrency(target, jobs, now) {
 			continue
 		}
 		w.lastFired[targetID] = now
@@ -106,6 +107,59 @@ func (m *Manager) checkSlowTargets(ctx context.Context, now time.Time) {
 	for _, targetID := range fire {
 		m.reloadSlowTarget(ctx, m.targetByID(targetID), byTarget[targetID])
 	}
+}
+
+// slowTargetAtConcurrency compares both each writer and the route aggregate
+// with calibration for this number of writers. The throughput governor stores
+// aggregate tok/s by concurrency; model-pool DecodeTPS is the single-stream
+// fallback when no curve point is available.
+func (m *Manager) slowTargetAtConcurrency(target Target, jobs []slowJob, now time.Time) bool {
+	if target.ID == "" || len(jobs) == 0 {
+		return false
+	}
+	if jobs[0].workload == nil || jobs[0].workload.Plan == nil {
+		return false
+	}
+	model := jobs[0].workload.Plan.Model
+	pool, ok := target.ModelPools[model]
+	if !ok || pool.DecodeTPS <= 0 {
+		return false
+	}
+	var aggregate float64
+	for _, job := range jobs {
+		if job.workload == nil || job.workload.Plan == nil || job.workload.Plan.Model != model || job.measured < slowWatchdogWindow {
+			return false
+		}
+		aggregate += job.rate
+	}
+	concurrency := len(jobs)
+	calibratedAggregate := 0.0
+	m.parkWatch.mu.Lock()
+	curve := m.parkWatch.curves[target.ID][concurrency]
+	if curve != nil && curve.model == model && curve.count > 0 && now.Sub(curve.last) < curveStale {
+		calibratedAggregate = curve.mean
+	}
+	m.parkWatch.mu.Unlock()
+	if calibratedAggregate <= 0 {
+		capacity := pool.Slots
+		if capacity <= 0 && target.Slots > 0 {
+			capacity = target.Slots
+		}
+		if capacity <= 0 || capacity > concurrency {
+			capacity = concurrency
+		}
+		calibratedAggregate = pool.DecodeTPS * float64(capacity)
+	}
+	if aggregate >= calibratedAggregate*slowWatchdogRatio {
+		return false
+	}
+	perJobThreshold := calibratedAggregate / float64(concurrency) * slowWatchdogRatio
+	for _, job := range jobs {
+		if job.rate >= perJobThreshold {
+			return false
+		}
+	}
+	return true
 }
 
 // slowTarget reports whether every writing job on target has been measured

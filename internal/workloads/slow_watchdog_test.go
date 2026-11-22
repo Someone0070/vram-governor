@@ -25,3 +25,24 @@ func TestSlowTargetNeedsEveryWriterFarBelowCalibration(t *testing.T) {
 		t.Fatal("without a calibrated speed there is nothing to compare")
 	}
 }
+
+func TestSlowWatchdogConcurrencyAware(t *testing.T) {
+	manager := &Manager{}
+	target := Target{ID: "gpu", Slots: 4, ModelPools: map[string]ModelPool{"m": {Slots: 4, DecodeTPS: 25}}}
+	jobs := func(rates ...float64) []slowJob {
+		result := make([]slowJob, len(rates))
+		for i, rate := range rates {
+			result[i] = slowJob{workload: &domain.Workload{Plan: &domain.ExecutionPlan{Model: "m"}}, rate: rate, measured: 4 * time.Minute}
+		}
+		return result
+	}
+	if manager.slowTargetAtConcurrency(target, jobs(5, 5, 5, 5), time.Now()) {
+		t.Fatal("four jobs at 0.2 of single-stream speed should not look slow")
+	}
+	if !manager.slowTargetAtConcurrency(target, jobs(1.25), time.Now()) {
+		t.Fatal("one job at 0.05 of single-stream speed should look slow")
+	}
+	if !manager.slowTargetAtConcurrency(target, jobs(0.5, 0.5, 0.5, 0.5), time.Now()) {
+		t.Fatal("four jobs at 0.02 of single-stream speed should look slow")
+	}
+}

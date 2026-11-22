@@ -218,6 +218,39 @@ func sseBlockHasDone(block []byte) bool {
 	return false
 }
 
+func sseBlockBackendError(block []byte, targetID string) *BackendError {
+	for _, line := range bytes.Split(block, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		data, ok := bytes.CutPrefix(trimmed, []byte("data:"))
+		if !ok {
+			continue
+		}
+		data = bytes.TrimSpace(data)
+		var event struct {
+			Error struct {
+				Code    json.RawMessage `json:"code"`
+				Message string          `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(data, &event) != nil || event.Error.Message == "" {
+			continue
+		}
+		status := 0
+		if len(event.Error.Code) > 0 {
+			_ = json.Unmarshal(event.Error.Code, &status)
+			if status == 0 {
+				var code string
+				if json.Unmarshal(event.Error.Code, &code) == nil {
+					status, _ = strconv.Atoi(code)
+				}
+			}
+		}
+		message := event.Error.Message
+		return &BackendError{TargetID: targetID, Status: status, Message: message, Retryable: status >= 500 || strings.Contains(message, "Context size has been exceeded")}
+	}
+	return nil
+}
+
 func (s *streamSSEState) stripAssistantPrefix(block []byte) []byte {
 	if len(s.assistantRemaining) == 0 {
 		return block
@@ -396,6 +429,10 @@ func consumeSSEStream(reader *bufio.Reader, state *streamSSEState, emit func([]b
 		if len(block) == 0 {
 			return false, nil
 		}
+		if backendErr := sseBlockBackendError(block, ""); backendErr != nil {
+			block = nil
+			return false, backendErr
+		}
 		out, terminal := state.process(block)
 		block = nil
 		if len(out) > 0 {
@@ -434,7 +471,7 @@ func consumeSSEStream(reader *bufio.Reader, state *streamSSEState, emit func([]b
 			if state.done {
 				return true, nil
 			}
-			return false, fmt.Errorf("stream ended before terminal data: [DONE]: %w", io.ErrUnexpectedEOF)
+			return false, &BackendError{Retryable: true, Message: fmt.Sprintf("stream ended before terminal data: [DONE]: %v", io.ErrUnexpectedEOF), Cause: io.ErrUnexpectedEOF}
 		}
 	}
 }
@@ -1152,6 +1189,10 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 		}
 	})
 	if streamErr != nil {
+		var backendErr *BackendError
+		if errors.As(streamErr, &backendErr) && backendErr.TargetID == "" {
+			backendErr.TargetID = target.ID
+		}
 		return handle, streamErr
 	}
 	if !done {
