@@ -1,7 +1,8 @@
 import React from "react";
-import { usePoll } from "./common";
-import { clock, gpuIndex, gpuName, tps } from "./helpers";
-import type { FleetNode } from "./types";
+import { api, ConfirmDialog, usePoll } from "./common";
+import { clock, gpuIndex, gpuName, routeName, targetGPUs, tps, when } from "./helpers";
+import { plain } from "./power";
+import type { Accelerator, AcceleratorModelsDetail, FleetNode, Overview } from "./types";
 
 // Calibration runs as the node agent reports them (GET /admin/api/nodes/{id}/calibrations).
 // Older agents and half-written progress files leave fields out, so every field is optional.
@@ -223,20 +224,213 @@ function ModelRowView({group,node}:{group:ModelGroup;node:FleetNode}){
 
 /** Rig tab: every model with a measured speed on this rig, one row per model expanding
  * to the cards that measured it, each expanding to its speed graph. */
-export function CalibrationTab({node,now}:{node:FleetNode;now:number}){
+export function CalibrationTab({node,data:overview,now}:{node:FleetNode;data:Overview;now:number}){
   const path=`/admin/api/nodes/${encodeURIComponent(node.id)}/calibrations`;
   // Every 5 s while a run is active, every 30 s otherwise.
   const [fast,setFast]=React.useState(false);
   const {data,error}=usePoll<CalResponse>(path,{active:null,history:[]},fast?5000:30000);
   React.useEffect(()=>setFast(Boolean(data.active)),[data.active]);
+  // Editable runs: every 3 s while one is active, every 15 s otherwise.
+  const [runsFast,setRunsFast]=React.useState(false);
+  const runs=usePoll<RunsResponse>(`/admin/api/calibration-runs?node_id=${encodeURIComponent(node.id)}`,{active:null,history:[]},runsFast?3000:15000);
+  React.useEffect(()=>setRunsFast(Boolean(runs.data.active)),[runs.data.active]);
   const active=data.active||null;
   const history=(data.history||[]).filter(r=>r&&r.run_id!==active?.run_id);
   const groups=measuredGroups(active,history);
   return <>
     {error&&<p className="c-bad banner">{error==="calibration history unavailable"?"Calibration history is not available: the controller has no history store.":error}</p>}
+    {runs.error&&<p className="c-bad banner">Calibration runs are not available: {plainRun(runs.error)}</p>}
+    <CalibrationRunCard node={node} data={overview} active={runs.data.active||null} refresh={runs.refresh} setFast={setRunsFast} now={now}/>
+    <RunHistory history={(runs.data.history||[]).filter(Boolean)} node={node}/>
     <section className="c-card"><div className="c-card-h"><h2>Calibration</h2><span className="c-sub">measured speed per model on this rig</span></div>
       {groups.length?<div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model</th><th>Summary</th><th></th></tr></thead><tbody>
         {groups.map(group=><ModelRowView group={group} node={node} key={group.model}/>)}
       </tbody></table></div>:<div className="c-empty">No measured models yet on {node.name}. Runs start at the next idle window, or when started by hand.</div>}</section>
   </>;
+}
+
+// ---- Editable calibration runs (POST/GET/DELETE /admin/api/calibration-runs) ----
+
+type RunsResponse={active?:CalRun|null;history?:CalRun[]|null};
+const runOutcomes:Record<string,[string,string]>={running:["Running","p-wait"],succeeded:["Finished","p-run"],failed:["Failed","p-fail"],cancelled:["Cancelled","p-idle"]};
+const outcomeOf=(run:CalRun)=>runOutcomes[run.outcome||""]||[run.outcome?run.outcome.replaceAll("_"," "):"Unknown","p-idle"];
+const runReasons:[string,string][]=[
+  ["already has an active calibration run","This rig already has a calibration run in progress. Wait for it to finish or cancel it first."],
+  ["reserved for mining","A chosen card is reserved for mining. Release its reservation on Power & control, or leave it out."],
+  ["reserved for comfy","A chosen card is reserved for ComfyUI. Release its reservation on Power & control, or leave it out."],
+  ["node is not connected","The rig is not connected to the controller."],
+  ["model is not offered by node","A chosen model is not offered by this rig's language model routes right now."],
+  ["does not belong to node","A chosen card is no longer on this rig. Reload the page."],
+  ["active calibration run not found","The run already ended."],
+  ["reservation status is unavailable","The controller cannot read card reservations right now. Try again shortly."],
+  ["advertisements are unavailable","The controller does not know this rig's models yet. Try again shortly."],
+  ["command signing is not configured","The controller cannot send commands to rigs: command signing is not set up in the controller config."],
+  ["idempotency key","This request was already sent with different settings. Close the dialog and try again."],
+];
+const plainRun=(text:string)=>runReasons.find(([k])=>text.toLowerCase().includes(k))?.[1]||plain(text);
+const cardLabel=(g:Accelerator)=>`gpu${gpuIndex(g)} · ${gpuName(g.model)}`;
+const plural=(n:number,noun:string)=>`${n} ${noun}${n===1?"":"s"}`;
+const isLLM=(adapter:string)=>["llama","llamacpp","llm"].includes(adapter.toLowerCase());
+
+/** An editable list of whole numbers: each value is a chip (click removes it), plus an add field. */
+function NumberList({values,onChange,min,max,limit,label}:{values:number[];onChange:(v:number[])=>void;min:number;max:number;limit:number;label:string}){
+  const [draft,setDraft]=React.useState("");
+  const n=Number(draft),valid=draft.trim()!==""&&Number.isInteger(n)&&n>=min&&n<=max&&!values.includes(n)&&values.length<limit;
+  const add=()=>{if(!valid)return;onChange([...values,n].sort((a,b)=>a-b));setDraft("")};
+  return <div className="c-run-opts">
+    {values.map(v=><button type="button" className="c-chip c-mchip on" key={v} title="Remove" aria-label={`Remove ${v}`} onClick={()=>onChange(values.filter(x=>x!==v))}>{v} ×</button>)}
+    <input className="c-num" type="number" min={min} max={max} step={1} value={draft} disabled={values.length>=limit} aria-label={label} placeholder="add" onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();add()}}}/>
+    <button type="button" className="c-btn ghost" disabled={!valid} onClick={add}>Add</button>
+  </div>;
+}
+
+function Toggle({on,onChange,label}:{on:boolean;onChange:(v:boolean)=>void;label:string}){
+  return <button type="button" className={`c-toggle ${on?"":"off"}`} aria-pressed={on} aria-label={label} onClick={()=>onChange(!on)}>{on?"On":"Off"}<i/></button>;
+}
+
+const RunRow=({title,note,children}:{title:string;note:string;children:React.ReactNode})=><div className="c-run-row"><div><b>{title}</b><p>{note}</p></div>{children}</div>;
+
+/** One row per model of the active run: phase, progress and the live numbers, with the
+ * speed curve of the model being measured right now. */
+function ActiveRunView({run,node,now}:{run:CalRun;node:FleetNode;now:number}){
+  const models=run.models||[],current=currentModel(run);
+  return <>
+    <CalibrationRow run={run} node={node} now={now}/>
+    {models.length>0&&<div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model</th><th>Phase</th><th>Speed now</th></tr></thead><tbody>
+      {models.map((m,i)=>{const [label,tone]=phaseOf(m),working=m.phase==="loading"||m.phase==="benchmark";const tokS=num(m.result?.tok_s);
+        return <React.Fragment key={`${m.model}-${i}`}>
+          <tr><td><b>{m.model||"model not reported"}</b></td>
+            <td><span className={`c-pill ${tone}`}>{label}</span>{working&&<div className="c-bar"><i className="a" style={{width:`${Math.max(0,Math.min(100,m.progress||0))}%`}}/></div>}</td>
+            <td>{working?<LiveNumbers m={m}/>:tokS!==undefined?<span className="c-tps">{rate(tokS)}</span>:<span className="c-mono">–</span>}</td></tr>
+          {m===current&&working&&livePointsOf(m).length>0&&<tr className="c-expand"><td colSpan={3}><SpeedCurve m={m} hi="latest"/></td></tr>}
+        </React.Fragment>})}
+    </tbody></table></div>}
+  </>;
+}
+
+const summaryOf=(run:CalRun)=>{
+  const counts=new Map<string,number>();
+  for(const m of run.models||[]){const label=phaseOf(m)[0].toLowerCase();counts.set(label,(counts.get(label)||0)+1)}
+  return [...counts.entries()].map(([label,n])=>`${n} ${label}`).join(" · ")||"no models reported";
+};
+
+/** "New calibration run": the form while the rig is free, the live run with a cancel while one runs. */
+function CalibrationRunCard({node,data,active,refresh,setFast,now}:{node:FleetNode;data:Overview;active:CalRun|null;refresh:()=>void;setFast:(v:boolean)=>void;now:number}){
+  const reservation=(id:string)=>data.accelerator_reservations?.find(r=>r.accelerator_id===id)?.reserved_for||"none";
+  const blocked=(id:string)=>{const r=reservation(id);return r==="mining"||r==="comfy"};
+  const [offered,setOffered]=React.useState<Record<string,string[]>>({});
+  const ids=node.accelerators.map(a=>a.id).join(",");
+  React.useEffect(()=>{
+    let cancelled=false;
+    Promise.all(node.accelerators.map(g=>api<AcceleratorModelsDetail>(`/admin/api/accelerators/${encodeURIComponent(g.id)}/models`).then(d=>[g.id,d.offered||[]] as const).catch(()=>[g.id,[] as string[]] as const)))
+      .then(pairs=>{if(!cancelled)setOffered(Object.fromEntries(pairs))});
+    return ()=>{cancelled=true};
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[ids]);
+
+  const [cardSel,setCards]=React.useState<string[]>([]);
+  const [modelSel,setModels]=React.useState<string[]>([]);
+  const [prompts,setPrompts]=React.useState<number[]>([128,512,2048]);
+  const [output,setOutput]=React.useState("256");
+  const [slots,setSlots]=React.useState<number[]>([]);
+  const [speckv,setSpeckv]=React.useState(false);
+  const [kv,setKv]=React.useState<string[]>(["f16"]);
+  const [draft,setDraft]=React.useState(false);
+  const [budget,setBudget]=React.useState("30");
+  const [apply,setApply]=React.useState(false);
+  const [pending,setPending]=React.useState<{kind:"start"|"cancel";key:string}|null>(null);
+  const [busy,setBusy]=React.useState(false),[error,setError]=React.useState("");
+  const [cancelling,setCancelling]=React.useState("");
+
+  // A card reserved after it was ticked drops out; so do models no chosen card offers any more.
+  const cards=cardSel.filter(id=>node.accelerators.some(a=>a.id===id)&&!blocked(id));
+  const modelChoices=[...new Set(cards.flatMap(id=>offered[id]||[]))].sort();
+  const models=modelSel.filter(m=>modelChoices.includes(m));
+  const outTokens=Number(output),budgetMin=Number(budget);
+  const problem=!cards.length?"Choose at least one card.":!models.length?"Choose at least one model.":models.length>8?"Choose at most 8 models.":!prompts.length?"Add at least one prompt size.":!(Number.isInteger(outTokens)&&outTokens>=1&&outTokens<=32768)?"Output tokens must be a whole number from 1 to 32768.":!kv.length?"Choose at least one KV cache type.":!(Number.isInteger(budgetMin)&&budgetMin>=1&&budgetMin<=240)?"Budget must be 1 to 240 minutes.":"";
+  const toggle=(list:string[],set:(v:string[])=>void,v:string)=>set(list.includes(v)?list.filter(x=>x!==v):[...list,v]);
+
+  const label=(id:string)=>{const g=node.accelerators.find(a=>a.id===id);return g?cardLabel(g):id};
+  const routes=data.targets.filter(t=>isLLM(t.adapter)&&targetGPUs(t).some(id=>cards.includes(id)));
+  const running=data.workloads.filter(w=>w.status==="running"&&routes.some(t=>t.id===w.plan?.target_id));
+
+  async function start(){
+    if(!pending)return;setBusy(true);setError("");
+    const body={node_id:node.id,accelerator_ids:cards,models,prompt_tokens:prompts,output_tokens:outTokens,slots,speckv,kv_types:kv,draft,budget_seconds:budgetMin*60,apply};
+    try{await api(`/admin/api/calibration-runs`,{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":pending.key},body:JSON.stringify(body)});setPending(null);setFast(true);refresh()}
+    catch(e){setError(plainRun((e as Error).message))}finally{setBusy(false)}
+  }
+  async function cancel(){
+    if(!pending||!active?.run_id)return;setBusy(true);setError("");
+    try{await api(`/admin/api/calibration-runs/${encodeURIComponent(active.run_id)}`,{method:"DELETE",headers:{"Idempotency-Key":pending.key}});setCancelling(active.run_id);setPending(null);refresh()}
+    catch(e){setError(plainRun((e as Error).message))}finally{setBusy(false)}
+  }
+  const close=()=>{setPending(null);setError("")};
+
+  if(active){
+    const stopping=cancelling===active.run_id;
+    return <section className="c-card"><div className="c-card-h"><h2>Calibration run</h2><span className="c-pill p-wait">{stopping?"Cancelling":"Running"}</span></div>
+      <ActiveRunView run={active} node={node} now={now}/>
+      <div className="c-ctl-row"><div><b>Cancel run</b><p>Stops measuring now. Routes and miners on these cards restart; finished models keep their results.</p></div>
+        <button className="c-btn danger" disabled={stopping} onClick={()=>{setError("");setPending({kind:"cancel",key:crypto.randomUUID()})}}>{stopping?"Cancelling…":"Cancel run"}</button></div>
+      {pending?.kind==="cancel"&&<ConfirmDialog title={`Cancel the calibration run on ${node.name}?`} confirmLabel="Cancel run" danger busy={busy} error={error} onConfirm={()=>void cancel()} onCancel={close}>
+        <p><b>Measuring stops now. Models not finished yet get no result.</b></p>
+        <p>The routes on {cardsText((active.cards||[]).map(label))} restart and their miners resume.</p>
+      </ConfirmDialog>}
+    </section>;
+  }
+
+  return <section className="c-card"><div className="c-card-h"><h2>New calibration run</h2><span className="c-sub">choose cards, models and sizes · nothing stops until you start</span></div>
+    <RunRow title="Cards" note="The chosen cards' language model routes stop while the run measures them.">
+      <div className="c-run-opts">{node.accelerators.map(g=>{const r=reservation(g.id),off=r==="mining"||r==="comfy";
+        return <label className={`c-pick${off?" off":""}`} key={g.id}><input type="checkbox" checked={!off&&cards.includes(g.id)} disabled={off} onChange={()=>toggle(cardSel,setCards,g.id)}/>{cardLabel(g)}{off&&<span className="c-sub">reserved for {r==="mining"?"mining":"ComfyUI"}</span>}</label>})}
+        {!node.accelerators.length&&<span className="c-sub">No GPUs reported.</span>}</div>
+    </RunRow>
+    <RunRow title="Models" note="Models the chosen cards offer. Up to 8 per run.">
+      {modelChoices.length?<div className="c-run-opts">{modelChoices.map(m=><button type="button" className={`c-chip c-mchip${models.includes(m)?" on":""}`} key={m} aria-pressed={models.includes(m)} onClick={()=>toggle(modelSel,setModels,m)}>{m}</button>)}</div>
+        :<span className="c-sub">{cards.length?"The chosen cards offer no models.":"Choose a card to see its models."}</span>}
+    </RunRow>
+    <RunRow title="Request sizes" note="Prompt tokens per request, one measurement each (up to 16), and output tokens per request.">
+      <NumberList values={prompts} onChange={setPrompts} min={1} max={131072} limit={16} label="Add a prompt size in tokens"/>
+      <div className="c-run-opts"><span className="c-lbl">Output tokens</span><input className="c-num" type="number" min={1} max={32768} step={1} value={output} aria-label="Output tokens" onChange={e=>setOutput(e.target.value)}/></div>
+    </RunRow>
+    <RunRow title="Slots" note={slots.length?"Parallel request counts to measure.":"Empty: calibration decides which parallel request counts to measure."}>
+      <NumberList values={slots} onChange={setSlots} min={1} max={128} limit={32} label="Add a slot count"/>
+    </RunRow>
+    <RunRow title="Speed options" note="Extra probes make the run longer.">
+      <div className="c-run-opts">
+        <span className="c-run-opts"><span className="c-lbl">Speculative and KV probes</span><Toggle on={speckv} onChange={setSpeckv} label="Speculative and KV probes"/></span>
+        <span className="c-run-opts"><span className="c-lbl">Draft model</span><Toggle on={draft} onChange={setDraft} label="Allow a draft model"/></span>
+        <span className="c-run-opts"><span className="c-lbl">KV cache</span>{["f16","q8_0"].map(t=><label className="c-pick" key={t}><input type="checkbox" checked={kv.includes(t)} onChange={()=>toggle(kv,setKv,t)}/>{t==="f16"?"F16":"Q8_0"}</label>)}</span>
+      </div>
+    </RunRow>
+    <RunRow title="Budget" note="The run stops at this time limit, finished or not.">
+      <div className="c-run-opts"><input className="c-num" type="number" min={1} max={240} step={1} value={budget} aria-label="Budget in minutes" onChange={e=>setBudget(e.target.value)}/><span className="c-sub">min (up to 240)</span></div>
+    </RunRow>
+    <RunRow title="Results" note={apply?"Measured slots and speeds replace this rig's placement for these models.":"Results are kept for review only; placement does not change."}>
+      <div className="c-seg" role="group" aria-label="What to do with results">{([[false,"Measure only"],[true,"Write to placement"]] as const).map(([v,l])=><button type="button" key={l} className={apply===v?"on":""} aria-pressed={apply===v} onClick={()=>setApply(v)}>{l}</button>)}</div>
+    </RunRow>
+    <div className="c-ctl-row"><div><b>Start run</b><p>{problem||`${plural(models.length,"model")} on ${plural(cards.length,"card")} · up to ${budgetMin} min.`}</p></div>
+      <button className="c-btn" disabled={Boolean(problem)} onClick={()=>{setError("");setPending({kind:"start",key:crypto.randomUUID()})}}>Start run</button></div>
+    {pending?.kind==="start"&&<ConfirmDialog title={`Start calibration on ${cards.map(label).join(", ")}?`} confirmLabel="Start run" danger={running.length>0} busy={busy} error={error} onConfirm={()=>void start()} onCancel={close}>
+      <p><b>The language model routes on these cards stop for up to {budgetMin} min while {plural(models.length,"model")} {models.length===1?"is":"are"} measured, then restart.</b></p>
+      <p>Routes that stop: {routes.map(t=>routeName(t,node)).join(", ")||"none"}. New jobs wait for these cards until the run ends.</p>
+      <p><b>{plural(running.length,"running job")}</b> on those routes{running.length?" will be interrupted.":"."}</p>
+      <p>Miners on these cards pause card by card and resume as soon as that card finishes.</p>
+      <p>{apply?"Results replace this rig's placement for these models.":"Results are kept for review only; placement does not change."}</p>
+    </ConfirmDialog>}
+  </section>;
+}
+
+/** Finished runs started from the form, newest first. */
+function RunHistory({history,node}:{history:CalRun[];node:FleetNode}){
+  if(!history.length)return null;
+  const label=(id:string)=>{const g=node.accelerators.find(a=>a.id===id);return g?cardLabel(g):id};
+  return <section className="c-card"><div className="c-card-h"><h2>Last runs</h2><span className="c-sub">runs started here · newest first</span></div>
+    {[...history].reverse().map((run,i)=>{const [text,tone]=outcomeOf(run),took=run.finished_at?since(run.started_at,new Date(run.finished_at).getTime()):undefined;
+      return <div className="c-attn" key={run.run_id||i}><span className={`c-pill ${tone}`}>{text}</span>
+        <span>{run.started_at?when(run.started_at):"start not reported"} · {cardsText((run.cards||[]).map(label))}
+          <div className="c-step">{summaryOf(run)} · took {took!==undefined?clock(took):"–"}</div>
+          {run.error&&<div className="c-step bad">{plain(run.error)}</div>}</span><span/></div>})}
+  </section>;
 }

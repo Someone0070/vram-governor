@@ -229,7 +229,7 @@ export function RigPage({node,data,plug,tab,typical,calibration,now,refresh,go}:
     {tab==="logs"&&<LogsTab node={node} data={data}/>}
     {tab==="hardware"&&<HardwareTab node={node}/>}
     {tab==="power"&&<PowerTab node={node} data={data} plug={plug} now={now} refresh={refresh}/>}
-    {tab==="calibration"&&<CalibrationTab node={node} now={now} key={node.id}/>}
+    {tab==="calibration"&&<CalibrationTab node={node} data={data} now={now} key={node.id}/>}
     {tab==="setup"&&<SetupTab node={node} data={data} key={node.id}/>}
   </>;
 }
