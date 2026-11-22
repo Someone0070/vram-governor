@@ -65,6 +65,56 @@ type simpleLLMState struct {
 	routes  map[string]*simpleLLMRouteState
 	running map[string]simpleLLMAssignment
 	parked  map[string]simpleLLMAssignment
+	// outputs holds recent finished output lengths per model. Admission
+	// reserves their 90th percentile for every job so a card only takes the
+	// jobs its context pool can hold to the end (no over-admission).
+	outputs map[string][]int
+}
+
+const (
+	simpleLLMOutputSamples  = 64
+	simpleLLMDefaultOutput  = 2048 // reservation until a model has history
+	simpleLLMMinOutputGuess = 256
+)
+
+func (s *simpleLLMState) expectedOutputLocked(model string, maxOutput int) int {
+	expected := simpleLLMDefaultOutput
+	if samples := s.outputs[model]; len(samples) >= 8 {
+		sorted := append([]int(nil), samples...)
+		sort.Ints(sorted)
+		expected = sorted[len(sorted)*9/10]
+	}
+	expected = max(expected, simpleLLMMinOutputGuess)
+	if maxOutput > 0 {
+		expected = min(expected, maxOutput)
+	}
+	return expected
+}
+
+func (s *simpleLLMState) recordOutputLocked(model string, tokens int) {
+	if model == "" || tokens <= 0 {
+		return
+	}
+	if s.outputs == nil {
+		s.outputs = make(map[string][]int)
+	}
+	samples := append(s.outputs[model], tokens)
+	if len(samples) > simpleLLMOutputSamples {
+		samples = samples[len(samples)-simpleLLMOutputSamples:]
+	}
+	s.outputs[model] = samples
+}
+
+// reservedTokensLocked is what a route's running jobs will hold by the time
+// they finish: what they use now, or prompt plus expected output if more.
+func (s *simpleLLMState) reservedTokensLocked(routeID string) int {
+	total := 0
+	for _, a := range s.running {
+		if a.routeID == routeID {
+			total += max(a.usedTokens, a.promptTokens+s.expectedOutputLocked(a.model, a.maxOutput))
+		}
+	}
+	return total
 }
 
 func newSimpleLLMState() simpleLLMState {
@@ -340,9 +390,12 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 			state.usedSlots = make(map[int]string)
 		}
 		pool, pooled := modelPool(candidate.target, req.Model)
-		if pooled && state.currentModel == req.Model {
-			growth := m.simpleLLMGrowth(candidate.target.ID, pool, state.inFlight)
-			if state.contextTokens+promptTokens+growth > pool.PoolTokens {
+		// Take a job only if it fits to the end beside the running ones; a
+		// lone job always gets the card. A freed slot refills on the release
+		// signal, with no parking and no hold.
+		if pooled && state.currentModel == req.Model && state.inFlight > 0 {
+			need := promptTokens + m.simpleLLM.expectedOutputLocked(req.Model, req.OutputTokens)
+			if m.simpleLLM.reservedTokensLocked(candidate.target.ID)+need > pool.PoolTokens {
 				continue
 			}
 		}
@@ -465,6 +518,9 @@ func (m *Manager) simpleLLMRelease(id string) {
 	assignment, exists := m.simpleLLM.running[id]
 	if exists {
 		delete(m.simpleLLM.running, id)
+		if !assignment.paused {
+			m.simpleLLM.recordOutputLocked(assignment.model, int(assignment.outputTokens))
+		}
 		if state := m.simpleLLM.routes[assignment.routeID]; state != nil {
 			state.inFlight = max(0, state.inFlight-1)
 			state.contextTokens = max(0, state.contextTokens-assignment.usedTokens)
