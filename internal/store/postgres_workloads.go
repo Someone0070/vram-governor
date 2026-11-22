@@ -2613,12 +2613,16 @@ func (p *PostgresWorkloadStore) ListIncidents(ctx context.Context, ownerID strin
 }
 
 // Controller scans exclude historical rows before decoding their payloads.
+// The budget clause is written exactly as workloads_budget_flag_idx (0047) indexes
+// it. As a bare OR it was flattened into the status OR and estimated at every row
+// (missing keys made it NULL), so after a cold restart each admission pass
+// scanned the whole 10 GB table: 25 s+ per pass, GPUs idle (2026-11-21).
 func (p *PostgresWorkloadStore) ListControllerWorkloads(ctx context.Context) ([]*domain.Workload, error) {
-	return p.listFilteredWorkloads(ctx, `SELECT body FROM workloads WHERE (status IN ('queued', 'waiting', 'pending_approval', 'running') OR (COALESCE(body->>'budget_cleanup_token', '') <> '' OR body->>'budget_settlement_pending' = 'true')) ORDER BY created_at`)
+	return p.listFilteredWorkloads(ctx, `SELECT body FROM workloads WHERE (status IN ('queued', 'waiting', 'pending_approval', 'running') OR ((COALESCE(body->>'budget_cleanup_token', '') <> '' OR COALESCE(body->>'budget_settlement_pending', '') = 'true') IS TRUE)) ORDER BY created_at`)
 }
 
 func (p *PostgresWorkloadStore) ListBudgetIntentWorkloads(ctx context.Context) ([]*domain.Workload, error) {
-	return p.listFilteredWorkloads(ctx, `SELECT body FROM workloads WHERE (COALESCE(body->>'budget_cleanup_token', '') <> '' OR body->>'budget_settlement_pending' = 'true') ORDER BY created_at`)
+	return p.listFilteredWorkloads(ctx, `SELECT body FROM workloads WHERE ((COALESCE(body->>'budget_cleanup_token', '') <> '' OR COALESCE(body->>'budget_settlement_pending', '') = 'true') IS TRUE) ORDER BY created_at`)
 }
 
 func (p *PostgresWorkloadStore) listFilteredWorkloads(ctx context.Context, query string, args ...any) ([]*domain.Workload, error) {

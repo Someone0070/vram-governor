@@ -435,3 +435,29 @@ func TestSimpleSchedulerSkipsReservedCards(t *testing.T) {
 		}
 	}
 }
+
+// Dynamic reservation: once a model's real outputs are known, a job reserves its
+// prompt plus 1.25x their p95, not its declared max_tokens (2026-11-21).
+func TestSimpleLLMReservationLearnsRealOutputs(t *testing.T) {
+	m := &Manager{simpleLLM: newSimpleLLMState()}
+	req := Requirements{Model: "qwen", ContextTokens: 6000 + 8000, OutputTokens: 8000}
+	if got := m.simpleLLMReservedTokens(req); got != 14000 {
+		t.Fatalf("no history: reserve the declared total, got %d", got)
+	}
+	for i := 0; i < simpleLLMOutputMinSeen; i++ {
+		m.simpleLLMNoteOutput("qwen", int64(800+i*10)) // 800..990
+	}
+	got := m.simpleLLMReservedTokens(req)
+	if got < 6000+990 || got > 6000+1300 {
+		t.Fatalf("learned: want prompt + ~1.25x p95 output (~7240), got %d", got)
+	}
+	for i := 0; i < simpleLLMOutputWindow; i++ {
+		m.simpleLLMNoteOutput("qwen", 20000)
+	}
+	if got := m.simpleLLMReservedTokens(req); got != 14000 {
+		t.Fatalf("never more than declared: got %d", got)
+	}
+	if got := m.simpleLLMReservedTokens(Requirements{Model: "other", ContextTokens: 9000, OutputTokens: 4000}); got != 9000 {
+		t.Fatalf("other models keep their declared budget: got %d", got)
+	}
+}

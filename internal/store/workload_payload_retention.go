@@ -263,8 +263,14 @@ func (p *PostgresWorkloadStore) PrunePlannerDecisions(ctx context.Context, cutof
 		SELECT d.id FROM planner_decisions d
 		WHERE d.at < $1 AND d.actual_finished_at IS NOT NULL
 		  AND NOT EXISTS (SELECT 1 FROM newest n WHERE n.id=d.id)
+		  AND NOT EXISTS (SELECT 1 FROM planner_actions a WHERE a.plan_id=d.id AND a.state NOT IN ('succeeded','rolled_back','abandoned'))
 		ORDER BY d.at,d.id LIMIT $2
 		FOR UPDATE SKIP LOCKED
+	), finished_actions AS (
+		-- A decision's finished actions go with it: they referenced it (FK
+		-- planner_actions_plan_id_fkey), so every prune failed and the table
+		-- grew to 3 GB (2026-11-21). The FK is checked at statement end.
+		DELETE FROM planner_actions a USING candidates c WHERE a.plan_id=c.id
 	) DELETE FROM planner_decisions d USING candidates c WHERE d.id=c.id`, cutoff, limit)
 	if err != nil {
 		return 0, err

@@ -40,10 +40,54 @@ type simpleLLMState struct {
 	mu      sync.Mutex
 	routes  map[string]*simpleLLMRouteState
 	running map[string]simpleLLMAssignment
+	outputs map[string][]int // model -> recent completion token counts (newest last)
 }
 
 func newSimpleLLMState() simpleLLMState {
-	return simpleLLMState{routes: make(map[string]*simpleLLMRouteState), running: make(map[string]simpleLLMAssignment)}
+	return simpleLLMState{routes: make(map[string]*simpleLLMRouteState), running: make(map[string]simpleLLMAssignment), outputs: make(map[string][]int)}
+}
+
+// Dynamic reservation (2026-11-21, owner: "IT SHOULD BE DYNAMIC"): a job reserves
+// its prompt plus what this model's jobs really generate, not the client's
+// max_tokens. qwen jobs declaring max_tokens 8000 reserved ~14k tokens each, so
+// a 27k pool took one job at a time. An underestimate overflows into the
+// existing context-overflow retry instead of corrupting anything.
+const (
+	simpleLLMOutputWindow  = 200 // recent jobs per model
+	simpleLLMOutputMinSeen = 20  // below this, reserve the declared max_tokens
+	simpleLLMOutputFloor   = 256
+)
+
+// simpleLLMNoteOutput records how many tokens a finished job generated.
+func (m *Manager) simpleLLMNoteOutput(model string, completionTokens int64) {
+	if model == "" || completionTokens <= 0 {
+		return
+	}
+	m.simpleLLM.mu.Lock()
+	defer m.simpleLLM.mu.Unlock()
+	if m.simpleLLM.outputs == nil {
+		m.simpleLLM.outputs = make(map[string][]int)
+	}
+	seen := append(m.simpleLLM.outputs[model], int(completionTokens))
+	if len(seen) > simpleLLMOutputWindow {
+		seen = seen[len(seen)-simpleLLMOutputWindow:]
+	}
+	m.simpleLLM.outputs[model] = seen
+}
+
+// simpleLLMReservedTokens is what a request takes from a pool: its prompt plus
+// 1.25x the p95 of this model's recent outputs, never more than it declared.
+// Caller holds m.simpleLLM.mu.
+func (m *Manager) simpleLLMReservedTokens(req Requirements) int {
+	seen := m.simpleLLM.outputs[req.Model]
+	if req.OutputTokens <= 0 || len(seen) < simpleLLMOutputMinSeen {
+		return req.ContextTokens
+	}
+	sorted := append([]int(nil), seen...)
+	sort.Ints(sorted)
+	p95 := sorted[(len(sorted)*95)/100]
+	expected := min(req.OutputTokens, max(simpleLLMOutputFloor, p95*5/4))
+	return req.ContextTokens - req.OutputTokens + expected
 }
 
 // SetLLMScheduler changes only llama.cpp admission. Every other adapter keeps
@@ -269,6 +313,7 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 	if _, exists := m.simpleLLM.running[w.Request.ID]; exists {
 		return Target{}, 0, false
 	}
+	reserved := m.simpleLLMReservedTokens(req)
 	type ranked struct {
 		candidate simpleLLMCandidate
 		class     int
@@ -292,7 +337,7 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 			continue
 		}
 		pool, pooled := modelPool(candidate.target, req.Model)
-		if pooled && state.currentModel == req.Model && state.contextTokens+req.ContextTokens > pool.PoolTokens {
+		if pooled && state.currentModel == req.Model && state.contextTokens+reserved > pool.PoolTokens {
 			continue
 		}
 		class := 0
@@ -347,8 +392,8 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		state.reservedFor = ""
 	}
 	state.inFlight++
-	state.contextTokens += req.ContextTokens
-	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, contextTokens: req.ContextTokens}
+	state.contextTokens += reserved
+	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, contextTokens: reserved}
 	return chosen.target, chosen.slots, true
 }
 
@@ -660,6 +705,9 @@ func (m *Manager) executeSimpleLLM(ctx context.Context, id string, target Target
 			w.Status = domain.WorkloadSucceeded
 			w.Progress = 1
 			w.Execution = handle
+			if handle != nil && handle.Performance != nil && w.Plan != nil && !target.Cloud {
+				m.simpleLLMNoteOutput(w.Plan.Model, handle.Performance.CompletionTokens)
+			}
 			if err := m.settleCloud(context.WithoutCancel(ctx), w, target); err != nil {
 				m.finishSimpleLLMFailure(w, target, err)
 				return
