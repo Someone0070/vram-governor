@@ -82,6 +82,32 @@ def router_units(job):
     return sorted(set(units))
 
 
+def reject_reserved_cards(job, path=None):
+    path = path or os.environ.get("VRAM_CARD_RESERVATIONS_FILE", "/var/lib/vram-governor/card-reservations.json")
+    existed = os.path.exists(path) or os.path.exists(path + ".previous")
+    reservations = {}
+    loaded = False
+    for candidate in (path, path + ".previous"):
+        try:
+            with open(candidate, encoding="utf-8") as stream:
+                doc = json.load(stream)
+            if isinstance(doc.get("cards"), dict):
+                reservations = doc["cards"]
+                loaded = True
+                break
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError):
+            continue
+    if not loaded and existed:
+        raise RuntimeError("calibration refused: card reservation state exists but cannot be read")
+    for accelerator in job["accelerator_ids"]:
+        key = str(accelerator).rsplit("-", 1)[-1]
+        owner = str(reservations.get(key, "none")).strip().lower()
+        if owner not in ("", "none", "llm"):
+            raise RuntimeError(f"calibration refused: {key} is reserved for {owner}")
+
+
 def write_state(job, state, summary=None, error=None):
     os.makedirs(RUN_DIR, exist_ok=True)
     body = {"run_id": job["run_id"], "state": state, "summary": summary or []}
@@ -98,6 +124,7 @@ def write_state(job, state, summary=None, error=None):
 
 def run_job(job_path):
     job = parse_job(job_path)
+    reject_reserved_cards(job)
     os.makedirs(RUN_DIR, exist_ok=True)
     lock = open(LOCK, "a+")
     try:
@@ -162,6 +189,7 @@ def run_job(job_path):
 
 def start(job_path):
     job = parse_job(job_path)
+    reject_reserved_cards(job)
     os.makedirs(RUN_DIR, exist_ok=True)
     probe = open(LOCK, "a+")
     try:

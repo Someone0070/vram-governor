@@ -140,6 +140,38 @@ def selected_job_cards(cards, card_identity, job):
     return [(device, capacity) for device, capacity in cards
             if card_identity.get(device, "").replace("gpu", "") in selected]
 
+
+def reservation_snapshot(path=None):
+    path = path or os.environ.get("VRAM_CARD_RESERVATIONS_FILE", "/var/lib/vram-governor/card-reservations.json")
+    existed = os.path.exists(path) or os.path.exists(path + ".previous")
+    for candidate in (path, path + ".previous"):
+        try:
+            with open(candidate, encoding="utf-8") as stream:
+                doc = json.load(stream)
+            cards = doc.get("cards", {})
+            if isinstance(cards, dict):
+                return {str(key): str(value).strip().lower() for key, value in cards.items()}
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError):
+            continue
+    if existed:
+        raise RuntimeError("card reservation state exists but cannot be read")
+    return {}
+
+
+def filter_reserved_cards(cards, card_identity, reservations):
+    available = []
+    skipped = []
+    for device, capacity in cards:
+        identity = card_identity.get(device, "")
+        owner = reservations.get(identity, "none")
+        if owner not in ("", "none", "llm"):
+            skipped.append((identity or device, owner))
+            continue
+        available.append((device, capacity))
+    return available, skipped
+
 def calibration_output_path(job, default_path):
     if job and not job["apply"]:
         return os.path.join("/var/lib/vram-governor/calibration-runs", job["run_id"] + ".json")
@@ -1964,6 +1996,14 @@ def plan(missing_only, only, require_speckv=False):
     cards = P.devices()
     if len(cards) < 1:
         sys.exit("no GPUs found")
+    reservations = reservation_snapshot()
+    identities = P.device_identities(cards)
+    allowed_cards, skipped_cards = filter_reserved_cards(cards, identities, reservations)
+    for identity, owner in skipped_cards:
+        print(f"skipping {identity}: reserved for {owner}", flush=True)
+    cards = allowed_cards
+    if not cards:
+        sys.exit("no unreserved GPUs available for calibration")
     job_spec = globals().get("JOB_SPEC")
     if job_spec:
         cards = selected_job_cards(cards, P.device_identities(cards), job_spec)

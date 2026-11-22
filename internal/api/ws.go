@@ -207,7 +207,7 @@ func (connection *nodeConnection) write(ctx context.Context, envelope wsproto.En
 			connection.done = make(chan struct{})
 		}
 	})
-	if connection.conn == nil {
+	if connection.conn == nil && connection.writeHook == nil {
 		return fmt.Errorf("node websocket is unavailable")
 	}
 	select {
@@ -516,6 +516,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	go s.watchCardReservations(ctx, reg.NodeID, connection)
 	// Recovery may wait for command-status replies. Keep the websocket reader
 	// available and track the single registration pass through shutdown.
 	s.recoveryLifecycleMu.Lock()
@@ -582,7 +583,14 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 					if seconds <= 0 {
 						seconds = 3600
 					}
-					if token != "" && (alreadyHeld || heartbeat.CalibrationGranted || s.workloads.NodeIdleForCalibration(ctx, reg.NodeID, time.Now().Add(-time.Duration(seconds)*time.Second))) {
+					reservedCards, totalCards, reservationsKnown := s.reservedCardsForNode(ctx, reg.NodeID)
+					if token != "" && !reservationsKnown {
+						s.log.Warn("calibration fence refused: accelerator reservations unavailable", "node_id", reg.NodeID)
+						s.workloads.SetCalibrationHold(reg.NodeID, "")
+					} else if token != "" && len(reservedCards) == totalCards && len(reservedCards) > 0 {
+						calibrationAck = ""
+						s.workloads.SetCalibrationHold(reg.NodeID, "")
+					} else if token != "" && (alreadyHeld || heartbeat.CalibrationGranted || s.workloads.NodeIdleForCalibration(ctx, reg.NodeID, time.Now().Add(-time.Duration(seconds)*time.Second))) {
 						calibrationAck = "calibration:" + token
 					} else if token != "" {
 						s.workloads.SetCalibrationHold(reg.NodeID, "")
@@ -596,7 +604,8 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				_ = conn.Close(websocket.StatusInternalError, "heartbeat persistence unavailable")
 				return
 			}
-			if err := s.sendAck(ctx, connection, true, calibrationAck); err != nil {
+			reservedCards, _, _ := s.reservedCardsForNode(ctx, reg.NodeID)
+			if err := s.sendAck(ctx, connection, true, calibrationAck, reservedCards); err != nil {
 				return
 			}
 
@@ -1459,12 +1468,28 @@ func (s *Server) checkAuth(r *http.Request) bool {
 	return ok && !p.openLAN
 }
 
-func (s *Server) sendAck(ctx context.Context, conn *nodeConnection, ok bool, msg string) error {
+func (s *Server) sendAck(ctx context.Context, conn *nodeConnection, ok bool, msg string, reservedCards ...[]string) error {
+	var cards map[string]string
+	var reserved []string
+	if snapshot, err := s.cardReservationsSnapshot(ctx, conn.nodeID); err == nil {
+		cards = snapshot.Cards
+		reserved = reservedCardsFromPayload(cards)
+	}
+	if len(reservedCards) > 0 {
+		reserved = reservedCards[0]
+	}
+	return s.sendAckWithCardReservations(ctx, conn, ok, msg, cards, reserved)
+}
+
+func (s *Server) sendAckWithCardReservations(ctx context.Context, conn *nodeConnection, ok bool, msg string, cards map[string]string, reserved []string) error {
 	ack := wsproto.Envelope{
 		Type: wsproto.MsgAck,
 		Time: time.Now().UTC(),
 	}
-	payload, _ := json.Marshal(wsproto.AckPayload{OK: ok, Message: msg, ServerTime: time.Now().UTC()})
+	payloadAck := wsproto.AckPayload{OK: ok, Message: msg, ServerTime: time.Now().UTC()}
+	payloadAck.CardReservations = cards
+	payloadAck.ReservedCards = reserved
+	payload, _ := json.Marshal(payloadAck)
 	ack.Payload = payload
 	return s.writeCurrentNodeConnection(ctx, conn.nodeID, conn, ack)
 }

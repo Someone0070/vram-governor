@@ -269,6 +269,14 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 			if env.Type == wsproto.MsgAck {
 				recordCalibrationAck(env.Payload)
 				var ack wsproto.AckPayload
+				// Card reservations ride on acks: quickcal/autocal/calrun and the
+				// filler read this file so a Mining-only card is never calibrated
+				// (2026-11-22: autocal took the owner's Mining-only 5090/4090).
+				if json.Unmarshal(env.Payload, &ack) == nil && ack.CardReservations != nil {
+					if err := writeCardReservations(cardReservationsPath(), ack.CardReservations); err != nil {
+						log.Warn("card reservations could not be written", "path", cardReservationsPath(), "error", err)
+					}
+				}
 				if json.Unmarshal(env.Payload, &ack) == nil && ack.OK && strings.HasPrefix(ack.Message, "instances-observed:") {
 					commands.instanceManager().acknowledgeObservations(strings.Split(strings.TrimPrefix(ack.Message, "instances-observed:"), ","))
 				}

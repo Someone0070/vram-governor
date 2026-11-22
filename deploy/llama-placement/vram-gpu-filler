@@ -33,6 +33,7 @@ import urllib.request
 
 ENV = os.environ.get("FILLER_ENV", "/etc/vram-governor/gpu-filler.env")
 MAINTENANCE = os.environ.get("VRAM_LLAMA_MAINTENANCE_FILE", "/var/lib/vram-governor/calibration/fence")
+STALE_FENCE_LOGGED = False
 
 
 def load_env(path):
@@ -107,6 +108,7 @@ def calibrating(card=None):
     not enough: the hourly autocal takes it, runs a dry `quickcal --check`
     and gives up on the fence, and that stopped the miner every hour.
     """
+    global STALE_FENCE_LOGGED
     try:
         with open(MAINTENANCE) as marker, open(MAINTENANCE + ".ack") as ack:
             raw = marker.read().strip()
@@ -116,10 +118,40 @@ def calibrating(card=None):
         except (ValueError, AttributeError):
             token = raw
         if token and acked == token:
+            try:
+                age = time.time() - os.stat(MAINTENANCE).st_mtime
+            except OSError:
+                age = 0
+            if age > 60 and not calibration_process_alive():
+                if not STALE_FENCE_LOGGED:
+                    log("ignored stale calibration fence: no calibration process alive for over 60 seconds")
+                    STALE_FENCE_LOGGED = True
+                return False
+            STALE_FENCE_LOGGED = False
             return True
     except OSError:
         pass
     return quickcal_benchmarking() and calibration_holds(card)
+
+
+def calibration_process_alive(proc="/proc"):
+    """Whether any calibration owner still has a live process."""
+    try:
+        entries = os.listdir(proc)
+    except OSError:
+        return True  # unknown process state must keep an acknowledged fence
+    names = (b"vram-llama-quickcal", b"vram-llama-autocal", b"vram-llama-calrun")
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, entry, "cmdline"), "rb") as stream:
+                args = stream.read().split(b"\0")
+        except OSError:
+            continue
+        if any(any(arg.endswith(name) for name in names) for arg in args[:3]):
+            return True
+    return False
 
 
 def quickcal_benchmarking(proc="/proc"):

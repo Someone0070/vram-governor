@@ -1,6 +1,7 @@
 import ast
 import os
 import tempfile
+import time
 import types
 import unittest
 
@@ -14,6 +15,10 @@ def load(names):
     module = types.ModuleType("filler")
     module.os = os
     module.json = __import__("json")
+    module.time = time
+    module.log = lambda message: module.logs.append(message)
+    module.logs = []
+    module.STALE_FENCE_LOGGED = False
     body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), path, "exec"), module.__dict__)
     return module
@@ -38,7 +43,7 @@ class FillerCalibrationSignalTests(unittest.TestCase):
             self.assertTrue(filler.quickcal_benchmarking(root))
 
     def test_acknowledged_maintenance_fence_counts_as_calibrating(self):
-        filler = load({"calibrating", "quickcal_benchmarking"})
+        filler = load({"calibrating", "quickcal_benchmarking", "calibration_process_alive", "calibration_holds"})
         with tempfile.TemporaryDirectory() as root:
             marker = os.path.join(root, "maint")
             filler.MAINTENANCE = marker
@@ -53,6 +58,22 @@ class FillerCalibrationSignalTests(unittest.TestCase):
             with open(marker + ".ack", "w") as f:
                 f.write("tok-1\n")
             self.assertTrue(filler.calibrating())
+
+    def test_stale_acknowledged_fence_without_process_is_ignored_after_sixty_seconds(self):
+        filler = load({"calibrating", "calibration_process_alive", "quickcal_benchmarking", "calibration_holds"})
+        with tempfile.TemporaryDirectory() as root:
+            marker = os.path.join(root, "fence")
+            with open(marker, "w", encoding="utf-8") as stream:
+                stream.write('{"token":"tok-stale"}')
+            with open(marker + ".ack", "w", encoding="utf-8") as stream:
+                stream.write("tok-stale")
+            old = time.time() - 61
+            os.utime(marker, (old, old))
+            filler.MAINTENANCE = marker
+            filler.calibration_process_alive = lambda proc="/proc": False
+            filler.quickcal_benchmarking = lambda proc="/proc": False
+            self.assertFalse(filler.calibrating("CUDA4"))
+            self.assertTrue(any("ignored stale calibration fence" in line for line in filler.logs))
 
     def test_calibration_holds_only_the_cards_it_uses(self):
         # 2026-11-19: the 5090 finished calibrating and sat idle, not mining,

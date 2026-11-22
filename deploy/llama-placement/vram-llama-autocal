@@ -34,9 +34,61 @@ BUDGET_SECONDS=${QUICKCAL_BUDGET_SECONDS:-0}
 IDLE_SECONDS=${CALIBRATION_IDLE_SECONDS:-600}
 [[ "$IDLE_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "CALIBRATION_IDLE_SECONDS must be a positive integer"; exit 0; }
 LOCK=${CALIBRATION_LOCK_FILE:-/run/vram-llama-autocal.lock}
+RESERVATIONS=${VRAM_CARD_RESERVATIONS_FILE:-/var/lib/vram-governor/card-reservations.json}
 
 exec 9>"$LOCK"
 flock -n 9 || { echo "another calibration is running"; exit 0; }
+stopped=""
+child=""
+cleanup() {
+    result=$?
+    trap - TERM INT EXIT
+    if [ -n "$child" ]; then
+        kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    for unit in $stopped; do
+        systemctl cat "$unit" >/dev/null 2>&1 || continue
+        systemctl start "$unit" || echo "could not restore $unit" >&2
+    done
+    rm -f "$MAINTENANCE" "$MAINTENANCE.ack"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+# This script stops whole router units, so conservatively skip the run when
+# any card is reserved. quickcal independently filters cards as a second gate.
+python3 - "$RESERVATIONS" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+existing = os.path.exists(path) or os.path.exists(path + ".previous")
+doc = None
+for candidate in (path, path + ".previous"):
+    try:
+        with open(candidate, encoding="utf-8") as stream:
+            doc = json.load(stream)
+        if not isinstance(doc.get("cards"), dict):
+            raise ValueError("invalid cards map")
+        break
+    except FileNotFoundError:
+        continue
+    except (OSError, ValueError, AttributeError):
+        doc = None
+if doc is None:
+    if existing:
+        print("card reservation state unreadable; skipping autocal", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(0)
+reserved = [(card, owner) for card, owner in doc["cards"].items()
+            if str(owner).strip().lower() not in ("", "none", "llm")]
+if reserved:
+    print("reserved cards present; skipping autocal: " + ", ".join(f"{card}={owner}" for card, owner in sorted(reserved)))
+    sys.exit(3)
+PY
+reservation_status=$?
+[ "$reservation_status" = 0 ] || exit 0
 # Only the lock holder creates the fence, so a marker found here is left over
 # from a run that died without its EXIT trap (hard freeze, power loss). It
 # survives reboots in /var/lib and would otherwise block every later run and
@@ -183,29 +235,6 @@ idle || { echo "router busy or slots unknown; trying again next time"; exit 0; }
 "$QUICKCAL" --slot-costs || echo "slot cost measurement failed"
 pending_work || { echo "nothing to calibrate, probe or resize; no maintenance fence requested"; exit 0; }
 
-stopped=""
-child=""
-cleanup() {
-    result=$?
-    trap - TERM INT EXIT
-    if [ -n "$child" ]; then
-        kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || true
-        wait "$child" 2>/dev/null || true
-    fi
-    restored=1
-    for unit in $stopped; do
-        systemctl cat "$unit" >/dev/null 2>&1 || continue
-        systemctl start "$unit" || restored=0
-    done
-    # Keep admission fenced if a router could not be restored.
-    if [ "$restored" = 1 ]; then
-        rm -f "$MAINTENANCE" "$MAINTENANCE.ack"
-    fi
-    exit "$result"
-}
-trap cleanup EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
 rm -f "$MAINTENANCE.ack"
 # The agent (user vram-governor, writable only /var/lib/vram-governor) reads
 # the marker and writes the ack next to it: its directory belongs to that user
