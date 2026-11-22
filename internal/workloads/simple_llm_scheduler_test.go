@@ -3,12 +3,14 @@ package workloads
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -304,6 +306,106 @@ func TestSimpleLLMSchedulerPicksUpLegacyWaitingRows(t *testing.T) {
 	row := waitSimpleWorkloads(t, m, []string{"legacy-waiter"})[0]
 	if row.Status != domain.WorkloadSucceeded || row.Plan == nil || row.Plan.TargetID != "route" {
 		t.Fatalf("legacy waiting row was not adopted: %+v", row)
+	}
+}
+
+func TestSimpleLLMGhostRunningIsRequeuedAndLiveExecutionIsUntouched(t *testing.T) {
+	backing := store.NewMemoryStore()
+	now := time.Now().UTC()
+	createSimpleQueued(t, backing, "lost", "model", now.Add(-time.Hour), domain.WorkloadRunning)
+	createSimpleQueued(t, backing, "live", "model", now.Add(-time.Hour), domain.WorkloadRunning)
+	for _, id := range []string{"lost", "live"} {
+		row, _ := backing.GetWorkload(context.Background(), id)
+		row.Plan = &domain.ExecutionPlan{ID: "plan-" + id, Model: "model"}
+		row.StartedAt = &now
+		row.UpdatedAt = now.Add(-3 * time.Minute)
+		if _, err := backing.UpdateWorkload(context.Background(), row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := newSimpleSchedulerManager(t, backing)
+	m.simpleLLM.mu.Lock()
+	m.simpleLLM.running["live"] = simpleLLMAssignment{routeID: "route"}
+	m.simpleLLM.mu.Unlock()
+	rows, err := backing.ListControllerWorkloads(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.reconcileSimpleLLMGhosts(context.Background(), rows, now)
+	lost, _ := backing.GetWorkload(context.Background(), "lost")
+	if lost.Status != domain.WorkloadWaiting || lost.Plan != nil || lost.Execution != nil || lost.Decision.Blocker != simpleLLMGhostBlocker {
+		t.Fatalf("orphaned running workload not requeued: %+v", lost)
+	}
+	live, _ := backing.GetWorkload(context.Background(), "live")
+	if live.Status != domain.WorkloadRunning {
+		t.Fatalf("live simple execution was changed: %+v", live)
+	}
+}
+
+func TestSimpleLLMGhostFailsAfterThreePriorRequeues(t *testing.T) {
+	backing := store.NewMemoryStore()
+	now := time.Now().UTC()
+	createSimpleQueued(t, backing, "lost-three-times", "model", now.Add(-time.Hour), domain.WorkloadRunning)
+	row, _ := backing.GetWorkload(context.Background(), "lost-three-times")
+	row.Plan = &domain.ExecutionPlan{ID: "old-plan", Model: "model"}
+	row.TargetRetryAfter = map[string]time.Time{simpleLLMGhostCountKey: time.Unix(3, 0).UTC()}
+	row.UpdatedAt = now.Add(-3 * time.Minute)
+	if _, err := backing.UpdateWorkload(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	m := newSimpleSchedulerManager(t, backing)
+	rows, err := backing.ListControllerWorkloads(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.reconcileSimpleLLMGhosts(context.Background(), rows, now)
+	failed, _ := backing.GetWorkload(context.Background(), "lost-three-times")
+	if failed.Status != domain.WorkloadFailed || !strings.Contains(failed.Error, "failed after 3 requeues") {
+		t.Fatalf("ghost with three prior requeues was not failed: %+v", failed)
+	}
+}
+
+type simpleTerminalOutageStore struct {
+	*store.MemoryStore
+	outage atomic.Bool
+}
+
+func (s *simpleTerminalOutageStore) CompareAndSwapWorkload(ctx context.Context, w *domain.Workload, revision uint64, status domain.WorkloadStatus, owner string) (*domain.Workload, error) {
+	if s.outage.Load() {
+		return nil, errors.New("simulated store outage")
+	}
+	return s.MemoryStore.CompareAndSwapWorkload(ctx, w, revision, status, owner)
+}
+
+func TestSimpleLLMGhostTerminalWriteRetriesAfterStoreReturns(t *testing.T) {
+	backing := &simpleTerminalOutageStore{MemoryStore: store.NewMemoryStore()}
+	createSimpleQueued(t, backing.MemoryStore, "terminal", "model", time.Now().UTC(), domain.WorkloadRunning)
+	running, _ := backing.GetWorkload(context.Background(), "terminal")
+	running.Plan = &domain.ExecutionPlan{ID: "terminal-plan", Model: "model"}
+	if _, err := backing.UpdateWorkload(context.Background(), running); err != nil {
+		t.Fatal(err)
+	}
+	m := newSimpleSchedulerManager(t, backing.MemoryStore)
+	ctx, cancel := context.WithCancel(context.Background())
+	m.managerCtx = ctx
+	t.Cleanup(cancel)
+	backing.outage.Store(true)
+	done := make(chan *domain.Workload, 1)
+	terminal := *running
+	terminal.Status = domain.WorkloadSucceeded
+	terminal.UpdatedAt = time.Now().UTC()
+	finished := terminal.UpdatedAt
+	terminal.FinishedAt = &finished
+	go func() { done <- m.persistSimpleLLMTerminal(&terminal) }()
+	time.Sleep(400 * time.Millisecond)
+	backing.outage.Store(false)
+	select {
+	case persisted := <-done:
+		if persisted == nil || persisted.Status != domain.WorkloadSucceeded {
+			t.Fatalf("terminal retry did not persist success: %+v", persisted)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal retry did not finish after the store returned")
 	}
 }
 

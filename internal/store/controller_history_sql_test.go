@@ -135,3 +135,14 @@ func TestControllerHistorySQLBatchesAndQueryFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestControllerHistoryRetentionQueryUsesIndexedWorkloadPredicate(t *testing.T) {
+	query := controllerHistoryReferencesSQL()
+	want := `WHERE status IN ('queued','waiting','pending_approval','running') OR ((COALESCE(body->>'budget_cleanup_token', '') <> '' OR COALESCE(body->>'budget_settlement_pending', '') = 'true') IS TRUE)`
+	if !strings.Contains(query, want) {
+		t.Fatalf("history retention reference query missing indexed workload predicate %q:\n%s", want, query)
+	}
+	if strings.Contains(query, "OR COALESCE(body->>'budget_cleanup_token'") {
+		t.Fatalf("history retention query regressed to flattened JSONB OR:\n%s", query)
+	}
+}

@@ -10,6 +10,9 @@ import (
 // ReconcileAcceleratorReservations drains no work. Once a mismatched route is
 // idle, it unloads its hot models through the ordinary residency transition.
 func (m *Manager) ReconcileAcceleratorReservations(ctx context.Context) {
+	if m.simpleLLMEnabled() {
+		m.reconcileSimpleLLMReservationUnloads(ctx)
+	}
 	m.mu.RLock()
 	reserved := 0
 	for _, reservation := range m.acceleratorReservations {
@@ -49,5 +52,74 @@ func (m *Manager) ReconcileAcceleratorReservations(ctx context.Context) {
 		if transitionErr != nil {
 			m.log.Warn("unload model from reserved accelerator", "target", target.ID, "model", residency.Model, "error", transitionErr)
 		}
+	}
+}
+
+func (m *Manager) reconcileSimpleLLMReservationUnloads(ctx context.Context) {
+	m.mu.RLock()
+	targets := make([]Target, 0, len(m.targets))
+	for _, target := range m.targets {
+		if target.Adapter == "llamacpp" && !target.Cloud && target.Enabled {
+			targets = append(targets, target)
+		}
+	}
+	m.mu.RUnlock()
+	for _, target := range targets {
+		if m.reservationBlocker(target, "llm") == "" {
+			continue
+		}
+		m.simpleLLM.mu.Lock()
+		state := m.simpleLLM.routes[target.ID]
+		if state == nil {
+			state = &simpleLLMRouteState{currentModel: advertisedSimpleModel(target), failedUntil: make(map[string]time.Time)}
+			m.simpleLLM.routes[target.ID] = state
+		}
+		now := time.Now().UTC()
+		if state.inFlight != 0 || !state.reservationUnloadAttempt.IsZero() && now.Sub(state.reservationUnloadAttempt) < time.Minute {
+			m.simpleLLM.mu.Unlock()
+			continue
+		}
+		models := append([]string(nil), target.ResidentModels...)
+		if state.currentModel != "" && !hasExact(models, state.currentModel) {
+			models = append(models, state.currentModel)
+		}
+		if len(models) == 0 {
+			m.simpleLLM.mu.Unlock()
+			continue
+		}
+		state.reservationUnloadAttempt = now
+		m.simpleLLM.mu.Unlock()
+
+		if m.targetActiveCount(target.ID) > 0 {
+			continue
+		}
+		lifecycle, ok := m.adapterLifecycle(target.Adapter)
+		if !ok {
+			continue
+		}
+		holder := &domain.Workload{Request: domain.WorkloadRequest{ID: newID("reservation-unload"), Disruption: domain.DisruptionLocked}}
+		reservation, acquired, _, reserveErr := m.reserveTarget(ctx, target, holder, Requirements{})
+		if reserveErr != nil || !acquired {
+			if reserveErr != nil {
+				m.log.Warn("reserve simple llama.cpp route for reservation unload", "target", target.ID, "error", reserveErr)
+			}
+			continue
+		}
+		unloadOK := true
+		for _, model := range models {
+			transitionErr := lifecycle.UnloadModel(ctx, target, model)
+			if transitionErr != nil {
+				unloadOK = false
+				m.log.Warn("unload simple llama.cpp model from reserved accelerator", "target", target.ID, "model", model, "error", transitionErr)
+			} else {
+				m.log.Info("unloaded simple llama.cpp model from reserved accelerator", "target", target.ID, "model", model)
+			}
+		}
+		m.releaseTarget(context.Background(), reservation)
+		m.simpleLLM.mu.Lock()
+		if state := m.simpleLLM.routes[target.ID]; state != nil && unloadOK {
+			state.currentModel = ""
+		}
+		m.simpleLLM.mu.Unlock()
 	}
 }

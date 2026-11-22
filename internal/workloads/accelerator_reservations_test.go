@@ -2,13 +2,90 @@ package workloads
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 )
+
+func TestMiningReservationUnloadsSimpleLLMRouteOnceWhenIdle(t *testing.T) {
+	var unloads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models/unload":
+			unloads.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case "/v1/models":
+			_, _ = fmt.Fprint(w, `{"data":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	target := simpleTestTarget("route", server.URL, "model", []string{"model"}, 1)
+	backing := store.NewMemoryStore()
+	m := newSimpleSchedulerManager(t, backing, target)
+	m.mu.Lock()
+	m.acceleratorReservations = map[string]store.AcceleratorReservation{"route-gpu": {AcceleratorID: "route-gpu", ReservedFor: "mining"}}
+	m.mu.Unlock()
+	m.reconcileSimpleLLMReservationUnloads(context.Background())
+	m.reconcileSimpleLLMReservationUnloads(context.Background())
+	if got := unloads.Load(); got != 1 {
+		t.Fatalf("idle reserved route unload requests=%d, want 1", got)
+	}
+}
+
+func TestMiningReservationUnloadsSimpleLLMRouteOnlyAfterIdleAndNeverUnreserved(t *testing.T) {
+	var unloads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models/unload":
+			unloads.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case "/v1/models":
+			_, _ = fmt.Fprint(w, `{"data":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	target := simpleTestTarget("route", server.URL, "model", []string{"model"}, 1)
+	m := newSimpleSchedulerManager(t, store.NewMemoryStore(), target)
+	m.mu.Lock()
+	m.acceleratorReservations = map[string]store.AcceleratorReservation{"route-gpu": {AcceleratorID: "route-gpu", ReservedFor: "comfy"}}
+	m.mu.Unlock()
+	m.simpleLLM.mu.Lock()
+	m.simpleLLM.routes["route"] = &simpleLLMRouteState{currentModel: "model", inFlight: 1, failedUntil: make(map[string]time.Time)}
+	m.simpleLLM.mu.Unlock()
+	m.reconcileSimpleLLMReservationUnloads(context.Background())
+	if got := unloads.Load(); got != 0 {
+		t.Fatalf("in-flight reserved route unloaded %d times", got)
+	}
+	m.simpleLLM.mu.Lock()
+	m.simpleLLM.routes["route"].inFlight = 0
+	m.simpleLLM.mu.Unlock()
+	m.reconcileSimpleLLMReservationUnloads(context.Background())
+	if got := unloads.Load(); got != 1 {
+		t.Fatalf("idle transition did not unload exactly once: %d", got)
+	}
+	m.mu.Lock()
+	m.acceleratorReservations = nil
+	m.mu.Unlock()
+	m.simpleLLM.mu.Lock()
+	m.simpleLLM.routes["route"].currentModel = "model"
+	m.simpleLLM.routes["route"].reservationUnloadAttempt = time.Time{}
+	m.simpleLLM.mu.Unlock()
+	m.reconcileSimpleLLMReservationUnloads(context.Background())
+	if got := unloads.Load(); got != 1 {
+		t.Fatalf("unreserved route was unloaded: %d", got)
+	}
+}
 
 func TestAcceleratorReservationBlocksWholeSplitTarget(t *testing.T) {
 	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)

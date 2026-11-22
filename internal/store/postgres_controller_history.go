@@ -95,7 +95,7 @@ func controllerHistoryReferencesSQL() string {
  SELECT body FROM node_commands WHERE ` + unsettledCommandSQL + `
  UNION ALL SELECT body FROM residency_transitions WHERE ` + protectedTransitionSQL + `
  UNION ALL SELECT jsonb_build_object('plan',jsonb_build_object('residency_transition_ids',body #> '{plan,residency_transition_ids}')) FROM workloads
- WHERE status IN('queued','waiting','pending_approval','running') OR COALESCE(body->>'budget_cleanup_token','')<>'' OR body->>'budget_settlement_pending'='true'
+ WHERE status IN ('queued','waiting','pending_approval','running') OR ((COALESCE(body->>'budget_cleanup_token', '') <> '' OR COALESCE(body->>'budget_settlement_pending', '') = 'true') IS TRUE)
  UNION ALL SELECT body FROM llm_checkpoint_operations
  WHERE COALESCE(body->>'phase','') NOT IN ('completed','failed','cancelled','restore_failed') OR COALESCE(body->>'cleanup_state','') NOT IN ('','confirmed') OR COALESCE(body->>'recovery_state','') NOT IN ('','adopted','requeued','terminalized')
  UNION ALL SELECT body FROM llm_displacement_operations WHERE COALESCE(body->>'phase','') <> 'completed'

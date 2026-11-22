@@ -431,6 +431,13 @@ func (m *Manager) SetAcceleratorReservations(rows []*store.AcceleratorReservatio
 	case m.kick <- struct{}{}:
 	default:
 	}
+	if m.simpleLLMEnabled() && m.trackAsync() {
+		ctx := m.simpleLLMControllerContext()
+		go func() {
+			defer m.untrackAsync()
+			m.ReconcileAcceleratorReservations(ctx)
+		}()
+	}
 }
 
 // MarkAcceleratorReservationsUnavailable records a durable refresh error (reservations

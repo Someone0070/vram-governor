@@ -18,6 +18,9 @@ const (
 	simpleLLMRouteCooldown  = 30 * time.Second
 	simpleLLMRequestTimeout = 10 * time.Minute
 	simpleLLMMaxAttempts    = 3
+	simpleLLMGhostAfter     = 2 * time.Minute
+	simpleLLMGhostBlocker   = "lost after a controller/store outage; requeued"
+	simpleLLMGhostCountKey  = "__simple_llm_ghost_requeue_count"
 )
 
 type simpleLLMRouteState struct {
@@ -27,7 +30,8 @@ type simpleLLMRouteState struct {
 	failedUntil   map[string]time.Time
 	// reservedFor drains this route for a model no route holds: it takes no new
 	// jobs for other models until it is idle and has swapped.
-	reservedFor string
+	reservedFor              string
+	reservationUnloadAttempt time.Time
 }
 
 type simpleLLMAssignment struct {
@@ -454,6 +458,7 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 	if adapter == nil {
 		return
 	}
+	m.reconcileSimpleLLMGhosts(ctx, rows, time.Now().UTC())
 	for _, w := range rows {
 		if w == nil || w.Request.Adapter != "llamacpp" || w.CancellationOwner != "" || w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting {
 			continue
@@ -510,6 +515,53 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 			m.simpleLLMRelease(w.Request.ID)
 		}
 	}
+}
+
+// reconcileSimpleLLMGhosts repairs only local llama.cpp executions whose
+// process-local ownership disappeared. Cloud attempts and cancellation-owned
+// rows remain with their respective recovery protocols.
+func (m *Manager) reconcileSimpleLLMGhosts(ctx context.Context, rows []*domain.Workload, now time.Time) {
+	for _, w := range rows {
+		if w == nil || w.Request.Adapter != "llamacpp" || w.Status != domain.WorkloadRunning || w.CancellationOwner != "" || w.Plan == nil || w.Plan.CloudProviderID != "" || now.Sub(w.UpdatedAt) < simpleLLMGhostAfter {
+			continue
+		}
+		m.simpleLLM.mu.Lock()
+		_, running := m.simpleLLM.running[w.Request.ID]
+		m.simpleLLM.mu.Unlock()
+		m.mu.RLock()
+		cancel, cancelled := m.cancels[w.Request.ID]
+		m.mu.RUnlock()
+		if running || cancelled && cancel != nil || m.controllerExecutionLive(w.Request.ID) {
+			continue
+		}
+		count := 0
+		if marker, ok := w.TargetRetryAfter[simpleLLMGhostCountKey]; ok {
+			count = int(marker.Unix())
+		}
+		if count >= 3 {
+			m.fail(ctx, w, "lost after a controller/store outage; failed after 3 requeues")
+			continue
+		}
+		count++
+		if w.TargetRetryAfter == nil {
+			w.TargetRetryAfter = make(map[string]time.Time)
+		}
+		w.TargetRetryAfter[simpleLLMGhostCountKey] = time.Unix(int64(count), 0).UTC()
+		w.Status = domain.WorkloadWaiting
+		w.Decision = domain.AdmissionDecision{Admitted: false, Blocker: simpleLLMGhostBlocker, Confidence: .9}
+		w.Plan, w.Execution = nil, nil
+		w.StartedAt, w.FinishedAt = nil, nil
+		w.Error = fmt.Sprintf("%s (%d/3)", simpleLLMGhostBlocker, count)
+		w.UpdatedAt = now
+		if _, err := m.replaceWorkloadCAS(ctx, w, workloadStatuses(domain.WorkloadRunning), ""); err != nil {
+			m.log.Warn("requeue lost simple llama.cpp execution", "workload_id", w.Request.ID, "error", err)
+		}
+	}
+}
+
+func (m *Manager) controllerExecutionLive(id string) bool {
+	_, live := m.asyncRuns.Load(id)
+	return live
 }
 
 func (m *Manager) admitSimpleLLM(ctx context.Context, w *domain.Workload, adapter Adapter, req Requirements, target Target, slots int) bool {
@@ -613,7 +665,7 @@ func simpleLLMRetryable(err error) bool {
 }
 
 func (m *Manager) requeueSimpleLLM(ctx context.Context, w *domain.Workload, target Target, failure error) bool {
-	if !simpleLLMRetryable(failure) {
+	if !simpleLLMCanRequeue(w, target, failure) {
 		return false
 	}
 	retryAt := time.Now().UTC().Add(simpleLLMRouteCooldown)
@@ -627,11 +679,6 @@ func (m *Manager) requeueSimpleLLM(ctx context.Context, w *domain.Workload, targ
 		// a local route instead of failing (candidates skip cloud from here on).
 		localLeft := w.ExecutionAttempts-w.CloudAttempts < simpleLLMMaxAttempts
 		m.noteCloudFailure(w.Request.ID, failure, w.CloudAttempts < 2 || localLeft)
-		if w.CloudAttempts >= 2 && !localLeft {
-			return false
-		}
-	} else if w.ExecutionAttempts-w.CloudAttempts >= simpleLLMMaxAttempts {
-		return false
 	}
 	if target.CloudProviderID == "" {
 		m.simpleLLMCooldown(target.ID, workloadModel(w))
@@ -649,8 +696,46 @@ func (m *Manager) requeueSimpleLLM(ctx context.Context, w *domain.Workload, targ
 	}
 	w.TargetRetryAfter[target.ID] = retryAt
 	w.UpdatedAt = now
-	_, err := m.replaceWorkloadCAS(ctx, w, workloadStatuses(domain.WorkloadRunning), "")
-	return err == nil
+	return m.persistSimpleLLMRequeue(w)
+}
+
+func simpleLLMCanRequeue(w *domain.Workload, target Target, failure error) bool {
+	if w == nil || !simpleLLMRetryable(failure) {
+		return false
+	}
+	if target.CloudProviderID != "" {
+		localLeft := w.ExecutionAttempts-w.CloudAttempts < simpleLLMMaxAttempts
+		return w.CloudAttempts < 2 || localLeft
+	}
+	return w.ExecutionAttempts-w.CloudAttempts < simpleLLMMaxAttempts
+}
+
+func (m *Manager) persistSimpleLLMRequeue(desired *domain.Workload) bool {
+	ctx := m.simpleLLMControllerContext()
+	backoff := 250 * time.Millisecond
+	for {
+		current, err := m.store.GetWorkload(ctx, desired.Request.ID)
+		if err == nil {
+			if current.Status != domain.WorkloadRunning || current.CancellationOwner != "" {
+				return true
+			}
+			copy := *desired
+			copy.Revision, copy.InferenceRevision = current.Revision, current.InferenceRevision
+			if _, writeErr := m.replaceWorkloadCAS(ctx, &copy, workloadStatuses(domain.WorkloadRunning), ""); writeErr == nil {
+				return true
+			} else {
+				m.log.Warn("retry simple llama.cpp requeue write", "workload_id", desired.Request.ID, "error", writeErr)
+			}
+		} else {
+			m.log.Warn("read simple llama.cpp requeue workload for retry", "workload_id", desired.Request.ID, "error", err)
+		}
+		if !m.waitSimpleLLMRetry(ctx, backoff) {
+			return false
+		}
+		if backoff < 5*time.Second {
+			backoff *= 2
+		}
+	}
 }
 
 func (m *Manager) executeSimpleLLM(ctx context.Context, id string, target Target) {
@@ -716,8 +801,12 @@ func (m *Manager) executeSimpleLLM(ctx context.Context, id string, target Target
 			w.OutputRefs = refs
 			w.Error = ""
 			w.UpdatedAt, w.FinishedAt = now, &now
-			persisted, persistErr := m.replaceWorkloadCAS(context.WithoutCancel(ctx), w, workloadStatuses(domain.WorkloadRunning), "")
-			if persistErr == nil {
+			persisted := m.persistSimpleLLMTerminal(w)
+			var persistErr error
+			if persisted == nil {
+				persistErr = errors.New("controller stopped before simple llama.cpp terminal state was persisted")
+			}
+			if persistErr == nil && persisted.Status == domain.WorkloadSucceeded {
 				m.syncPromptMapping(context.Background(), persisted)
 				m.settleWorkloadBudget(context.Background(), persisted)
 				m.recordProviderSuccess(target)
@@ -748,20 +837,95 @@ func (m *Manager) executeSimpleLLM(ctx context.Context, id string, target Target
 	}
 }
 
+// persistSimpleLLMTerminal keeps retrying a completed local execution while
+// this controller is alive. A request timeout must not cancel durable state
+// repair after the backend has already finished.
+func (m *Manager) persistSimpleLLMTerminal(terminal *domain.Workload) *domain.Workload {
+	ctx := m.simpleLLMControllerContext()
+	backoff := 250 * time.Millisecond
+	for {
+		current, err := m.store.GetWorkload(ctx, terminal.Request.ID)
+		if err == nil {
+			if current.Status != domain.WorkloadRunning || current.CancellationOwner != "" {
+				return current
+			}
+			desired := *terminal
+			desired.Revision, desired.InferenceRevision = current.Revision, current.InferenceRevision
+			if current.Plan == nil || terminal.Plan == nil || current.Plan.ID != terminal.Plan.ID {
+				return current
+			}
+			if persisted, writeErr := m.replaceWorkloadCAS(ctx, &desired, workloadStatuses(domain.WorkloadRunning), ""); writeErr == nil {
+				return persisted
+			} else {
+				m.log.Warn("retry simple llama.cpp terminal workload write", "workload_id", terminal.Request.ID, "error", writeErr)
+			}
+		} else {
+			m.log.Warn("read simple llama.cpp terminal workload for retry", "workload_id", terminal.Request.ID, "error", err)
+		}
+		if !m.waitSimpleLLMRetry(ctx, backoff) {
+			return nil
+		}
+		if backoff < 5*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (m *Manager) simpleLLMControllerContext() context.Context {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	if m.managerCtx != nil {
+		return m.managerCtx
+	}
+	if m.lifecycleClosed {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	return context.Background()
+}
+
+func (m *Manager) waitSimpleLLMRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (m *Manager) finishSimpleLLMFailure(w *domain.Workload, target Target, failure error) {
 	if w == nil || failure == nil || m.isCancelling(w.Request.ID) {
 		return
 	}
-	ctx := context.Background()
-	latest, err := m.store.GetWorkload(ctx, w.Request.ID)
-	if err != nil || latest.Status != domain.WorkloadRunning {
-		return
+	ctx := m.simpleLLMControllerContext()
+	backoff := 250 * time.Millisecond
+	for {
+		latest, err := m.store.GetWorkload(ctx, w.Request.ID)
+		if err == nil {
+			if latest.Status != domain.WorkloadRunning || latest.CancellationOwner != "" {
+				return
+			}
+			if simpleLLMCanRequeue(latest, target, failure) && m.requeueSimpleLLM(ctx, latest, target, failure) {
+				m.signal()
+				return
+			}
+			m.fail(ctx, latest, failure.Error())
+			if stored, getErr := m.store.GetWorkload(ctx, w.Request.ID); getErr == nil && stored.Status != domain.WorkloadRunning {
+				return
+			}
+		} else {
+			m.log.Warn("read simple llama.cpp failed workload for retry", "workload_id", w.Request.ID, "error", err)
+		}
+		if !m.waitSimpleLLMRetry(ctx, backoff) {
+			return
+		}
+		if backoff < 5*time.Second {
+			backoff *= 2
+		}
 	}
-	if m.requeueSimpleLLM(ctx, latest, target, failure) {
-		m.signal()
-		return
-	}
-	m.fail(ctx, latest, failure.Error())
 }
 
 func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target Target, session *streamSession) (*domain.Workload, error) {

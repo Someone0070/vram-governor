@@ -56,7 +56,7 @@ func (c *startupScanConn) QueryContext(_ context.Context, q string, _ []driver.N
 				w = inferenceRetentionSummary(w)
 			}
 		} else if strings.Contains(q, "WHERE") {
-			for _, predicate := range []string{"status IN ('queued','waiting','pending_approval','running')", "COALESCE(body->>'budget_cleanup_token','') <> ''", "body->>'budget_settlement_pending' = 'true'", "COALESCE(body->>'cancellation_owner','') <> ''"} {
+			for _, predicate := range []string{"status IN ('queued','waiting','pending_approval','running')", "((COALESCE(body->>'budget_cleanup_token', '') <> '' OR COALESCE(body->>'budget_settlement_pending', '') = 'true' OR COALESCE(body->>'cancellation_owner', '') <> '') IS TRUE)"} {
 				if !strings.Contains(q, predicate) {
 					return nil, fmt.Errorf("missing recovery predicate %s", predicate)
 				}
@@ -72,6 +72,13 @@ func (c *startupScanConn) QueryContext(_ context.Context, q string, _ []driver.N
 		}
 	}
 	return &startupScanRows{bodies, c.decoded}, nil
+}
+
+func TestStartupWorkloadsQueryUsesIndexedBoolean(t *testing.T) {
+	want := `SELECT body FROM workloads WHERE status IN ('queued','waiting','pending_approval','running') OR ((COALESCE(body->>'budget_cleanup_token', '') <> '' OR COALESCE(body->>'budget_settlement_pending', '') = 'true' OR COALESCE(body->>'cancellation_owner', '') <> '') IS TRUE) ORDER BY created_at`
+	if startupWorkloadsQuery != want {
+		t.Fatalf("startup query changed; expected exact indexed form:\n%s\nactual:\n%s", want, startupWorkloadsQuery)
+	}
 }
 
 func TestStartupAndRetentionDecodeOnlyRelevantRowsWith5000History(t *testing.T) {
