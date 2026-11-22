@@ -93,6 +93,20 @@ func (s *simpleLLMState) expectedOutputLocked(model string, maxOutput int) int {
 	return expected
 }
 
+// outlierHeadroomLocked is room for one answer running long: the gap between
+// the model's 95th- and 75th-percentile outputs. Every job reserving the
+// 75th percentile left no slack, and six gemma-31b streams overflowed the
+// pool ~1% of the time, fatally once output was sent (2026-11-22).
+func (s *simpleLLMState) outlierHeadroomLocked(model string) int {
+	samples := s.outputs[model]
+	if len(samples) < 8 {
+		return 0
+	}
+	sorted := append([]int(nil), samples...)
+	sort.Ints(sorted)
+	return max(0, sorted[min(len(sorted)-1, len(sorted)*19/20)]-sorted[len(sorted)*3/4])
+}
+
 func (s *simpleLLMState) recordOutputLocked(model string, tokens int) {
 	if model == "" || tokens <= 0 {
 		return
@@ -402,7 +416,7 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		// signal, with no parking and no hold.
 		if pooled && state.currentModel == req.Model && state.inFlight > 0 {
 			need := promptTokens + m.simpleLLM.expectedOutputLocked(req.Model, req.OutputTokens)
-			if m.simpleLLM.reservedTokensLocked(candidate.target.ID)+need > pool.PoolTokens {
+			if m.simpleLLM.reservedTokensLocked(candidate.target.ID)+need+m.simpleLLM.outlierHeadroomLocked(req.Model) > pool.PoolTokens {
 				continue
 			}
 		}

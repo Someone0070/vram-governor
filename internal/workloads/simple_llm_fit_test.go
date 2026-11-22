@@ -19,12 +19,12 @@ func TestSimpleLLMAdmitsWhatFitsAndRefillsOnRelease(t *testing.T) {
 		ModelPools: map[string]ModelPool{"qwen": {PoolTokens: 19456, Slots: 4, MaxRequestTokens: 19456, DecodeTPS: 30, PromptTPS: 1000}}}, slots: 4}
 	candidates := []simpleLLMCandidate{card}
 	m.simpleLLM.mu.Lock()
-	// mostly ~3000-token answers with a long tail: the 75th percentile, not the tail,
-	// sizes each reservation
+	// mostly ~3000-token answers with a long tail: the 75th percentile sizes each
+	// reservation, and one outlier's headroom (p95 - p75) is kept per card
 	for i := 0; i < 20; i++ {
 		out := 3000
-		if i%5 == 0 {
-			out = 7900
+		if i%20 == 0 {
+			out = 6000 // one long answer in 20: 3000 tokens of outlier headroom
 		}
 		m.simpleLLM.recordOutputLocked("qwen", out)
 	}
