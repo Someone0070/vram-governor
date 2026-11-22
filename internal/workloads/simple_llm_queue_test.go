@@ -156,14 +156,22 @@ func TestSimpleLLMSwapOneRequestUntilLoaded(t *testing.T) {
 	if !queuePolicyClaim(m, "first", "y", candidates, nil, now) {
 		t.Fatal("first post-swap request was not admitted")
 	}
-	state := m.simpleLLM.routes["r"]
-	state.inFlight = 0
+	// while the warming request is in flight, nothing else joins
+	// (queuePolicyClaim releases its claim at once, so mark the warmer running)
+	m.simpleLLM.routes["r"].inFlight = 1
 	if queuePolicyClaim(m, "second", "y", candidates, nil, now) {
 		t.Fatal("more than one request admitted before load evidence")
 	}
 	m.simpleLLMMarkLoaded("r", "y")
 	if !queuePolicyClaim(m, "second", "y", candidates, nil, now) {
 		t.Fatal("route did not fill slots after load evidence")
+	}
+	m.simpleLLM.routes["r"].inFlight = 0
+	// a warming request that ended without load evidence (failed, router
+	// restarted) must not leave the route refusing the model (2026-11-22)
+	m.simpleLLM.routes["r"] = &simpleLLMRouteState{currentModel: "y", awaitingLoad: true, failedUntil: map[string]time.Time{}}
+	if !queuePolicyClaim(m, "third", "y", candidates, nil, now) {
+		t.Fatal("route stuck awaiting a load whose warming request is gone")
 	}
 }
 

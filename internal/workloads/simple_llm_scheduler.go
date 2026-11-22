@@ -323,8 +323,14 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		if !candidate.target.Cloud && state.inFlight > 0 && state.currentModel != req.Model {
 			continue
 		}
-		if !candidate.target.Cloud && state.awaitingLoad && state.currentModel == req.Model {
+		if !candidate.target.Cloud && state.awaitingLoad && state.currentModel == req.Model && state.inFlight > 0 {
 			continue // warm a newly swapped route with one request until load evidence arrives
+		}
+		// The warming request ended (failed, cancelled, or the router restarted)
+		// before load evidence: without this the route refused that model
+		// forever and the whole queue stalled (2026-11-22).
+		if !candidate.target.Cloud && state.awaitingLoad && state.inFlight == 0 {
+			state.awaitingLoad = false
 		}
 		if state.parkedVictim == w.Request.ID && state.parkedVictimGone {
 			continue // a parked run resumes after another route job finishes

@@ -339,7 +339,7 @@ func (m *Manager) simpleLLMBlocker(model, fallback string) string {
 			m.log.Debug("simple llm route decision", "route", route, "model", model, "decision", "draining incumbent; reserved for queued model", "current_model", state.currentModel)
 			return "waiting for route reserved for " + model + " to drain"
 		}
-		if state.currentModel == model && state.awaitingLoad {
+		if state.currentModel == model && state.awaitingLoad && state.inFlight > 0 {
 			return "waiting for " + model + " model load on route"
 		}
 		if state.currentModel == model && state.inFlight > 0 {

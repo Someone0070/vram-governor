@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/store"
 )
 
 func TestSimpleLLMOvercommitAdmitsFromLiveUse(t *testing.T) {
@@ -158,5 +159,26 @@ func TestSimpleLLMOvercommitNewLargeOutputCeilingNeedsNoHistory(t *testing.T) {
 	}
 	if got := m.simpleLLM.routes["route"].contextTokens; got != 400 {
 		t.Fatalf("admission should charge the prompt only, got %d tokens", got)
+	}
+}
+
+// A route swapped to a model whose warming request ended before the load was
+// seen must take that model's next job; it used to refuse it forever (2026-11-22).
+func TestSimpleLLMSwapWarmingRequestGoneReleasesTheRoute(t *testing.T) {
+	backing := store.NewMemoryStore()
+	target := simpleTestTarget("r", "http://127.0.0.1:1", "", []string{"qwen"}, 4)
+	m := newSimpleSchedulerManager(t, backing, target)
+	m.simpleLLM.mu.Lock()
+	m.simpleLLM.routes["r"] = &simpleLLMRouteState{currentModel: "qwen", awaitingLoad: true, failedUntil: make(map[string]time.Time)}
+	m.simpleLLM.mu.Unlock()
+	createSimpleQueued(t, backing, "w1", "qwen", time.Now(), domain.WorkloadQueued)
+	w, _ := backing.GetWorkload(context.Background(), "w1")
+	req, err := m.adapters["llamacpp"].Requirements(context.Background(), w.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidates, _ := m.simpleLLMCandidates(context.Background(), w, req)
+	if _, _, ok := m.claimSimpleLLMRoute(w, req, candidates, map[string]int{"qwen": 1}, time.Now()); !ok {
+		t.Fatal("route stuck awaiting a load whose warming request is gone")
 	}
 }
