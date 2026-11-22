@@ -73,6 +73,7 @@ type Manager struct {
 	adapters      map[string]Adapter
 	targets       map[string]Target
 	simpleLLMReqs simpleLLMRequirementsCache
+	stillQueued   atomic.Pointer[queuedSet]
 	// retiredTargets retains immutable cleanup metadata after an authoritative
 	// node refresh removes a route. Retired targets are never returned by
 	// selection or targetByID, even while their old reservation is unwinding.
@@ -4914,6 +4915,36 @@ func (m *Manager) submit(ctx context.Context, req domain.WorkloadRequest) (*doma
 	return stored, created, nil
 }
 
+// stillQueued is the set of queued/waiting ids from the latest admission
+// pass (4 per second). HTTP clients waiting for admission check it before
+// reading their row: ~190 waiters polling full rows at 2/s were 11% of
+// controller CPU (2026-11-22).
+type queuedSet struct {
+	at  time.Time
+	ids map[string]struct{}
+}
+
+func (m *Manager) publishStillQueued(rows []*domain.Workload) {
+	ids := make(map[string]struct{}, len(rows))
+	for _, w := range rows {
+		if w != nil && (w.Status == domain.WorkloadQueued || w.Status == domain.WorkloadWaiting) {
+			ids[w.Request.ID] = struct{}{}
+		}
+	}
+	m.stillQueued.Store(&queuedSet{at: time.Now(), ids: ids})
+}
+
+// StillQueued reports whether the latest admission pass (at most maxAge old)
+// listed id as queued or waiting. False means "read the row".
+func (m *Manager) StillQueued(id string, maxAge time.Duration) bool {
+	set := m.stillQueued.Load()
+	if set == nil || time.Since(set.at) > maxAge {
+		return false
+	}
+	_, ok := set.ids[id]
+	return ok
+}
+
 func (m *Manager) Get(ctx context.Context, id string) (*domain.Workload, error) {
 	return m.store.GetWorkload(ctx, id)
 }
@@ -5226,6 +5257,7 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		m.log.Error("list workloads", "err", err)
 		return false
 	}
+	m.publishStillQueued(rows)
 	phaseStarted = time.Now()
 	m.reconcileActivePlacements(ctx, rows, "admission_cadence", "")
 	placementDuration = time.Since(phaseStarted)

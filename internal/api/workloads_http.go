@@ -2212,6 +2212,12 @@ func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait 
 			return nil, fmt.Errorf("%w: queue wait exceeded %s", errOpenAIQueueWaitExceeded, maxWait)
 		case <-ticker.C:
 		}
+		// still listed as queued by the last admission pass: no row read
+		// needed until it leaves the queue or a keepalive is due
+		keepaliveDue := keepalive != nil && time.Now().After(nextKeepalive)
+		if !keepaliveDue && s.workloads.StillQueued(id, 2*time.Second) {
+			continue
+		}
 		row, err := s.workloads.Get(ctx, id)
 		if err != nil {
 			return nil, err
@@ -2219,7 +2225,7 @@ func (s *Server) waitForOpenAIAdmission(ctx context.Context, id string, maxWait 
 		if row.Status != domain.WorkloadWaiting && row.Status != domain.WorkloadQueued {
 			return row, nil
 		}
-		if keepalive != nil && time.Now().After(nextKeepalive) {
+		if keepaliveDue {
 			keepalive(row)
 			nextKeepalive = time.Now().Add(openAIQueueKeepalive)
 		}
