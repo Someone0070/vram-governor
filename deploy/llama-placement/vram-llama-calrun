@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 
 STATE = os.environ.get("QUICKCAL_PROGRESS_FILE", "/run/vram-governor/calibration.json")
 RUN_DIR = os.environ.get("CALRUN_DIR", "/var/lib/vram-governor/calibration-runs")
@@ -122,6 +123,39 @@ def write_state(job, state, summary=None, error=None):
     os.replace(temp, path)
 
 
+def wait_for_routers_idle(job, units):
+    """Wait within the run budget until selected routers have no processing slots."""
+    try:
+        import yaml
+        with open(AGENT_CONFIG, encoding="utf-8") as stream:
+            config = yaml.safe_load(stream) or {}
+    except (OSError, ImportError, ValueError) as error:
+        raise RuntimeError("cannot read router endpoints: " + str(error))
+    servers = (config.get("llamacpp") or {}).get("servers", [])
+    endpoints = {server.get("journal_unit"): server.get("endpoint") for server in servers}
+    selected = [(unit, endpoints.get(unit)) for unit in units]
+    if any(not endpoint for _, endpoint in selected):
+        raise RuntimeError("selected router endpoint is missing; cannot drain safely")
+    deadline = time.monotonic() + job["budget_seconds"]
+    while True:
+        idle = True
+        for _, endpoint in selected:
+            try:
+                with urllib.request.urlopen(endpoint.rstrip("/") + "/slots", timeout=2) as response:
+                    slots = json.loads(response.read(1024 * 1024))
+                if not isinstance(slots, list) or any(not isinstance(slot, dict) for slot in slots):
+                    raise RuntimeError("invalid /slots response")
+                if any(slot.get("is_processing") for slot in slots):
+                    idle = False
+            except Exception as error:
+                raise RuntimeError("cannot inspect router slots before drain: " + str(error))
+        if idle:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("router drain exceeded calibration budget")
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+
 def run_job(job_path):
     job = parse_job(job_path)
     reject_reserved_cards(job)
@@ -149,6 +183,7 @@ def run_job(job_path):
     signal.signal(signal.SIGTERM, stop)
     result_state, error = "failed", None
     try:
+        wait_for_routers_idle(job, units)
         for unit in units:
             subprocess.run(["systemctl", "stop", unit], check=True)
             stopped.append(unit)

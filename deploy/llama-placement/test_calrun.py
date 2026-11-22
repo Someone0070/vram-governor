@@ -57,6 +57,28 @@ class CalrunTests(unittest.TestCase):
             units = runner.router_units(job(accelerator_ids=["node-a-gpu0"]))
         self.assertEqual(units, ["llama-one.service", "llama-split.service"])
 
+    def test_drain_waits_for_processing_slots_before_returning(self):
+        config = {"llamacpp": {"servers": [{"journal_unit": "llama-one.service", "endpoint": "http://127.0.0.1:8200"}]}}
+        fake_yaml = types.SimpleNamespace(safe_load=lambda stream: config)
+        responses = [json.dumps([{"is_processing": True}]), json.dumps([{"is_processing": False}])]
+        class Response:
+            def __init__(self, value): self.value = value
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self, limit): return self.value.encode()
+        opened = []
+        def urlopen(url, timeout):
+            opened.append(url)
+            return Response(responses.pop(0))
+        with mock.patch.dict(sys.modules, {"yaml": fake_yaml}), \
+             mock.patch.object(runner, "AGENT_CONFIG", "node-agent.yaml"), \
+             mock.patch.object(builtins, "open", mock.mock_open(read_data="config")), \
+             mock.patch.object(runner.urllib.request, "urlopen", side_effect=urlopen), \
+             mock.patch.object(runner.time, "sleep") as sleep:
+            runner.wait_for_routers_idle(job(), ["llama-one.service"])
+        self.assertEqual(len(opened), 2)
+        sleep.assert_called_once()
+
     def test_runner_restarts_routers_after_failure_and_cancel(self):
         calls = []
         def systemctl(args, **kwargs):
@@ -68,8 +90,8 @@ class CalrunTests(unittest.TestCase):
             def poll(self): return 3
         progress_open = mock.mock_open(read_data='{"models":[{"model":"model-a","phase":"failed"}]}')
         failed_state = mock.Mock()
-        patches = [mock.patch.object(runner, "parse_job", return_value=job()), mock.patch.object(runner, "router_units", return_value=["llama-one.service"]), mock.patch.object(runner, "write_state", failed_state), mock.patch.object(runner, "RUN_DIR", "."), mock.patch.object(runner, "LOCK", "lock"), mock.patch.object(runner, "PID", "pid"), mock.patch.object(runner, "STATE", "progress"), mock.patch.object(runner.os, "makedirs"), mock.patch.object(runner.os, "unlink"), mock.patch.object(builtins, "open", progress_open), mock.patch.object(runner.subprocess, "run", side_effect=systemctl), mock.patch.object(runner.subprocess, "Popen", return_value=FailedChild())]
-        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9], patches[10], patches[11]:
+        patches = [mock.patch.object(runner, "parse_job", return_value=job()), mock.patch.object(runner, "router_units", return_value=["llama-one.service"]), mock.patch.object(runner, "wait_for_routers_idle"), mock.patch.object(runner, "write_state", failed_state), mock.patch.object(runner, "RUN_DIR", "."), mock.patch.object(runner, "LOCK", "lock"), mock.patch.object(runner, "PID", "pid"), mock.patch.object(runner, "STATE", "progress"), mock.patch.object(runner.os, "makedirs"), mock.patch.object(runner.os, "unlink"), mock.patch.object(builtins, "open", progress_open), mock.patch.object(runner.subprocess, "run", side_effect=systemctl), mock.patch.object(runner.subprocess, "Popen", return_value=FailedChild())]
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9], patches[10], patches[11], patches[12]:
             runner.run_job("job.json")
         self.assertIn(("start", "llama-one.service"), calls, repr(failed_state.call_args))
         self.assertEqual(failed_state.call_args.args[1], "failed")
@@ -84,7 +106,7 @@ class CalrunTests(unittest.TestCase):
                 return -signal.SIGTERM
             def poll(self): return None if not self.done else -signal.SIGTERM
         cancelled_state = mock.Mock()
-        with patches[0], patches[1], mock.patch.object(runner, "write_state", cancelled_state), patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9], mock.patch.object(runner.subprocess, "run", side_effect=systemctl), mock.patch.object(runner.subprocess, "Popen", return_value=CancelChild()), mock.patch.object(runner.os, "killpg", create=True) as killpg:
+        with patches[0], patches[1], patches[2], mock.patch.object(runner, "write_state", cancelled_state), patches[4], patches[5], patches[6], patches[7], patches[8], patches[9], patches[10], mock.patch.object(runner.subprocess, "run", side_effect=systemctl), mock.patch.object(runner.subprocess, "Popen", return_value=CancelChild()), mock.patch.object(runner.os, "killpg", create=True) as killpg:
             runner.run_job("job.json")
         killpg.assert_called_with(778, signal.SIGTERM)
         self.assertIn(("start", "llama-one.service"), calls)

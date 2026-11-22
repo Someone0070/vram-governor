@@ -31,8 +31,9 @@ The accepted response is `202`:
 {"run_id":"cmd-a1b2c3"}
 ```
 
-Accelerator IDs must belong to the node and cannot be reserved for mining.
-Models must be present in that node's current llama.cpp model advertisement.
+Accelerator IDs must belong to the node and must be unreserved or reserved for
+LLM use. Mining and ComfyUI reservations are refused. Each model must be offered
+by every chosen accelerator in `GET /admin/api/accelerators/{id}/models`.
 Limits are eight models, sixteen prompt sizes, thirty-two slot values, and a
 four-hour maximum budget. Empty `slots` asks quickcal to choose its sweep.
 
@@ -64,7 +65,8 @@ four-hour maximum budget. Empty `slots` asks quickcal to choose its sweep.
 ```
 
 The `active` object is `null` when no run is active. `history` contains at most
-twenty finished runs. `models` contains one row per model, including its
+fifty finished runs. Each run includes its original request in the `request`
+field. `models` contains one row per model, including its
 `phase`, integer `progress`, and optional live throughput and curve values.
 These fields preserve the existing Calibration tab heartbeat shape; `run_id`
 identifies the editable run.
@@ -103,9 +105,12 @@ The signed command is normalized by the node agent to this JSON job schema:
 }
 ```
 
-The node-side `vram-llama-calrun` serializes runs with an OS file lock, stops
-only configured llama.cpp routers that use selected cards (including split
-routers), and restarts them after success, failure, or termination. Its final
+The controller closes admission for the whole node from POST until the run ends;
+the existing calibration hold is node-wide. The node-side `vram-llama-calrun`
+serializes runs with an OS file lock, waits within the budget until selected
+routers report no processing slots from `/slots`, stops only configured
+llama.cpp routers that use selected cards (including split routers), and
+restarts them after success, failure, or termination. Its final
 document is written beside the progress file:
 
 ```json

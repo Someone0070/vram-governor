@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -34,13 +35,12 @@ type calibrationRunRequest struct {
 type managedCalibrationRun struct {
 	CalibrationRun
 	NodeID             string                `json:"node_id"`
-	Request            calibrationRunRequest `json:"-"`
+	Request            calibrationRunRequest `json:"request"`
 	CommandID          string                `json:"-"`
 	RequestFingerprint string                `json:"-"`
 }
 
-// The run manager is process-local by design: run progress is heartbeated from
-// the node, and history is capped to the latest twenty terminal runs.
+// The run manager is a cache; lifecycle snapshots are durable audit events.
 var calibrationRunState = struct {
 	sync.Mutex
 	active      map[string]managedCalibrationRun
@@ -119,8 +119,9 @@ func (s *Server) createCalibrationRun(w http.ResponseWriter, r *http.Request) {
 		}
 		if hasReservations {
 			reservation, e := reservations.GetAcceleratorReservation(r.Context(), id)
-			if e == nil && strings.EqualFold(reservation.ReservedFor, "mining") {
-				writeJSON(w, 409, map[string]string{"error": "accelerator is reserved for mining: " + id, "reason": "reserved_for_mining"})
+			if e == nil && !allowedCalibrationReservation(reservation.ReservedFor) {
+				owner := strings.ToLower(strings.TrimSpace(reservation.ReservedFor))
+				writeJSON(w, 409, map[string]string{"error": "accelerator is reserved for " + owner + ": " + id, "reason": "reserved_for_" + owner})
 				return
 			}
 			if e != nil && e != store.ErrNotFound {
@@ -130,18 +131,19 @@ func (s *Server) createCalibrationRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.workloads != nil {
-		offered := map[string]bool{}
-		for _, target := range s.workloads.Targets() {
-			if target.NodeID == req.NodeID && target.Adapter == "llamacpp" {
-				for _, model := range target.Models {
-					offered[model] = true
-				}
+		offeredByCard := map[string]map[string]bool{}
+		for _, id := range req.AcceleratorIDs {
+			offeredByCard[id] = map[string]bool{}
+			for _, model := range offeredAcceleratorModels(s.workloads.Targets(), id) {
+				offeredByCard[id][model] = true
 			}
 		}
 		for _, model := range req.Models {
-			if !offered[model] {
-				writeJSON(w, 400, map[string]string{"error": "model is not offered by node: " + model})
-				return
+			for _, id := range req.AcceleratorIDs {
+				if !offeredByCard[id][model] {
+					writeJSON(w, 400, map[string]string{"error": "model is not offered by accelerator: " + model, "accelerator_id": id})
+					return
+				}
 			}
 		}
 	} else {
@@ -196,8 +198,16 @@ func (s *Server) createCalibrationRun(w http.ResponseWriter, r *http.Request) {
 	}
 	managed := managedCalibrationRun{CalibrationRun: CalibrationRun{RunID: runID, StartedAt: now, Trigger: "admin", Cards: append([]string(nil), req.AcceleratorIDs...), Outcome: "running"}, NodeID: req.NodeID, Request: req, CommandID: stored.ID}
 	managed.RequestFingerprint = fingerprint
+	if err := s.persistCalibrationRun(r.Context(), managed); err != nil {
+		calibrationRunState.Unlock()
+		writeJSON(w, 503, map[string]string{"error": "calibration run could not be persisted"})
+		return
+	}
 	calibrationRunState.active[req.NodeID] = managed
 	calibrationRunState.idempotency[idem] = calibrationRunIdempotency{RunID: runID, Fingerprint: fingerprint}
+	if s.workloads != nil {
+		s.workloads.SetCalibrationHold(req.NodeID, "calibration:"+runID)
+	}
 	calibrationRunState.Unlock()
 	s.appendNodeCommandAudit(r.Context(), principal.ID, stored, "calibration.run.created", "info")
 	_ = s.sendNodeCommand(r.Context(), stored)
@@ -266,8 +276,27 @@ func (s *Server) listCalibrationRuns(w http.ResponseWriter, r *http.Request) {
 	active, ok := calibrationRunState.active[nodeID]
 	history := append([]managedCalibrationRun{}, calibrationRunState.history[nodeID]...)
 	calibrationRunState.Unlock()
+	s.loadCalibrationRunState(r.Context(), nodeID)
 	for _, progress := range s.calibrationSnapshot(nodeID) {
+		calibrationRunState.Lock()
+		prior, hadPrior := calibrationRunState.active[nodeID]
+		calibrationRunState.Unlock()
 		recordManagedCalibrationProgress(nodeID, progress)
+		if hadPrior && prior.RunID == progress.RunID && progress.Outcome != "running" {
+			calibrationRunState.Lock()
+			completed := calibrationRunState.history[nodeID]
+			var row managedCalibrationRun
+			if len(completed) > 0 {
+				row = completed[len(completed)-1]
+			}
+			calibrationRunState.Unlock()
+			if row.RunID == progress.RunID {
+				_ = s.persistCalibrationRun(r.Context(), row)
+			}
+			if s.workloads != nil {
+				s.workloads.SetCalibrationHold(nodeID, "")
+			}
+		}
 	}
 	calibrationRunState.Lock()
 	active, ok = calibrationRunState.active[nodeID]
@@ -321,6 +350,9 @@ func (s *Server) cancelCalibrationRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": "cancel command could not be recorded"})
 		return
 	}
+	if s.workloads != nil {
+		s.workloads.SetCalibrationHold(active.NodeID, "calibration:"+runID)
+	}
 	calibrationRunState.Unlock()
 	s.appendNodeCommandAudit(r.Context(), principal.ID, stored, "calibration.run.cancelled", "warning")
 	_ = s.sendNodeCommand(r.Context(), stored)
@@ -349,6 +381,69 @@ func recordManagedCalibrationProgress(nodeID string, run CalibrationRun) {
 		calibrationRunState.history[nodeID] = history
 	} else {
 		calibrationRunState.active[nodeID] = row
+	}
+}
+
+func allowedCalibrationReservation(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	return value == "" || value == "none" || value == "llm"
+}
+
+func (s *Server) persistCalibrationRun(ctx context.Context, row managedCalibrationRun) error {
+	payload, err := json.Marshal(row)
+	if err != nil {
+		return err
+	}
+	state := row.Outcome
+	if state == "running" {
+		state = "active"
+	}
+	return s.workloadStore.AppendAuditEvent(ctx, &domain.AuditEvent{ID: "calrun-" + row.RunID + "-" + state, Timestamp: time.Now().UTC(), OwnerID: "calibration-runs", Type: "calibration.run", Severity: "info", Payload: payload})
+}
+
+func (s *Server) loadCalibrationRunState(ctx context.Context, nodeID string) {
+	events, err := s.workloadStore.ListAuditEvents(ctx, "calibration-runs", 1000)
+	if err != nil {
+		return
+	}
+	sort.Slice(events, func(i, j int) bool { return events[i].Timestamp.Before(events[j].Timestamp) })
+	calibrationRunState.Lock()
+	defer calibrationRunState.Unlock()
+	for _, event := range events {
+		if event.Type != "calibration.run" {
+			continue
+		}
+		var row managedCalibrationRun
+		if json.Unmarshal(event.Payload, &row) != nil || row.NodeID != nodeID || row.RunID == "" {
+			continue
+		}
+		if row.Outcome == "running" {
+			if current, ok := calibrationRunState.active[nodeID]; !ok || row.StartedAt.After(current.StartedAt) {
+				calibrationRunState.active[nodeID] = row
+				if s.workloads != nil {
+					s.workloads.SetCalibrationHold(nodeID, "calibration:"+row.RunID)
+				}
+			}
+		} else {
+			if active, ok := calibrationRunState.active[nodeID]; ok && active.RunID == row.RunID {
+				delete(calibrationRunState.active, nodeID)
+			}
+			h := calibrationRunState.history[nodeID]
+			found := false
+			for _, prior := range h {
+				if prior.RunID == row.RunID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				h = append(h, row)
+				if len(h) > 50 {
+					h = h[len(h)-50:]
+				}
+				calibrationRunState.history[nodeID] = h
+			}
+		}
 	}
 }
 

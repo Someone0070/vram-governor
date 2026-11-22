@@ -40,7 +40,7 @@ func TestCalibrationRunOneActiveAndMiningReservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager.RegisterTarget(workloads.Target{ID: "node-a-router", NodeID: "node-a", Adapter: "llamacpp", Models: []string{"m"}, Enabled: true})
+	manager.RegisterTarget(workloads.Target{ID: "node-a-router", NodeID: "node-a", AcceleratorID: "node-a-gpu0", Adapter: "llamacpp", Models: []string{"m"}, Enabled: true})
 	connection := &nodeConnection{nodeID: "node-a", generation: 1, writeGate: make(chan struct{}, 1), done: make(chan struct{})}
 	connection.writeGate <- struct{}{}
 	connection.writeHook = func(context.Context, wsproto.Envelope) error { return nil }
@@ -74,6 +74,81 @@ func TestCalibrationRunOneActiveAndMiningReservation(t *testing.T) {
 	reserved := post("cal-three")
 	if reserved.Code != 409 || !strings.Contains(reserved.Body.String(), "reserved_for_mining") {
 		t.Fatalf("mining card was not refused: %d %s", reserved.Code, reserved.Body.String())
+	}
+	_, err = s.workloadStore.(store.AcceleratorReservationStore).PutAcceleratorReservation(context.Background(), &store.AcceleratorReservation{AcceleratorID: "node-a-gpu0", ReservedFor: "comfy", SetBy: "admin", SetAt: time.Now()}, "reserve-cal-comfy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	comfy := post("cal-four")
+	if comfy.Code != 409 || !strings.Contains(comfy.Body.String(), "reserved_for_comfy") {
+		t.Fatalf("ComfyUI card was not refused: %d %s", comfy.Code, comfy.Body.String())
+	}
+}
+
+func TestCalibrationRunModelMustBeOfferedByEveryCardAndPersistsRequest(t *testing.T) {
+	s, manager, stop := testServer(t)
+	defer stop()
+	s.commandSecret = []byte("0123456789abcdef0123456789abcdef")
+	_, err := s.nodes.UpsertNode(context.Background(), &domain.Node{ID: "node-models", Observed: domain.Observed{Connectivity: domain.ConnectivityConnected}, Accelerators: []domain.Accelerator{{ID: "node-models-gpu0"}, {ID: "node-models-gpu1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.RegisterTarget(workloads.Target{ID: "route-gpu0", NodeID: "node-models", AcceleratorID: "node-models-gpu0", Adapter: "llamacpp", Models: []string{"m"}, Enabled: true})
+	connection := &nodeConnection{nodeID: "node-models", generation: 1, writeGate: make(chan struct{}, 1), done: make(chan struct{})}
+	connection.writeGate <- struct{}{}
+	connection.writeHook = func(context.Context, wsproto.Envelope) error { return nil }
+	s.nodeConnMu.Lock()
+	s.nodeConnections["node-models"] = connection
+	s.nodeConnMu.Unlock()
+	request := `{"node_id":"node-models","accelerator_ids":["node-models-gpu0","node-models-gpu1"],"models":["m"],"prompt_tokens":[128],"output_tokens":32,"slots":[],"speckv":false,"kv_types":["f16"],"draft":false,"budget_seconds":60,"apply":false}`
+	post := func(key string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/admin/api/calibration-runs", strings.NewReader(request))
+		r.RemoteAddr = "127.0.0.1:1"
+		r.Header.Set("Authorization", "Bearer admin-token")
+		r.Header.Set("Idempotency-Key", key)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w
+	}
+	if response := post("models-missing"); response.Code != 400 {
+		t.Fatalf("model offered by only one card accepted: %d %s", response.Code, response.Body.String())
+	}
+	manager.RegisterTarget(workloads.Target{ID: "route-gpu1", NodeID: "node-models", AcceleratorID: "node-models-gpu1", Adapter: "llamacpp", Models: []string{"m"}, Enabled: true})
+	if response := post("models-ok"); response.Code != 202 {
+		t.Fatalf("fully offered model rejected: %d %s", response.Code, response.Body.String())
+	}
+	get := httptest.NewRequest(http.MethodGet, "/admin/api/calibration-runs?node_id=node-models", nil)
+	get.RemoteAddr = "127.0.0.1:1"
+	get.Header.Set("Authorization", "Bearer admin-token")
+	getResponse := httptest.NewRecorder()
+	s.Handler().ServeHTTP(getResponse, get)
+	var responseBody struct {
+		Active managedCalibrationRun `json:"active"`
+	}
+	if getResponse.Code != 200 || json.Unmarshal(getResponse.Body.Bytes(), &responseBody) != nil || len(responseBody.Active.Request.AcceleratorIDs) != 2 {
+		t.Fatalf("GET did not include the original request: %d %s", getResponse.Code, getResponse.Body.String())
+	}
+	events, err := s.workloadStore.ListAuditEvents(context.Background(), "calibration-runs", 100)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("persisted run events = %d, %v", len(events), err)
+	}
+	var persisted managedCalibrationRun
+	if err = json.Unmarshal(events[0].Payload, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Request.NodeID != "node-models" || len(persisted.Request.AcceleratorIDs) != 2 || persisted.Request.BudgetSeconds != 60 {
+		t.Fatalf("original request not persisted: %+v", persisted.Request)
+	}
+	calibrationRunState.Lock()
+	delete(calibrationRunState.active, "node-models")
+	delete(calibrationRunState.history, "node-models")
+	calibrationRunState.Unlock()
+	s.loadCalibrationRunState(context.Background(), "node-models")
+	calibrationRunState.Lock()
+	restored := calibrationRunState.active["node-models"]
+	calibrationRunState.Unlock()
+	if restored.RunID == "" || len(restored.Request.AcceleratorIDs) != 2 {
+		t.Fatalf("active run/request not restored: %+v", restored)
 	}
 }
 

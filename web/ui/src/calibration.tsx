@@ -412,10 +412,10 @@ function CalibrationRunCard({node,data,active,refresh,setFast,now}:{node:FleetNo
     </RunRow>
     <div className="c-ctl-row"><div><b>Start run</b><p>{problem||`${plural(models.length,"model")} on ${plural(cards.length,"card")} · up to ${budgetMin} min.`}</p></div>
       <button className="c-btn" disabled={Boolean(problem)} onClick={()=>{setError("");setPending({kind:"start",key:crypto.randomUUID()})}}>Start run</button></div>
-    {pending?.kind==="start"&&<ConfirmDialog title={`Start calibration on ${cards.map(label).join(", ")}?`} confirmLabel="Start run" danger={running.length>0} busy={busy} error={error} onConfirm={()=>void start()} onCancel={close}>
-      <p><b>The language model routes on these cards stop for up to {budgetMin} min while {plural(models.length,"model")} {models.length===1?"is":"are"} measured, then restart.</b></p>
+    {pending?.kind==="start"&&<ConfirmDialog title={`Start calibration on ${cards.map(label).join(", ")}?`} confirmLabel="Stop run" danger={running.length>0} busy={busy} error={error} onConfirm={()=>void start()} onCancel={close}>
+      <p><b>Running jobs finish first. The language model routes on these cards stop for up to {budgetMin} min while {plural(models.length,"model")} {models.length===1?"is":"are"} measured, then restart.</b></p>
       <p>Routes that stop: {routes.map(t=>routeName(t,node)).join(", ")||"none"}. New jobs wait for these cards until the run ends.</p>
-      <p><b>{plural(running.length,"running job")}</b> on those routes{running.length?" will be interrupted.":"."}</p>
+      <p><b>{plural(running.length,"running job")}</b> on those routes{running.length?" finish before the routes stop.":"."}</p>
       <p>Miners on these cards pause card by card and resume as soon as that card finishes.</p>
       <p>{apply?"Results replace this rig's placement for these models.":"Results are kept for review only; placement does not change."}</p>
     </ConfirmDialog>}
