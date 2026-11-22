@@ -40,13 +40,13 @@ func (s *Server) runWorkflowAndWait(r *http.Request, p Principal, template *work
 	if err := s.prepareRequest(r, p, &req); err != nil {
 		return nil, creatorWorkloadResponse{}, http.StatusForbidden, err
 	}
-	row, _, err := s.workloads.Submit(r.Context(), req)
+	row, err := s.submitEdgeAware(r, req)
 	if err != nil {
 		return nil, creatorWorkloadResponse{}, http.StatusBadRequest, err
 	}
 	row, err = s.workloads.Wait(r.Context(), row.Request.ID)
 	if err != nil {
-		if r.Context().Err() != nil {
+		if r.Context().Err() != nil && req.EdgeRequestID == "" {
 			_ = s.workloads.CancelWithReason(context.Background(), req.ID, p.OwnerID, false, "HTTP audio client disconnected")
 		}
 		return nil, creatorWorkloadResponse{}, http.StatusServiceUnavailable, err

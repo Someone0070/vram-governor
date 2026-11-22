@@ -2,10 +2,12 @@ package edge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -235,5 +237,67 @@ func TestTokenlessForwarding(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != http.StatusNoContent {
 		t.Fatalf("status=%d", response.StatusCode)
+	}
+}
+
+func TestMultipartJobReattachesWithSameIdentity(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "core.sock")
+	calls := 0
+	var id string
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		got, _ := io.ReadAll(r.Body)
+		if !strings.Contains(r.Header.Get("Content-Type"), "multipart/form-data; boundary=") || !strings.Contains(string(got), `name="file"`) || !strings.Contains(string(got), `filename="clip.wav"`) {
+			t.Error("multipart body missing")
+		}
+		if calls == 1 {
+			id = r.Header.Get(RequestHeader)
+			c, buf, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npartial")
+				buf.Flush()
+				c.Close()
+			}
+			return
+		}
+		if r.Header.Get(RequestHeader) != id || id == "" {
+			t.Errorf("edge id changed: first=%q second=%q", id, r.Header.Get(RequestHeader))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"text":"ok"}`)
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket})
+	defer p.Close()
+	pub := httptest.NewServer(p)
+	defer pub.Close()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, _ := mw.CreateFormFile("file", "clip.wav")
+	_, _ = part.Write([]byte("audio bytes"))
+	_ = mw.Close()
+	req, _ := http.NewRequest(http.MethodPost, pub.URL+"/v1/audio/transcriptions", bytes.NewReader(body.Bytes()))
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer test")
+	resp, err := pub.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || !strings.Contains(string(got), "ok") || calls != 2 {
+		t.Fatalf("status=%d body=%s calls=%d", resp.StatusCode, got, calls)
+	}
+}
+
+func TestSynchronousJobRejectsOversizedBody(t *testing.T) {
+	p := New(Config{CoreSocketPath: filepath.Join(t.TempDir(), "missing.sock")})
+	defer p.Close()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+	r.ContentLength = (256 << 20) + 1
+	p.ServeHTTP(w, r)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 }

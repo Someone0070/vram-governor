@@ -38,6 +38,10 @@ func (s *Server) workloadsUnavailable(w http.ResponseWriter) bool {
 func (s *Server) prepareRequest(r *http.Request, p Principal, req *domain.WorkloadRequest) error {
 	req.PinnedTargetID = ""
 	req.EdgeRequestID, req.RequestFingerprint, req.EdgeRequestIDs = "", "", nil
+	// The edge strips caller supplied X-VRAM-Edge-* values and replaces this
+	// header with a fresh identity. Preserve it on every API workload built
+	// through prepareRequest, including speech and OCR adapter jobs.
+	req.EdgeRequestID = strings.TrimSpace(r.Header.Get("X-VRAM-Edge-Request"))
 	if !allowsAdapter(p, req.Adapter) {
 		return fmt.Errorf("adapter %q is not allowed", req.Adapter)
 	}
@@ -109,6 +113,17 @@ func (s *Server) prepareRequest(r *http.Request, p Principal, req *domain.Worklo
 		req.Egress = domain.EgressSanitized
 	}
 	return nil
+}
+
+// submitEdgeAware preserves the trusted edge identity after prepareRequest,
+// which deliberately clears caller supplied replay metadata. Manager.Submit
+// attaches a repeated identity to its existing durable workload.
+func (s *Server) submitEdgeAware(r *http.Request, req domain.WorkloadRequest) (*domain.Workload, error) {
+	if id := strings.TrimSpace(r.Header.Get("X-VRAM-Edge-Request")); id != "" {
+		req.EdgeRequestID = id
+	}
+	row, _, err := s.workloads.Submit(r.Context(), req)
+	return row, err
 }
 
 func (s *Server) handleSubmitWorkload(w http.ResponseWriter, r *http.Request) {

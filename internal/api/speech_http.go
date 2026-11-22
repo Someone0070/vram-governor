@@ -50,6 +50,8 @@ func containsModel(models []string, model string) bool {
 }
 
 // runSpeech queues one speech job and waits for the server's JSON reply.
+// An edge-held request outlives this connection (the edge reattaches after a
+// controller restart), so only a direct client's disconnect cancels the job.
 func (s *Server) runSpeech(r *http.Request, p Principal, body workloads.SpeechRequest) (map[string]any, int, error) {
 	payload, _ := json.Marshal(body)
 	_, defaultWait := s.openAIQueueDefaults()
@@ -64,7 +66,7 @@ func (s *Server) runSpeech(r *http.Request, p Principal, body workloads.SpeechRe
 	}
 	if row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadQueued {
 		if _, waitErr := s.waitForOpenAIAdmission(r.Context(), row.Request.ID, maxWait, nil); waitErr != nil {
-			if r.Context().Err() != nil || errors.Is(waitErr, errOpenAIQueueWaitExceeded) {
+			if errors.Is(waitErr, errOpenAIQueueWaitExceeded) || r.Context().Err() != nil && req.EdgeRequestID == "" {
 				_ = s.workloads.CancelWithReason(context.Background(), row.Request.ID, row.Request.OwnerID, false, "HTTP speech admission ended: "+waitErr.Error())
 			}
 			return nil, http.StatusServiceUnavailable, waitErr
@@ -73,7 +75,7 @@ func (s *Server) runSpeech(r *http.Request, p Principal, body workloads.SpeechRe
 	workloadID, ownerID := row.Request.ID, row.Request.OwnerID
 	row, err = s.workloads.Wait(r.Context(), workloadID)
 	if err != nil {
-		if r.Context().Err() != nil {
+		if r.Context().Err() != nil && req.EdgeRequestID == "" {
 			_ = s.workloads.CancelWithReason(context.Background(), workloadID, ownerID, false, "HTTP speech client disconnected")
 		}
 		return nil, http.StatusServiceUnavailable, err

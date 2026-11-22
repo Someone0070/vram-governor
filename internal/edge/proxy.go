@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,17 @@ func inference(r *http.Request) bool {
 	return false
 }
 
+func synchronousJob(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	switch r.URL.Path {
+	case "/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/ocr":
+		return true
+	}
+	return false
+}
+
 func stripEdge(h http.Header) {
 	for k := range h {
 		if strings.HasPrefix(strings.ToLower(k), "x-vram-edge-") {
@@ -68,6 +80,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Public callers cannot choose trusted replay identity.
 	stripEdge(r.Header)
 	r.Header.Set("X-VRAM-Edge-Remote", r.RemoteAddr)
+	if synchronousJob(r) {
+		p.serveJob(w, r)
+		return
+	}
 	if !inference(r) {
 		proxy := &httputil.ReverseProxy{
 			ErrorLog:      log.New(io.Discard, "", 0),
@@ -242,6 +258,137 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !pause(r.Context(), delay, heartbeat.C, comment) {
 			return
 		}
+	}
+}
+
+// serveJob holds synchronous job calls over controller restarts. Large bodies
+// spill to disk so multipart uploads do not occupy hundreds of MiB of RAM.
+func (p *Proxy) serveJob(w http.ResponseWriter, r *http.Request) {
+	if p.active.Add(1) > int64(p.cfg.MaxHeldRequests) {
+		p.active.Add(-1)
+		http.Error(w, "edge hold limit reached", http.StatusServiceUnavailable)
+		return
+	}
+	defer p.active.Add(-1)
+	limit := int64(256 << 20)
+	if r.ContentLength > limit {
+		http.Error(w, "request body exceeds edge limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+	var memory bytes.Buffer
+	var file *os.File
+	defer func() {
+		if file != nil {
+			name := file.Name()
+			file.Close()
+			os.Remove(name)
+		}
+	}()
+	buf := make([]byte, 64<<10)
+	var size int64
+	for {
+		n, err := r.Body.Read(buf)
+		if n > 0 {
+			size += int64(n)
+			if size > limit {
+				http.Error(w, "request body exceeds edge limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if file == nil && size > 4<<20 {
+				file, err = os.CreateTemp("", "vram-edge-body-*")
+				if err != nil {
+					http.Error(w, "edge body buffering failed", 500)
+					return
+				}
+				if _, err = file.Write(memory.Bytes()); err != nil {
+					http.Error(w, "edge body buffering failed", 500)
+					return
+				}
+				memory.Reset()
+			}
+			if file != nil {
+				if _, err = file.Write(buf[:n]); err != nil {
+					http.Error(w, "edge body buffering failed", 500)
+					return
+				}
+			} else {
+				_, _ = memory.Write(buf[:n])
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			http.Error(w, "request body read failed", 400)
+			return
+		}
+	}
+	if file != nil {
+		if err := file.Sync(); err != nil {
+			http.Error(w, "edge body buffering failed", 500)
+			return
+		}
+	}
+	var raw []byte
+	if file == nil {
+		raw = memory.Bytes()
+	}
+	var rid [16]byte
+	if _, err := rand.Read(rid[:]); err != nil {
+		http.Error(w, "request identity unavailable", 500)
+		return
+	}
+	stripEdge(r.Header)
+	r.Header.Set(RequestHeader, hex.EncodeToString(rid[:]))
+	r.Header.Set("X-VRAM-Edge-Remote", r.RemoteAddr)
+	delay := 100 * time.Millisecond
+	for r.Context().Err() == nil {
+		req := r.Clone(r.Context())
+		req.URL.Scheme = "http"
+		req.URL.Host = "core"
+		req.RequestURI = ""
+		req.Header = r.Header.Clone()
+		req.ContentLength = size
+		if file != nil {
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				http.Error(w, "edge body replay failed", 500)
+				return
+			}
+			req.Body = io.NopCloser(io.NewSectionReader(file, 0, size))
+		} else {
+			req.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		resp, err := p.transport.RoundTrip(req)
+		if err == nil && !(resp.StatusCode == 503 && resp.Header.Get(DrainingHeader) != "") {
+			result, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr != nil {
+				if !pause(r.Context(), delay, make(chan time.Time), func() {}) {
+					return
+				}
+				delay = min(delay*2, time.Second)
+				continue
+			}
+			for k, vs := range resp.Header {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(result)
+			return
+		}
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if err != nil && !unreachable(err) {
+			http.Error(w, "core proxy failed", 502)
+			return
+		}
+		if !pause(r.Context(), delay, make(chan time.Time), func() {}) {
+			return
+		}
+		delay = min(delay*2, time.Second)
 	}
 }
 
