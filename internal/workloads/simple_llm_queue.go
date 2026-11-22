@@ -26,6 +26,21 @@ type simpleLLMModelDemand struct {
 
 // simpleLLMSwapBound gives a lone model a finite wait while charging the
 // incumbent queue two measured loads before reclaiming a card.
+// simpleLLMMinorityBound stretches the starvation bound of a model with no
+// demand share by how deep the other models' queues are per card, up to
+// simpleLLMMinorityWaitCap: its jobs batch instead of swapping a full card
+// for one or two of them.
+func simpleLLMMinorityBound(bound time.Duration, own, total, cards int) time.Duration {
+	others := max(0, total-own)
+	scale := float64(others) / float64(8*max(1, cards))
+	if scale <= 1 {
+		return bound
+	}
+	return min(simpleLLMMinorityWaitCap, time.Duration(float64(bound)*min(scale, 8)))
+}
+
+const simpleLLMMinorityWaitCap = 15 * time.Minute
+
 func simpleLLMSwapBound(load time.Duration) time.Duration {
 	return max(simpleLLMSwapWaitFloor, 2*load)
 }
@@ -212,6 +227,7 @@ func (m *Manager) preplanSimpleLLMSwaps(ctx context.Context, queue []*domain.Wor
 	demand := make(map[string]float64)
 	priority := make(map[string]int)
 	oldest := make(map[string]time.Time)
+	waiting := make(map[string]int)
 	for _, w := range queue {
 		req, err := m.simpleLLMRequirements(ctx, adapter, w.Request)
 		if err != nil {
@@ -219,6 +235,7 @@ func (m *Manager) preplanSimpleLLMSwaps(ctx context.Context, queue []*domain.Wor
 		}
 		demand[req.Model] += float64(max(1, m.simpleLLMPlannedUse(req)))
 		priority[req.Model] = max(priority[req.Model], effectiveWorkloadPriority(w))
+		waiting[req.Model]++
 		if at, ok := oldest[req.Model]; !ok || w.CreatedAt.Before(at) {
 			oldest[req.Model] = w.CreatedAt
 		}
@@ -288,6 +305,14 @@ func (m *Manager) preplanSimpleLLMSwaps(ctx context.Context, queue []*domain.Wor
 			load = 30 * time.Second
 		}
 		bound := simpleLLMSwapBound(load)
+		if wanted == 0 {
+			// The model's demand earns it no card: it takes one only to stop
+			// starving, so let it batch while other models have deep queues.
+			// A 1-2 min bound made the worker's two cards swap every ~3 min
+			// for a trickle of qwen/gemma-26b while 600 gemma-31b waited
+			// (2026-11-22).
+			bound = simpleLLMMinorityBound(bound, waiting[model], len(queue), eligibleRoutes)
+		}
 		aged := now.Sub(oldest[model]) >= bound
 		higherPriority := false
 		demandDriven := false

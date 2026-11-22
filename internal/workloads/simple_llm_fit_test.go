@@ -81,3 +81,19 @@ func TestSimpleLLMTargetFitsBigPromptUnderOutputCap(t *testing.T) {
 		t.Fatal("a 22k prompt leaves no room to answer in a 24k pool")
 	}
 }
+
+// A model with no demand share waits longer for a card the deeper the other
+// queues are (batching instead of swapping a full card every few minutes),
+// and never longer than the cap; with shallow queues the bound is unchanged.
+func TestSimpleLLMMinorityBound(t *testing.T) {
+	base := 2 * time.Minute
+	if got := simpleLLMMinorityBound(base, 3, 10, 2); got != base {
+		t.Fatalf("shallow queue: %s, want %s", got, base)
+	}
+	if got := simpleLLMMinorityBound(base, 4, 600, 2); got != simpleLLMMinorityWaitCap {
+		t.Fatalf("600 other jobs on 2 cards: %s, want the %s cap", got, simpleLLMMinorityWaitCap)
+	}
+	if got := simpleLLMMinorityBound(base, 2, 50, 2); got <= base || got >= simpleLLMMinorityWaitCap {
+		t.Fatalf("48 other jobs on 2 cards: %s, want between %s and the cap", got, base)
+	}
+}
