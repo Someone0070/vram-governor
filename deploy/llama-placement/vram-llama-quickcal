@@ -101,6 +101,49 @@ RUN_CAP_FORMULA = "N + 3 * (MAX_SET_CARDS + 2)"
 
 UNFIT = []  # models plan() found no card or card set for, with the reason
 PROGRESS = {"document": None, "path": None, "published": False}
+JOB_SPEC = None
+
+def load_job(path):
+    with open(path, encoding="utf-8") as stream:
+        job = json.load(stream)
+    required = ("run_id", "accelerator_ids", "models", "prompt_tokens", "output_tokens", "slots", "speckv", "kv_types", "draft", "budget_seconds", "apply")
+    if not isinstance(job, dict) or any(key not in job for key in required):
+        raise ValueError("calibration job is missing required fields")
+    if not isinstance(job["run_id"], str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", job["run_id"]):
+        raise ValueError("calibration run_id is invalid")
+    for key, maximum in (("accelerator_ids", 32), ("models", 8), ("prompt_tokens", 16), ("slots", 32), ("kv_types", 14)):
+        values = job[key]
+        if not isinstance(values, list) or (key != "slots" and not values) or len(values) > maximum:
+            raise ValueError("calibration job " + key + " is invalid")
+    for key in ("accelerator_ids", "models", "kv_types"):
+        values = job[key]
+        if any(not isinstance(value, str) or not value.strip() for value in values) or len(set(values)) != len(values):
+            raise ValueError("calibration job " + key + " is invalid")
+    if any(isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 131072 for value in job["prompt_tokens"]):
+        raise ValueError("calibration prompt_tokens is invalid")
+    if any(isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 128 for value in job["slots"]):
+        raise ValueError("calibration slots is invalid")
+    if any(value not in {"f16", "bf16", "q8_0", "q4_0", "q5_0", "q4_1", "q5_1"} for value in job["kv_types"]):
+        raise ValueError("calibration kv_types is invalid")
+    if isinstance(job["output_tokens"], bool) or not isinstance(job["output_tokens"], int) or not 1 <= job["output_tokens"] <= 32768:
+        raise ValueError("calibration output_tokens is invalid")
+    if isinstance(job["budget_seconds"], bool) or not isinstance(job["budget_seconds"], int) or not 1 <= job["budget_seconds"] <= 14400:
+        raise ValueError("calibration budget_seconds is invalid")
+    if not all(isinstance(job[key], bool) for key in ("speckv", "draft", "apply")):
+        raise ValueError("calibration speed options are invalid")
+    return job
+
+def selected_job_cards(cards, card_identity, job):
+    if not job:
+        return list(cards)
+    selected = {str(value).rsplit("-", 1)[-1].replace("gpu", "") for value in job["accelerator_ids"]}
+    return [(device, capacity) for device, capacity in cards
+            if card_identity.get(device, "").replace("gpu", "") in selected]
+
+def calibration_output_path(job, default_path):
+    if job and not job["apply"]:
+        return os.path.join("/var/lib/vram-governor/calibration-runs", job["run_id"] + ".json")
+    return default_path
 # Cards a job holds right now (count per card). Published as cards_in_use so
 # each card's miner pauses only while calibration uses that card.
 CARD_HOLDS = {}
@@ -1195,7 +1238,10 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
                     _post(port, "/completion", {"prompt": _prompt(64, 98), "n_predict": 2, "cache_prompt": False})
                 probe_timeout = max(10.0, 4 * 512 / reference_pp + 5) if reference_pp and config.get("tensor-split") else 600
                 try:
-                    first = _post(port, "/completion", {"prompt": _prompt(512, 99), "n_predict": 8, "cache_prompt": False}, timeout=probe_timeout)["timings"]
+                    job_spec = globals().get("JOB_SPEC")
+                    probe_prompt = job_spec["prompt_tokens"][0] if job_spec else 512
+                    probe_output = job_spec["output_tokens"] if job_spec else 8
+                    first = _post(port, "/completion", {"prompt": _prompt(max(1, int(probe_prompt / 5)), 99), "n_predict": probe_output, "cache_prompt": False}, timeout=probe_timeout)["timings"]
                 except Exception:
                     if probe_timeout < 600:
                         proc.terminate()
@@ -1227,8 +1273,11 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
         memory, swa = log_memory(active["log"], projector)
         probe_measurement = {"memory": memory, "context": TEST_CONTEXT, "server_slots": 1, "swa": swa}
         devices = config["device"].split(",")
+        job_spec = globals().get("JOB_SPEC")
+        requested_slots = job_spec["slots"] if job_spec and job_spec["slots"] else []
+        stream_limit = max(requested_slots) if requested_slots else max_streams
         stream_cap = test_stream_cap(probe_measurement, devices, CARD_CAPACITY,
-                                     min(SERVER_SLOTS, max(1, max_streams)))
+                                     min(SERVER_SLOTS, max(1, stream_limit)))
         if stream_cap == SERVER_SLOTS and max_streams > SERVER_SLOTS:
             stream_cap = test_stream_cap(probe_measurement, devices, CARD_CAPACITY,
                                          min(max_streams, 64), sweep=True)
@@ -1261,18 +1310,25 @@ def run_config(model, path, config, options, mtp, port, reference_pp=0.0, max_st
         # prompt_n counts tokens; _prompt counts words (~5 tokens each). A
         # 128-word prompt (~650 tokens) plus 256 generated fits the 1024
         # tokens per stream the server context was sized for.
-        prompt_words = 128
+        job_spec = globals().get("JOB_SPEC")
+        prompt_sizes = job_spec["prompt_tokens"] if job_spec else [640]
+        prompt_words = max(1, int(prompt_sizes[0] / 5))
         curve = []
         previous = None
         stable_points = 0
         collapsed = bool(config.get("tensor-split")) and first.get("prompt_per_second", 0) < 300
         stop = "aggregate fell"
         sweep_limit = 1
-        for concurrency in ([] if collapsed else sweep_concurrencies(max_streams)):
+        requested = job_spec["slots"] if job_spec and job_spec["slots"] else None
+        concurrency_sweep = sorted({slot for slot in requested if slot <= max_streams}) if requested else sweep_concurrencies(max_streams)
+        if requested and not concurrency_sweep:
+            concurrency_sweep = [max(1, min(max_streams, min(requested)))]
+        for concurrency in ([] if collapsed else concurrency_sweep):
             results = []
             request_errors = []
             expected_rate = previous / max(1, curve[-1]["concurrency"]) if previous and curve else single.get("predicted_per_second", 0.0)
-            predict = max(16, min(256, int(expected_rate * 7))) if expected_rate else 64
+            predict = job_spec["output_tokens"] if job_spec else (max(16, min(256, int(expected_rate * 7))) if expected_rate else 64)
+            prompt_words = max(1, int(prompt_sizes[(concurrency - 1) % len(prompt_sizes)] / 5))
             def one(seed):
                 try:
                     results.append(_post(port, "/completion", {"prompt": _prompt(prompt_words, seed), "n_predict": predict, "cache_prompt": False, "temperature": 0})["timings"])
@@ -1651,6 +1707,11 @@ def slot_costs(models, results):
     pending = []
     for model, path in models.items():
         options = base[model] if base.has_section(model) else {}
+        job_spec = globals().get("JOB_SPEC")
+        if job_spec and job_spec.get("kv_types"):
+            options = dict(options)
+            options["cache-type-k"] = job_spec["kv_types"][0]
+            options["cache-type-v"] = job_spec["kv_types"][0]
         mtp = P.mtp_settings(P.read_gguf_metadata(path), os.path.getsize(path), options)
         key = P.slotcost_key(model, path, mtp)
         identity = slot_file_identity(path)
@@ -1814,7 +1875,9 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
                                     "ctx-size": str(size), "parallel": str(slots)})
         return confirm_flash_attn_probe(path, candidate, options, port, capacities, speckv=True)
 
-    for cache_type in ("f16", "q8_0"):
+    job_spec = globals().get("JOB_SPEC")
+    cache_types = job_spec["kv_types"] if job_spec and job_spec["kv_types"] else ("f16", "q8_0")
+    for cache_type in cache_types:
         if not pool:
             candidate_pool, candidate_slots, result = 0, 1, {"fits": False}
         elif cache_type == baseline_type and baseline and baseline.get("fits") and "served_tps" in baseline:
@@ -1860,6 +1923,8 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
                                   "ctx-size": str(winner.get("pool", pool)),
                                   "parallel": str(winner.get("slots", slots))})
     draft_probe = {"skipped": True, "reason": "no tokenizer-compatible draft"}
+    if job_spec and not job_spec["draft"]:
+        return cache_preset, {"cache_candidates": probes, "winner": winner.get("cache_type", "f16")}, draft_probe
     for draft_name, draft_path in models.items():
         if draft_path == path or os.path.getsize(draft_path) >= os.path.getsize(path):
             continue
@@ -1899,6 +1964,11 @@ def plan(missing_only, only, require_speckv=False):
     cards = P.devices()
     if len(cards) < 1:
         sys.exit("no GPUs found")
+    job_spec = globals().get("JOB_SPEC")
+    if job_spec:
+        cards = selected_job_cards(cards, P.device_identities(cards), job_spec)
+        if not cards:
+            sys.exit("job selected no available accelerators")
     roles = P.load_roles(cards)
     roles = {role: devices for role, devices in roles.items() if devices}
     single_roles = {devices[0]: role for role, devices in roles.items() if len(devices) == 1}
@@ -1924,6 +1994,10 @@ def plan(missing_only, only, require_speckv=False):
     all_devices = list(index_of)
     for model, path in P.models().items():
         options = base[model] if base.has_section(model) else {}
+        if job_spec and job_spec.get("kv_types"):
+            options = dict(options)
+            options["cache-type-k"] = job_spec["kv_types"][0]
+            options["cache-type-v"] = job_spec["kv_types"][0]
         if only and model not in only or options.get("embeddings") in ("1", "true", "on"):
             continue
         mtp = P.mtp_settings(P.read_gguf_metadata(path), os.path.getsize(path), options)
@@ -1987,6 +2061,9 @@ def save_routes(cards, routes, results):
     """Put every multi-GPU route holding a model into the roles file, and
     drop generated ones (gpus...) that hold none; vram-gpu-onboard then
     creates or removes their routers."""
+    job_spec = globals().get("JOB_SPEC")
+    if job_spec and not job_spec["apply"]:
+        return
     try:
         with open(P.ROLES, encoding="utf-8") as f:
             roles = json.load(f)
@@ -2016,9 +2093,19 @@ def save_routes(cards, routes, results):
 
 
 def main():
+    global JOB_SPEC
+    job_path = os.environ.get("QUICKCAL_JOB")
+    if job_path:
+        try:
+            JOB_SPEC = load_job(job_path)
+        except (OSError, ValueError) as error:
+            sys.exit("invalid calibration job: " + str(error))
+        if not JOB_SPEC["apply"]:
+            P.CALIBRATION = calibration_output_path(JOB_SPEC, P.CALIBRATION)
+        os.environ["QUICKCAL_SPECKV"] = "1" if JOB_SPEC["speckv"] else "0"
     started = time.time()
     progress_path = os.environ.get("QUICKCAL_PROGRESS_FILE", "/run/vram-governor/calibration.json")
-    progress = {"run_id": f"{int(started)}-{os.getpid()}", "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+    progress = {"run_id": JOB_SPEC["run_id"] if JOB_SPEC else f"{int(started)}-{os.getpid()}", "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
                 "trigger": os.environ.get("QUICKCAL_TRIGGER", "manual"), "routes": [], "cards": [], "models": [], "outcome": "running", "cards_in_use": []}
     progress_lock = threading.Lock()
     PROGRESS.update(document=progress, path=progress_path)
@@ -2049,6 +2136,9 @@ def main():
             skip_value = True
         elif not arg.startswith("--"):
             only.append(arg)
+    if JOB_SPEC:
+        only = JOB_SPEC["models"]
+        budget_seconds = budget_limit(str(JOB_SPEC["budget_seconds"]))
     if "--simulate-timeline" in sys.argv:
         base = configparser.ConfigParser(interpolation=None, strict=False)
         base.optionxform = str

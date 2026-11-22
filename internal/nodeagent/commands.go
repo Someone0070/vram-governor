@@ -2942,7 +2942,7 @@ func commandHasExternalSideEffect(command wsproto.CommandPayload) bool {
 		return true
 	case "llm_displacement_stop_query", checkpointPlanRelaunchQueryCommand:
 		return false
-	case "reclaim_accelerator", "drain_runtimes", "switch_runtime_profile", "set_gpu_performance_profile", "set_ai_mode",
+	case "calibration.run", "calibration.cancel", "reclaim_accelerator", "drain_runtimes", "switch_runtime_profile", "set_gpu_performance_profile", "set_ai_mode",
 		"load_model", "unload_model", "warm_model", "offload_model", "demote_model",
 		"protect_warm_model", "cleanup_warm_model", "reverify_warm_model", "refresh_capabilities":
 		return true
@@ -4283,6 +4283,10 @@ func (p *commandProcessor) execute(ctx context.Context, command wsproto.CommandP
 		return p.executeCheckpoint(ctx, command, markSideEffect)
 	}
 	switch command.Command {
+	case "calibration.run":
+		return p.startCalibrationRun(command)
+	case "calibration.cancel":
+		return p.cancelCalibrationRun(command)
 	case "install_pack", "remove_pack":
 		return executeRuntimePack(ctx, command, p.cfg)
 	case "resolve_instance", "start_instance", "stop_instance", "query_instances":
