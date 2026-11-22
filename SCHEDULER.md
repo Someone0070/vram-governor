@@ -1,0 +1,11 @@
+# Simple llama.cpp queue policy
+
+The simple scheduler groups pending work by model, then preserves the existing per-client round-robin, priority, and age order inside each model. Models with free resident capacity lead ties. A higher effective priority still moves its model group ahead. This lets a route that has just loaded a model drain that model's queued work before it is considered for another model.
+
+Each pass estimates demand from queued reserved tokens and computes a route share from demand divided by measured single-card decode throughput. It keeps incumbent routes where their model still has queued work. When a model is short of its live share, or its oldest queued job exceeds the wait bound, the scheduler reserves one route to drain naturally; running jobs are never stopped. The reservation chooser prefers an idle route, then the route with the least in-flight work. There are no fixed card lists or model splits.
+
+The wait bound is `max(60 seconds, 2 × measured model load time on the best eligible route)`. Load observations come from successful capability load records and successful residency transitions. If no usable duration exists, the scheduler estimates it from the model's recorded GGUF size divided by the route's median measured disk/RAM load throughput. If those records are absent too, it uses a 30-second estimate. A higher-priority waiting model can also trigger a route reservation. The route will not accept another request for its new model until resident-model status reports it loaded or the first content/tool-call delta arrives; this limits router unload activity to one warm-up request.
+
+Route decisions are emitted at debug level as `simple llm route decision`, with route, model, and decision (`kept: queued work for loaded model`, `swapped: demand/bound`, or a reservation reason). A waiting workload may show the short blocker `waiting for route reserved for <model> to drain`. Other blockers continue to identify eligibility, context, or policy constraints.
+
+Prompt-reading progress comments and role-only SSE chunks are forwarded to the stream but do not count as delivered output. Only content deltas or tool-call deltas prevent a pre-output retry.

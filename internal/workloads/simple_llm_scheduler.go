@@ -27,6 +27,10 @@ type simpleLLMRouteState struct {
 	currentModel  string
 	inFlight      int
 	contextTokens int
+	awaitingLoad  bool
+	lastSwap      time.Time
+	swapDuration  time.Duration
+	decision      string
 	failedUntil   map[string]time.Time
 	// reservedFor drains this route for a model no route holds: it takes no new
 	// jobs for other models until it is idle and has swapped.
@@ -139,8 +143,12 @@ func (m *Manager) observeSimpleLLMTarget(target Target) {
 		state = &simpleLLMRouteState{failedUntil: make(map[string]time.Time)}
 		m.simpleLLM.routes[target.ID] = state
 	}
-	if state.inFlight == 0 {
-		if advertised := advertisedSimpleModel(target); advertised != "" {
+	if advertised := advertisedSimpleModel(target); advertised != "" {
+		if state.awaitingLoad {
+			if advertised == state.currentModel {
+				state.awaitingLoad = false
+			}
+		} else if state.inFlight == 0 {
 			state.currentModel = advertised
 		}
 	}
@@ -340,6 +348,9 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		if !candidate.target.Cloud && state.inFlight > 0 && state.currentModel != req.Model {
 			continue
 		}
+		if !candidate.target.Cloud && state.awaitingLoad && state.currentModel == req.Model {
+			continue // warm a newly swapped route with one request until load evidence arrives
+		}
 		pool, pooled := modelPool(candidate.target, req.Model)
 		if pooled && state.currentModel == req.Model && state.contextTokens+reserved > pool.PoolTokens {
 			continue
@@ -351,6 +362,9 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		case state.currentModel == req.Model && state.inFlight < candidate.slots:
 			class = 1
 		case state.inFlight == 0:
+			if state.currentModel != "" && state.currentModel != req.Model && queued[state.currentModel] > 0 && state.reservedFor != req.Model {
+				continue // keep draining an incumbent that still has queued work
+			}
 			class = 2
 		default:
 			continue
@@ -358,7 +372,20 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		eligible = append(eligible, ranked{candidate: candidate, class: class, orphaned: state.currentModel == "" || queued[state.currentModel] == 0, inFlight: state.inFlight})
 	}
 	if len(eligible) == 0 {
-		m.reserveSimpleLLMRouteLocked(req.Model, candidates, now)
+		canDrain := false
+		for _, candidate := range candidates {
+			if candidate.target.Cloud {
+				continue
+			}
+			state := m.simpleLLM.routes[candidate.target.ID]
+			if state != nil && (state.inFlight > 0 || state.currentModel == "" || queued[state.currentModel] == 0) {
+				canDrain = true
+				break
+			}
+		}
+		if canDrain {
+			m.reserveSimpleLLMRouteLocked(req.Model, candidates, now)
+		}
 		return Target{}, 0, false
 	}
 	sort.Slice(eligible, func(i, j int) bool {
@@ -391,6 +418,19 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 	})
 	chosen := eligible[0].candidate
 	state := m.simpleLLM.routes[chosen.target.ID]
+	if !chosen.target.Cloud && state.currentModel != "" && state.currentModel != req.Model {
+		state.awaitingLoad = true
+		state.lastSwap = now
+		state.swapDuration = m.simpleLLMLoadEstimate(context.Background(), chosen.target, req.Model)
+		if state.swapDuration <= 0 {
+			state.swapDuration = 30 * time.Second
+		}
+		state.decision = "swapped: demand/bound"
+		m.log.Debug("simple llm route decision", "route", chosen.target.ID, "model", req.Model, "decision", state.decision, "outgoing_model", state.currentModel)
+	} else if !chosen.target.Cloud {
+		state.decision = "kept: queued work for loaded model"
+		m.log.Debug("simple llm route decision", "route", chosen.target.ID, "model", req.Model, "decision", state.decision)
+	}
 	state.currentModel = req.Model
 	if state.reservedFor == req.Model {
 		state.reservedFor = ""
@@ -475,7 +515,9 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 		}
 	}
 	queue = fairSimpleLLMOrder(queue, running)
+	queue = m.orderSimpleLLMModels(queue, adapter, running)
 	m.clearStaleSimpleLLMReservations(queuedModels)
+	m.preplanSimpleLLMSwaps(ctx, queue, adapter)
 	ctx = context.WithValue(ctx, simpleLLMNodesKey{}, &simpleLLMNodes{})
 	for _, w := range queue {
 		// Simple mode intentionally adopts queued and waiting rows left by the
@@ -507,6 +549,8 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 			blocker := "no eligible simple llama.cpp route"
 			if contextTooLarge {
 				blocker = fmt.Sprintf("request context %d exceeds every eligible route for %s", req.ContextTokens, req.Model)
+			} else {
+				blocker = m.simpleLLMBlocker(req.Model, blocker)
 			}
 			m.simpleLLMWaiting(ctx, w, blocker, contextTooLarge)
 			continue
@@ -947,6 +991,9 @@ func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target 
 		return w, errors.New("simple llama.cpp scheduler requires the HTTP adapter")
 	}
 	emit := func(chunk []byte) error {
+		if simpleLLMDeliveredChunk(chunk) {
+			m.simpleLLMMarkLoaded(target.ID, w.Plan.Model)
+		}
 		session.mu.Lock()
 		defer session.mu.Unlock()
 		session.lastActivity = time.Now()
@@ -957,9 +1004,11 @@ func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target 
 			}
 			return err
 		}
-		if len(chunk) > 0 {
+		if simpleLLMDeliveredChunk(chunk) {
 			session.delivered = true
 			session.segmentDelivered = true
+		}
+		if len(chunk) > 0 {
 			session.recordForwardedLocked(chunk)
 			session.transcript = append(session.transcript, chunk...)
 		}
@@ -1138,9 +1187,6 @@ func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleL
 		if state == nil {
 			continue
 		}
-		if state.currentModel == model || state.reservedFor == model {
-			return
-		}
 		current[state.currentModel]++
 	}
 	best, bestState, bestShared := "", (*simpleLLMRouteState)(nil), false
@@ -1149,7 +1195,7 @@ func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleL
 			continue
 		}
 		state := m.simpleLLM.routes[candidate.target.ID]
-		if state == nil || state.reservedFor != "" || state.failedUntil[model].After(now) {
+		if state == nil || state.currentModel == model || state.reservedFor != "" || state.failedUntil[model].After(now) || !state.lastSwap.IsZero() && now.Sub(state.lastSwap) < state.swapDuration {
 			continue
 		}
 		shared := current[state.currentModel] > 1
