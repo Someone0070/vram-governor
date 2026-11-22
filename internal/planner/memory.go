@@ -27,6 +27,25 @@ func subtract(a, b uint64) uint64 {
 	return a - b
 }
 
+// reclaimableFileBytes is a cgroup's file-backed page cache (active and
+// inactive file LRUs) from memory.stat; 0 when unreadable.
+func reclaimableFileBytes(read func(string) ([]byte, error), dir string) uint64 {
+	b, err := read(filepath.Join(dir, "memory.stat"))
+	if err != nil {
+		return 0
+	}
+	var total uint64
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 &&(f[0] == "active_file" || f[0] == "inactive_file") {
+			if v, err := strconv.ParseUint(f[1], 10, 64); err == nil {
+				total += v
+			}
+		}
+	}
+	return total
+}
+
 // DeriveMemoryEnvelope reads injectable proc/cgroup observations for replay.
 func DeriveMemoryEnvelope(read func(string) ([]byte, error), outside, evaluation uint64) (MemoryEnvelope, bool) {
 	var e MemoryEnvelope
@@ -79,6 +98,12 @@ func DeriveMemoryEnvelope(read func(string) ([]byte, error), outside, evaluation
 				}
 			}
 			if ok && limited {
+				// memory.current includes the page cache (Postgres data files on
+				// the LB: 7.1 of 8.5 GB). The kernel reclaims it under pressure;
+				// counting it as "other" set a 290 MB soft limit at the heap size
+				// and the GC ran ~50 times a second, half the controller's CPU
+				// (2026-11-22). active/inactive_file exclude shmem.
+				current = subtract(current, reclaimableFileBytes(read, dir))
 				other := subtract(current, e.RSS)
 				available := subtract(limit, other)
 				if !known || available < subtract(e.Capacity, e.Other) {

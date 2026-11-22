@@ -112,3 +112,28 @@ func TestMemoryRefreshExcludesPlanningAndStopsOnShrink(t *testing.T) {
 		t.Fatal("active pass ignored tighter refresh", third, b.Reason())
 	}
 }
+
+// The page cache in memory.current is reclaimable and must not shrink the
+// controller's soft limit (LB, 2026-11-22: 7.1 of 8.5 GB was file cache and
+// the limit fell to the heap size, so the GC ran continuously).
+func TestMemoryEnvelopeIgnoresReclaimablePageCache(t *testing.T) {
+	files := map[string]string{
+		"/proc/meminfo":                 "MemTotal: 8388608 kB\n",
+		"/proc/self/status":             "VmRSS: 204800 kB\n",
+		"/proc/self/cgroup":             "0::/controller\n",
+		"/sys/fs/cgroup/memory.max":     "max",
+		"/sys/fs/cgroup/memory.current": "8513789952",
+		"/sys/fs/cgroup/memory.stat":    "anon 962969600\nfile 7304269824\nshmem 164855808\ninactive_file 711778304\nactive_file 6427594752\n",
+	}
+	read := func(p string) ([]byte, error) {
+		v, ok := files[filepath.ToSlash(p)]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return []byte(v), nil
+	}
+	e, ok := DeriveMemoryEnvelope(read, 0, 0)
+	if !ok || e.SoftLimit < 6<<30 {
+		t.Fatalf("soft limit %d MiB still counts the page cache: %+v", e.SoftLimit>>20, e)
+	}
+}
