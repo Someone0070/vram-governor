@@ -1833,11 +1833,18 @@ def tokenizer_compatible(target_meta, draft_meta):
 
 
 def choose_speckv_candidate(candidates, baseline="f16"):
-    """Choose by aggregate served throughput; failed quality/load probes lose."""
+    """Choose by aggregate served throughput; failed quality/load probes lose.
+    A cache type that holds a much bigger pool at nearly the same speed wins:
+    the LB's real prompts (6-16k) fill the pool long before the probe's slots
+    do, so the pool decides how many jobs a card runs (2026-11-22)."""
     eligible = [item for item in candidates if item.get("fits") and item.get("quality_ok", True)]
     if not eligible:
         return next((item for item in candidates if item.get("cache_type") == baseline), None)
-    return max(eligible, key=lambda item: item.get("served_tps", item.get("jobs_per_min", 0)))
+    speed = lambda item: item.get("served_tps", item.get("jobs_per_min", 0))
+    best = max(eligible, key=speed)
+    roomy = [item for item in eligible if item.get("pool", 0) >= 1.25 * best.get("pool", 0)
+             and speed(item) >= 0.85 * speed(best)]
+    return max(roomy, key=lambda item: item.get("pool", 0)) if roomy else best
 
 
 def choose_draft_probe(without, with_draft):
@@ -1939,7 +1946,23 @@ def measure_speckv(path, model, preset, options, port, capacities, measured, poo
             result = probe_cache(cache_type, "fit")
             candidate_pool, candidate_slots = min(result.get("pool", 0), trained * max(1, slots)), slots
             if not result.get("fits"):
-                candidate_pool = scaled_pool(cache_type)
+                # --fit overshoots when MTP/draft buffers share the card (qwen
+                # 27b q8_0: 36608 "buffers exceed CUDA0" while ~30k loads,
+                # 2026-11-22): step down toward the confirmed pool instead of
+                # giving up on the cache type.
+                size = min(candidate_pool or scaled_pool(cache_type), scaled_pool(cache_type))
+                for _ in range(4):
+                    size = int(size * 0.85) // 256 * 256
+                    if size <= pool:
+                        break
+                    result = probe_cache(cache_type, size)
+                    if result.get("fits"):
+                        candidate_pool = size
+                        break
+                else:
+                    candidate_pool = 0
+                if not result.get("fits"):
+                    candidate_pool = scaled_pool(cache_type)
         item = {"cache_type": cache_type, "fits": result.get("fits", False), "pool": candidate_pool,
                 "slots": candidate_slots, "served_tps": result.get("served_tps", 0), "probe": result}
         probes.append(item)

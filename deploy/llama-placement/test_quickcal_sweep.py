@@ -113,6 +113,15 @@ class SweepTests(unittest.TestCase):
         current = {**record, "cache-type-k": "f16", "cache-type-v": "f16", "speckv_probe": [], "draft_probe": {"skipped": True}}
         self.assertTrue(quickcal.speckv_record_current(current))
 
+    def test_speckv_prefers_a_much_bigger_pool_at_nearly_the_same_speed(self):
+        candidates = [
+            {"cache_type": "f16", "fits": True, "pool": 175104, "served_tps": 202.7},
+            {"cache_type": "q8_0", "fits": True, "pool": 262144, "served_tps": 195.4},
+        ]
+        self.assertEqual(quickcal.choose_speckv_candidate(candidates)["cache_type"], "q8_0")
+        slower = [dict(candidates[0]), dict(candidates[1], served_tps=150)]
+        self.assertEqual(quickcal.choose_speckv_candidate(slower)["cache_type"], "f16")
+
     def test_speckv_winner_uses_throughput_and_rejects_quality_failure(self):
         candidates = [
             {"cache_type": "f16", "fits": True, "served_tps": 100},
