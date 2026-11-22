@@ -275,12 +275,19 @@ func TestSimpleLLMSwapDwellStopsFlipFlop(t *testing.T) {
 	m := &Manager{log: quietLogger(), simpleLLM: newSimpleLLMState()}
 	target := simpleTestTarget("r", "", "x", []string{"x", "y"}, 2)
 	now := time.Now()
-	m.simpleLLM.routes["r"] = &simpleLLMRouteState{currentModel: "x", reservedAt: now.Add(-30 * time.Second), failedUntil: map[string]time.Time{}}
+	m.simpleLLM.routes["r"] = &simpleLLMRouteState{currentModel: "x", inFlight: 2, reservedAt: now.Add(-3 * time.Minute), failedUntil: map[string]time.Time{}}
 	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now)
 	if got := m.simpleLLM.routes["r"].reservedFor; got != "" {
-		t.Fatalf("route reserved again for %q within the dwell time", got)
+		t.Fatalf("busy route reserved again for %q within the dwell time", got)
 	}
-	m.simpleLLM.routes["r"].reservedAt = now.Add(-3 * time.Minute)
+	// an idle card has nothing to drain: it may swap at once
+	m.simpleLLM.routes["r"].inFlight = 0
+	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now)
+	if got := m.simpleLLM.routes["r"].reservedFor; got != "y" {
+		t.Fatalf("an idle route should be reservable at once, got %q", got)
+	}
+	m.simpleLLM.routes["r"].reservedFor, m.simpleLLM.routes["r"].inFlight = "", 2
+	m.simpleLLM.routes["r"].reservedAt = now.Add(-9 * time.Minute)
 	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now)
 	if got := m.simpleLLM.routes["r"].reservedFor; got != "y" {
 		t.Fatalf("after the dwell the route should be reservable, got %q", got)

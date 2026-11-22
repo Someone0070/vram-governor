@@ -20,6 +20,7 @@ const (
 	simpleLLMRequestTimeout = 10 * time.Minute
 	simpleLLMMaxAttempts    = 3
 	simpleLLMGhostAfter     = 2 * time.Minute
+	simpleLLMSwapDwell      = 8 * time.Minute
 	simpleLLMGhostBlocker   = "lost after a controller/store outage; requeued"
 	simpleLLMGhostCountKey  = "__simple_llm_ghost_requeue_count"
 )
@@ -1355,9 +1356,15 @@ func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleL
 		if state == nil || state.currentModel == model || state.reservedFor != "" || state.failedUntil[model].After(now) {
 			continue
 		}
-		// a card that just switched (or was just reserved) keeps its model for
-		// a dwell time: twice its load time, at least two minutes
-		dwell := max(2*time.Minute, 2*state.swapDuration)
+		// a busy card that just switched (or was just reserved) keeps its model
+		// for a dwell: 8x its load time, at least 8 minutes, so a swap's drain
+		// and load (~1-2 min) are a small share of the card's time. The old
+		// 2 min let three backlogged models trade the worker's two cards every
+		// ~2 min (13 swaps in 29 min, 2026-11-22). An idle card swaps at once.
+		dwell := max(simpleLLMSwapDwell, 8*state.swapDuration)
+		if state.inFlight == 0 {
+			dwell = 0
+		}
 		if !state.lastSwap.IsZero() && now.Sub(state.lastSwap) < dwell || !state.reservedAt.IsZero() && now.Sub(state.reservedAt) < dwell {
 			continue
 		}
