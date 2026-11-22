@@ -989,7 +989,11 @@ def confirm_measured(config, measured, capacities, trained, needed, probe,
         # 4090 at 2 qwen slots on a 29k pool while the worker's 24 GB cards
         # run 4 slots on ~29k).
         request = max(needed, min(TEST_CONTEXT, trained))
-        minimum = request + (slots - 1) * (request // 2)
+        # Same rule as estimate(): one full request plus a working margin per
+        # extra slot — the LB admits by actual use and parks before overflow.
+        # Half a request per slot still skipped 4 qwen slots on 24 GB cards
+        # whose throughput is 1.6x that of 2 (2026-11-22).
+        minimum = request + (slots - 1) * min(request // 2, 2048)
         # The estimate only overshoots: below the minimum, no load can help.
         if estimate_pool < minimum or loads >= loads_total:
             continue
