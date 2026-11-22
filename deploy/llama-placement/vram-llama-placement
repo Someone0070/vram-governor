@@ -68,7 +68,9 @@ os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 MODELS_DIR = os.environ.get("VG_LLAMA_MODELS_DIR", "/etc/vram-governor/llama-models")
 BASE = os.environ.get("VG_LLAMA_PRESETS_BASE", "/etc/vram-governor/llama-presets.base.ini")
 OUT = os.environ.get("VG_LLAMA_PRESETS", "/etc/vram-governor/llama-presets.ini")
-SERVER = os.environ.get("VG_LLAMA_SERVER", "/root/llama.cpp-mixed/build/bin/llama-server")
+# The fleet build (build-llama-master.sh) once installed, else the old one.
+LLAMA_DIR = os.environ.get("VG_LLAMA_DIR") or next((d for d in ("/root/llama.cpp-master", "/root/llama.cpp-mixed") if os.path.isfile(d + "/build/bin/llama-server")), "/root/llama.cpp-mixed")
+SERVER = os.environ.get("VG_LLAMA_SERVER", LLAMA_DIR + "/build/bin/llama-server")
 RESERVE_MIB = int(os.environ.get("VG_LLAMA_RESERVE_MIB", "512"))
 # Extra MiB per card kept free for non-llama work on it, by stable ID:
 # {"gpu0": 5632} (speech on the Quadro, 2026-11-16). Part of the card's

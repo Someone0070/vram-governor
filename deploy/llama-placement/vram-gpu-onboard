@@ -52,7 +52,9 @@ PORTS = "/var/lib/vram-governor/route-ports.json"
 ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
 AGENT = "/etc/vram-governor/node-agent.yaml"
 TUNNEL = "/etc/systemd/system/vram-governor-runtime-tunnel.service"
-SERVER = os.environ.get("VG_LLAMA_SERVER", "/root/llama.cpp-mixed/build/bin/llama-server")
+# The fleet build (build-llama-master.sh) once installed, else the old one.
+LLAMA_DIR = os.environ.get("VG_LLAMA_DIR") or next((d for d in ("/root/llama.cpp-master", "/root/llama.cpp-mixed") if os.path.isfile(d + "/build/bin/llama-server")), "/root/llama.cpp-mixed")
+SERVER = os.environ.get("VG_LLAMA_SERVER", LLAMA_DIR + "/build/bin/llama-server")
 UNIT_DIR = "/etc/systemd/system"
 # zz- sorts last: an older routes.conf drop-in kept stale device maps winning
 SPEECH_DROPIN = "/etc/systemd/system/vram-governor-speech.service.d/zz-gpu-devices.conf"
@@ -68,8 +70,8 @@ RequiresMountsFor=/mnt/models
 
 [Service]
 Type=simple
-WorkingDirectory=/root/llama.cpp-mixed
-Environment=LD_LIBRARY_PATH=/root/llama.cpp-mixed/build/bin
+WorkingDirectory=""" + LLAMA_DIR + """
+Environment=LD_LIBRARY_PATH=""" + LLAMA_DIR + """/build/bin
 # placement numbers CUDA devices in PCI bus order; llama-server must too
 # (default is fastest first, which differs once cards are mixed)
 Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -83,7 +85,7 @@ Environment=VG_LLAMA_ROLE_MODELS_DIR=/etc/vram-governor/llama-models-{role}
 Environment=VG_LLAMA_PRESETS=/etc/vram-governor/llama-presets-{role}.ini
 Environment=VG_LLAMA_POOLS=/etc/vram-governor/llama-model-pools-{role}.json
 ExecStartPre=/usr/local/sbin/vram-llama-placement
-ExecStart={env}/root/llama.cpp-mixed/build/bin/llama-server --host 127.0.0.1 --port {port} --no-webui --models-dir /etc/vram-governor/llama-models-{role} --models-preset /etc/vram-governor/llama-presets-{role}.ini --models-max 1 --metrics
+ExecStart={env}""" + SERVER + """ --host 127.0.0.1 --port {port} --no-webui --models-dir /etc/vram-governor/llama-models-{role} --models-preset /etc/vram-governor/llama-presets-{role}.ini --models-max 1 --metrics
 Restart=on-failure
 
 [Install]

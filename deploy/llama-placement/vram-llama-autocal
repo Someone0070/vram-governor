@@ -5,7 +5,11 @@
 # (vram-llama-autocal.timer). Runs only after sustained node idleness and an
 # acknowledged controller admission hold; busy nodes try again next timer.
 set -u
-export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/root/llama.cpp-mixed/build/bin}
+# the fleet build (build-llama-master.sh) once installed, else the old one
+LLAMA_DIR=${VG_LLAMA_DIR:-/root/llama.cpp-mixed}
+[ -n "${VG_LLAMA_DIR:-}" ] || [ ! -x /root/llama.cpp-master/build/bin/llama-server ] || LLAMA_DIR=/root/llama.cpp-master
+export VG_LLAMA_SERVER=${VG_LLAMA_SERVER:-$LLAMA_DIR/build/bin/llama-server}
+export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-$LLAMA_DIR/build/bin}
 QUICKCAL=${QUICKCAL:-/usr/local/sbin/vram-llama-quickcal}
 # every llama.cpp router unit on the node and its port (one per GPU and per
 # GPU combination; vram-gpu-onboard adds new ones), read from the units
