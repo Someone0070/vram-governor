@@ -267,3 +267,29 @@ func TestSimpleLLMQueueOrderUsesLoadedModelFirst(t *testing.T) {
 		t.Fatalf("loaded x should be grouped first, got %s", ordered[0].Request.ID)
 	}
 }
+
+// A card reserved or switched moments ago keeps its model for the dwell time;
+// without it the worker's two cards flipped between gemma and qwen every ~30 s
+// (2026-11-22). Cards reserved for mining are never taken.
+func TestSimpleLLMSwapDwellStopsFlipFlop(t *testing.T) {
+	m := &Manager{log: quietLogger(), simpleLLM: newSimpleLLMState()}
+	target := simpleTestTarget("r", "", "x", []string{"x", "y"}, 2)
+	now := time.Now()
+	m.simpleLLM.routes["r"] = &simpleLLMRouteState{currentModel: "x", reservedAt: now.Add(-30 * time.Second), failedUntil: map[string]time.Time{}}
+	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now)
+	if got := m.simpleLLM.routes["r"].reservedFor; got != "" {
+		t.Fatalf("route reserved again for %q within the dwell time", got)
+	}
+	m.simpleLLM.routes["r"].reservedAt = now.Add(-3 * time.Minute)
+	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now)
+	if got := m.simpleLLM.routes["r"].reservedFor; got != "y" {
+		t.Fatalf("after the dwell the route should be reservable, got %q", got)
+	}
+	mining := simpleTestTarget("m", "", "x", []string{"x", "y"}, 2)
+	m.acceleratorReservations = map[string]store.AcceleratorReservation{"m-gpu": {AcceleratorID: "m-gpu", ReservedFor: "mining"}}
+	m.simpleLLM.routes["m"] = &simpleLLMRouteState{currentModel: "x", failedUntil: map[string]time.Time{}}
+	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: mining, slots: 2}}, now)
+	if got := m.simpleLLM.routes["m"].reservedFor; got != "" {
+		t.Fatalf("a Mining-only card was reserved for %q", got)
+	}
+}

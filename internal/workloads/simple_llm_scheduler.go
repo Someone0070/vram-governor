@@ -29,6 +29,7 @@ type simpleLLMRouteState struct {
 	inFlight      int
 	contextTokens int
 	awaitingLoad  bool
+	reservedAt    time.Time // when reservedFor was set (dwell against flip-flopping)
 	lastSwap      time.Time
 	swapDuration  time.Duration
 	decision      string
@@ -375,9 +376,11 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 				break
 			}
 		}
-		if canDrain {
-			m.reserveSimpleLLMRouteLocked(req.Model, candidates, now)
-		}
+		// Reserving here as well as in the queue policy made the worker's two
+		// cards flip between gemma and qwen every ~30 s, each draining the other
+		// so free slots stayed empty (2026-11-22). The queue policy
+		// (simple_llm_queue.go) alone decides swaps now.
+		_ = canDrain
 		return Target{}, 0, false
 	}
 	sort.Slice(eligible, func(i, j int) bool {
@@ -1279,7 +1282,17 @@ func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleL
 			continue
 		}
 		state := m.simpleLLM.routes[candidate.target.ID]
-		if state == nil || state.currentModel == model || state.reservedFor != "" || state.failedUntil[model].After(now) || !state.lastSwap.IsZero() && now.Sub(state.lastSwap) < state.swapDuration {
+		if state == nil || state.currentModel == model || state.reservedFor != "" || state.failedUntil[model].After(now) {
+			continue
+		}
+		// a card that just switched (or was just reserved) keeps its model for
+		// a dwell time: twice its load time, at least two minutes
+		dwell := max(2*time.Minute, 2*state.swapDuration)
+		if !state.lastSwap.IsZero() && now.Sub(state.lastSwap) < dwell || !state.reservedAt.IsZero() && now.Sub(state.reservedAt) < dwell {
+			continue
+		}
+		// never a card the owner reserved for mining or ComfyUI
+		if m.reservationBlocker(candidate.target, "llm") != "" {
 			continue
 		}
 		shared := current[state.currentModel] > 1
@@ -1289,6 +1302,7 @@ func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleL
 	}
 	if bestState != nil {
 		bestState.reservedFor = model
+		bestState.reservedAt = now
 		m.log.Info("simple llm route reserved", "route", best, "model", model, "draining", bestState.currentModel, "in_flight", bestState.inFlight)
 	}
 }

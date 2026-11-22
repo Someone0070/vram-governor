@@ -28,6 +28,12 @@ func TestStarvedModelGetsADrainedRoute(t *testing.T) {
 	if _, _, ok := m.claimSimpleLLMRoute(job("q1"), qwen, candidates, queued, now); ok {
 		t.Fatal("qwen cannot be placed while both cards are busy with gemma")
 	}
+	// the queue policy (preplanSimpleLLMSwaps) reserves a route for the starved
+	// model once its wait passes the bound; a failed claim no longer does
+	// (two reservers made cards flip-flop, 2026-11-22)
+	m.simpleLLM.mu.Lock()
+	m.reserveSimpleLLMRouteLocked("qwen", candidates, now)
+	m.simpleLLM.mu.Unlock()
 	reserved := ""
 	for id, state := range m.simpleLLM.routes {
 		if state.reservedFor == "qwen" {
