@@ -570,7 +570,11 @@ def previous_is_larger(results, key, record):
     # probe's size and kept the confirmed 29440 out.
     sizing = globals().get("POOL_VERSION")
     same_sizing = sizing is not None and previous.get("sizing") == sizing
-    return bool(record) and same_sizing and not previous.get("skip") and previous.get("pool", 0) > record.get("pool", 0)
+    # Only at the same (or a smaller) slot count: a confirm with more slots is a
+    # different shape chosen for throughput, and its smaller pool is expected
+    # (4 qwen slots on 19k kept losing to 2 slots on 32k, 2026-11-22).
+    more_slots = int(record.get("slots") or 0) > int(previous.get("slots") or 0) if record else False
+    return bool(record) and same_sizing and not previous.get("skip") and not more_slots and previous.get("pool", 0) > record.get("pool", 0)
 
 
 def confirmation_batches(jobs):

@@ -383,6 +383,9 @@ class SweepTests(unittest.TestCase):
         self.assertFalse(quickcal.previous_is_larger(results, "k", {"pool": 60000}))
         self.assertFalse(quickcal.previous_is_larger(results, "s", {"pool": 100}))
         self.assertFalse(quickcal.previous_is_larger(results, "missing", {"pool": 100}))
+        # more slots on a smaller pool is a throughput choice, not a failed probe
+        self.assertFalse(quickcal.previous_is_larger(results, "k", {"pool": 19456, "slots": 8}))
+        self.assertTrue(quickcal.previous_is_larger(results, "k", {"pool": 19456, "slots": 4}))
 
     def test_recurrent_state_scales_with_slots(self):
         # qwen-like hybrid: 64-slot test server holds 64 slots of RS
