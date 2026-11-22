@@ -2,6 +2,7 @@ package workloads
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -36,66 +37,37 @@ type simpleLLMRouteState struct {
 	// jobs for other models until it is idle and has swapped.
 	reservedFor              string
 	reservationUnloadAttempt time.Time
+	parkedVictim             string
+	parkedVictimGone         bool
+	usedSlots                map[int]string
 }
 
 type simpleLLMAssignment struct {
-	routeID       string
-	model         string
-	contextTokens int
+	routeID      string
+	model        string
+	promptTokens int
+	usedTokens   int
+	outputTokens int64
+	outputBase   int64
+	maxOutput    int
+	workload     *domain.Workload
+	target       Target
+	handle       *domain.ExecutionHandle
+	adapter      *HTTPAdapter
+	paused       bool
+	slotID       int
+	snapshot     string
 }
 
 type simpleLLMState struct {
 	mu      sync.Mutex
 	routes  map[string]*simpleLLMRouteState
 	running map[string]simpleLLMAssignment
-	outputs map[string][]int // model -> recent completion token counts (newest last)
+	parked  map[string]simpleLLMAssignment
 }
 
 func newSimpleLLMState() simpleLLMState {
-	return simpleLLMState{routes: make(map[string]*simpleLLMRouteState), running: make(map[string]simpleLLMAssignment), outputs: make(map[string][]int)}
-}
-
-// Dynamic reservation (2026-11-21, owner: "IT SHOULD BE DYNAMIC"): a job reserves
-// its prompt plus what this model's jobs really generate, not the client's
-// max_tokens. qwen jobs declaring max_tokens 8000 reserved ~14k tokens each, so
-// a 27k pool took one job at a time. An underestimate overflows into the
-// existing context-overflow retry instead of corrupting anything.
-const (
-	simpleLLMOutputWindow  = 200 // recent jobs per model
-	simpleLLMOutputMinSeen = 20  // below this, reserve the declared max_tokens
-	simpleLLMOutputFloor   = 256
-)
-
-// simpleLLMNoteOutput records how many tokens a finished job generated.
-func (m *Manager) simpleLLMNoteOutput(model string, completionTokens int64) {
-	if model == "" || completionTokens <= 0 {
-		return
-	}
-	m.simpleLLM.mu.Lock()
-	defer m.simpleLLM.mu.Unlock()
-	if m.simpleLLM.outputs == nil {
-		m.simpleLLM.outputs = make(map[string][]int)
-	}
-	seen := append(m.simpleLLM.outputs[model], int(completionTokens))
-	if len(seen) > simpleLLMOutputWindow {
-		seen = seen[len(seen)-simpleLLMOutputWindow:]
-	}
-	m.simpleLLM.outputs[model] = seen
-}
-
-// simpleLLMReservedTokens is what a request takes from a pool: its prompt plus
-// 1.25x the p95 of this model's recent outputs, never more than it declared.
-// Caller holds m.simpleLLM.mu.
-func (m *Manager) simpleLLMReservedTokens(req Requirements) int {
-	seen := m.simpleLLM.outputs[req.Model]
-	if req.OutputTokens <= 0 || len(seen) < simpleLLMOutputMinSeen {
-		return req.ContextTokens
-	}
-	sorted := append([]int(nil), seen...)
-	sort.Ints(sorted)
-	p95 := sorted[(len(sorted)*95)/100]
-	expected := min(req.OutputTokens, max(simpleLLMOutputFloor, p95*5/4))
-	return req.ContextTokens - req.OutputTokens + expected
+	return simpleLLMState{routes: make(map[string]*simpleLLMRouteState), running: make(map[string]simpleLLMAssignment), parked: make(map[string]simpleLLMAssignment)}
 }
 
 // SetLLMScheduler changes only llama.cpp admission. Every other adapter keeps
@@ -322,10 +294,13 @@ func simpleLLMAccelerators(target Target) int { return 1 + len(target.CompanionA
 func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, candidates []simpleLLMCandidate, queued map[string]int, now time.Time) (Target, int, bool) {
 	m.simpleLLM.mu.Lock()
 	defer m.simpleLLM.mu.Unlock()
+	if m.simpleLLM.parked == nil {
+		m.simpleLLM.parked = make(map[string]simpleLLMAssignment)
+	}
 	if _, exists := m.simpleLLM.running[w.Request.ID]; exists {
 		return Target{}, 0, false
 	}
-	reserved := m.simpleLLMReservedTokens(req)
+	promptTokens := max(0, req.ContextTokens-req.OutputTokens)
 	type ranked struct {
 		candidate simpleLLMCandidate
 		class     int
@@ -351,9 +326,18 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		if !candidate.target.Cloud && state.awaitingLoad && state.currentModel == req.Model {
 			continue // warm a newly swapped route with one request until load evidence arrives
 		}
+		if state.parkedVictim == w.Request.ID && state.parkedVictimGone {
+			continue // a parked run resumes after another route job finishes
+		}
+		if !candidate.target.Cloud && state.usedSlots == nil {
+			state.usedSlots = make(map[int]string)
+		}
 		pool, pooled := modelPool(candidate.target, req.Model)
-		if pooled && state.currentModel == req.Model && state.contextTokens+reserved > pool.PoolTokens {
-			continue
+		if pooled && state.currentModel == req.Model {
+			growth := m.simpleLLMGrowth(candidate.target.ID, pool, state.inFlight)
+			if state.contextTokens+promptTokens+growth > pool.PoolTokens {
+				continue
+			}
 		}
 		class := 0
 		switch {
@@ -436,8 +420,33 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		state.reservedFor = ""
 	}
 	state.inFlight++
-	state.contextTokens += reserved
-	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, contextTokens: reserved}
+	slotID := -1
+	if !chosen.target.Cloud {
+		for i := 0; i < chosen.slots; i++ {
+			if state.usedSlots[i] == "" {
+				slotID = i
+				break
+			}
+		}
+		if slotID < 0 { // defensive: slot accounting and inFlight must agree
+			state.inFlight--
+			return Target{}, 0, false
+		}
+		state.usedSlots[slotID] = w.Request.ID
+	}
+	prompt := promptTokens
+	parked := m.simpleLLM.parked[w.Request.ID]
+	resumeSnapshot := ""
+	resumeOutput := int64(0)
+	if parked.routeID == chosen.target.ID && parked.model == req.Model {
+		parked.target, parked.slotID = chosen.target, slotID
+		parked.paused = false
+		resumeSnapshot = parked.snapshot
+		resumeOutput = parked.outputTokens
+		delete(m.simpleLLM.parked, w.Request.ID)
+	}
+	state.contextTokens += prompt + int(resumeOutput)
+	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, promptTokens: prompt, usedTokens: prompt + int(resumeOutput), outputTokens: resumeOutput, outputBase: resumeOutput, maxOutput: req.OutputTokens, workload: w, target: chosen.target, slotID: slotID, snapshot: resumeSnapshot}
 	return chosen.target, chosen.slots, true
 }
 
@@ -449,7 +458,18 @@ func (m *Manager) simpleLLMRelease(id string) {
 		delete(m.simpleLLM.running, id)
 		if state := m.simpleLLM.routes[assignment.routeID]; state != nil {
 			state.inFlight = max(0, state.inFlight-1)
-			state.contextTokens = max(0, state.contextTokens-assignment.contextTokens)
+			state.contextTokens = max(0, state.contextTokens-assignment.usedTokens)
+			if assignment.slotID >= 0 && state.usedSlots[assignment.slotID] == id {
+				delete(state.usedSlots, assignment.slotID)
+			}
+			if state.parkedVictim != "" {
+				if state.parkedVictim == id {
+					state.parkedVictimGone = true
+				} else {
+					state.parkedVictim = ""
+					state.parkedVictimGone = false
+				}
+			}
 		}
 	}
 	m.simpleLLM.mu.Unlock()
@@ -800,7 +820,10 @@ func (m *Manager) executeSimpleLLM(ctx context.Context, id string, target Target
 		m.fail(context.WithoutCancel(ctx), w, "simple llama.cpp scheduler requires the HTTP adapter")
 		return
 	}
-	handle, err := adapter.StartSimpleAsync(ctx, w.Request, w.Plan, target)
+	m.simpleLLM.mu.Lock()
+	assignment := m.simpleLLM.running[id]
+	m.simpleLLM.mu.Unlock()
+	handle, err := adapter.StartSimpleAsync(ctx, w.Request, w.Plan, target, assignment.slotID)
 	if err == nil {
 		w.Execution = handle
 		w.UpdatedAt = time.Now().UTC()
@@ -810,9 +833,11 @@ func (m *Manager) executeSimpleLLM(ctx context.Context, id string, target Target
 		m.finishSimpleLLMFailure(w, target, err)
 		return
 	}
+	m.simpleLLMSetHandle(id, adapter, target, handle)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		m.simpleLLMUpdateUsage(id, adapter, handle)
 		obs, observeErr := adapter.Observe(ctx, w.Request, w.Plan, handle, target)
 		if observeErr != nil {
 			_, _, _ = adapter.CollectOutputs(context.WithoutCancel(ctx), w.Request, w.Plan, handle, target)
@@ -834,9 +859,6 @@ func (m *Manager) executeSimpleLLM(ctx context.Context, id string, target Target
 			w.Status = domain.WorkloadSucceeded
 			w.Progress = 1
 			w.Execution = handle
-			if handle != nil && handle.Performance != nil && w.Plan != nil && !target.Cloud {
-				m.simpleLLMNoteOutput(w.Plan.Model, handle.Performance.CompletionTokens)
-			}
 			if err := m.settleCloud(context.WithoutCancel(ctx), w, target); err != nil {
 				m.finishSimpleLLMFailure(w, target, err)
 				return
@@ -1014,14 +1036,49 @@ func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target 
 		}
 		return nil
 	}
-	handle, err := adapter.StartSimpleStreamLive(ctx, w.Request, w.Plan, target, emit)
+	m.simpleLLM.mu.Lock()
+	assignment := m.simpleLLM.running[id]
+	m.simpleLLM.mu.Unlock()
+	resumePlan := w.Plan
+	restored := false
+	if assignment.snapshot != "" {
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if !restoreSimpleLLMKV(restoreCtx, adapter, target, w.Plan.Model, assignment.slotID, assignment.snapshot) {
+			m.log.Debug("simple llama.cpp KV restore failed; replaying stream", "workload_id", id)
+		} else {
+			restored = true
+			session.mu.Lock()
+			session.poolPaused = true
+			session.mu.Unlock()
+		}
+		cancel()
+	}
+	if plan, planErr := session.poolResumePlan(w.Request, w.Plan); planErr != nil {
+		return w, planErr
+	} else if plan != nil {
+		resumePlan = plan
+	}
+	if restored && resumePlan != nil {
+		var body map[string]any
+		if json.Unmarshal(resumePlan.Material, &body) == nil {
+			body["cache_prompt"] = true
+			if material, marshalErr := json.Marshal(body); marshalErr == nil {
+				copyPlan := *resumePlan
+				copyPlan.Material = material
+				resumePlan = &copyPlan
+			}
+		}
+	}
+	handle, err := adapter.StartSimpleStreamLive(ctx, w.Request, resumePlan, target, assignment.slotID, emit)
 	if err == nil {
 		w.Execution = handle
+		m.simpleLLMSetHandle(id, adapter, target, handle)
 		w.UpdatedAt = time.Now().UTC()
 		w, err = m.replaceWorkloadCAS(context.WithoutCancel(ctx), w, workloadStatuses(domain.WorkloadRunning), "")
 	}
 	if err == nil {
 		for {
+			m.simpleLLMUpdateUsage(id, adapter, handle)
 			obs, observeErr := adapter.Observe(ctx, w.Request, w.Plan, handle, target)
 			if observeErr != nil {
 				err = observeErr
@@ -1047,8 +1104,21 @@ func (m *Manager) executeSimpleLLMStream(ctx context.Context, id string, target 
 	if err != nil {
 		session.mu.Lock()
 		delivered := session.delivered
+		if backendParked(err) {
+			session.poolPaused = true
+		}
 		session.mu.Unlock()
 		err = cloudBackendError(target, err, 0)
+		if backendParked(err) {
+			if persistErr := m.persistStreamPrefix(context.Background(), id, session); persistErr != nil {
+				return w, persistErr
+			}
+			if m.requeueSimpleLLM(context.Background(), w, target, err) {
+				latest, _ := m.store.GetWorkload(context.Background(), id)
+				m.signal()
+				return latest, errStreamRetry
+			}
+		}
 		if !delivered && m.requeueSimpleLLM(context.Background(), w, target, err) {
 			latest, _ := m.store.GetWorkload(context.Background(), id)
 			return latest, errStreamRetry

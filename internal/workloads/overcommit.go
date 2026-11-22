@@ -380,6 +380,7 @@ func (m *Manager) parkWatchdogLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			m.checkOvercommittedPools(ctx, time.Now())
+			m.checkSimpleLLMOvercommittedPools(ctx, time.Now())
 		}
 	}
 }

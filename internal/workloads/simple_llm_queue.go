@@ -132,10 +132,7 @@ func (m *Manager) orderSimpleLLMModels(queue []*domain.Workload, adapter Adapter
 			demands[req.Model] = d
 		}
 		d.jobs++
-		m.simpleLLM.mu.Lock()
-		reserved := m.simpleLLMReservedTokens(req)
-		m.simpleLLM.mu.Unlock()
-		d.reserved += reserved
+		d.reserved += m.simpleLLMPlannedUse(req)
 		d.byClient[simpleLLMClient(w)]++
 		if w.CreatedAt.Before(d.oldest) {
 			d.oldest = w.CreatedAt
@@ -220,10 +217,7 @@ func (m *Manager) preplanSimpleLLMSwaps(ctx context.Context, queue []*domain.Wor
 		if err != nil {
 			continue
 		}
-		m.simpleLLM.mu.Lock()
-		reserved := m.simpleLLMReservedTokens(req)
-		m.simpleLLM.mu.Unlock()
-		demand[req.Model] += float64(max(1, reserved))
+		demand[req.Model] += float64(max(1, m.simpleLLMPlannedUse(req)))
 		priority[req.Model] = max(priority[req.Model], effectiveWorkloadPriority(w))
 		if at, ok := oldest[req.Model]; !ok || w.CreatedAt.Before(at) {
 			oldest[req.Model] = w.CreatedAt

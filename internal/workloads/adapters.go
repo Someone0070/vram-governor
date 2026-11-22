@@ -946,11 +946,11 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 // StartSimpleAsync uses the ordinary llama.cpp request path without attaching
 // checkpoint or slot ownership. The simple scheduler deliberately delegates
 // model loading and eviction to the router.
-func (a *HTTPAdapter) StartSimpleAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target) (*domain.ExecutionHandle, error) {
-	return a.startAsync(ctx, req, plan, target, false)
+func (a *HTTPAdapter) StartSimpleAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, slotID int) (*domain.ExecutionHandle, error) {
+	return a.startAsync(ctx, req, plan, target, false, slotID)
 }
 
-func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, checkpoint bool) (retHandle *domain.ExecutionHandle, retErr error) {
+func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, checkpoint bool, simpleSlot ...int) (retHandle *domain.ExecutionHandle, retErr error) {
 	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind != "llama" {
 		return nil, ErrUnsupported
@@ -967,6 +967,9 @@ func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest
 		delete(body, "stream")
 	} else {
 		body["stream"] = false
+	}
+	if !checkpoint && len(simpleSlot) > 0 && simpleSlot[0] >= 0 {
+		body["id_slot"] = simpleSlot[0]
 	}
 	delete(body, "governor")
 	cacheFinish := a.preparePromptCache(req, target, body)
@@ -1214,11 +1217,11 @@ func (a *HTTPAdapter) StartStreamLive(ctx context.Context, req domain.WorkloadRe
 
 // StartSimpleStreamLive preserves the legacy OpenAI streaming transport while
 // omitting every checkpoint/slot binding in simple scheduler mode.
-func (a *HTTPAdapter) StartSimpleStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error) (*domain.ExecutionHandle, error) {
-	return a.startStreamLive(ctx, req, plan, target, emit, false)
+func (a *HTTPAdapter) StartSimpleStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, slotID int, emit func([]byte) error) (*domain.ExecutionHandle, error) {
+	return a.startStreamLive(ctx, req, plan, target, emit, false, slotID)
 }
 
-func (a *HTTPAdapter) startStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error, checkpoint bool) (retHandle *domain.ExecutionHandle, retErr error) {
+func (a *HTTPAdapter) startStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error, checkpoint bool, simpleSlot ...int) (retHandle *domain.ExecutionHandle, retErr error) {
 	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind != "llama" && a.kind != "openrouter" {
 		return nil, ErrUnsupported
@@ -1236,6 +1239,9 @@ func (a *HTTPAdapter) startStreamLive(ctx context.Context, req domain.WorkloadRe
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	if !checkpoint && len(simpleSlot) > 0 && simpleSlot[0] >= 0 {
+		body["id_slot"] = simpleSlot[0]
+	}
 	if a.kind == "llama" {
 		// llama.cpp then reports how far it has read a long prompt.
 		body["return_progress"] = true
