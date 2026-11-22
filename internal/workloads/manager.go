@@ -8760,11 +8760,42 @@ func backendContextExceeded(failure error) bool {
 	return errors.As(failure, &backend) && strings.Contains(backend.Message, "Context size has been exceeded")
 }
 
+// workloadModel decoded the whole payload (24 KB+ for chat jobs) on each
+// of its 36 call sites: 13% of controller CPU with ~200 jobs queued
+// (2026-11-22). A request's payload never changes, so the model is memoized
+// by request id and payload length.
+type workloadModelKey struct {
+	id     string
+	length int
+}
+
+var workloadModels = struct {
+	sync.Mutex
+	entries map[workloadModelKey]string
+}{entries: make(map[workloadModelKey]string)}
+
 func workloadModel(workload *domain.Workload) string {
+	key := workloadModelKey{id: workload.Request.ID, length: len(workload.Request.Payload)}
+	if key.id != "" {
+		workloadModels.Lock()
+		model, ok := workloadModels.entries[key]
+		workloadModels.Unlock()
+		if ok {
+			return model
+		}
+	}
 	var body struct {
 		Model string `json:"model"`
 	}
 	_ = json.Unmarshal(workload.Request.Payload, &body)
+	if key.id != "" {
+		workloadModels.Lock()
+		if len(workloadModels.entries) >= 8192 {
+			workloadModels.entries = make(map[workloadModelKey]string)
+		}
+		workloadModels.entries[key] = body.Model
+		workloadModels.Unlock()
+	}
 	return body.Model
 }
 
