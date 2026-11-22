@@ -2,10 +2,12 @@ package workloads
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -172,5 +174,47 @@ func TestAcceleratorReservationLoadsAfterManagerReconstruction(t *testing.T) {
 		if got := manager.reservationBlocker(manager.Targets()[0], "llm"); got != "card gpu0 is reserved for ComfyUI" {
 			t.Fatalf("manager reconstruction %d lost reservation: %q", restart, got)
 		}
+	}
+}
+
+// A model loaded behind the controller's back (autocal on a Mining-only card)
+// is unloaded too: the router's /models list is the truth (2026-11-22).
+func TestMiningReservationUnloadsModelsTheRouterReportsLoaded(t *testing.T) {
+	var unloaded []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"stray","status":{"value":"loaded"}},{"id":"idle","status":{"value":"unloaded"}}]}`)
+		case "/models/unload":
+			var body struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			unloaded = append(unloaded, body.Model)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case "/v1/models":
+			_, _ = fmt.Fprint(w, `{"data":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	target := simpleTestTarget("route", server.URL, "", []string{"model"}, 1)
+	target.ResidentModels = nil
+	m := newSimpleSchedulerManager(t, store.NewMemoryStore(), target)
+	m.mu.Lock()
+	m.acceleratorReservations = map[string]store.AcceleratorReservation{"route-gpu": {AcceleratorID: "route-gpu", ReservedFor: "mining"}}
+	m.mu.Unlock()
+	m.simpleLLM.mu.Lock()
+	m.simpleLLM.routes["route"] = &simpleLLMRouteState{failedUntil: make(map[string]time.Time)}
+	m.simpleLLM.mu.Unlock()
+	m.reconcileSimpleLLMReservationUnloads(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	if len(unloaded) != 1 || unloaded[0] != "stray" {
+		t.Fatalf("unloaded %v, want [stray]", unloaded)
 	}
 }

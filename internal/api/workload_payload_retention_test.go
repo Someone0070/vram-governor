@@ -13,6 +13,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/store"
 )
 
 func TestWorkloadRetentionDaysDefaultAndDisabled(t *testing.T) {
@@ -61,5 +62,30 @@ func TestExpiredWorkloadPayloadIsReportedByAPI(t *testing.T) {
 	artifacts := request(t, srv.Handler(), http.MethodGet, "/api/v1/workloads/expired/artifacts", "alice-token", nil)
 	if artifacts.Code != http.StatusGone || !strings.Contains(artifacts.Body.String(), "payload expired after 30 days") {
 		t.Fatalf("artifact response does not explain expiry: status=%d body=%s", artifacts.Code, artifacts.Body.String())
+	}
+}
+
+// The maintenance loop must actually call the 7-day history pass: it once
+// existed but was never wired in, so nothing was deleted (2026-11-22).
+func TestWorkloadHistoryPassDeletesOldFinishedJobs(t *testing.T) {
+	backing := store.NewMemoryStore()
+	old := time.Now().UTC().Add(-8 * 24 * time.Hour)
+	recent := time.Now().UTC().Add(-time.Hour)
+	for id, finished := range map[string]time.Time{"old-job": old, "recent-job": recent} {
+		f := finished
+		if _, _, err := backing.CreateWorkload(context.Background(), &domain.Workload{Request: domain.WorkloadRequest{ID: id, CreatedAt: f}, Status: domain.WorkloadSucceeded, FinishedAt: &f, CreatedAt: f, UpdatedAt: f}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	days := 7
+	cfg := &Config{}
+	cfg.Workloads.Retention.HistoryDays = &days
+	srv := &Server{log: slog.New(slog.NewTextHandler(io.Discard, nil)), cfg: cfg, workloadStore: backing}
+	srv.pruneWorkloadHistory(context.Background())
+	if _, err := backing.GetWorkload(context.Background(), "old-job"); err == nil {
+		t.Fatal("an 8-day-old finished job survived the history pass")
+	}
+	if _, err := backing.GetWorkload(context.Background(), "recent-job"); err != nil {
+		t.Fatalf("a recent job was deleted: %v", err)
 	}
 }

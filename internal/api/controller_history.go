@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"vram-governor/internal/store"
+	"vram-governor/internal/workloads"
 )
 
 type controllerHistoryStatus struct {
@@ -96,6 +97,20 @@ func (s *Server) pruneWorkloadPayloads(ctx context.Context) {
 	}
 	s.log.Info("workload payload retention pass", "workloads_stripped", result.Workloads, "planner_decisions_deleted", result.PlannerDecisions)
 }
+
+// pruneWorkloadHistory deletes finished jobs older than
+// workloads.retention.history_days (default 7; owner: "maybe a week"). The
+// pass existed but was never called, so nothing was deleted (2026-11-22).
+func (s *Server) pruneWorkloadHistory(ctx context.Context) {
+	backing, ok := s.workloadStore.(store.WorkloadHistoryRetentionStore)
+	if !ok {
+		return
+	}
+	if _, err := workloads.RunHistoryRetentionPass(ctx, s.log, backing, s.cfg.Workloads.Retention.HistoryDays, time.Now()); err != nil {
+		s.log.Warn("workload history retention pass failed", "error", err)
+	}
+}
+
 func (s *Server) controllerHistoryLoop() {
 	defer s.recoveryWG.Done()
 	// Reuse the configured controller liveness cadence. This is a maintenance
@@ -113,6 +128,7 @@ func (s *Server) controllerHistoryLoop() {
 		case <-ticker.C:
 			s.pruneControllerHistory(s.recoveryCtx)
 			s.pruneWorkloadPayloads(s.recoveryCtx)
+			s.pruneWorkloadHistory(s.recoveryCtx)
 		}
 	}
 }
