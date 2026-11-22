@@ -14,6 +14,8 @@ import (
 	"vram-governor/internal/domain"
 )
 
+const simpleLLMParkOnFullPool = false
+
 func (m *Manager) simpleLLMPlannedUse(req Requirements) int {
 	need := max(0, req.ContextTokens-req.OutputTokens)
 	m.mu.RLock()
@@ -211,7 +213,11 @@ func (m *Manager) checkSimpleLLMOvercommittedPools(_ context.Context, now time.T
 			w.rate[routeID] = r.pool.DecodeTPS * float64(len(r.jobs))
 		}
 		w.total[routeID], w.at[routeID] = r.written, now
-		if len(r.jobs) < 2 {
+		// Parking is off (owner, 2026-11-22: jobs finish quickly, over-admission
+		// is not worth its complexity). A parked job kept its route busy while
+		// the card sat idle. This loop now only samples live token use, which
+		// admission reads; an overflow is retried by the fallback path.
+		if !simpleLLMParkOnFullPool || len(r.jobs) < 2 {
 			continue
 		}
 		free := r.pool.PoolTokens - r.used

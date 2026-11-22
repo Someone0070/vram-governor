@@ -8636,7 +8636,10 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 		if reserved <= 0 {
 			reserved = len(latest.Request.Payload)/3 + 1
 		}
-		latest.Request.Bounds.ContextTokens = reserved * 2
+		// Doubling past the largest pool turned a retry into "request context
+		// exceeds every eligible route" (2026-11-22); the biggest card, run
+		// alone, is the most any retry can get.
+		latest.Request.Bounds.ContextTokens = max(reserved, min(reserved*2, m.largestLLMPrompt(latest.Request)))
 	}
 	latest.Status = domain.WorkloadQueued
 	latest.Decision = domain.AdmissionDecision{Admitted: false, Blocker: target.ID + ": transient provider failure; selecting fallback", Confidence: .8, Alternatives: []string{failure.Error()}}
@@ -13256,4 +13259,29 @@ func (m *Manager) poolPrompt(workload *domain.Workload, requirements Requirement
 		}
 	}
 	return prompt
+}
+
+// largestLLMPrompt is the most prompt any route can hold for the request's
+// model beside its output bound: the biggest pool minus that output.
+func (m *Manager) largestLLMPrompt(req domain.WorkloadRequest) int {
+	var body struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(req.Payload, &body)
+	output := req.Bounds.MaxOutput
+	if output <= 0 {
+		output = defaultReservedOutputTokens
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	largest := 0
+	for _, target := range m.targets {
+		if pool, ok := modelPool(target, body.Model); ok {
+			largest = max(largest, pool.PoolTokens-output)
+		}
+	}
+	if largest <= 0 {
+		return math.MaxInt32
+	}
+	return largest
 }

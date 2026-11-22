@@ -11,7 +11,7 @@ import (
 )
 
 // A card takes only the jobs its pool holds to the end (prompt plus the
-// model's median output), and a finished job's slot refills at once.
+// model's 75th-percentile output), and a finished job's slot refills at once.
 func TestSimpleLLMAdmitsWhatFitsAndRefillsOnRelease(t *testing.T) {
 	m := NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)), store.NewMemoryStore(), time.Second)
 	now := time.Now()
@@ -19,11 +19,11 @@ func TestSimpleLLMAdmitsWhatFitsAndRefillsOnRelease(t *testing.T) {
 		ModelPools: map[string]ModelPool{"qwen": {PoolTokens: 19456, Slots: 4, MaxRequestTokens: 19456, DecodeTPS: 30, PromptTPS: 1000}}}, slots: 4}
 	candidates := []simpleLLMCandidate{card}
 	m.simpleLLM.mu.Lock()
-	// mostly ~3000-token answers with a long tail: the median, not the tail,
+	// mostly ~3000-token answers with a long tail: the 75th percentile, not the tail,
 	// sizes each reservation
 	for i := 0; i < 20; i++ {
 		out := 3000
-		if i%4 == 0 {
+		if i%5 == 0 {
 			out = 7900
 		}
 		m.simpleLLM.recordOutputLocked("qwen", out)
@@ -51,5 +51,21 @@ func TestSimpleLLMAdmitsWhatFitsAndRefillsOnRelease(t *testing.T) {
 	big := Requirements{Model: "qwen", ContextTokens: 19000, OutputTokens: 8000}
 	if _, _, ok := m.claimSimpleLLMRoute(job("d"), big, candidates, queued, now); !ok {
 		t.Fatal("a lone job must get an idle card")
+	}
+}
+
+// An overflow retry grows the prompt estimate, but never past what the
+// biggest pool can hold beside the output bound.
+func TestLargestLLMPromptCapsOverflowRetry(t *testing.T) {
+	m := NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)), store.NewMemoryStore(), time.Second)
+	m.mu.Lock()
+	m.targets = map[string]Target{
+		"a": {ID: "a", ModelPools: map[string]ModelPool{"qwen": {PoolTokens: 19456, Slots: 4, MaxRequestTokens: 19456}}},
+		"b": {ID: "b", ModelPools: map[string]ModelPool{"qwen": {PoolTokens: 24320, Slots: 3, MaxRequestTokens: 24320}}},
+	}
+	m.mu.Unlock()
+	req := domain.WorkloadRequest{Payload: []byte(`{"model":"qwen"}`), Bounds: domain.WorkloadBounds{MaxOutput: 8000}}
+	if got := m.largestLLMPrompt(req); got != 24320-8000 {
+		t.Fatalf("largest prompt = %d, want %d", got, 24320-8000)
 	}
 }
