@@ -324,14 +324,17 @@ func (m *Manager) preplanSimpleLLMSwaps(ctx context.Context, queue []*domain.Wor
 				demandDriven = true
 			}
 		}
-		if aged {
-			wanted = max(wanted, current[model]+1)
+		// Starving gets a model one card, not one more per pass: while its
+		// first reserved card drained, every pass added another, so a
+		// trickle of qwen or gemma-26b took both worker cards (2026-11-22).
+		if aged && current[model] == 0 {
+			wanted = max(wanted, 1)
 		}
 		if !aged && !higherPriority && !demandDriven {
 			continue
 		}
-		if wanted <= current[model] {
-			wanted = current[model] + 1
+		if wanted <= current[model] && !(aged && current[model] == 0) {
+			continue
 		}
 		if wanted > current[model] {
 			m.reserveSimpleLLMRouteLocked(model, toSimpleLLMCandidates(targets), now)
