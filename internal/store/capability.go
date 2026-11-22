@@ -4,9 +4,35 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 	"vram-governor/internal/capability"
 )
+
+// Full-history capability walks were re-read and re-decoded on every
+// scheduling pass (load estimates per card x model, progress reclaim): ~28%
+// of controller CPU with a deep queue, and 5 s dispatch passes (2026-11-22).
+// A whole-history walk is cached briefly; any append invalidates it.
+const capabilityWalkTTL = 15 * time.Second
+
+var capabilityGeneration atomic.Int64
+
+type capabilityWalkKey struct {
+	store                   CapabilityStore
+	identity, cardSet, kind string
+}
+
+type capabilityWalkEntry struct {
+	at         time.Time
+	generation int64
+	records    []capability.Record
+}
+
+var capabilityWalks = struct {
+	sync.Mutex
+	entries map[capabilityWalkKey]capabilityWalkEntry
+}{entries: make(map[capabilityWalkKey]capabilityWalkEntry)}
 
 type CapabilityQuery struct {
 	Identity string
@@ -54,6 +80,7 @@ func copyCapability(r capability.Record) capability.Record {
 	return c
 }
 func (m *MemoryStore) AppendCapability(ctx context.Context, r capability.Record) error {
+	defer capabilityGeneration.Add(1)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -96,6 +123,7 @@ func (m *MemoryStore) ListCapability(ctx context.Context, q CapabilityQuery) ([]
 	return out, nil
 }
 func (p *PostgresWorkloadStore) AppendCapability(ctx context.Context, r capability.Record) error {
+	defer capabilityGeneration.Add(1)
 	if err := validateCapability(r); err != nil {
 		return err
 	}
@@ -137,6 +165,34 @@ func (p *PostgresWorkloadStore) ListCapability(ctx context.Context, q Capability
 
 // WalkCapability pages without truncating history when a controller restarts.
 func WalkCapability(ctx context.Context, s CapabilityStore, q CapabilityQuery, visit func(capability.Record)) error {
+	if !q.Since.IsZero() || q.After != 0 {
+		return walkCapability(ctx, s, q, visit)
+	}
+	key := capabilityWalkKey{store: s, identity: q.Identity, cardSet: q.CardSet, kind: q.Kind}
+	generation := capabilityGeneration.Load()
+	capabilityWalks.Lock()
+	entry, ok := capabilityWalks.entries[key]
+	capabilityWalks.Unlock()
+	if !ok || entry.generation != generation || time.Since(entry.at) > capabilityWalkTTL {
+		var records []capability.Record
+		if err := walkCapability(ctx, s, q, func(r capability.Record) { records = append(records, r) }); err != nil {
+			return err
+		}
+		entry = capabilityWalkEntry{at: time.Now(), generation: generation, records: records}
+		capabilityWalks.Lock()
+		if len(capabilityWalks.entries) > 256 {
+			capabilityWalks.entries = make(map[capabilityWalkKey]capabilityWalkEntry)
+		}
+		capabilityWalks.entries[key] = entry
+		capabilityWalks.Unlock()
+	}
+	for _, r := range entry.records {
+		visit(r)
+	}
+	return nil
+}
+
+func walkCapability(ctx context.Context, s CapabilityStore, q CapabilityQuery, visit func(capability.Record)) error {
 	q.Limit = 1000
 	for {
 		rows, err := s.ListCapability(ctx, q)
