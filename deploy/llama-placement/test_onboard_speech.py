@@ -65,3 +65,31 @@ def test_generated_dropin_removes_stale_fixed_cuda_mapping():
     generated = onboard.speech_device_dropin(cards, table, cuda_devices=cuda_pci, vulkan_devices=[])
     assert "VG_CUDA_DEVICES=gpu0=0,gpu1=1" in generated
     assert "gpu3=1" not in generated
+
+
+def test_flow_style_speech_targets_are_kept_not_duplicated():
+    # the worker's real agent file: inline speech targets named worker181-speech-*;
+    # onboarding added usb-worker-70b54c-speech-* beside them and the agent
+    # crash-looped on "multiple targets on the same card" (2026-11-22)
+    cards = [("0000:01:00.0", "RTX 3090", 24576, "GPU-a"), ("0000:02:00.0", "Quadro", 24576, "GPU-b")]
+    table = {"GPU-a": 3, "GPU-b": 0}
+    agent_text = (
+        "node_id: usb-worker-70b54c\n"
+        "runtime_targets:\n"
+        "  - {target_id: worker181-speech-gpu0, unit: vram-governor-speech.service, accelerator_id: usb-worker-70b54c-gpu0}\n"
+        "  - {target_id: worker181-speech-gpu3, unit: vram-governor-speech.service, accelerator_id: usb-worker-70b54c-gpu3}\n"
+        "next: kept\n")
+    agent = {"node_id": "usb-worker-70b54c", "node_name": "usb-worker-70b54c"}
+    updated, _ = onboard.update_speech_runtime_targets(agent_text, agent, cards, table)
+    assert updated.count("vram-governor-speech.service") == 2, updated
+    assert "worker181-speech-gpu0" in updated and "worker181-speech-gpu3" in updated
+    assert "usb-worker-70b54c-speech" not in updated
+    assert "next: kept" in updated
+
+
+def test_new_speech_target_ids_never_start_with_the_node_id():
+    cards = [("0000:01:00.0", "RTX 3090", 24576, "GPU-a")]
+    targets = onboard.speech_runtime_targets({"node_id": "cmp170-node", "node_name": "cmp170-node"}, cards, {"GPU-a": 4})
+    assert [x["target_id"] for x in targets] == ["cmp170-speech-gpu4"], targets
+    targets = onboard.speech_runtime_targets({"node_id": "usb-worker-70b54c", "node_name": "usb-worker-70b54c"}, cards, {"GPU-a": 3})
+    assert [x["target_id"] for x in targets] == ["lb-usb-worker-70b54c-speech-gpu3"], targets

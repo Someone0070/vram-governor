@@ -494,17 +494,30 @@ def speech_device_dropin(gpus, table, cuda_devices=None, vulkan_devices=None):
             f"Environment=VG_VULKAN_DEVICES={vulkan}\n")
 
 
-def speech_runtime_targets(agent, gpus, table):
-    """One truthful speech runtime observation target per usable physical card."""
+def speech_runtime_targets(agent, gpus, table, existing=None):
+    """One truthful speech runtime observation target per usable physical card.
+
+    A card that already has a speech target keeps its id (existing maps
+    accelerator_id -> target_id). New ids never start with the node id: the
+    controller drops runtime targets named "<node>-..." (ReconcileNodeTargets),
+    and "<node>-speech-gpuN" duplicates beside the worker's "worker181-speech-*"
+    crash-looped its agent, taking every LLM route offline (2026-11-22)."""
     node_id = str(agent.get("node_id") or agent.get("node_name") or "node")
-    prefix = str(agent.get("node_name") or node_id)
+    existing = existing or {}
+
+    def usable(prefix):
+        return bool(prefix) and prefix != node_id and not prefix.startswith(node_id + "-")
+
+    candidates = [tid.rsplit("-speech-gpu", 1)[0] for tid in existing.values() if "-speech-gpu" in tid]
+    candidates += [str(agent.get("node_name") or ""), node_id[:-len("-node")] if node_id.endswith("-node") else ""]
+    prefix = next((c for c in candidates if usable(c)), "lb-" + node_id)
     targets = []
     for pci, _, _, uuid in gpus:
         index = table.get(uuid_key(uuid), table.get(pci))
         if index is None:
             continue
         accelerator = f"{node_id}-gpu{index}"
-        targets.append({"target_id": f"{prefix}-speech-gpu{index}",
+        targets.append({"target_id": existing.get(accelerator) or f"{prefix}-speech-gpu{index}",
                         "unit": "vram-governor-speech.service",
                         "accelerator_id": accelerator})
     return targets
@@ -512,7 +525,6 @@ def speech_runtime_targets(agent, gpus, table):
 
 def update_speech_runtime_targets(agent_text, agent, gpus, table):
     """Replace only speech entries in runtime_targets; retain unrelated runtimes."""
-    desired = speech_runtime_targets(agent, gpus, table)
     lines = agent_text.splitlines(keepends=True)
     start = next((i for i, line in enumerate(lines) if line.startswith("runtime_targets:")), None)
     if start is None:
@@ -525,9 +537,18 @@ def update_speech_runtime_targets(agent_text, agent, gpus, table):
         chunk_end = starts[position + 1] if position + 1 < len(starts) else end
         chunks.append("".join(lines[chunk_start:chunk_end]))
     retained = []
+    existing = {}
     for chunk in chunks:
-        if not re.search(r"(?m)^\s+unit:\s*[\"']?vram-governor-speech\.service", chunk):
+        # block style ("unit: ..." on its own line) and flow style
+        # ("- {target_id: ..., unit: ...}") both name the speech unit
+        if re.search(r"unit:\s*[\"']?vram-governor-speech\.service", chunk):
+            target = re.search(r"target_id:\s*[\"']?([^,}\s\"']+)", chunk)
+            card = re.search(r"accelerator_id:\s*[\"']?([^,}\s\"']+)", chunk)
+            if target and card and card.group(1) not in existing:
+                existing[card.group(1)] = target.group(1)
+        else:
             retained.append(chunk)
+    desired = speech_runtime_targets(agent, gpus, table, existing)
     indent = "  "
     rendered = []
     for target in desired:
