@@ -57,10 +57,7 @@ func (s *Server) handleAdminDisk(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"disk_mode": mode, "nodes": out})
 }
 
-const (
-	diskReplanInterval       = 30 * time.Second
-	diskShadowReplanInterval = 5 * time.Minute
-)
+const diskReplanInterval = 30 * time.Second
 
 func (s *Server) diskLoop() {
 	ticker := time.NewTicker(3 * time.Second)
@@ -81,13 +78,7 @@ func (s *Server) diskLoop() {
 		// The disk plan search cost ~27% of controller CPU at a 3 s cadence
 		// (2026-11-22). Which files a node keeps changes slowly: replan every
 		// diskReplanInterval and keep renewing the 30 s leases from that plan.
-		interval := diskReplanInterval
-		if s.workloads.DiskMode() != "live" {
-			// shadow/off send no fetches or evictions: the plan only feeds the
-			// status page, and one search costs seconds of CPU on a deep queue
-			interval = diskShadowReplanInterval
-		}
-		if plannedAt.IsZero() || time.Since(plannedAt) >= interval {
+		if plannedAt.IsZero() || time.Since(plannedAt) >= diskReplanInterval {
 			s.telemetryMu.RLock()
 			hints := map[string]wsproto.WarmHintPayload{}
 			for n, h := range s.ramHints {

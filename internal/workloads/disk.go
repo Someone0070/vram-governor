@@ -94,7 +94,12 @@ func (m *Manager) DiskPlans(ctx context.Context, hints map[string]wsproto.WarmHi
 	}
 	// Reattach after demand protections so the search cannot reclaim a hot file.
 	s = planner.AttachDisk(s)
-	plan := planner.Search(s)
+	// Outside live mode no fetch or eviction is sent (DiskDispatch strips
+	// them), and one search ran 40 s+ of CPU on a deep queue (2026-11-22).
+	plan := planner.Plan{NoSearchReason: "disk mode " + m.DiskMode() + ": fetches and evictions are not sent"}
+	if m.DiskMode() == "live" {
+		plan = planner.Search(s)
+	}
 	out := map[string]wsproto.DiskSync{}
 	for _, inv := range s.Disks {
 		out[inv.NodeID] = wsproto.DiskSync{LeaseSeconds: 30, Fetches: []planner.DiskFetch{}, Evictions: []planner.DiskFile{}, Demand: []string{}}
