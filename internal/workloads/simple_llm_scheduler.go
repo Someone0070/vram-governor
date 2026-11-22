@@ -341,7 +341,9 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		pool, pooled := modelPool(candidate.target, req.Model)
 		if pooled && state.currentModel == req.Model {
 			growth := m.simpleLLMGrowth(candidate.target.ID, pool, state.inFlight)
-			if state.contextTokens+promptTokens+growth > pool.PoolTokens {
+			// the new run counts like every admitted one: prompt + output limit
+			// until the watchdog can see it (see reservedUse below)
+			if state.contextTokens+promptTokens+max(growth, req.OutputTokens) > pool.PoolTokens {
 				continue
 			}
 		}
@@ -451,8 +453,14 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		resumeOutput = parked.outputTokens
 		delete(m.simpleLLM.parked, w.Request.ID)
 	}
-	state.contextTokens += prompt + int(resumeOutput)
-	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, promptTokens: prompt, usedTokens: prompt + int(resumeOutput), outputTokens: resumeOutput, outputBase: resumeOutput, maxOutput: req.OutputTokens, workload: w, target: chosen.target, slotID: slotID, snapshot: resumeSnapshot}
+	// Until the park watchdog can observe a run (live progress), it counts at
+	// prompt + its whole output limit: streams on this path are not visible to
+	// RunProgress yet, so over-admitting them overflowed the Quadro's gemma
+	// pool ("Context size has been exceeded", ~5 jobs/min, 2026-11-22).
+	// simpleLLMUpdateUsage lowers it to the live figure once progress is seen.
+	reservedUse := prompt + max(int(resumeOutput), req.OutputTokens)
+	state.contextTokens += reservedUse
+	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, promptTokens: prompt, usedTokens: reservedUse, outputTokens: resumeOutput, outputBase: resumeOutput, maxOutput: req.OutputTokens, workload: w, target: chosen.target, slotID: slotID, snapshot: resumeSnapshot}
 	return chosen.target, chosen.slots, true
 }
 
