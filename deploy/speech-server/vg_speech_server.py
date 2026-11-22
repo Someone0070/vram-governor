@@ -452,6 +452,103 @@ def release_card(cuda, generation):
     set_miners(cuda, True)
 
 
+class GpuBusy(RuntimeError):
+    """The card has not the VRAM a speech worker needs: another runtime holds
+    it. Answered as 503 with "out of memory" in the message, which the LB
+    retries elsewhere (speech_adapter.go) instead of failing the job."""
+
+
+# MiB a CUDA speech worker needs on its card to load and run a job (weights,
+# CUDA context, activations), checked before a worker starts there. Every
+# speech OOM on worker .181 (2026-11-16..22, ~420 jobs) was the model failing
+# to load at all because llama-server held 23 GB of the 24 GB card: the job
+# died in model.to("cuda"), where no batch halving can help.
+# VG_SPEECH_NEED_MIB=whisper=4500,cohere=5000,parakeet=3000 overrides.
+NEED_MIB = {"whisper": 4500, "cohere": 5000, "parakeet": 3000}
+NEED_MIB.update({k.strip(): int(v) for k, v in (item.split("=", 1) for item in os.environ.get("VG_SPEECH_NEED_MIB", "").split(",") if "=" in item)})
+# How long a job waits for the VRAM (a miner or a previous worker exiting)
+# before the card is reported busy.
+VRAM_WAIT_S = float(os.environ.get("VG_SPEECH_VRAM_WAIT_S", "20"))
+OOM_MARKERS = ("out of memory", "out of gpu memory", "failed to allocate memory", "bfc_arena", "cudaerrormemoryallocation", "cuda_error_out_of_memory")
+
+
+def is_oom(message):
+    message = str(message).lower()
+    return any(marker in message for marker in OOM_MARKERS)
+
+
+def smi(*args):
+    return subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, timeout=15)
+
+
+def free_vram_mib(cuda):
+    """Free MiB on the card (index = nvidia-smi order = CUDA PCI_BUS_ID
+    order), or None when nvidia-smi cannot tell (then nothing is gated)."""
+    try:
+        out = smi("-i", str(cuda), "--query-gpu=memory.free", "--format=csv,noheader,nounits").stdout
+        return int(float(out.strip().splitlines()[0]))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def vram_holders(cuda):
+    """'name pid N MiB' of the processes on the card, for the busy message."""
+    try:
+        uuid = smi("-i", str(cuda), "--query-gpu=uuid", "--format=csv,noheader").stdout.strip()
+        out = smi("--query-compute-apps=pid,process_name,used_memory,gpu_uuid", "--format=csv,noheader,nounits").stdout
+    except Exception:  # noqa: BLE001
+        return ""
+    holders = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 4 and parts[3] == uuid:
+            holders.append(f"{os.path.basename(parts[1])} pid {parts[0]} {parts[2]} MiB")
+    return ", ".join(holders)
+
+
+def vram_need(engine):
+    need = NEED_MIB.get(engine, 0)
+    cap = int(os.environ.get("VG_SPEECH_MAX_MIB", "0") or 0)
+    if cap > 0 and engine in ("whisper", "cohere"):  # torch workers are capped there
+        need = min(need, cap)
+    return need
+
+
+def ensure_vram(engine, cuda, held):
+    """Before a worker loads on the card: wait up to VRAM_WAIT_S for the
+    memory it needs, else raise GpuBusy so the LB places the job elsewhere."""
+    if held.proc is not None and held.proc.poll() is None:
+        return  # already loaded: its memory is on the card
+    need = vram_need(engine)
+    if need <= 0:
+        return
+    deadline = time.time() + VRAM_WAIT_S
+    while True:
+        free = free_vram_mib(cuda)
+        if free is None or free >= need:
+            return
+        if time.time() >= deadline:
+            break
+        time.sleep(1)
+    holders = vram_holders(cuda)
+    log(f"cuda{cuda}: {free} MiB free, {engine} needs {need} MiB; card busy" + (f" ({holders})" if holders else ""))
+    raise GpuBusy(f"out of memory: GPU busy, cuda{cuda} has {free} MiB free and {engine} needs {need} MiB" + (f"; held by {holders}" if holders else ""))
+
+
+def call_on_card(held, request, on_progress=None):
+    """held.call, with a GPU OOM turned into GpuBusy after stopping the
+    worker: a worker whose model failed to load keeps the part that did
+    load (and its CUDA context) on the card otherwise."""
+    try:
+        return held.call(request, on_progress=on_progress)
+    except RuntimeError as error:
+        if isinstance(error, GpuBusy) or not is_oom(error):
+            raise
+        held.stop()
+        message = str(error)
+        raise GpuBusy(message if "out of memory" in message.lower() else f"out of memory: {message}") from error
+
+
 def cuda_call(engine, cuda, request, on_progress=None):
     # Count by card so aliases and the default route share a worker lifetime.
     cuda = str(cuda)
@@ -470,7 +567,8 @@ def cuda_call(engine, cuda, request, on_progress=None):
             for key, other in list(state["workers"].items()):
                 if key.endswith(f"-cuda{cuda}") and other is not held:
                     other.stop()
-            return held.call(request, on_progress=on_progress)
+            ensure_vram(engine, cuda, held)
+            return call_on_card(held, request, on_progress)
         finally:
             with gpu_waiting_lock:
                 gpu_waiting[cuda] -= 1
@@ -745,6 +843,8 @@ class Handler(BaseHTTPRequestHandler):
             self.error(404, str(error.args[0]))
         except ValueError as error:
             self.error(400, str(error))
+        except GpuBusy as error:  # retryable on another card (LB: 5xx + "out of memory")
+            self.error(503, f"GpuBusy: {error}", "server_error")
         except Exception as error:  # noqa: BLE001 - reported to the caller
             traceback.print_exc()
             self.error(500, f"{type(error).__name__}: {error}", "server_error")
@@ -809,7 +909,8 @@ def batched_whisper_call(cuda, request):
                     if name.endswith(f"-cuda{cuda}") and other is not held:
                         other.stop()
                 try:
-                    reply = held.call({"batch": [e["request"] for e in batch]})
+                    ensure_vram("whisper", cuda, held)
+                    reply = call_on_card(held, {"batch": [e["request"] for e in batch]})
                     for e, result in zip(batch, reply["results"]):
                         e["reply"] = result
                     if len(batch) > 1:

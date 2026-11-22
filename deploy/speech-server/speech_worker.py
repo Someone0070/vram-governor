@@ -180,12 +180,22 @@ def transformers_engine(kind):
 
 def main():
     kind = sys.argv[1]
-    if kind in ("whisper", "cohere"):
-        run = transformers_engine(kind)
-    elif kind == "parakeet":
-        run = parakeet_engine(sys.argv[2], "cuda" in sys.argv[3:])
-    else:
-        run = ocr_engine(sys.argv[2], sys.argv[3])
+    try:
+        if kind in ("whisper", "cohere"):
+            run = transformers_engine(kind)
+        elif kind == "parakeet":
+            run = parakeet_engine(sys.argv[2], "cuda" in sys.argv[3:])
+        else:
+            run = ocr_engine(sys.argv[2], sys.argv[3])
+    except Exception as error:  # noqa: BLE001
+        # Answer the waiting request with the reason (an onnxruntime arena
+        # OOM on a full card, 2026-11-22) instead of a bare "worker exited",
+        # then exit: the server starts a fresh worker for the next job.
+        traceback.print_exc(file=sys.stderr)
+        sys.stdin.readline()
+        sys.stdout.write(json.dumps({"error": f"{type(error).__name__}: {error}"}) + "\n")
+        sys.stdout.flush()
+        sys.exit(1)
     for line in sys.stdin:
         try:
             request = json.loads(line)
