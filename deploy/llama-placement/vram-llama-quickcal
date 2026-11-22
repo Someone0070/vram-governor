@@ -911,7 +911,9 @@ def failed_load(model, device, pool, slots, log, fallback="server not healthy"):
     model = PROGRESS.get("models_by_path", {}).get(model, os.path.basename(model))
     safe = lambda value: re.sub(r"[^A-Za-z0-9_.+-]", "_", str(value)).strip(".") or "unknown"
     run_id = safe(document.get("run_id", "{}-{}".format(int(time.time()), os.getpid())))
-    name = "{}-{}-{}x{}.log".format(safe(model), safe(device), int(pool), int(slots))
+    # pool is "fit" for --fit loads: a failed fit load crashed here and killed
+    # the whole worker calibration (2026-11-22)
+    name = "{}-{}-{}x{}.log".format(safe(model), safe(device), safe(pool), safe(slots))
     summary = error_summary(log, fallback)
     with FAILURE_LOG_LOCK:
         try:

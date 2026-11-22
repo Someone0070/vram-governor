@@ -68,6 +68,7 @@ os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 MODELS_DIR = os.environ.get("VG_LLAMA_MODELS_DIR", "/etc/vram-governor/llama-models")
 BASE = os.environ.get("VG_LLAMA_PRESETS_BASE", "/etc/vram-governor/llama-presets.base.ini")
 OUT = os.environ.get("VG_LLAMA_PRESETS", "/etc/vram-governor/llama-presets.ini")
+SLOT_SAVE_PATH = os.environ.get("VG_LLAMA_SLOT_SAVE_PATH", "/dev/shm/llama-slots")
 # The fleet build (build-llama-master.sh) once installed, else the old one.
 LLAMA_DIR = os.environ.get("VG_LLAMA_DIR") or next((d for d in ("/root/llama.cpp-master", "/root/llama.cpp-mixed") if os.path.isfile(d + "/build/bin/llama-server")), "/root/llama.cpp-mixed")
 SERVER = os.environ.get("VG_LLAMA_SERVER", LLAMA_DIR + "/build/bin/llama-server")
@@ -1618,6 +1619,10 @@ def main():
                     print(f"{model}: prefix calibration error {error}; keeping plain preset", flush=True)
         merged = dict(placed)
         merged.update(sections.pop(model, {}))
+        # Paused (parked) LB jobs keep their KV here: slot save/restore needs a
+        # save path, and /dev/shm keeps it in RAM (owner: "pause and offload").
+        if SLOT_SAVE_PATH:
+            merged.setdefault("slot-save-path", SLOT_SAVE_PATH)
         if swept and swept.get("flash-attn") in ("on", "off"):
             merged["flash-attn"] = swept["flash-attn"]
         lines += [f"; {note}", f"[{model}]"] + [f"{k} = {v}" for k, v in merged.items()] + [""]
@@ -1633,6 +1638,8 @@ def main():
         print(text)
         print(json.dumps(pools, indent=1))
         return
+    if SLOT_SAVE_PATH:
+        os.makedirs(SLOT_SAVE_PATH, exist_ok=True)
     for target, content in ((OUT, text), (POOLS, json.dumps(pools, indent=1) + "\n")):
         tmp = target + ".tmp"
         with open(tmp, "w") as f:
