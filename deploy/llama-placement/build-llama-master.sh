@@ -19,6 +19,8 @@ NVCC=$(ls -d /usr/local/cuda-*/bin/nvcc 2>/dev/null | sort -V | tail -1)
     "-DCMAKE_CUDA_ARCHITECTURES=75;86;89;120" &&
   cmake --build build -j"$(nproc)" --target llama-server llama-bench llama-batched-bench llama-fit-params &&
   # Swap in only a finished build: running routers keep the old files until restart.
+  # $ORIGIN runpaths (above) keep the binaries working after the move; the CMake
+  # cache does not survive it, so rebuild with this script, not incrementally.
   rm -rf "$D.old" && { [ ! -d "$D" ] || mv "$D" "$D.old"; } && mv "$D.new" "$D"
   echo "EXIT=$?"
 } > /root/llama.cpp-master.build.log 2>&1
