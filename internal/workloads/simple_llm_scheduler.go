@@ -76,6 +76,7 @@ const (
 	simpleLLMOutputSamples  = 64
 	simpleLLMDefaultOutput  = 2048 // reservation until a model has history
 	simpleLLMMinOutputGuess = 256
+	simpleLLMFitOutput      = 4096 // answer room a card must have for a request at all
 )
 
 func (s *simpleLLMState) expectedOutputLocked(model string, maxOutput int) int {
@@ -204,7 +205,12 @@ func simpleLLMTargetFits(target Target, req Requirements) bool {
 		return model.ContextLimit == 0 || req.ContextTokens <= model.ContextLimit
 	}
 	if pool, ok := modelPool(target, req.Model); ok {
-		if req.ContextTokens > pool.MaxRequestTokens || req.ContextTokens > pool.PoolTokens {
+		// A card fits a request when the prompt plus a realistic answer fits;
+		// the 8000-token output cap is a ceiling, not a need. Prompt + cap
+		// rejected 16k-prompt jobs that run fine alone on the Quadro
+		// (2026-11-22). Beside other jobs, admission reserves the real need.
+		need := max(0, req.ContextTokens-req.OutputTokens) + min(max(0, req.OutputTokens), simpleLLMFitOutput)
+		if need > pool.MaxRequestTokens || need > pool.PoolTokens {
 			return false
 		}
 		return !req.ImageInput || pool.Vision == nil || *pool.Vision

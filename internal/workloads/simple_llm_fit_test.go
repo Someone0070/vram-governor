@@ -69,3 +69,15 @@ func TestLargestLLMPromptCapsOverflowRetry(t *testing.T) {
 		t.Fatalf("largest prompt = %d, want %d", got, 24320-8000)
 	}
 }
+
+// A 16k-token prompt with an 8000-token output cap still fits a 24k pool:
+// the cap is a ceiling, not what the answer needs.
+func TestSimpleLLMTargetFitsBigPromptUnderOutputCap(t *testing.T) {
+	quadro := Target{ModelPools: map[string]ModelPool{"qwen": {PoolTokens: 24320, Slots: 3, MaxRequestTokens: 24320}}}
+	if !simpleLLMTargetFits(quadro, Requirements{Model: "qwen", ContextTokens: 16361 + 8000, OutputTokens: 8000}) {
+		t.Fatal("16k prompt must fit a 24k pool")
+	}
+	if simpleLLMTargetFits(quadro, Requirements{Model: "qwen", ContextTokens: 22000 + 8000, OutputTokens: 8000}) {
+		t.Fatal("a 22k prompt leaves no room to answer in a 24k pool")
+	}
+}
