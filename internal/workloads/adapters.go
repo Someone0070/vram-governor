@@ -646,7 +646,12 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		// that know better send governor.context_tokens and max_tokens.
 		// A declared budget below what the prompt itself needs would
 		// overbook the pool ("Context size has been exceeded").
-		if estimated := len(req.Payload)/4 + 1; contextTokens < estimated {
+		// Inline images are base64 bytes, not prompt tokens: a 120 KB
+		// qwen3-vl request with one image was estimated at 31k tokens while
+		// llama.cpp saw ~800, so every card looked full with one job
+		// (2026-11-24). Each image counts as imagePromptTokens instead.
+		text, images := payloadTextBytes(req.Payload)
+		if estimated := text/4 + images*imagePromptTokens + 1; contextTokens < estimated {
 			contextTokens = estimated
 		}
 		if maxOutput <= 0 {
@@ -663,6 +668,35 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		AcceleratorRequired: a.kind != "openrouter",
 		ImageInput:          payloadHasImageInput(req.Payload),
 	}, nil
+}
+
+// imagePromptTokens is the prompt budget for one inline image. Vision
+// encoders turn an image into a few hundred to ~1000 tokens; 1024 errs high.
+const imagePromptTokens = 1024
+
+// payloadTextBytes is the payload size without inline base64 image data, and
+// the number of images (inline data URIs and image URLs) it carries.
+func payloadTextBytes(payload []byte) (int, int) {
+	text, images := len(payload), 0
+	rest := payload
+	for {
+		at := bytes.Index(rest, []byte("data:image/"))
+		if at < 0 {
+			break
+		}
+		rest = rest[at:]
+		end := bytes.IndexByte(rest, '"')
+		if end < 0 {
+			end = len(rest)
+		}
+		text -= end
+		images++
+		rest = rest[end:]
+	}
+	if images == 0 && payloadHasImageInput(payload) {
+		images = 1 // image by URL: no bytes inline, still costs prompt tokens
+	}
+	return max(text, 0), images
 }
 
 // payloadHasImageInput reports image parts in an OpenAI-style chat or

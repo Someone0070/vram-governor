@@ -1,8 +1,10 @@
 package workloads
 
 import (
+	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,5 +97,24 @@ func TestSimpleLLMMinorityBound(t *testing.T) {
 	}
 	if got := simpleLLMMinorityBound(base, 2, 50, 2); got <= base || got >= simpleLLMMinorityWaitCap {
 		t.Fatalf("48 other jobs on 2 cards: %s, want between %s and the cap", got, base)
+	}
+}
+
+// Inline base64 images are not prompt tokens: a 120 KB request with one image
+// must not reserve ~30k tokens (qwen3-vl saw ~800, 2026-11-24).
+func TestLlamaEstimateExcludesInlineImageBytes(t *testing.T) {
+	a := NewHTTPAdapter("llamacpp", "llama", nil)
+	image := "data:image/jpeg;base64," + strings.Repeat("QUJD", 30000) // ~120 KB
+	payload := []byte(`{"model":"qwen3-vl","max_tokens":300,"messages":[{"role":"user","content":[{"type":"text","text":"` + strings.Repeat("describe the board ", 20) + `"},{"type":"image_url","image_url":{"url":"` + image + `"}}]}]}`)
+	req, err := a.Requirements(context.Background(), domain.WorkloadRequest{Payload: payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := req.ContextTokens - req.OutputTokens
+	if prompt < imagePromptTokens || prompt > imagePromptTokens+400 {
+		t.Fatalf("prompt estimate %d tokens, want ~%d (one image + short text)", prompt, imagePromptTokens)
+	}
+	if !req.ImageInput {
+		t.Fatal("image input not detected")
 	}
 }
