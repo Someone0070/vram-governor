@@ -1449,8 +1449,12 @@ def sized_slots(model, path, pool, slots, max_request, mtp=None):
     job = max(job, 256)
     # slots never squeeze out long jobs: a route sized for the typical job
     # keeps twice the largest one served (Gemma 4 31B served 10.4k-token jobs
-    # and was cut to an 11.4k pool, one longer prompt from having no route)
-    floor = min(max_request, max([4096] + [2 * s for s in sizes[-500:]]))
+    # and was cut to an 11.4k pool, one longer prompt from having no route).
+    # The largest of the whole week, not of the last 500 jobs: once a batch of
+    # 20-22k qwen prompts aged out of those, qwen went to 5 slots on a 19.6k
+    # pool that none of them would fit (2026-11-24).
+    week = job_sizes().get(os.path.realpath(path), [])
+    floor = min(max_request, max([4096] + [2 * s for s in week]))
     best = (0.0, slots, pool)
     for n in range(1, MAX_SEQ + 1):
         room = pool - (n - slots) * per_slot

@@ -536,3 +536,21 @@ func TestSimpleSchedulerSkipsReservedCards(t *testing.T) {
 		}
 	}
 }
+
+// A route whose router is restarting reports no pool for the model: the job
+// must wait for it, not fail as "exceeds every eligible route" (2026-11-24).
+func TestRouteWithoutPoolIsNotTooSmall(t *testing.T) {
+	backing := store.NewMemoryStore()
+	a := simpleTestTarget("a", "http://127.0.0.1:1", "qwen", []string{"qwen"}, 2)
+	a.ModelPools = nil // router restarting: no capacity reported
+	m := newSimpleSchedulerManager(t, backing, a)
+	createSimpleQueued(t, backing, "w-qwen", "qwen", time.Now(), domain.WorkloadQueued)
+	w, _ := backing.GetWorkload(context.Background(), "w-qwen")
+	req, err := m.adapters["llamacpp"].Requirements(context.Background(), w.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if candidates, tooLarge := m.simpleLLMCandidates(context.Background(), w, req); tooLarge || len(candidates) != 0 {
+		t.Fatalf("candidates=%d tooLarge=%v, want none and not too large", len(candidates), tooLarge)
+	}
+}

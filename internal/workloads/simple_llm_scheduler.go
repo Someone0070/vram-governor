@@ -325,6 +325,13 @@ func (m *Manager) simpleLLMCandidates(ctx context.Context, w *domain.Workload, r
 				continue
 			}
 		}
+		// A route that reports no capacity for the model right now (its
+		// router is restarting, e.g. after a crash) can't judge the request:
+		// it is not "too small", so the job waits instead of failing as
+		// "exceeds every eligible route" (qwen 9k prompt, 2026-11-24).
+		if _, pooled := modelPool(target, req.Model); !pooled && target.CloudModels[req.Model].ContextLimit == 0 && target.ContextLimit <= 0 && target.CloudProviderID == "" {
+			continue
+		}
 		possible++
 		fitReq := req
 		if target.CloudProviderID != "" {
