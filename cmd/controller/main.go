@@ -158,6 +158,23 @@ func main() {
 		os.Exit(1)
 	}
 	workloadMgr.SetArtifactStore(artifactStore)
+	if s3, ok := artifactStore.(*artifacts.S3Store); ok {
+		// Uploads and results live one day past the job history that refers to
+		// them; before this nothing deleted them and the LB disk filled.
+		days := 7
+		if raw := cfg.Workloads.Retention.HistoryDays; raw != nil && *raw > 0 {
+			days = *raw
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := s3.SetExpiration(ctx, days+1); err != nil {
+				log.Warn("artifact expiry rule not set", "days", days+1, "err", err)
+				return
+			}
+			log.Info("artifact expiry rule set", "days", days+1)
+		}()
+	}
 	workloadMgr.SetNodeStore(controllerStore)
 	llamaAdapter := workloads.NewHTTPAdapter("llamacpp", "llama", nil)
 	var checkpointCoordinator *workloads.CheckpointCoordinator
