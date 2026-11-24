@@ -54,6 +54,9 @@ type Requirements struct {
 	// ImageInput is set when the request carries image content; such work
 	// never goes to a runtime that serves the model text-only.
 	ImageInput bool `json:"image_input,omitempty"`
+	// ImageCount is how many images the prompt carries; their token cost is
+	// learned per model from finished jobs (ContextTokens holds the prior).
+	ImageCount int `json:"image_count,omitempty"`
 }
 
 // RequestVRAMIncrementObservation is an identity-bound, runtime-authoritative

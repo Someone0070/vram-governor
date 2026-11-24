@@ -133,6 +133,7 @@ func (m *Manager) simpleLLMUpdateUsage(id string, adapter *HTTPAdapter, handle *
 		used := assignment.promptTokens + int(assignment.outputBase+max(int64(0), progress.Tokens))
 		if progress.PromptTotal > 0 {
 			used = int(progress.PromptTotal) + int(max(int64(0), progress.Tokens-progress.PrefilledTokens))
+			assignment.actualPrompt = int(progress.PromptTotal)
 		}
 		state := m.simpleLLM.routes[assignment.routeID]
 		if state != nil {
@@ -173,6 +174,7 @@ func (m *Manager) checkSimpleLLMOvercommittedPools(_ context.Context, now time.T
 		used := assignment.promptTokens + int(assignment.outputBase+progress.Tokens)
 		if progress.PromptTotal > 0 {
 			used = int(progress.PromptTotal) + int(max(int64(0), progress.Tokens-progress.PrefilledTokens))
+			assignment.actualPrompt = int(progress.PromptTotal)
 		}
 		state := m.simpleLLM.routes[assignment.routeID]
 		if state != nil {

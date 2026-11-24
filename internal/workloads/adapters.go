@@ -634,6 +634,7 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		}
 	}
 	contextTokens := req.Bounds.ContextTokens
+	imageCount := 0
 	if contextTokens <= 0 && a.kind == "openrouter" {
 		// Without tokenizer access, one token per payload byte is a safe upper
 		// bound for cloud budget reservation.
@@ -649,8 +650,10 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		// Inline images are base64 bytes, not prompt tokens: a 120 KB
 		// qwen3-vl request with one image was estimated at 31k tokens while
 		// llama.cpp saw ~800, so every card looked full with one job
-		// (2026-11-24). Each image counts as imagePromptTokens instead.
+		// (2026-11-24). Each image counts as imagePromptTokens here, a prior
+		// the scheduler replaces with the model's learned per-image cost.
 		text, images := payloadTextBytes(req.Payload)
+		imageCount = images
 		if estimated := text/4 + images*imagePromptTokens + 1; contextTokens < estimated {
 			contextTokens = estimated
 		}
@@ -667,11 +670,13 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		RuntimeProtocol:     runtimeProtocol,
 		AcceleratorRequired: a.kind != "openrouter",
 		ImageInput:          payloadHasImageInput(req.Payload),
+		ImageCount:          imageCount,
 	}, nil
 }
 
-// imagePromptTokens is the prompt budget for one inline image. Vision
-// encoders turn an image into a few hundred to ~1000 tokens; 1024 errs high.
+// imagePromptTokens is the prior for one image's prompt tokens, used only
+// until the scheduler has learned the model's real per-image cost from
+// finished jobs (simpleLLMState.imageTokensLocked).
 const imagePromptTokens = 1024
 
 // payloadTextBytes is the payload size without inline base64 image data, and

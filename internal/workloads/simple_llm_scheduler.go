@@ -59,6 +59,9 @@ type simpleLLMAssignment struct {
 	paused       bool
 	slotID       int
 	snapshot     string
+	images       int // images in the prompt
+	textPrompt   int // the text part of the prompt estimate
+	actualPrompt int // prompt tokens llama.cpp reported
 }
 
 type simpleLLMState struct {
@@ -71,6 +74,35 @@ type simpleLLMState struct {
 	// one ~6k-prompt job in its 19k pool; the median overflowed it, 2026-11-22).
 	// A rare overflow is retried, not parked.
 	outputs map[string][]int
+	// images holds measured prompt tokens per image per model: llama.cpp's
+	// prompt size minus the text estimate, divided by the image count.
+	images map[string][]int
+}
+
+// imageTokensLocked is a model's learned prompt cost per image (90th
+// percentile of recent jobs), or the prior until 3 jobs have been measured.
+func (s *simpleLLMState) imageTokensLocked(model string) int {
+	samples := s.images[model]
+	if len(samples) < 3 {
+		return imagePromptTokens
+	}
+	sorted := append([]int(nil), samples...)
+	sort.Ints(sorted)
+	return sorted[min(len(sorted)-1, len(sorted)*9/10)]
+}
+
+func (s *simpleLLMState) recordImageTokensLocked(model string, perImage int) {
+	if model == "" || perImage <= 0 {
+		return
+	}
+	if s.images == nil {
+		s.images = make(map[string][]int)
+	}
+	samples := append(s.images[model], perImage)
+	if len(samples) > simpleLLMOutputSamples {
+		samples = samples[len(samples)-simpleLLMOutputSamples:]
+	}
+	s.images[model] = samples
 }
 
 const (
@@ -381,6 +413,11 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		return Target{}, 0, false
 	}
 	promptTokens := max(0, req.ContextTokens-req.OutputTokens)
+	textPrompt := promptTokens
+	if req.ImageCount > 0 {
+		textPrompt = max(0, promptTokens-req.ImageCount*imagePromptTokens)
+		promptTokens = textPrompt + req.ImageCount*m.simpleLLM.imageTokensLocked(req.Model)
+	}
 	type ranked struct {
 		candidate simpleLLMCandidate
 		class     int
@@ -537,7 +574,7 @@ func (m *Manager) claimSimpleLLMRoute(w *domain.Workload, req Requirements, cand
 		delete(m.simpleLLM.parked, w.Request.ID)
 	}
 	state.contextTokens += prompt + int(resumeOutput)
-	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, promptTokens: prompt, usedTokens: prompt + int(resumeOutput), outputTokens: resumeOutput, outputBase: resumeOutput, maxOutput: req.OutputTokens, workload: w, target: chosen.target, slotID: slotID, snapshot: resumeSnapshot}
+	m.simpleLLM.running[w.Request.ID] = simpleLLMAssignment{routeID: chosen.target.ID, model: req.Model, promptTokens: prompt, usedTokens: prompt + int(resumeOutput), outputTokens: resumeOutput, outputBase: resumeOutput, maxOutput: req.OutputTokens, workload: w, target: chosen.target, slotID: slotID, snapshot: resumeSnapshot, images: req.ImageCount, textPrompt: textPrompt}
 	return chosen.target, chosen.slots, true
 }
 
@@ -549,6 +586,9 @@ func (m *Manager) simpleLLMRelease(id string) {
 		delete(m.simpleLLM.running, id)
 		if !assignment.paused {
 			m.simpleLLM.recordOutputLocked(assignment.model, int(assignment.outputTokens))
+		}
+		if assignment.images > 0 && assignment.actualPrompt > assignment.textPrompt {
+			m.simpleLLM.recordImageTokensLocked(assignment.model, (assignment.actualPrompt-assignment.textPrompt)/assignment.images)
 		}
 		if state := m.simpleLLM.routes[assignment.routeID]; state != nil {
 			state.inFlight = max(0, state.inFlight-1)

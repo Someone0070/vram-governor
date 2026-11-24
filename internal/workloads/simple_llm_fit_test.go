@@ -2,6 +2,7 @@ package workloads
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -116,5 +117,38 @@ func TestLlamaEstimateExcludesInlineImageBytes(t *testing.T) {
 	}
 	if !req.ImageInput {
 		t.Fatal("image input not detected")
+	}
+}
+
+// The per-image prompt cost is learned per model from what llama.cpp
+// reports for finished jobs; the prior applies only until then.
+func TestSimpleLLMLearnsImagePromptTokens(t *testing.T) {
+	m := NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)), store.NewMemoryStore(), time.Second)
+	m.simpleLLM.mu.Lock()
+	if got := m.simpleLLM.imageTokensLocked("vl"); got != imagePromptTokens {
+		t.Fatalf("prior = %d, want %d", got, imagePromptTokens)
+	}
+	m.simpleLLM.mu.Unlock()
+	card := simpleLLMCandidate{target: Target{ID: "r", Adapter: "llamacpp", AcceleratorID: "r-gpu", Models: []string{"vl"},
+		ModelPools: map[string]ModelPool{"vl": {PoolTokens: 40000, Slots: 4, MaxRequestTokens: 40000}}}, slots: 4}
+	job := func(id string) *domain.Workload { return &domain.Workload{Request: domain.WorkloadRequest{ID: id}} }
+	// text 200 tokens + 1 image at the prior; llama.cpp reports 800 in all
+	req := Requirements{Model: "vl", ContextTokens: 200 + imagePromptTokens + 300, OutputTokens: 300, ImageCount: 1}
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("j%d", i)
+		if _, _, ok := m.claimSimpleLLMRoute(job(id), req, []simpleLLMCandidate{card}, map[string]int{"vl": 1}, time.Now()); !ok {
+			t.Fatalf("job %s not placed", id)
+		}
+		m.simpleLLM.mu.Lock()
+		a := m.simpleLLM.running[id]
+		a.actualPrompt = 800
+		m.simpleLLM.running[id] = a
+		m.simpleLLM.mu.Unlock()
+		m.simpleLLMRelease(id)
+	}
+	m.simpleLLM.mu.Lock()
+	defer m.simpleLLM.mu.Unlock()
+	if got := m.simpleLLM.imageTokensLocked("vl"); got != 600 {
+		t.Fatalf("learned per-image tokens = %d, want 600 (800 reported - 200 text)", got)
 	}
 }
