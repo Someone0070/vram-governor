@@ -193,7 +193,14 @@ func (s *Server) transcribe(w http.ResponseWriter, r *http.Request, task string)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxTranscriptionUpload+(1<<20))
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	release, ok := acquireUploadParse(r.Context())
+	if !ok {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "client went away while waiting to upload", "server_error")
+		return
+	}
+	parseErr := r.ParseMultipartForm(uploadMemory)
+	release() // the file is on disk now; the job wait below needs no slot
+	if err := parseErr; err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "expected multipart/form-data with a file of at most 25 MB", "invalid_request_error")
 		return
 	}
@@ -283,4 +290,25 @@ func (s *Server) transcribe(w http.ResponseWriter, r *http.Request, task string)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"text": strings.TrimSpace(string(text))})
+}
+
+// Uploads are parsed one bounded batch at a time with little of each file in
+// memory (the rest spills to a temp file). After a restart the edge resends
+// every held transcription at once; ~300 parsed with 8 MB in memory each
+// pushed the controller past its 2.56 GB cap, it was OOM-killed, the edge
+// resent them all again: 2,800 restarts in 6.5 h (2026-11-24/25).
+const (
+	uploadMemory       = 256 << 10
+	uploadParsesAtOnce = 16
+)
+
+var uploadParses = make(chan struct{}, uploadParsesAtOnce)
+
+func acquireUploadParse(ctx context.Context) (func(), bool) {
+	select {
+	case uploadParses <- struct{}{}:
+		return func() { <-uploadParses }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }

@@ -173,7 +173,14 @@ func (s *Server) handleOCR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	release, ok := acquireUploadParse(r.Context())
+	if !ok {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "client went away while waiting to upload", "server_error")
+		return
+	}
+	parseErr := r.ParseMultipartForm(uploadMemory)
+	release() // the file is on disk now; the job wait below needs no slot
+	if err := parseErr; err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "expected multipart/form-data with an image of at most 64 MB", "invalid_request_error")
 		return
 	}
