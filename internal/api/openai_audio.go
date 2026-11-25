@@ -245,6 +245,7 @@ func (s *Server) transcribe(w http.ResponseWriter, r *http.Request, task string)
 		return
 	}
 	artifact, err := s.artifacts.Put(r.Context(), p.OwnerID, "", filepath.Base(header.Filename), strings.SplitN(mediaType, ";", 2)[0], file)
+	dropUploadTemp(r, file)
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "store upload: "+err.Error(), "server_error")
 		return
@@ -303,6 +304,16 @@ const (
 )
 
 var uploadParses = make(chan struct{}, uploadParsesAtOnce)
+
+// dropUploadTemp deletes the request's spilled upload once it is stored as
+// an artifact: the handler then waits for the job, and ~640 held
+// transcriptions kept 5 GB of copies in the controller's temp dir.
+func dropUploadTemp(r *http.Request, file io.Closer) {
+	_ = file.Close()
+	if r.MultipartForm != nil {
+		_ = r.MultipartForm.RemoveAll()
+	}
+}
 
 func acquireUploadParse(ctx context.Context) (func(), bool) {
 	select {

@@ -207,6 +207,7 @@ func (s *Server) handleOCR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	artifact, err := s.artifacts.Put(r.Context(), p.OwnerID, "", filepath.Base(header.Filename), strings.SplitN(mediaType, ";", 2)[0], file)
+	dropUploadTemp(r, file)
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "store upload: "+err.Error(), "server_error")
 		return
