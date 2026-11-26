@@ -183,12 +183,15 @@
     ],
     "resolution": 768,
     "sign_mode": "udf",
-    "band": false,
-    "project_back": false,
+    "band": 1,
+    "project_back": 0,
     "fix_poles": false,
-    "smooth_iters": 1,
-    "drop_small_components": 0,
-    "precluster_max_verts": false
+    "smooth_iters": 20,
+    "drop_small_components": 0.01,
+    "precluster_max_verts": 20000000,
+    "sign_mode.qef": false,
+    "sign_mode.drop_inverted_components": false,
+    "sign_mode.drop_enclosed_components": false
    }
   },
   "202": {
