@@ -5641,6 +5641,12 @@ func (m *Manager) reconcileRunningGhosts(ctx context.Context, rows []*domain.Wor
 	}
 }
 
+// observeFailureGrace is how long a running job keeps being observed through
+// consecutive observe failures before the backend is stopped and the job fails.
+var observeFailureGrace = 3 * time.Minute
+
+var observeRetryDelay = 5 * time.Second
+
 func (m *Manager) reconcileRunningNodeLoss(ctx context.Context, rows []*domain.Workload) {
 	if m.nodes == nil {
 		return
@@ -12207,8 +12213,31 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	var observeFailingSince time.Time
 	for {
 		obs, err := adapter.Observe(runCtx, w.Request, w.Plan, handle, target)
+		if err == nil {
+			observeFailingSince = time.Time{}
+		}
+		if err != nil && runCtx.Err() == nil && !m.isCancelling(id) {
+			// A transport blip (the CMP's reverse tunnel dropping) must not
+			// cost a finished job: one failed observe cancelled the backend,
+			// the cancel could not get through either, and a Pixal3D job that
+			// ComfyUI completed stayed "running" for good (2026-11-26). Keep
+			// observing for a grace window; the next success sees the result.
+			if observeFailingSince.IsZero() {
+				observeFailingSince = time.Now()
+			}
+			if time.Since(observeFailingSince) < observeFailureGrace {
+				m.log.Warn("backend observation failed; retrying", "workload_id", id, "target_id", target.ID, "failing_for", time.Since(observeFailingSince).Round(time.Second), "error", err)
+				select {
+				case <-runCtx.Done():
+					return
+				case <-time.After(observeRetryDelay):
+					continue
+				}
+			}
+		}
 		if err != nil {
 			if m.isCancelling(id) {
 				// Cancellation owns the physical lease until Adapter.Cancel has
