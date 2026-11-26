@@ -89,7 +89,8 @@ func adapterOperationRunnable(adapter, operation string) bool {
 	case "llamacpp", "openrouter":
 		return operation == "llm.inference"
 	case "comfy":
-		return strings.HasPrefix(operation, "image.") || strings.HasPrefix(operation, "video.") || strings.HasPrefix(operation, "audio.") || operation == "qa.vision"
+		// 3d.*: image/multi-view to model (TRELLIS.2, Pixal3D), producing GLB.
+		return strings.HasPrefix(operation, "image.") || strings.HasPrefix(operation, "video.") || strings.HasPrefix(operation, "audio.") || strings.HasPrefix(operation, "3d.") || operation == "qa.vision"
 	case "mock":
 		return operation != ""
 	default:
