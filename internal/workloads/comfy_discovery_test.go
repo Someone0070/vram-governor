@@ -1074,3 +1074,17 @@ func TestComfyNodeClassNameAcceptsRealCustomNodeNames(t *testing.T) {
 		}
 	}
 }
+
+// TRELLIS.2/Pixal3D graphs use COLOR (ImageCropToMask background) and
+// LOAD_3D (Save3DAdvanced viewport_state) literals that ComfyUI accepts.
+func TestComfyLiteralColorAndLoad3D(t *testing.T) {
+	color := json.RawMessage(`["COLOR", {"default": "#000000"}]`)
+	for value, want := range map[string]bool{`"#000000"`: true, `"#fff"`: true, `"#11223344"`: true, `"black"`: false, `"#12345"`: false, `7`: false} {
+		if got := comfyLiteralSupported(color, json.RawMessage(value)); got != want {
+			t.Fatalf("COLOR %s = %v, want %v", value, got, want)
+		}
+	}
+	if !comfyLiteralSupported(json.RawMessage(`["LOAD_3D", {}]`), json.RawMessage(`""`)) {
+		t.Fatal("LOAD_3D empty viewport must be accepted")
+	}
+}

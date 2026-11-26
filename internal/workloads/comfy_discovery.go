@@ -1850,6 +1850,14 @@ func comfyLiteralSupported(rawSpec, rawValue json.RawMessage) bool {
 	case "STRING":
 		_, ok := value.(string)
 		return ok
+	case "COLOR":
+		// a CSS hex colour, e.g. ImageCropToMask's background "#000000"
+		text, ok := value.(string)
+		return ok && comfyHexColor(text)
+	case "LOAD_3D":
+		// the 3D viewer's saved viewport; "" means the default view
+		_, ok := value.(string)
+		return ok
 	case "*":
 		switch value.(type) {
 		case nil, bool, float64, string:
@@ -1860,6 +1868,18 @@ func comfyLiteralSupported(rawSpec, rawValue json.RawMessage) bool {
 	default:
 		return false
 	}
+}
+
+func comfyHexColor(text string) bool {
+	if len(text) != 4 && len(text) != 7 && len(text) != 9 || text[0] != '#' {
+		return false
+	}
+	for _, c := range text[1:] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func choiceInList(choices []any, value any) bool {

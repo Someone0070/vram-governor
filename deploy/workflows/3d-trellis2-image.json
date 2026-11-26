@@ -4,7 +4,7 @@
  "title": "Image to 3D model (TRELLIS.2)",
  "description": "One image of an object or character becomes a textured 3D model (GLB with base color, metallic, roughness, normal and AO maps). Background is removed automatically. Microsoft TRELLIS.2 4B, bf16, native ComfyUI nodes.",
  "operation": "3d.image_to_model",
- "profile": "3d-trellis2@1",
+ "profile": "3d-trellis2@2",
  "outputs": [
   "model/gltf-binary"
  ],
@@ -232,7 +232,7 @@
      "117",
      0
     ],
-    "target_resolution": "1536"
+    "target_resolution": 1536
    }
   },
   "18": {

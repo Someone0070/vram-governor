@@ -4,7 +4,7 @@
  "title": "Turnaround sheet to 3D model (Pixal3D multi-view)",
  "description": "One character/item turnaround sheet is cut into equal panels (columns x rows, read left to right, top to bottom); four of them are used as front, left, back and right views. Pixal3D multi-view (int8) reconstructs the shape from all four views, then TRELLIS.2 VAEs texture it. Backgrounds are removed per view.",
  "operation": "3d.multiview_to_model",
- "profile": "3d-pixal3d-mv@1",
+ "profile": "3d-pixal3d-mv@2",
  "outputs": [
   "model/gltf-binary"
  ],
@@ -316,7 +316,7 @@
      "117",
      0
     ],
-    "target_resolution": "1536"
+    "target_resolution": 1536
    }
   },
   "18": {

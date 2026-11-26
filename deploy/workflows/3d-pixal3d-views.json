@@ -4,7 +4,7 @@
  "title": "Four views to 3D model (Pixal3D multi-view)",
  "description": "Front, left, back and right images of the same object or character become one textured 3D model (GLB). Pixal3D multi-view (int8) reconstructs the shape from all four views, then TRELLIS.2 VAEs texture it. Backgrounds are removed per view.",
  "operation": "3d.multiview_to_model",
- "profile": "3d-pixal3d-mv@1",
+ "profile": "3d-pixal3d-mv@2",
  "outputs": [
   "model/gltf-binary"
  ],
@@ -268,7 +268,7 @@
      "117",
      0
     ],
-    "target_resolution": "1536"
+    "target_resolution": 1536
    }
   },
   "18": {
