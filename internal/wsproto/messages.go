@@ -1275,9 +1275,10 @@ type EventPayload struct {
 
 // AckPayload is the controller's reply to register/heartbeat/telemetry.
 type AckPayload struct {
-	OK               bool              `json:"ok"`
-	Message          string            `json:"message,omitempty"`
-	CardReservations map[string]string `json:"card_reservations,omitempty"`
+	OK               bool                `json:"ok"`
+	Message          string              `json:"message,omitempty"`
+	CardReservations map[string]string   `json:"card_reservations,omitempty"`
+	Uses             map[string][]string `json:"uses,omitempty"`
 	// ServerTime lets the node agent sanity-check clock skew.
 	ServerTime    time.Time `json:"server_time"`
 	ReservedCards []string  `json:"reserved_cards,omitempty"`
@@ -1286,7 +1287,8 @@ type AckPayload struct {
 // CardReservationsPayload is the controller's idempotent desired state for
 // calibration eligibility on a node. Keys are node-local stable gpuN IDs.
 type CardReservationsPayload struct {
-	Cards map[string]string `json:"cards"`
+	Cards map[string]string   `json:"cards"`
+	Uses  map[string][]string `json:"uses,omitempty"`
 }
 
 // CommandPayload is a signed, idempotent controller-to-node command. The node

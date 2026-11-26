@@ -23,7 +23,8 @@ func cardReservationsPath() string {
 
 func handleCardReservationsPayload(data []byte, path string) error {
 	var payload struct {
-		Cards map[string]string `json:"cards"`
+		Cards map[string]string   `json:"cards"`
+		Uses  map[string][]string `json:"uses"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
@@ -31,14 +32,19 @@ func handleCardReservationsPayload(data []byte, path string) error {
 	if payload.Cards == nil {
 		return fmt.Errorf("card reservations payload has no cards map")
 	}
-	return writeCardReservations(path, payload.Cards)
+	return writeCardReservationsWithUses(path, payload.Cards, payload.Uses)
 }
 
 // writeCardReservations atomically replaces the durable desired-state file.
 // A previous snapshot is retained for readers that encounter a transient
 // primary-file read error during replacement or permission repair.
 func writeCardReservations(path string, payload map[string]string) error {
+	return writeCardReservationsWithUses(path, payload, nil)
+}
+
+func writeCardReservationsWithUses(path string, payload map[string]string, requestedUses map[string][]string) error {
 	cards := make(map[string]string, len(payload))
+	uses := make(map[string][]string, len(requestedUses))
 	for id, owner := range payload {
 		index := reservationGPUIndex.FindStringSubmatch(strings.TrimSpace(id))
 		if len(index) != 2 {
@@ -46,14 +52,24 @@ func writeCardReservations(path string, payload map[string]string) error {
 		}
 		cards["gpu"+index[1]] = strings.ToLower(strings.TrimSpace(owner))
 	}
+	for id, cardUses := range requestedUses {
+		index := reservationGPUIndex.FindStringSubmatch(strings.TrimSpace(id))
+		if len(index) == 2 {
+			uses["gpu"+index[1]] = append([]string{}, cardUses...)
+		}
+	}
 	for index, uuid := range nvidiaGPUUUIDs() {
 		if owner, ok := cards["gpu"+index]; ok {
 			cards[uuid] = owner
 		}
+		if cardUses, ok := uses["gpu"+index]; ok {
+			uses[uuid] = append([]string{}, cardUses...)
+		}
 	}
 	body, err := json.Marshal(struct {
-		Cards map[string]string `json:"cards"`
-	}{cards})
+		Cards map[string]string   `json:"cards"`
+		Uses  map[string][]string `json:"uses,omitempty"`
+	}{cards, uses})
 	if err != nil {
 		return err
 	}

@@ -32,16 +32,23 @@ func TestCardReservationsPushOnConnectAndChange(t *testing.T) {
 	if err := server.pushCardReservations(ctx, "node", connection); err != nil { // connect snapshot
 		t.Fatal(err)
 	}
-	_, err = backing.PutAcceleratorReservation(ctx, &store.AcceleratorReservation{AcceleratorID: "node-gpu14", ReservedFor: "comfy", SetBy: "admin", SetAt: time.Now()}, "reserve-14")
+	_, err = backing.PutAcceleratorReservation(ctx, &store.AcceleratorReservation{AcceleratorID: "node-gpu14", Uses: []string{"mining", "comfy"}, SetBy: "admin", SetAt: time.Now()}, "reserve-14")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.invalidateCardReservationInputs() // what the admin write path does
+	server.invalidateCardReservationInputs()                                     // what the admin write path does
 	if err := server.pushCardReservations(ctx, "node", connection); err != nil { // reservation update
 		t.Fatal(err)
 	}
 	if len(received) != 2 || received[0].Type != wsproto.MsgAck || received[1].Type != wsproto.MsgAck {
 		t.Fatalf("reservation snapshots = %#v", received)
+	}
+	var initialAck wsproto.AckPayload
+	if err := json.Unmarshal(received[0].Payload, &initialAck); err != nil {
+		t.Fatal(err)
+	}
+	if initialAck.CardReservations["gpu14"] != "none" || initialAck.Uses["gpu14"] == nil || len(initialAck.Uses["gpu14"]) != 0 {
+		t.Fatalf("empty reservation was not pushed as an empty uses array: %+v", initialAck)
 	}
 	var payload wsproto.CardReservationsPayload
 	var changeAck wsproto.AckPayload
@@ -49,8 +56,12 @@ func TestCardReservationsPushOnConnectAndChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload.Cards = changeAck.CardReservations
+	payload.Uses = changeAck.Uses
 	if payload.Cards["gpu4"] != "mining" || payload.Cards["gpu14"] != "comfy" {
 		t.Fatalf("pushed reservation map = %#v", payload.Cards)
+	}
+	if len(payload.Uses["gpu14"]) != 2 || payload.Uses["gpu14"][0] != "comfy" || payload.Uses["gpu14"][1] != "mining" {
+		t.Fatalf("pushed uses map = %#v", payload.Uses)
 	}
 	reserved, total, known := server.reservedCardsForNode(ctx, "node")
 	if !known {

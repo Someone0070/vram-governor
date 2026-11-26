@@ -1,4 +1,4 @@
-import type { Accelerator, FleetNode, ModelPool, Overview, Target, Workload } from "./types";
+import type { Accelerator, AcceleratorReservation, CardUse, FleetNode, ModelPool, Overview, Target, Workload } from "./types";
 
 export const emptyOverview:Overview={nodes:[],targets:[],workloads:[],events:[],model_residencies:[],residency_transitions:[],budget_reservations:[],scheduler_learning_samples:[],interference_profiles:[],performance_profiles:[],transition_plans:[],node_commands:[],incidents:[],notifications:[]};
 export const activeStatuses=new Set(["queued","waiting","admitted","starting","running","cancel_requested","yielding","checkpointing"]);
@@ -39,3 +39,16 @@ export const jobTarget=(job:Workload)=>job.plan?.target_id||job.decision?.target
 export const nodeJobs=(node:FleetNode,jobs:Workload[])=>jobs.filter(job=>node.accelerators.some(gpu=>gpu.id===jobAccelerator(job)));
 /** A route name without its node prefix: cmp170-node-cmp170-llm-split -> llm-split. */
 export function routeName(target:Target,node?:FleetNode){let id=target.id;if(node){id=id.replace(new RegExp(`^${node.id}-`),"").replace(new RegExp(`^${node.name}-`),"")}return id||target.id}
+
+export const cardUseOrder:CardUse[]=["llm","comfy","speech","mining"];
+/** Normalized uses of a card's reservation; falls back to the legacy single reserved_for. Empty = any work. */
+export function cardUses(r?:AcceleratorReservation|null):CardUse[]{
+  if(!r)return [];
+  const raw:CardUse[]=Array.isArray(r.uses)?r.uses:r.reserved_for&&r.reserved_for!=="none"?[r.reserved_for]:[];
+  return cardUseOrder.filter(u=>raw.includes(u));
+}
+/** Uses of one card from the overview's reservation list. */
+export const cardUsesOf=(data:Pick<Overview,"accelerator_reservations">,card:string)=>cardUses(data.accelerator_reservations?.find(r=>r.accelerator_id===card));
+/** A card serves a work kind when nothing is ticked or that kind is ticked. */
+export const cardServes=(uses:CardUse[],kind:Exclude<CardUse,"mining">)=>uses.length===0||uses.includes(kind);
+export const cardUseLabel:Record<CardUse,string>={llm:"LLMs",comfy:"ComfyUI",speech:"Speech",mining:"Mining"};

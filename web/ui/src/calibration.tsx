@@ -1,6 +1,6 @@
 import React from "react";
 import { api, ConfirmDialog, usePoll } from "./common";
-import { clock, gpuIndex, gpuName, routeName, targetGPUs, tps, when } from "./helpers";
+import { cardServes, cardUsesOf, clock, gpuIndex, gpuName, routeName, targetGPUs, tps, when } from "./helpers";
 import { plain } from "./power";
 import type { Accelerator, AcceleratorModelsDetail, FleetNode, Overview } from "./types";
 
@@ -256,8 +256,10 @@ const runOutcomes:Record<string,[string,string]>={running:["Running","p-wait"],s
 const outcomeOf=(run:CalRun)=>runOutcomes[run.outcome||""]||[run.outcome?run.outcome.replaceAll("_"," "):"Unknown","p-idle"];
 const runReasons:[string,string][]=[
   ["already has an active calibration run","This rig already has a calibration run in progress. Wait for it to finish or cancel it first."],
-  ["reserved for mining","A chosen card is reserved for mining. Release its reservation on Power & control, or leave it out."],
-  ["reserved for comfy","A chosen card is reserved for ComfyUI. Release its reservation on Power & control, or leave it out."],
+  ["reserved for mining","A chosen card does not take LLM work. Tick LLMs under Card use on Power & control, or leave it out."],
+  ["reserved for comfy","A chosen card does not take LLM work. Tick LLMs under Card use on Power & control, or leave it out."],
+  ["does not serve llm","A chosen card does not take LLM work. Tick LLMs under Card use on Power & control, or leave it out."],
+  ["not reserved for llm","A chosen card does not take LLM work. Tick LLMs under Card use on Power & control, or leave it out."],
   ["node is not connected","The rig is not connected to the controller."],
   ["model is not offered by node","A chosen model is not offered by this rig's language model routes right now."],
   ["does not belong to node","A chosen card is no longer on this rig. Reload the page."],
@@ -316,8 +318,7 @@ const summaryOf=(run:CalRun)=>{
 
 /** "New calibration run": the form while the rig is free, the live run with a cancel while one runs. */
 function CalibrationRunCard({node,data,active,refresh,setFast,now}:{node:FleetNode;data:Overview;active:CalRun|null;refresh:()=>void;setFast:(v:boolean)=>void;now:number}){
-  const reservation=(id:string)=>data.accelerator_reservations?.find(r=>r.accelerator_id===id)?.reserved_for||"none";
-  const blocked=(id:string)=>{const r=reservation(id);return r==="mining"||r==="comfy"};
+  const blocked=(id:string)=>!cardServes(cardUsesOf(data,id),"llm");
   const [offered,setOffered]=React.useState<Record<string,string[]>>({});
   const ids=node.accelerators.map(a=>a.id).join(",");
   React.useEffect(()=>{
@@ -382,8 +383,8 @@ function CalibrationRunCard({node,data,active,refresh,setFast,now}:{node:FleetNo
 
   return <section className="c-card"><div className="c-card-h"><h2>New calibration run</h2><span className="c-sub">choose cards, models and sizes · nothing stops until you start</span></div>
     <RunRow title="Cards" note="The chosen cards' language model routes stop while the run measures them.">
-      <div className="c-run-opts">{node.accelerators.map(g=>{const r=reservation(g.id),off=r==="mining"||r==="comfy";
-        return <label className={`c-pick${off?" off":""}`} key={g.id}><input type="checkbox" checked={!off&&cards.includes(g.id)} disabled={off} onChange={()=>toggle(cardSel,setCards,g.id)}/>{cardLabel(g)}{off&&<span className="c-sub">reserved for {r==="mining"?"mining":"ComfyUI"}</span>}</label>})}
+      <div className="c-run-opts">{node.accelerators.map(g=>{const off=blocked(g.id);
+        return <label className={`c-pick${off?" off":""}`} key={g.id}><input type="checkbox" checked={!off&&cards.includes(g.id)} disabled={off} onChange={()=>toggle(cardSel,setCards,g.id)}/>{cardLabel(g)}{off&&<span className="c-sub">LLMs not ticked under Card use</span>}</label>})}
         {!node.accelerators.length&&<span className="c-sub">No GPUs reported.</span>}</div>
     </RunRow>
     <RunRow title="Models" note="Models the chosen cards offer. Up to 8 per run.">

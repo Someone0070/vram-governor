@@ -119,7 +119,7 @@ func (s *Server) createCalibrationRun(w http.ResponseWriter, r *http.Request) {
 		}
 		if hasReservations {
 			reservation, e := reservations.GetAcceleratorReservation(r.Context(), id)
-			if e == nil && !allowedCalibrationReservation(reservation.ReservedFor) {
+			if e == nil && !allowedCalibrationReservation(reservation.Uses) {
 				owner := strings.ToLower(strings.TrimSpace(reservation.ReservedFor))
 				writeJSON(w, 409, map[string]string{"error": "accelerator is reserved for " + owner + ": " + id, "reason": "reserved_for_" + owner})
 				return
@@ -384,9 +384,16 @@ func recordManagedCalibrationProgress(nodeID string, run CalibrationRun) {
 	}
 }
 
-func allowedCalibrationReservation(value string) bool {
-	value = strings.ToLower(strings.TrimSpace(value))
-	return value == "" || value == "none" || value == "llm"
+func allowedCalibrationReservation(uses []string) bool {
+	if len(uses) == 0 {
+		return true
+	}
+	for _, use := range uses {
+		if strings.ToLower(strings.TrimSpace(use)) == "llm" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) persistCalibrationRun(ctx context.Context, row managedCalibrationRun) error {

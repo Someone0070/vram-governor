@@ -93,7 +93,7 @@ func TestAcceleratorReservationBlocksWholeSplitTarget(t *testing.T) {
 	m := NewManager(quietLogger(), store.NewMemoryStore(), time.Second)
 	m.SetAcceleratorReservations([]*store.AcceleratorReservation{{AcceleratorID: "gpu0", ReservedFor: "comfy"}})
 	target := Target{ID: "split", Adapter: "llamacpp", AcceleratorID: "gpu1", CompanionAcceleratorIDs: []string{"gpu0", "gpu2"}}
-	if got := m.reservationBlocker(target, "llm"); got != "card gpu0 is reserved for ComfyUI" {
+	if got := m.reservationBlocker(target, "llm"); got != "card gpu0 is reserved for comfy (no llm)" {
 		t.Fatalf("blocker=%q", got)
 	}
 	if got := m.reservationBlocker(target, "comfy"); got != "" {
@@ -154,7 +154,7 @@ func TestAcceleratorReservationRemovesPlannerCandidateWithReason(t *testing.T) {
 	removedRows := append([]removedPlannerCandidate(nil), m.planner.candidateStatus.Removed...)
 	m.planner.mu.Unlock()
 	for _, removed := range removedRows {
-		if strings.Contains(removed.Reason, "reserved for ComfyUI") {
+		if strings.Contains(removed.Reason, "reserved for comfy") {
 			found = true
 		}
 	}
@@ -171,9 +171,35 @@ func TestAcceleratorReservationLoadsAfterManagerReconstruction(t *testing.T) {
 	for restart := 0; restart < 2; restart++ {
 		manager := NewManager(quietLogger(), backing, time.Second)
 		manager.RegisterTarget(Target{ID: "llm-gpu0", Adapter: "llamacpp", AcceleratorID: "gpu0", Enabled: true})
-		if got := manager.reservationBlocker(manager.Targets()[0], "llm"); got != "card gpu0 is reserved for ComfyUI" {
+		if got := manager.reservationBlocker(manager.Targets()[0], "llm"); got != "card gpu0 is reserved for comfy (no llm)" {
 			t.Fatalf("manager reconstruction %d lost reservation: %q", restart, got)
 		}
+	}
+}
+
+func TestAcceleratorReservationBlockerUsesMatrix(t *testing.T) {
+	target := Target{ID: "route", AcceleratorID: "gpu0"}
+	tests := []struct {
+		name    string
+		uses    []string
+		class   string
+		blocked bool
+	}{
+		{"empty llm", []string{}, "llm", false}, {"empty comfy", []string{}, "comfy", false}, {"empty speech", []string{}, "speech", false},
+		{"mining llm", []string{"mining"}, "llm", true}, {"mining comfy", []string{"mining"}, "comfy", true}, {"mining speech", []string{"mining"}, "speech", true},
+		{"mining comfy allows comfy", []string{"comfy", "mining"}, "comfy", false}, {"mining comfy blocks llm", []string{"comfy", "mining"}, "llm", true}, {"mining comfy blocks speech", []string{"comfy", "mining"}, "speech", true},
+		{"llm speech allows llm", []string{"llm", "speech"}, "llm", false}, {"llm speech allows speech", []string{"llm", "speech"}, "speech", false}, {"llm speech blocks comfy", []string{"llm", "speech"}, "comfy", true},
+		{"unclassified never blocked", []string{"mining"}, "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(nil, store.NewMemoryStore(), time.Minute)
+			m.SetAcceleratorReservations([]*store.AcceleratorReservation{{AcceleratorID: "gpu0", Uses: tc.uses}})
+			got := m.reservationBlocker(target, tc.class)
+			if (got != "") != tc.blocked {
+				t.Fatalf("blocker=%q blocked=%v want %v", got, got != "", tc.blocked)
+			}
+		})
 	}
 }
 

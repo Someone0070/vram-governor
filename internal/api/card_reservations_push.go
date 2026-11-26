@@ -67,7 +67,7 @@ func (s *Server) invalidateCardReservationInputs() {
 // calibration scripts. Unreserved cards are included so every push replaces
 // the prior snapshot and clears reservations that were removed.
 func cardReservationsForNode(nodeID string, nodes []*domain.Node, reservations []*store.AcceleratorReservation) (wsproto.CardReservationsPayload, []string) {
-	payload := wsproto.CardReservationsPayload{Cards: make(map[string]string)}
+	payload := wsproto.CardReservationsPayload{Cards: make(map[string]string), Uses: make(map[string][]string)}
 	for _, node := range nodes {
 		if node == nil || node.ID != nodeID {
 			continue
@@ -75,6 +75,7 @@ func cardReservationsForNode(nodeID string, nodes []*domain.Node, reservations [
 		for _, accelerator := range node.Accelerators {
 			if match := gpuReservationID.FindStringSubmatch(accelerator.ID); len(match) == 2 {
 				payload.Cards["gpu"+match[1]] = "none"
+				payload.Uses["gpu"+match[1]] = []string{}
 			}
 		}
 	}
@@ -83,12 +84,23 @@ func cardReservationsForNode(nodeID string, nodes []*domain.Node, reservations [
 			continue
 		}
 		if match := gpuReservationID.FindStringSubmatch(row.AcceleratorID); len(match) == 2 {
-			payload.Cards["gpu"+match[1]] = strings.ToLower(strings.TrimSpace(row.ReservedFor))
+			card := "gpu" + match[1]
+			payload.Cards[card] = strings.ToLower(strings.TrimSpace(row.ReservedFor))
+			uses := append([]string{}, row.Uses...)
+			if row.Uses == nil {
+				switch strings.ToLower(strings.TrimSpace(row.ReservedFor)) {
+				case "comfy", "llm", "mining":
+					uses = []string{strings.ToLower(strings.TrimSpace(row.ReservedFor))}
+				default:
+					uses = []string{}
+				}
+			}
+			payload.Uses[card] = uses
 		}
 	}
 	var reserved []string
-	for card, owner := range payload.Cards {
-		if owner != "" && owner != "none" && owner != "llm" {
+	for card, uses := range payload.Uses {
+		if len(uses) > 0 && !containsReservationUse(uses, "llm") {
 			reserved = append(reserved, card)
 		}
 	}
@@ -101,14 +113,22 @@ func (s *Server) pushCardReservations(ctx context.Context, nodeID string, connec
 	if err != nil {
 		return err
 	}
-	return s.sendAckWithCardReservations(ctx, connection, true, "", payload.Cards, reservedCardsFromPayload(payload.Cards))
+	return s.sendAckWithCardReservations(ctx, connection, true, "", payload.Cards, payload.Uses, reservedCardsFromUses(payload.Uses))
 }
 
-func reservedCardsFromPayload(cards map[string]string) []string {
+func containsReservationUse(uses []string, use string) bool {
+	for _, candidate := range uses {
+		if candidate == use {
+			return true
+		}
+	}
+	return false
+}
+
+func reservedCardsFromUses(uses map[string][]string) []string {
 	var reserved []string
-	for card, owner := range cards {
-		owner = strings.ToLower(strings.TrimSpace(owner))
-		if owner != "" && owner != "none" && owner != "llm" {
+	for card, cardUses := range uses {
+		if len(cardUses) > 0 && !containsReservationUse(cardUses, "llm") {
 			reserved = append(reserved, card)
 		}
 	}
@@ -174,5 +194,5 @@ func (s *Server) reservedCardsForNode(ctx context.Context, nodeID string) ([]str
 	if payload.Cards == nil {
 		return reserved, 0, true
 	}
-	return reserved, len(payload.Cards), true
+	return reservedCardsFromUses(payload.Uses), len(payload.Cards), true
 }

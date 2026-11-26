@@ -425,8 +425,12 @@ func (m *Manager) SetAcceleratorReservations(rows []*store.AcceleratorReservatio
 	m.acceleratorReservations = make(map[string]store.AcceleratorReservation, len(rows))
 	m.reservationStateUnavailable = false
 	for _, row := range rows {
-		if row != nil && row.ReservedFor != "none" {
-			m.acceleratorReservations[row.AcceleratorID] = *row
+		if row != nil {
+			copy := *row
+			copy.Uses = reservationUses(copy)
+			if len(copy.Uses) > 0 {
+				m.acceleratorReservations[row.AcceleratorID] = copy
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -466,18 +470,26 @@ func (m *Manager) reservationBlocker(target Target, class string) string {
 	// because a table could not be read would be a full outage, while
 	// ignoring a reservation only lets LLM work onto a card for a while.
 	for _, id := range targetAccelerators(target) {
-		if reservation, ok := m.acceleratorReservations[id]; ok && reservation.ReservedFor != class {
-			reservedFor := "ComfyUI"
-			switch reservation.ReservedFor {
-			case "llm":
-				reservedFor = "LLM"
-			case "mining":
-				reservedFor = "mining (no LB work)"
+		if reservation, ok := m.acceleratorReservations[id]; ok {
+			uses := reservationUses(reservation)
+			if len(uses) > 0 && !containsString(uses, class) {
+				return fmt.Sprintf("card %s is reserved for %s (no %s)", id, strings.Join(uses, " + "), class)
 			}
-			return fmt.Sprintf("card %s is reserved for %s", id, reservedFor)
 		}
 	}
 	return ""
+}
+
+func reservationUses(reservation store.AcceleratorReservation) []string {
+	if reservation.Uses != nil {
+		return reservation.Uses
+	}
+	switch strings.ToLower(strings.TrimSpace(reservation.ReservedFor)) {
+	case "comfy", "llm", "mining":
+		return []string{strings.ToLower(strings.TrimSpace(reservation.ReservedFor))}
+	default:
+		return nil
+	}
 }
 
 func reservationClass(adapter string) string {
@@ -486,6 +498,8 @@ func reservationClass(adapter string) string {
 		return "comfy"
 	case "llama", "llamacpp", "llm":
 		return "llm"
+	case "speech":
+		return "speech"
 	default:
 		return ""
 	}

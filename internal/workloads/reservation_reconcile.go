@@ -20,7 +20,7 @@ func (m *Manager) ReconcileAcceleratorReservations(ctx context.Context) {
 	m.mu.RLock()
 	reserved := 0
 	for _, reservation := range m.acceleratorReservations {
-		if reservation.ReservedFor != "" && reservation.ReservedFor != "none" {
+		if len(reservationUses(reservation)) > 0 {
 			reserved++
 		}
 	}

@@ -55,4 +55,26 @@ func TestAcceleratorReservationAdminAPI(t *testing.T) {
 	if getResponse.Code != http.StatusOK || !strings.Contains(getResponse.Body.String(), `"reserved_for":"comfy"`) {
 		t.Fatalf("GET: %d %s", getResponse.Code, getResponse.Body.String())
 	}
+	usesPut := httptest.NewRequest(http.MethodPut, "/admin/api/accelerators/node-gpu0/reservation", strings.NewReader(`{"uses":["mining","comfy","comfy"]}`))
+	usesPut.RemoteAddr = "127.0.0.1:1234"
+	usesPut.Header.Set("Content-Type", "application/json")
+	usesPut.Header.Set("Idempotency-Key", "reserve-gpu0-uses")
+	usesPut.Header.Set("X-CSRF-Token", session.CSRF)
+	usesPut.AddCookie(cookies[0])
+	usesResponse := httptest.NewRecorder()
+	handler.ServeHTTP(usesResponse, usesPut)
+	if usesResponse.Code != http.StatusOK || !strings.Contains(usesResponse.Body.String(), `"uses":["comfy","mining"]`) || !strings.Contains(usesResponse.Body.String(), `"reserved_for":"comfy"`) {
+		t.Fatalf("uses PUT: %d %s", usesResponse.Code, usesResponse.Body.String())
+	}
+	bothPut := httptest.NewRequest(http.MethodPut, "/admin/api/accelerators/node-gpu0/reservation", strings.NewReader(`{"uses":[],"reserved_for":"none"}`))
+	bothPut.RemoteAddr = "127.0.0.1:1234"
+	bothPut.Header.Set("Content-Type", "application/json")
+	bothPut.Header.Set("Idempotency-Key", "reserve-gpu0-both")
+	bothPut.Header.Set("X-CSRF-Token", session.CSRF)
+	bothPut.AddCookie(cookies[0])
+	bothResponse := httptest.NewRecorder()
+	handler.ServeHTTP(bothResponse, bothPut)
+	if bothResponse.Code != http.StatusBadRequest {
+		t.Fatalf("both fields status=%d body=%s", bothResponse.Code, bothResponse.Body.String())
+	}
 }

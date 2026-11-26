@@ -98,7 +98,7 @@ func (s *Server) handleAdminGetAcceleratorReservation(w http.ResponseWriter, r *
 	}
 	row, err := backend.GetAcceleratorReservation(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
-		row = &store.AcceleratorReservation{AcceleratorID: id, ReservedFor: "none"}
+		row = &store.AcceleratorReservation{AcceleratorID: id, Uses: []string{}, ReservedFor: "none"}
 	} else if err != nil {
 		http.Error(w, "could not read accelerator reservation", http.StatusInternalServerError)
 		return
@@ -131,7 +131,8 @@ func (s *Server) handleAdminPutAcceleratorReservation(w http.ResponseWriter, r *
 		return
 	}
 	var body struct {
-		ReservedFor string `json:"reserved_for"`
+		Uses        *[]string `json:"uses"`
+		ReservedFor *string   `json:"reserved_for"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	decoder.DisallowUnknownFields()
@@ -139,11 +140,20 @@ func (s *Server) handleAdminPutAcceleratorReservation(w http.ResponseWriter, r *
 		http.Error(w, "invalid reservation body", http.StatusBadRequest)
 		return
 	}
-	body.ReservedFor = strings.ToLower(strings.TrimSpace(body.ReservedFor))
-	if body.ReservedFor == "" {
-		body.ReservedFor = "none"
+	if body.Uses != nil && body.ReservedFor != nil {
+		http.Error(w, "provide uses or reserved_for, not both", http.StatusBadRequest)
+		return
 	}
-	row, err := backend.PutAcceleratorReservation(r.Context(), &store.AcceleratorReservation{AcceleratorID: id, ReservedFor: body.ReservedFor, SetBy: principal.ID, SetAt: time.Now().UTC()}, key)
+	requested := &store.AcceleratorReservation{AcceleratorID: id, SetBy: principal.ID, SetAt: time.Now().UTC()}
+	if body.Uses != nil {
+		requested.Uses = *body.Uses
+	} else {
+		requested.ReservedFor = "none"
+		if body.ReservedFor != nil {
+			requested.ReservedFor = strings.ToLower(strings.TrimSpace(*body.ReservedFor))
+		}
+	}
+	row, err := backend.PutAcceleratorReservation(r.Context(), requested, key)
 	s.invalidateCardReservationInputs()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)

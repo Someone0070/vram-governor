@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, Login, Status, usePoll } from "./common";
 import { IncidentDesk, ResidencyRow, TargetPolicyCard, TransitionRow } from "./controls";
-import { clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTargets, normalizeNodes, routeName, sum, targetGPUs, tps, waitingStatuses, when } from "./helpers";
+import { cardServes, cardUsesOf, clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTargets, normalizeNodes, routeName, sum, targetGPUs, tps, waitingStatuses, when } from "./helpers";
 import { describeJob, interrupted, JobTable, plainBlocker, typicalByModel } from "./jobs";
 import { CalibrationActivity, type ActiveCalibrations } from "./calibration";
 import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
@@ -109,7 +109,6 @@ function ModelsPage({data,go,refresh}:{data:Overview;go:(h:string)=>void;refresh
   const {data:catalog}=usePoll<ModelCatalog>("/v1/models",{data:[]},30000);
   const llm=data.targets.filter(t=>t.adapter==="llamacpp");
   const names=[...new Set(llm.flatMap(t=>[...(t.models||[]),...Object.keys(t.model_pools||{})]))].sort();
-  const reservationByCard=new Map((data.accelerator_reservations||[]).filter(r=>r.reserved_for).map(r=>[r.accelerator_id,r.reserved_for]));
   const loadTimes=(model:string)=>median(data.residency_transitions.filter(t=>t.model===model&&t.to_tier==="hot_vram"&&t.status==="succeeded"&&t.started_at&&t.finished_at).map(t=>(new Date(t.finished_at!).getTime()-new Date(t.started_at!).getTime())/1000));
   const operations=[...data.residency_transitions].sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime());
   const workflows=catalog.data.filter(m=>m.workflow);
@@ -117,12 +116,12 @@ function ModelsPage({data,go,refresh}:{data:Overview;go:(h:string)=>void;refresh
     <div className="c-head"><div><h1>Models</h1><div className="c-sub">Every model the farm can run, where it fits, and how fast it is there. Speeds come from calibration, then from live jobs.</div></div></div>
     <section className="c-card"><div className="c-card-h"><h2>Language models</h2><span className="c-sub">{names.length} models on {llm.length} routes</span></div>
       <div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model</th><th>Where it runs</th><th>Best context pool</th><th>Now</th><th>Typical load</th></tr></thead><tbody>
-        {names.map(model=>{const routes=llm.filter(t=>t.models?.includes(model)||t.model_pools?.[model]);const loadedOn=routes.filter(t=>t.resident_models?.includes(model));const noAvailableRoute=routes.length>0&&routes.every(t=>targetGPUs(t).some(id=>reservationByCard.get(id)==="comfy"));const best=Math.max(0,...routes.map(t=>t.model_pools?.[model]?.pool_tokens||0));const load=loadTimes(model);
+        {names.map(model=>{const routes=llm.filter(t=>t.models?.includes(model)||t.model_pools?.[model]);const loadedOn=routes.filter(t=>t.resident_models?.includes(model));const noAvailableRoute=routes.length>0&&routes.every(t=>targetGPUs(t).some(id=>!cardServes(cardUsesOf(data,id),"llm")));const best=Math.max(0,...routes.map(t=>t.model_pools?.[model]?.pool_tokens||0));const load=loadTimes(model);
           return <tr key={model}><td><b>{model}</b></td>
             <td>{routes.sort((a,b)=>(b.model_pools?.[model]?.decode_tps||0)-(a.model_pools?.[model]?.decode_tps||0)).map(t=>{const node=data.nodes.find(n=>targetGPUs(t).some(id=>n.accelerators.some(g=>g.id===id)));const gpus=targetGPUs(t).map(id=>{const g=node?.accelerators.find(a=>a.id===id);return g?gpuChip(g.model):id}).join("+");const pool=t.model_pools?.[model];
               return <button className="c-chip link" onClick={()=>node&&go(`#rig/${node.id}/models`)} key={t.id} title={t.id}>{node?.name} {gpus}{pool?.decode_tps?` · ${tps(pool.decode_tps)} tok/s`:""}</button>})}</td>
             <td className="c-mono">{best?kTokens(best):"–"}</td>
-            <td>{noAvailableRoute?<span className="c-pill p-wait">No available route (cards reserved for ComfyUI)</span>:loadedOn.length?<span className="c-pill p-run">Loaded · {loadedOn.map(t=>routeName(t,data.nodes.find(n=>targetGPUs(t).some(id=>n.accelerators.some(g=>g.id===id))))).join(", ")}</span>:<span className="c-pill p-idle">On disk</span>}</td>
+            <td>{noAvailableRoute?<span className="c-pill p-wait">No available route (cards do not take LLMs)</span>:loadedOn.length?<span className="c-pill p-run">Loaded · {loadedOn.map(t=>routeName(t,data.nodes.find(n=>targetGPUs(t).some(id=>n.accelerators.some(g=>g.id===id))))).join(", ")}</span>:<span className="c-pill p-idle">On disk</span>}</td>
             <td className="c-mono">{load?`~${clock(load)}`:"–"}</td></tr>})}
       </tbody></table></div>
       <div className="c-card-f"><span>New model in a models folder? It is calibrated at the next idle window (nightly 04:30) and then shows its speeds here.</span></div></section>

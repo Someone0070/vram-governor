@@ -50,7 +50,7 @@ export type Overview = {
   transition_plans:{id:string;workload_id:string;victim_workload_id?:string;reason:string;status:string;error?:string;created_at:string}[];
   node_commands:{id:string;node_id:string;command:string;args?:Record<string,unknown>;issued_by:string;status:string;created_at:string;completed_at?:string;result?:unknown;error?:string}[];
   incidents:Incident[];incident_counts?:{total:number;unresolved?:number};notifications:{id:string;event_type:string;attempts:number;last_error?:string;delivered_at?:string}[];
-  accelerator_reservations?:{accelerator_id:string;reserved_for:"comfy"|"llm"|"mining"|"none";set_by?:string;set_at?:string}[];
+  accelerator_reservations?:AcceleratorReservation[];
   /** each waiting LLM job's 1-based place in the scheduler's dispatch order */
   queue_order?:Record<string,number>;
 };
@@ -84,3 +84,7 @@ export type CloudProvider = {
 };
 export type CloudProviderTest = {models:string[];http_status:number;latency_ms:number;error?:string};
 
+
+/** Work kinds a card may take. An empty list means any work. */
+export type CardUse="llm"|"comfy"|"speech"|"mining";
+export type AcceleratorReservation={accelerator_id:string;reserved_for?:"comfy"|"llm"|"mining"|"none";uses?:CardUse[];set_by?:string;set_at?:string};

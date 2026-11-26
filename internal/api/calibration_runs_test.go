@@ -15,6 +15,20 @@ import (
 	"vram-governor/internal/wsproto"
 )
 
+func TestAllowedCalibrationReservationUses(t *testing.T) {
+	for _, tc := range []struct {
+		uses    []string
+		allowed bool
+	}{
+		{[]string{}, true}, {[]string{"mining"}, false}, {[]string{"comfy"}, false},
+		{[]string{"llm"}, true}, {[]string{"mining", "llm"}, true}, {[]string{"speech", "llm"}, true},
+	} {
+		if got := allowedCalibrationReservation(tc.uses); got != tc.allowed {
+			t.Errorf("allowedCalibrationReservation(%v)=%v want %v", tc.uses, got, tc.allowed)
+		}
+	}
+}
+
 func TestCalibrationRunRequestValidation(t *testing.T) {
 	valid := calibrationRunRequest{NodeID: "node-a", AcceleratorIDs: []string{"node-a-gpu0"}, Models: []string{"m"}, PromptTokens: []int{128, 512}, OutputTokens: 64, Slots: []int{1, 4}, KVTypes: []string{"f16", "q8_0"}, BudgetSeconds: 900}
 	if err := validateCalibrationRunRequest(valid); err != nil {

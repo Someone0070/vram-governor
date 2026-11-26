@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { api, ConfirmDialog, usePoll } from "./common";
-import { clock, gpuIndex, gpuName, routeName, shortId, targetGPUs, when } from "./helpers";
-import type { AcceleratorModels, AcceleratorModelsDetail, FleetNode, NodePower, Overview } from "./types";
+import { cardServes, cardUseLabel, cardUseOrder, cardUsesOf, clock, gpuIndex, gpuName, routeName, shortId, targetGPUs, when } from "./helpers";
+import type { AcceleratorModels, AcceleratorModelsDetail, CardUse, FleetNode, NodePower, Overview } from "./types";
 
 // Power, hang recovery and card reservations for one rig. Rendered on the
 // rig page's "Power & control" tab; the farm card only shows PowerChip.
@@ -132,29 +132,40 @@ export function RecoveryCard({power}:{power:NodePower}){
     </div></section>;
 }
 
-type Reservation="comfy"|"llm"|"mining"|"none";
-const reservationLabel:Record<Reservation,string>={none:"Any work",comfy:"ComfyUI only",llm:"LLMs only",mining:"Mining only"};
-const reservationText:Record<Reservation,string>={
-  none:"Any work can run on this card.",
-  comfy:"Only ComfyUI runs here. LLM routes on this card take no new work.",
-  llm:"Only LLMs run here. ComfyUI routes on this card take no new work.",
-  mining:"No LB work runs here; the card stays mining. Models on it unload once their jobs finish.",
-};
-const workloadClass=(adapter:string)=>["comfy","comfyui"].includes(adapter.toLowerCase())?"comfy":["llama","llamacpp","llm"].includes(adapter.toLowerCase())?"llm":"";
+const workUses=["llm","comfy","speech"] as const;
+type WorkUse=typeof workUses[number];
+const jobNames:Record<WorkUse,string>={llm:"LLM",comfy:"ComfyUI",speech:"speech"};
+const noNames:Record<WorkUse,string>={llm:"LLMs",comfy:"ComfyUI",speech:"speech"};
+const andText=(xs:string[],word:string)=>xs.length<=1?xs.join(""):`${xs.slice(0,-1).join(", ")} ${word} ${xs[xs.length-1]}`;
+/** One plain line for a set of card uses (empty = any work). */
+function usesSummary(uses:CardUse[]){
+  if(!uses.length)return "Any work";
+  const mining=uses.includes("mining"),takes=workUses.filter(u=>uses.includes(u)),skips=workUses.filter(u=>!uses.includes(u));
+  if(!takes.length)return "Mining only: the LB sends this card no work";
+  const taken=`takes ${andText(takes.map(u=>jobNames[u]),"and")} jobs`;
+  const parts=mining?["Mines when idle",taken]:[taken.charAt(0).toUpperCase()+taken.slice(1)];
+  if(skips.length)parts.push(`no ${andText(skips.map(u=>noNames[u]),"or")}`);
+  if(!mining)parts.push("no mining");
+  return parts.join("; ");
+}
+const sameUses=(a:CardUse[],b:CardUse[])=>a.length===b.length&&a.every(u=>b.includes(u));
+const workloadClass=(adapter:string):WorkUse|""=>{const a=adapter.toLowerCase();return ["comfy","comfyui"].includes(a)?"comfy":["llama","llamacpp","llm"].includes(a)?"llm":["speech","asr","whisper","parakeet"].includes(a)?"speech":""};
 const gpuLabel=(node:FleetNode,card:string)=>{const g=node.accelerators.find(a=>a.id===card);return g?`gpu${gpuIndex(g)} · ${gpuName(g.model)}`:card};
 
-type ReservePending={card:string;to:Reservation;key:string};
+type ReservePending={card:string;to:CardUse[];key:string};
 type ModelsPending={card:string;models:string[];key:string};
 
-/** Merged "Card use" card: per-GPU work reservation plus, when the card may run LLMs,
+/** Merged "Card use" card: per-GPU work kinds (none ticked = any work) plus, when the card may run LLMs,
  * which LB models it may load (empty list = any model its routes offer). */
 export function CardUseCard({node,data,refresh}:{node:FleetNode;data:Overview;refresh:()=>void}){
   const {data:list,error:listError,refresh:refreshList}=usePoll<AcceleratorModels[]>("/admin/api/accelerator-models",[],15000);
   const [offered,setOffered]=useState<Record<string,string[]>>({});
+  const [drafts,setDrafts]=useState<Record<string,CardUse[]>>({});
   const [reservePending,setReservePending]=useState<ReservePending|null>(null);
   const [modelsPending,setModelsPending]=useState<ModelsPending|null>(null);
   const [busy,setBusy]=useState(false),[error,setError]=useState("");
-  const current=(card:string)=>(data.accelerator_reservations?.find(r=>r.accelerator_id===card)?.reserved_for||"none") as Reservation;
+  const current=(card:string)=>cardUsesOf(data,card);
+  const draft=(card:string)=>drafts[card]||current(card);
   const servedModels=(card:string)=>list.find(r=>r.accelerator_id===card)?.models||[];
   const ids=node.accelerators.map(a=>a.id).join(",");
   React.useEffect(()=>{
@@ -165,9 +176,14 @@ export function CardUseCard({node,data,refresh}:{node:FleetNode;data:Overview;re
     // eslint-disable-next-line react-hooks/exhaustive-deps
   },[ids]);
 
+  function toggleUse(card:string,u:CardUse){
+    const cur=draft(card),next=cardUseOrder.filter(x=>x===u?!cur.includes(x):cur.includes(x));
+    setDrafts(d=>({...d,[card]:next}));
+  }
+  function resetUses(card:string){setDrafts(d=>{const n={...d};delete n[card];return n})}
   async function saveReservation(){
     if(!reservePending)return;setBusy(true);setError("");
-    try{await api(`/admin/api/accelerators/${encodeURIComponent(reservePending.card)}/reservation`,{method:"PUT",headers:{"Content-Type":"application/json","Idempotency-Key":reservePending.key},body:JSON.stringify({reserved_for:reservePending.to})});setReservePending(null);refresh()}
+    try{await api(`/admin/api/accelerators/${encodeURIComponent(reservePending.card)}/reservation`,{method:"PUT",headers:{"Content-Type":"application/json","Idempotency-Key":reservePending.key},body:JSON.stringify({uses:reservePending.to})});resetUses(reservePending.card);setReservePending(null);refresh()}
     catch(e){setError((e as Error).message)}finally{setBusy(false)}
   }
   async function saveModels(){
@@ -184,33 +200,36 @@ export function CardUseCard({node,data,refresh}:{node:FleetNode;data:Overview;re
 
   let reserveImpact:React.ReactNode=null;
   if(reservePending){
-    const {card,to}=reservePending;
+    const {card,to}=reservePending,from=current(card);
     const using=data.targets.filter(t=>targetGPUs(t).includes(card));
-    const affected=to==="none"?[]:to==="mining"?using:using.filter(t=>workloadClass(t.adapter)!==""&&workloadClass(t.adapter)!==to);
-    const running=to==="none"?[]:data.workloads.filter(w=>w.status==="running"&&affected.some(t=>t.id===w.plan?.target_id));
-    const names=(ts:typeof using)=>ts.map(t=>routeName(t,node)).join(", ")||"none";
-    reserveImpact=to==="none"?<>
-      <p><b>ComfyUI and LLM routes on this card can take new work again.</b></p>
-      <p>Routes that become available: {names(using)}.</p>
-      <p>Running jobs continue; releasing does not interrupt them.</p>
-    </>:<>
-      <p><b>Routes that stop taking new work: {names(affected)}.</b></p>
-      <p><b>{jobsText(running.length)}</b> on those routes will finish first, not be interrupted{running.length?`: ${running.map(w=>shortId(w.request.id)).join(", ")}`:""}.</p>
-      <p>Models left idle on those routes unload once their jobs finish.</p>
+    const serves=(uses:CardUse[],t:typeof using[number])=>{const k=workloadClass(t.adapter);return k?cardServes(uses,k):uses.length===0||uses.some(u=>u!=="mining")};
+    const affected=using.filter(t=>serves(from,t)&&!serves(to,t));
+    const reopened=using.filter(t=>!serves(from,t)&&serves(to,t));
+    const running=data.workloads.filter(w=>w.status==="running"&&affected.some(t=>t.id===w.plan?.target_id));
+    const names=(ts:typeof using)=>ts.map(t=>routeName(t,node)).join(", ");
+    reserveImpact=<>
+      <p><b>{usesSummary(to)}.</b>{to.includes("mining")&&to.length>1?" Mining pauses whenever LB work runs on this card.":""}</p>
+      {affected.length>0&&<><p><b>Routes that stop taking new work: {names(affected)}.</b></p>
+        <p><b>{jobsText(running.length)}</b> on those routes will finish first, not be interrupted{running.length?`: ${running.map(w=>shortId(w.request.id)).join(", ")}`:""}.</p>
+        <p>Models left idle on those routes unload once their jobs finish.</p></>}
+      {reopened.length>0&&<p>Routes that can take new work again: {names(reopened)}.</p>}
+      {!affected.length&&<p>Running jobs continue; this change does not interrupt them.</p>}
     </>;
   }
-  const reserveTitle=(to:Reservation,label:string)=>to==="none"?`Release the reservation on ${label}?`:to==="mining"?`Keep ${label} for mining only?`:`Reserve ${label} for ${to==="comfy"?"ComfyUI":"LLMs"}?`;
-  const reserveLabel=(to:Reservation)=>to==="none"?"Release":to==="mining"?"Keep":"Reserve";
 
-  return <section className="c-card"><div className="c-card-h"><h2>Card use</h2><span className="c-sub">what each GPU may run</span></div>
+  return <section className="c-card"><div className="c-card-h"><h2>Card use</h2><span className="c-sub">what each GPU may run · none ticked = any work</span></div>
     {listError&&<p className="c-bad c-pad">{listError}</p>}
     {node.accelerators.map(g=>{
-      const value=current(g.id),label=gpuLabel(node,g.id);
+      const value=current(g.id),picked=draft(g.id),changed=!sameUses(value,picked),label=gpuLabel(node,g.id);
       const offeredModels=offered[g.id]||[],selected=servedModels(g.id);
-      const showChips=(value==="none"||value==="llm")&&offeredModels.length>0;
+      const showChips=cardServes(value,"llm")&&offeredModels.length>0;
       return <div className="c-use-row" key={g.id}>
-        <div className="c-ctl-row"><div><b>{label}</b><p>{reservationText[value]}</p></div>
-          <select className="c-select" value={value} disabled={busy} aria-label={`Reserve ${label} for`} onChange={e=>{setError("");setReservePending({card:g.id,to:e.target.value as Reservation,key:crypto.randomUUID()})}}>{(Object.keys(reservationLabel) as Reservation[]).map(v=><option value={v} key={v}>{reservationLabel[v]}</option>)}</select></div>
+        <div className="c-ctl-row"><div><b>{label}</b><p>{usesSummary(picked)}{changed?" (not saved)":""}</p></div>
+          <div className="c-use-ctl">
+            {cardUseOrder.map(u=><label className="c-pick" key={u}><input type="checkbox" checked={picked.includes(u)} disabled={busy} aria-label={`${label}: ${cardUseLabel[u]}`} onChange={()=>toggleUse(g.id,u)}/>{cardUseLabel[u]}</label>)}
+            {changed&&<button type="button" className="c-btn ghost" disabled={busy} onClick={()=>resetUses(g.id)}>Undo</button>}
+            <button type="button" className="c-btn" disabled={busy||!changed} onClick={()=>{setError("");setReservePending({card:g.id,to:picked,key:crypto.randomUUID()})}}>Save</button>
+          </div></div>
         {showChips&&<div className="c-use-chips">
           <button type="button" className={`c-chip c-mchip${selected.length?"":" on"}`} disabled={busy} onClick={()=>pickAll(g.id)}>All models</button>
           {offeredModels.map(m=><button type="button" className={`c-chip c-mchip${selected.includes(m)?" on":""}`} key={m} disabled={busy} onClick={()=>toggleModel(g.id,m)}>{m}</button>)}
@@ -218,7 +237,7 @@ export function CardUseCard({node,data,refresh}:{node:FleetNode;data:Overview;re
       </div>;
     })}
     {!node.accelerators.length&&<div className="c-empty">No GPUs reported.</div>}
-    {reservePending&&<ConfirmDialog title={reserveTitle(reservePending.to,gpuLabel(node,reservePending.card))} confirmLabel={reserveLabel(reservePending.to)} busy={busy} error={error} onConfirm={()=>void saveReservation()} onCancel={()=>{setReservePending(null);setError("")}}>{reserveImpact}</ConfirmDialog>}
+    {reservePending&&<ConfirmDialog title={`Change what ${gpuLabel(node,reservePending.card)} may run?`} confirmLabel="Save" busy={busy} error={error} onConfirm={()=>void saveReservation()} onCancel={()=>{setReservePending(null);setError("")}}>{reserveImpact}</ConfirmDialog>}
     {modelsPending&&<ConfirmDialog title={modelsPending.models.length?`Limit ${gpuLabel(node,modelsPending.card)} to ${modelsPending.models.length} model${modelsPending.models.length===1?"":"s"}?`:`Let ${gpuLabel(node,modelsPending.card)} serve all models?`} confirmLabel="Save" busy={busy} error={error} onConfirm={()=>void saveModels()} onCancel={()=>{setModelsPending(null);setError("")}}>
       <p><b>{modelsPending.models.length?`Only ${modelsPending.models.join(", ")} can load on this card from now on.`:"Any model offered by this card's routes can load on it again."}</b></p>
     </ConfirmDialog>}

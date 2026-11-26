@@ -273,7 +273,7 @@ func runOnce(ctx context.Context, cfg *Config, log *slog.Logger, sampler *System
 				// filler read this file so a Mining-only card is never calibrated
 				// (2026-11-22: autocal took the owner's Mining-only 5090/4090).
 				if json.Unmarshal(env.Payload, &ack) == nil && ack.CardReservations != nil {
-					if err := writeCardReservations(cardReservationsPath(), ack.CardReservations); err != nil {
+					if err := writeCardReservationsWithUses(cardReservationsPath(), ack.CardReservations, ack.Uses); err != nil {
 						log.Warn("card reservations could not be written", "path", cardReservationsPath(), "error", err)
 					}
 				}

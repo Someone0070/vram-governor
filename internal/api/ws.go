@@ -1470,24 +1470,27 @@ func (s *Server) checkAuth(r *http.Request) bool {
 
 func (s *Server) sendAck(ctx context.Context, conn *nodeConnection, ok bool, msg string, reservedCards ...[]string) error {
 	var cards map[string]string
+	var uses map[string][]string
 	var reserved []string
 	if snapshot, err := s.cardReservationsSnapshot(ctx, conn.nodeID); err == nil {
 		cards = snapshot.Cards
-		reserved = reservedCardsFromPayload(cards)
+		uses = snapshot.Uses
+		reserved = reservedCardsFromUses(uses)
 	}
 	if len(reservedCards) > 0 {
 		reserved = reservedCards[0]
 	}
-	return s.sendAckWithCardReservations(ctx, conn, ok, msg, cards, reserved)
+	return s.sendAckWithCardReservations(ctx, conn, ok, msg, cards, uses, reserved)
 }
 
-func (s *Server) sendAckWithCardReservations(ctx context.Context, conn *nodeConnection, ok bool, msg string, cards map[string]string, reserved []string) error {
+func (s *Server) sendAckWithCardReservations(ctx context.Context, conn *nodeConnection, ok bool, msg string, cards map[string]string, uses map[string][]string, reserved []string) error {
 	ack := wsproto.Envelope{
 		Type: wsproto.MsgAck,
 		Time: time.Now().UTC(),
 	}
 	payloadAck := wsproto.AckPayload{OK: ok, Message: msg, ServerTime: time.Now().UTC()}
 	payloadAck.CardReservations = cards
+	payloadAck.Uses = uses
 	payloadAck.ReservedCards = reserved
 	payload, _ := json.Marshal(payloadAck)
 	ack.Payload = payload
