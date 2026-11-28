@@ -152,3 +152,18 @@ func TestSimpleLLMLearnsImagePromptTokens(t *testing.T) {
 		t.Fatalf("learned per-image tokens = %d, want 600 (800 reported - 200 text)", got)
 	}
 }
+
+// When the only card that serves a model is busy with another model, the
+// waiting job says so instead of "no eligible route".
+func TestSimpleLLMBlockerNamesTheBusyCard(t *testing.T) {
+	m := NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)), store.NewMemoryStore(), time.Second)
+	card := simpleLLMCandidate{target: Target{ID: "worker-llm-gpu3", Adapter: "llamacpp"}, slots: 3}
+	m.simpleLLM.routes["worker-llm-gpu3"] = &simpleLLMRouteState{currentModel: "qwen", inFlight: 3, failedUntil: map[string]time.Time{}}
+	got := m.simpleLLMBlocker("gemma", "no eligible simple llama.cpp route", card)
+	if got != "waiting for a card: worker-llm-gpu3 is running qwen" {
+		t.Fatalf("blocker %q", got)
+	}
+	if got := m.simpleLLMBlocker("gemma", "no eligible simple llama.cpp route"); got != "no eligible simple llama.cpp route" {
+		t.Fatalf("without candidates the fallback stays: %q", got)
+	}
+}

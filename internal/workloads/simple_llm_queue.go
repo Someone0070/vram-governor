@@ -3,6 +3,7 @@ package workloads
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sort"
 	"time"
 
@@ -359,7 +360,7 @@ func (m *Manager) simpleLLMMarkLoaded(routeID, model string) {
 	m.simpleLLM.mu.Unlock()
 }
 
-func (m *Manager) simpleLLMBlocker(model, fallback string) string {
+func (m *Manager) simpleLLMBlocker(model, fallback string, candidates ...simpleLLMCandidate) string {
 	m.simpleLLM.mu.Lock()
 	defer m.simpleLLM.mu.Unlock()
 	for route, state := range m.simpleLLM.routes {
@@ -376,6 +377,17 @@ func (m *Manager) simpleLLMBlocker(model, fallback string) string {
 			// refills to 3-4 s (2026-11-22). Keep it stable; numbers go to debug.
 			m.log.Debug("simple llm route full", "route", route, "model", model, "jobs", state.inFlight, "reserved_tokens", m.simpleLLM.reservedTokensLocked(route), "typical_output", m.simpleLLM.expectedOutputLocked(model, 0))
 			return "waiting for loaded " + model + " route capacity (context pool full)"
+		}
+	}
+	// Every card that can run the model is busy with another one: say which,
+	// not "no eligible route" (gemma looked unreachable while the worker's
+	// only LLM card took turns between qwen, gemma and glm-ocr, 2026-11-28).
+	for _, candidate := range candidates {
+		if candidate.target.Cloud {
+			continue
+		}
+		if state := m.simpleLLM.routes[candidate.target.ID]; state != nil && state.currentModel != "" && state.currentModel != model {
+			return fmt.Sprintf("waiting for a card: %s is running %s", candidate.target.ID, state.currentModel)
 		}
 	}
 	return fallback

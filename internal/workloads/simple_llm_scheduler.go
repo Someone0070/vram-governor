@@ -705,7 +705,7 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 			if contextTooLarge {
 				blocker = fmt.Sprintf("request context %d exceeds every eligible route for %s", req.ContextTokens, req.Model)
 			} else {
-				blocker = m.simpleLLMBlocker(req.Model, blocker)
+				blocker = m.simpleLLMBlocker(req.Model, blocker, candidates...)
 			}
 			m.simpleLLMWaiting(ctx, w, blocker, contextTooLarge)
 			continue
