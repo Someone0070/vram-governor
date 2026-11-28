@@ -97,6 +97,7 @@ func main() {
 	var workloadStore store.WorkloadStore = controllerStore
 	workloadMgr := workloads.NewManager(log, workloadStore, time.Duration(cfg.Workloads.LeaseTTLSeconds)*time.Second)
 	workloadMgr.SetLLMScheduler(cfg.LLMScheduler)
+	workloadMgr.SetPausedPrincipals(cfg.Workloads.PausedPrincipals)
 	workloadMgr.SetDispatchActorV1(workloads.DispatchActorConfig{
 		Enabled: cfg.Workloads.DispatchActorV1.Enabled, Routes: cfg.Workloads.DispatchActorV1.Routes,
 		EngineQueueFactor: cfg.Workloads.DispatchActorV1.EngineQueueFactor,

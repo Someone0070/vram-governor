@@ -2,6 +2,7 @@ package workloads
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -165,5 +166,35 @@ func TestSimpleLLMBlockerNamesTheBusyCard(t *testing.T) {
 	}
 	if got := m.simpleLLMBlocker("gemma", "no eligible simple llama.cpp route"); got != "no eligible simple llama.cpp route" {
 		t.Fatalf("without candidates the fallback stays: %q", got)
+	}
+}
+
+// A paused client's queued jobs stay waiting and are not demand; other
+// clients' jobs are scheduled.
+func TestPausedPrincipalJobsWaitOthersRun(t *testing.T) {
+	backing := store.NewMemoryStore()
+	m := NewManager(quietLogger(), backing, time.Second)
+	m.SetPausedPrincipals([]string{"bulk", " "})
+	if !m.principalPaused("bulk") || m.principalPaused("lan") || m.principalPaused("") {
+		t.Fatal("paused set wrong")
+	}
+	m.SetPausedPrincipals(nil)
+	if m.principalPaused("bulk") {
+		t.Fatal("resume must clear the pause")
+	}
+	m.SetPausedPrincipals([]string{"bulk"})
+	m.adapters["llamacpp"] = NewHTTPAdapter("llamacpp", "llama", nil)
+	m.SetLLMScheduler(LLMSchedulerSimple)
+	created := time.Now().Add(-time.Minute)
+	payload, _ := json.Marshal(map[string]any{"model": "qwen", "messages": []map[string]string{{"role": "user", "content": "bulk"}}, "max_tokens": 1})
+	req := domain.WorkloadRequest{ID: "bulk-1", ItemID: "bulk-1", OwnerID: "home", PrincipalID: "bulk", Plane: domain.PlaneOpenAI, Adapter: "llamacpp", WorkloadType: "llm.chat", Priority: 10, QueuePolicy: domain.QueueWait, Egress: domain.EgressLocalOnly, Payload: payload, CreatedAt: created}
+	if _, ok, err := backing.CreateWorkload(context.Background(), &domain.Workload{Request: req, Revision: 1, Status: domain.WorkloadQueued, CreatedAt: created, UpdatedAt: created}); err != nil || !ok {
+		t.Fatal(err)
+	}
+	rows, _ := backing.ListControllerWorkloads(context.Background())
+	m.reconcileSimpleLLM(context.Background(), rows)
+	got, _ := backing.GetWorkload(context.Background(), "bulk-1")
+	if got.Status != domain.WorkloadWaiting || got.Decision.Blocker != pausedPrincipalBlocker {
+		t.Fatalf("paused job: status=%s blocker=%q", got.Status, got.Decision.Blocker)
 	}
 }

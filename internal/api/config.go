@@ -142,6 +142,9 @@ type Config struct {
 		// WorkflowTemplatesDir holds parameterized Comfy workflow templates
 		// (internal/workflowtpl). Each must name a configured profile.
 		WorkflowTemplatesDir string `yaml:"workflow_templates_dir"`
+		// PausedPrincipals: these clients' queued LLM jobs wait (running ones
+		// finish) so the cards serve everyone else.
+		PausedPrincipals []string `yaml:"paused_principals"`
 		// GPUIdleLingerSeconds delays parking a released GPU so queued and
 		// back-to-back jobs keep active clocks. Unset means 5; 0 parks at once.
 		GPUIdleLingerSeconds *int `yaml:"gpu_idle_linger_seconds"`
