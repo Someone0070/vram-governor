@@ -69,12 +69,13 @@ type Manager struct {
 	leaseTTL                    time.Duration
 	startedAt                   time.Time
 
-	mu             sync.RWMutex
-	adapters       map[string]Adapter
-	targets        map[string]Target
-	simpleLLMReqs  simpleLLMRequirementsCache
-	stillQueued    atomic.Pointer[queuedSet]
-	simpleLLMOrder atomic.Pointer[map[string]int]
+	mu               sync.RWMutex
+	adapters         map[string]Adapter
+	targets          map[string]Target
+	simpleLLMReqs    simpleLLMRequirementsCache
+	stillQueued      atomic.Pointer[queuedSet]
+	simpleLLMOrder   atomic.Pointer[map[string]int]
+	pausedPrincipals atomic.Pointer[map[string]bool]
 	// retiredTargets retains immutable cleanup metadata after an authoritative
 	// node refresh removes a route. Retired targets are never returned by
 	// selection or targetByID, even while their old reservation is unwinding.
@@ -5639,6 +5640,14 @@ func (m *Manager) reconcileRunningGhosts(ctx context.Context, rows []*domain.Wor
 		m.confirmReservationBackendStopped(reservation)
 		m.failAfterReservation(context.WithoutCancel(ctx), w, reservation, message)
 	}
+}
+
+// observeOutlivesConnection: the backend keeps running while the LB cannot
+// reach it (a ComfyUI queue or the managed harness), so a lost observation is
+// worth retrying. A llama.cpp or speech run dies with its connection: retrying
+// only delays the fallback to another route.
+func observeOutlivesConnection(target Target) bool {
+	return strings.EqualFold(target.Adapter, "comfy")
 }
 
 // observeFailureGrace is how long a running job keeps being observed through
@@ -12219,7 +12228,7 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 		if err == nil {
 			observeFailingSince = time.Time{}
 		}
-		if err != nil && runCtx.Err() == nil && !m.isCancelling(id) {
+		if err != nil && runCtx.Err() == nil && !m.isCancelling(id) && observeOutlivesConnection(target) {
 			// A transport blip (the CMP's reverse tunnel dropping) must not
 			// cost a finished job: one failed observe cancelled the backend,
 			// the cancel could not get through either, and a Pixal3D job that

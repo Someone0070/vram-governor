@@ -19,6 +19,8 @@ type flakyObserveAdapter struct {
 	failures atomic.Int32
 }
 
+func (a *flakyObserveAdapter) Name() string { return "comfy" }
+
 func (a *flakyObserveAdapter) Observe(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, h *domain.ExecutionHandle, target Target) (Observation, error) {
 	if a.failures.Add(-1) >= 0 {
 		return Observation{}, errors.New("managed Comfy transport failed: connection refused")
@@ -38,9 +40,9 @@ func TestTransientObserveFailureStillCompletesTheJob(t *testing.T) {
 	adapter := &flakyObserveAdapter{MockAdapter: NewMockAdapter()}
 	adapter.failures.Store(2)
 	mgr.RegisterAdapter(adapter)
-	mgr.RegisterTarget(Target{ID: "mock", Adapter: "mock", Endpoint: "in-process", Enabled: true})
+	mgr.RegisterTarget(Target{ID: "comfy", Adapter: "comfy", Endpoint: "in-process", Enabled: true})
 	mgr.Start(ctx)
-	row, _, err := mgr.Submit(ctx, domain.WorkloadRequest{OwnerID: "owner", PrincipalID: "principal", Adapter: "mock", Payload: json.RawMessage(`{"ok":true}`)})
+	row, _, err := mgr.Submit(ctx, domain.WorkloadRequest{OwnerID: "owner", PrincipalID: "principal", Adapter: "comfy", Payload: json.RawMessage(`{"ok":true}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,5 +54,12 @@ func TestTransientObserveFailureStillCompletesTheJob(t *testing.T) {
 	}
 	if adapter.failures.Load() > -1 {
 		t.Fatalf("observe was not retried past the failures (counter %d)", adapter.failures.Load())
+	}
+}
+
+// A llama.cpp or speech run dies with its connection: no grace there.
+func TestObserveGraceOnlyForBackendsThatOutliveTheConnection(t *testing.T) {
+	if !observeOutlivesConnection(Target{Adapter: "comfy"}) || observeOutlivesConnection(Target{Adapter: "llamacpp"}) || observeOutlivesConnection(Target{Adapter: "speech"}) {
+		t.Fatal("grace must apply to comfy only")
 	}
 }
