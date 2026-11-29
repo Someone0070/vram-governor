@@ -4,7 +4,7 @@
   "title": "Edit / restyle an image (Qwen-Image-Edit 2511)",
   "description": "Instruction-based edit of a source image: restyle the whole frame into a material (papercraft, clay, felt...) while keeping composition, faces and detail; optional style reference image. Output keeps the source aspect at about 1 MP. Apache-2.0 model.",
   "operation": "image.generate",
-  "profile": "image-qwen21@1",
+  "profile": "image-qwen21@2",
   "outputs": [
     "image/png"
   ],

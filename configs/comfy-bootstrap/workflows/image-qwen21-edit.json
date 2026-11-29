@@ -4,7 +4,7 @@
  "title": "Edit / compose from up to 16 images (Qwen-Image 2.1)",
  "description": "Instruction edit or composition from one main image plus up to 15 reference images (characters, objects, outfits, styles, backgrounds); refer to them as picture 1, picture 2... in the prompt. Output keeps the main image's aspect ratio.",
  "operation": "image.generate",
- "profile": "image-qwen21@1",
+ "profile": "image-qwen21@2",
  "outputs": [
   "image/png"
  ],
