@@ -26,6 +26,9 @@ type WorkloadSummaryFilter struct {
 	FinishedLimit   int
 	Limit           int
 	Before          *WorkloadCursor
+	// IDs selects exactly these workloads (primary key), e.g. a client's
+	// newest finished jobs the overview window dropped.
+	IDs []string
 }
 type WorkloadCursor struct {
 	CreatedAt time.Time
@@ -68,6 +71,9 @@ func summaryTerminal(s domain.WorkloadStatus) bool {
 }
 func summaryMatches(w *domain.Workload, f WorkloadSummaryFilter) bool {
 	if (f.OwnerScoped || f.OwnerID != "") && w.Request.OwnerID != f.OwnerID || f.Plane != "" && w.Request.Plane != f.Plane || f.Adapter != "" && w.Request.Adapter != f.Adapter || f.TargetID != "" && w.Request.PinnedTargetID != f.TargetID || f.BatchID != "" && w.Request.BatchID != f.BatchID {
+		return false
+	}
+	if len(f.IDs) > 0 && !containsSummaryID(f.IDs, w.Request.ID) {
 		return false
 	}
 	if len(f.AcceleratorIDs) > 0 {
@@ -182,6 +188,14 @@ func workloadSummaryQuery(f WorkloadSummaryFilter) (string, []any) {
 		}
 		predicates = append(predicates, "status IN ("+strings.Join(statuses, ",")+")")
 	}
+	if len(f.IDs) > 0 {
+		var ids []string
+		for _, id := range f.IDs {
+			args = append(args, id)
+			ids = append(ids, fmt.Sprintf("$%d", len(args)))
+		}
+		predicates = append(predicates, "id IN ("+strings.Join(ids, ",")+")")
+	}
 	if len(f.AcceleratorIDs) > 0 {
 		var ids []string
 		for _, id := range f.AcceleratorIDs {
@@ -223,4 +237,13 @@ func workloadSummaryQuery(f WorkloadSummaryFilter) (string, []any) {
 func (p *PostgresWorkloadStore) QueryWorkloadSummaries(ctx context.Context, f WorkloadSummaryFilter) ([]*domain.Workload, error) {
 	q, args := workloadSummaryQuery(f)
 	return p.listFilteredWorkloads(ctx, q, args...)
+}
+
+func containsSummaryID(ids []string, id string) bool {
+	for _, candidate := range ids {
+		if candidate == id {
+			return true
+		}
+	}
+	return false
 }

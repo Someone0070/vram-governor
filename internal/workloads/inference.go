@@ -584,6 +584,9 @@ func (m *Manager) mutateInference(ctx context.Context, id string, mutate func(*d
 		if errors.Is(err, store.ErrWorkloadConflict) {
 			continue
 		}
+		if err == nil {
+			m.noteClientFinished(updated)
+		}
 		return updated, err
 	}
 	return nil, store.ErrWorkloadConflict
@@ -667,7 +670,11 @@ func (m *Manager) compareAndSwapWorkload(ctx context.Context, w *domain.Workload
 			return nil, err
 		}
 	}
-	return m.store.CompareAndSwapWorkload(ctx, w, revision, status, owner)
+	updated, err := m.store.CompareAndSwapWorkload(ctx, w, revision, status, owner)
+	if err == nil {
+		m.noteClientFinished(updated)
+	}
+	return updated, err
 }
 
 // The edge owns client lifetime. Losing a manager session (including while

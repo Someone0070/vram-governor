@@ -3,6 +3,7 @@ package workloads
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -112,5 +113,44 @@ func TestClientPauseAdmissionAndResume(t *testing.T) {
 				t.Fatalf("resumed job=%+v err=%v", resumed, err)
 			}
 		})
+	}
+}
+
+// A bulk client finishing 200 jobs must not push another client's finished
+// job off the console's overview (which lists the newest 150 finished jobs).
+func TestOverviewKeepsEachClientsNewestFinishedJobs(t *testing.T) {
+	backing := store.NewMemoryStore()
+	m := NewManager(quietLogger(), backing, time.Second)
+	ctx := context.Background()
+	base := time.Now().Add(-time.Hour)
+	finish := func(id, principal string, at time.Time) {
+		t.Helper()
+		done := at.Add(time.Second)
+		w := &domain.Workload{Request: domain.WorkloadRequest{ID: id, PrincipalID: principal, OwnerID: "home", Adapter: "llamacpp", Payload: []byte(`{"model":"m"}`)}, Status: domain.WorkloadSucceeded, CreatedAt: at, UpdatedAt: done, FinishedAt: &done}
+		if _, ok, err := backing.CreateWorkload(ctx, w); err != nil || !ok {
+			t.Fatalf("create %s: %v", id, err)
+		}
+		m.noteClientFinished(w)
+	}
+	finish("lan-1", "lan", base)
+	for i := 0; i < 200; i++ {
+		finish(fmt.Sprintf("bulk-%03d", i), "bulk", base.Add(time.Duration(i+1)*time.Second))
+	}
+	plain, _ := m.ListRecentSummaries(ctx, 150)
+	for _, w := range plain {
+		if w.Request.ID == "lan-1" {
+			t.Fatal("test premise: the plain window should have dropped lan-1")
+		}
+	}
+	rows, err := m.ListRecentSummariesPerClient(ctx, 150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range rows {
+		found = found || w.Request.ID == "lan-1"
+	}
+	if !found {
+		t.Fatalf("lan-1 missing from %d overview rows", len(rows))
 	}
 }

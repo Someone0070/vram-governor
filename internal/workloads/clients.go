@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/store"
 )
 
 type Client struct {
@@ -217,4 +218,90 @@ func (m *Manager) activeClientJobs() ([]clientJob, bool) {
 	m.clientSeenMu.Lock()
 	defer m.clientSeenMu.Unlock()
 	return m.clientJobs, !m.clientJobsAt.IsZero() && time.Since(m.clientJobsAt) < 20*time.Second
+}
+
+// clientFinishedKeep: each client's newest finished jobs the console keeps
+// listing, whatever other clients finish meanwhile.
+const clientFinishedKeep = 30
+
+type clientFinishedJob struct {
+	id string
+	at time.Time
+}
+
+// noteClientFinished records a job that just reached a terminal status. The
+// overview lists the newest 150 finished jobs overall: a bulk client finishing
+// a job every few seconds pushed another client's results off the console
+// within minutes ("jobs go but then vanish", 2026-11-29).
+func (m *Manager) noteClientFinished(w *domain.Workload) {
+	if w == nil || w.Request.PrincipalID == "" || !isTerminalWorkloadStatus(w.Status) {
+		return
+	}
+	m.clientSeenMu.Lock()
+	defer m.clientSeenMu.Unlock()
+	if m.clientFinished == nil {
+		m.clientFinished = make(map[string][]clientFinishedJob)
+	}
+	jobs := m.clientFinished[w.Request.PrincipalID]
+	for _, job := range jobs {
+		if job.id == w.Request.ID {
+			return
+		}
+	}
+	jobs = append(jobs, clientFinishedJob{id: w.Request.ID, at: time.Now()})
+	if len(jobs) > clientFinishedKeep {
+		jobs = append([]clientFinishedJob(nil), jobs[len(jobs)-clientFinishedKeep:]...)
+	}
+	m.clientFinished[w.Request.PrincipalID] = jobs
+}
+
+// RecentFinishedByClient returns the newest finished job ids of every client
+// (up to 30 each, last 24 h).
+func (m *Manager) RecentFinishedByClient() []string {
+	m.clientSeenMu.Lock()
+	defer m.clientSeenMu.Unlock()
+	cutoff := time.Now().Add(-clientSeenWindow)
+	var ids []string
+	for principal, jobs := range m.clientFinished {
+		kept := jobs[:0]
+		for _, job := range jobs {
+			if job.at.After(cutoff) {
+				kept = append(kept, job)
+				ids = append(ids, job.id)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.clientFinished, principal)
+		} else {
+			m.clientFinished[principal] = kept
+		}
+	}
+	return ids
+}
+
+// ListRecentSummariesPerClient is ListRecentSummaries(finished) plus each
+// client's newest finished jobs that fell outside that window.
+func (m *Manager) ListRecentSummariesPerClient(ctx context.Context, finished int) ([]*domain.Workload, error) {
+	rows, err := m.ListRecentSummaries(ctx, finished)
+	if err != nil {
+		return rows, err
+	}
+	listed := make(map[string]bool, len(rows))
+	for _, w := range rows {
+		listed[w.Request.ID] = true
+	}
+	var missing []string
+	for _, id := range m.RecentFinishedByClient() {
+		if !listed[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return rows, nil
+	}
+	extra, err := m.store.QueryWorkloadSummaries(ctx, store.WorkloadSummaryFilter{IDs: missing})
+	if err != nil {
+		return rows, nil // the main list still stands
+	}
+	return append(rows, extra...), nil
 }

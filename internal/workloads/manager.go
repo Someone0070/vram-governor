@@ -81,6 +81,7 @@ type Manager struct {
 	clientSeenAt     time.Time
 	clientJobs       []clientJob
 	clientJobsAt     time.Time
+	clientFinished   map[string][]clientFinishedJob
 	clientPauses     atomic.Pointer[map[string]store.ClientPause]
 	clientPauseMu    sync.RWMutex // serializes pause changes with the final admission CAS
 	// retiredTargets retains immutable cleanup metadata after an authoritative
