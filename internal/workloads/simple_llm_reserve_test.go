@@ -93,3 +93,20 @@ func TestReservationOnlyOnACardThatServesTheModel(t *testing.T) {
 		t.Fatalf("the 780M should be reserved for qwen9, got %q", got)
 	}
 }
+
+// An image job skips a card that does not report vision when one does.
+func TestImageJobPrefersCardsReportingVision(t *testing.T) {
+	yes := true
+	vision := simpleLLMCandidate{target: Target{ID: "3090", Models: []string{"g"}, ModelPools: map[string]ModelPool{"g": {PoolTokens: 4096, MaxRequestTokens: 4096, Slots: 2, Vision: &yes}}}}
+	unknown := simpleLLMCandidate{target: Target{ID: "780m", Models: []string{"g"}, ModelPools: map[string]ModelPool{"g": {PoolTokens: 4096, MaxRequestTokens: 4096, Slots: 1}}}}
+	got := simpleLLMPreferKnownVision([]simpleLLMCandidate{unknown, vision}, Requirements{Model: "g", ImageInput: true})
+	if len(got) != 1 || got[0].target.ID != "3090" {
+		t.Fatalf("image job candidates = %+v", got)
+	}
+	if got := simpleLLMPreferKnownVision([]simpleLLMCandidate{unknown}, Requirements{Model: "g", ImageInput: true}); len(got) != 1 {
+		t.Fatal("with no card reporting vision nothing is dropped")
+	}
+	if got := simpleLLMPreferKnownVision([]simpleLLMCandidate{unknown, vision}, Requirements{Model: "g"}); len(got) != 2 {
+		t.Fatal("a text job keeps every card")
+	}
+}

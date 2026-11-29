@@ -399,7 +399,39 @@ func (m *Manager) simpleLLMCandidates(ctx context.Context, w *domain.Workload, r
 		}
 		candidates = append(candidates, simpleLLMCandidate{target: target, slots: slots, estimatedCost: cost})
 	}
-	return candidates, possible > 0 && contextFit == 0
+	return simpleLLMPreferKnownVision(candidates, req), possible > 0 && contextFit == 0
+}
+
+// simpleLLMPreferKnownVision: an image job goes only to cards that report
+// vision for the model when any card does. A route that reports nothing may
+// have no mmproj: two image jobs went to the 780M node, which serves gemma-26b
+// without one, and failed "image input is not supported" while the 3090 has
+// it (2026-11-29). With no card reporting vision, nothing is dropped.
+func simpleLLMPreferKnownVision(candidates []simpleLLMCandidate, req Requirements) []simpleLLMCandidate {
+	if !req.ImageInput {
+		return candidates
+	}
+	known := func(c simpleLLMCandidate) bool {
+		pool, ok := modelPool(c.target, req.Model)
+		return ok && pool.Vision != nil && *pool.Vision
+	}
+	any := false
+	for _, c := range candidates {
+		if !c.target.Cloud && known(c) {
+			any = true
+			break
+		}
+	}
+	if !any {
+		return candidates
+	}
+	kept := candidates[:0:0]
+	for _, c := range candidates {
+		if c.target.Cloud || known(c) {
+			kept = append(kept, c)
+		}
+	}
+	return kept
 }
 
 func simpleLLMAccelerators(target Target) int { return 1 + len(target.CompanionAcceleratorIDs) }
