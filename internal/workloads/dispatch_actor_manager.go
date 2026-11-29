@@ -374,7 +374,7 @@ func (m *Manager) nextDispatchSwitchWorkload(ctx context.Context, target Target,
 	})
 	for _, row := range rows {
 		if row == nil || row.Request.ID == exclude || row.Request.Adapter != target.Adapter ||
-			(row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting) || workloadModel(row) != model {
+			(row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting) || m.queuedClientPaused(row) || workloadModel(row) != model {
 			continue
 		}
 		m.mu.Lock()
@@ -514,7 +514,7 @@ func (m *Manager) dispatchActorAdmit(targetID string, ids []string) {
 }
 
 func (m *Manager) syncDispatchArrival(ctx context.Context, row *domain.Workload) {
-	if row == nil || row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting {
+	if row == nil || (row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting) || m.queuedClientPaused(row) {
 		return
 	}
 	model := workloadModel(row)
@@ -896,6 +896,9 @@ func (m *Manager) dispatchAssignments(ctx context.Context, rows []*domain.Worklo
 	_ = m.admissionEFTInputs(ctx)
 	for _, row := range ordered {
 		if row == nil || row.Status != domain.WorkloadQueued && row.Status != domain.WorkloadWaiting {
+			continue
+		}
+		if m.queuedClientPaused(row) {
 			continue
 		}
 		waiting[row.Request.ID] = struct{}{}

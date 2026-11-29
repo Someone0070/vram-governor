@@ -98,6 +98,13 @@ func main() {
 	workloadMgr := workloads.NewManager(log, workloadStore, time.Duration(cfg.Workloads.LeaseTTLSeconds)*time.Second)
 	workloadMgr.SetLLMScheduler(cfg.LLMScheduler)
 	workloadMgr.SetPausedPrincipals(cfg.Workloads.PausedPrincipals)
+	pauseCtx, cancelPauseLoad := context.WithTimeout(context.Background(), 10*time.Second)
+	pauseErr := workloadMgr.RefreshClientPauses(pauseCtx)
+	cancelPauseLoad()
+	if pauseErr != nil {
+		log.Error("load client pauses", "error", pauseErr)
+		os.Exit(1)
+	}
 	workloadMgr.SetDispatchActorV1(workloads.DispatchActorConfig{
 		Enabled: cfg.Workloads.DispatchActorV1.Enabled, Routes: cfg.Workloads.DispatchActorV1.Routes,
 		EngineQueueFactor: cfg.Workloads.DispatchActorV1.EngineQueueFactor,

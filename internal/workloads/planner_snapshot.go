@@ -88,7 +88,7 @@ func (m *Manager) PlannerSnapshot(ctx context.Context) (planner.Snapshot, error)
 		s.ArrivalRates[model] = planner.ArrivalRate(now, times)
 	}
 	for _, w := range rows {
-		if w.CancellationOwner != "" {
+		if w.CancellationOwner != "" || m.queuedClientPaused(w) {
 			continue
 		}
 		if w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadRunning {

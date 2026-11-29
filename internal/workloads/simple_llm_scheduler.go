@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -690,10 +689,9 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 		if w == nil || w.Request.Adapter != "llamacpp" || w.CancellationOwner != "" || w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting {
 			continue
 		}
-		if m.principalPaused(w.Request.PrincipalID) {
+		if m.holdPausedWorkload(ctx, w) {
 			// Paused by the operator: stays queued, is not demand, and its
 			// running jobs (not in this loop) finish normally.
-			m.simpleLLMWaiting(ctx, w, pausedPrincipalBlocker, false)
 			continue
 		}
 		queue = append(queue, w)
@@ -823,6 +821,15 @@ func (m *Manager) admitSimpleLLM(ctx context.Context, w *domain.Workload, adapte
 	}
 	plan.ResidencyTransitionIDs = nil
 	plan.SessionCheckpointable = false
+	m.clientPauseMu.RLock()
+	if m.queuedClientPaused(w) {
+		m.clientPauseMu.RUnlock()
+		if target.CloudProviderID != "" {
+			m.releaseCloud(w.Request.ID)
+		}
+		m.holdPausedWorkload(ctx, w)
+		return false
+	}
 	now := time.Now().UTC()
 	w.Status = domain.WorkloadRunning
 	w.StartedAt = &now
@@ -837,6 +844,7 @@ func (m *Manager) admitSimpleLLM(ctx context.Context, w *domain.Workload, adapte
 	w.Decision = domain.AdmissionDecision{Admitted: true, Confidence: .9, TargetID: target.ID, AcceleratorID: target.AcceleratorID, ContextLimit: simpleLLMContextLimit(target, req.Model), TargetSlots: slots, CapacitySource: target.CapacitySource, CapacityVerified: target.CapacityVerified, SessionCheckpointable: false}
 	w.UpdatedAt = now
 	updated, err := m.replaceWorkloadCAS(ctx, w, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting), "")
+	m.clientPauseMu.RUnlock()
 	if err != nil {
 		return false
 	}
@@ -1510,29 +1518,6 @@ func (m *Manager) QueueOrder() map[string]int {
 		return *order
 	}
 	return map[string]int{}
-}
-
-// pausedPrincipalBlocker is the waiting reason of a paused client's jobs.
-const pausedPrincipalBlocker = "paused by operator: this client's queued jobs wait until it is resumed"
-
-// SetPausedPrincipals pauses the queued LLM jobs of these principals (from
-// workloads.paused_principals): they stay queued and leave the cards to other
-// clients; running jobs finish (owner, 2026-11-28: let a bulk client's
-// backlog wait while vision models are tried).
-func (m *Manager) SetPausedPrincipals(ids []string) {
-	paused := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		if id = strings.TrimSpace(id); id != "" {
-			paused[id] = true
-		}
-	}
-	m.pausedPrincipals.Store(&paused)
-	m.signal()
-}
-
-func (m *Manager) principalPaused(id string) bool {
-	paused := m.pausedPrincipals.Load()
-	return paused != nil && (*paused)[id]
 }
 
 // simpleLLMModelTakesImages: some llama.cpp route may take images for the

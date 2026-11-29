@@ -76,6 +76,13 @@ type Manager struct {
 	stillQueued      atomic.Pointer[queuedSet]
 	simpleLLMOrder   atomic.Pointer[map[string]int]
 	pausedPrincipals atomic.Pointer[map[string]bool]
+	clientSeenMu     sync.Mutex
+	clientSeen       map[string]clientSeen
+	clientSeenAt     time.Time
+	clientJobs       []clientJob
+	clientJobsAt     time.Time
+	clientPauses     atomic.Pointer[map[string]store.ClientPause]
+	clientPauseMu    sync.RWMutex // serializes pause changes with the final admission CAS
 	// retiredTargets retains immutable cleanup metadata after an authoritative
 	// node refresh removes a route. Retired targets are never returned by
 	// selection or targetByID, even while their old reservation is unwinding.
@@ -4899,7 +4906,9 @@ func (m *Manager) submit(ctx context.Context, req domain.WorkloadRequest) (*doma
 		// though, so never wait behind it indefinitely: fail-fast callers receive
 		// an immediate decision and durable asynchronous callers remain queued.
 		if !m.tryReconcileWithin(ctx, 250*time.Millisecond) {
-			if req.QueuePolicy == domain.QueueFailFast {
+			if m.holdPausedWorkload(ctx, stored) {
+				m.signal()
+			} else if req.QueuePolicy == domain.QueueFailFast {
 				now := time.Now().UTC()
 				start := now.Add(m.leaseTTL)
 				end := start.Add(m.leaseTTL)
@@ -5288,6 +5297,7 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		}
 		m.redriveCancellation(ctx, w)
 	}
+	m.noteClientsSeen(rows, false)
 	m.reconcileRunningNodeLoss(ctx, rows)
 	m.reconcileRunningGhosts(ctx, rows, time.Now())
 	m.reconcileSimpleLLM(ctx, rows)
@@ -5332,6 +5342,9 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		}
 		waiting++
 		if w.Status == domain.WorkloadWaiting && w.Decision.Blocker == restartReconciliationBlocker {
+			continue
+		}
+		if m.holdPausedWorkload(ctx, w) {
 			continue
 		}
 		if restartOnRelease && evaluated && m.capacityReleases.Load() != releases {
@@ -5815,6 +5828,9 @@ func (m *Manager) targetNodeAvailable(ctx context.Context, target Target) bool {
 }
 
 func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
+	if m.holdPausedWorkload(ctx, w) {
+		return
+	}
 	if w != nil {
 		if err := m.preemptProbes(ctx, w); err != nil {
 			m.log.Warn("probe preemption pending", "error", err)
@@ -6850,6 +6866,15 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				plan.ExecutionLocality = selectedProfile.ExecutionLocality
 			}
 			plan.ResidencyTransitionIDs = residencyTransitionIDs
+			m.clientPauseMu.RLock()
+			if m.queuedClientPaused(w) {
+				m.clientPauseMu.RUnlock()
+				targetLock.RUnlock()
+				m.residencyAdmissionMu.Unlock()
+				m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers)
+				m.holdPausedWorkload(ctx, w)
+				return admitCandidateStopped
+			}
 			now := time.Now().UTC()
 			w.Status = domain.WorkloadRunning
 			w.StartedAt = &now
@@ -6897,6 +6922,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			targetLock.RUnlock()
 			m.residencyAdmissionMu.Unlock()
 			updatedWorkload, err := m.replaceWorkloadCAS(ctx, w, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting), "")
+			m.clientPauseMu.RUnlock()
 			if err != nil {
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
@@ -7005,6 +7031,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	}
 	if !stickyTargetRegistered {
 		blockers = append(blockers, coded(domain.BlockerNodeOffline, boundTarget+": sticky target is no longer registered"))
+	}
+	if m.holdPausedWorkload(ctx, w) {
+		return
 	}
 	if w.Request.Plane == domain.PlaneCreatorStudio && !creatorProfileMatched {
 		blockers = append([]string{coded(domain.BlockerRuntimeUnsupported, "CAPABILITY_UNAVAILABLE")}, blockers...)

@@ -195,6 +195,9 @@
 .c-mchip{font-size:10px;padding:3px 9px;border:1px solid var(--line);border-radius:5px;background:transparent;color:var(--quiet);cursor:pointer}
 .c-mchip:hover{border-color:var(--quiet)}
 .c-root .c-mchip.on{background:var(--indigo);border-color:var(--indigo);color:#fff}
+/* clients page (clients.tsx): pause editor opened under a client's row */
+.c-pause-editor{display:grid;gap:10px}
+.c-pause-reason{flex:1;min-width:200px}
 /* set up tab (setup.tsx): progress under a card header, model picker, join command */
 .c-prog{display:grid;gap:6px;padding:14px 16px;border-bottom:1px solid var(--line)}
 .c-pick{display:flex;align-items:center;gap:8px;cursor:pointer}

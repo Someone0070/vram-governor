@@ -75,7 +75,7 @@ func (m *Manager) addRuntimeSnapshot(ctx context.Context, s *planner.Snapshot, r
 	m.planner.mu.Unlock()
 	for _, w := range rows {
 		class := runtimeClass(w.Request.Adapter)
-		if w.CancellationOwner != "" || class == "" || (w.Status != domain.WorkloadRunning && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadQueued) {
+		if w.CancellationOwner != "" || class == "" || (w.Status != domain.WorkloadRunning && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadQueued) || m.queuedClientPaused(w) {
 			continue
 		}
 		m.planner.derived.Lock()
@@ -418,7 +418,7 @@ func (m *Manager) resumeIdleRuntimeDemand(ctx context.Context) (bool, error) {
 		demand := []string{}
 		competing := false
 		for _, w := range rows {
-			if w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadRunning {
+			if (w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting && w.Status != domain.WorkloadRunning) || m.queuedClientPaused(w) {
 				continue
 			}
 			m.mu.RLock()

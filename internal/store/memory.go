@@ -76,6 +76,8 @@ type MemoryStore struct {
 	llmDisplacementKeys        map[string]string
 	acceleratorReservations    map[string]*AcceleratorReservation
 	acceleratorReservationKeys map[string]*AcceleratorReservation
+	clientPauses               map[string]ClientPause
+	clientPauseKeys            map[string]string
 	acceleratorModels          map[string]*AcceleratorModels
 	acceleratorModelKeys       map[string]*AcceleratorModels
 }
@@ -120,6 +122,8 @@ func NewMemoryStore() *MemoryStore {
 		llmDisplacementKeys:        make(map[string]string),
 		acceleratorReservations:    make(map[string]*AcceleratorReservation),
 		acceleratorReservationKeys: make(map[string]*AcceleratorReservation),
+		clientPauses:               make(map[string]ClientPause),
+		clientPauseKeys:            make(map[string]string),
 		acceleratorModels:          make(map[string]*AcceleratorModels),
 		acceleratorModelKeys:       make(map[string]*AcceleratorModels),
 	}
