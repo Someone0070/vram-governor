@@ -138,3 +138,53 @@ func TestQwen21EditKeepsOnlyGivenReferences(t *testing.T) {
 		t.Fatalf("artifact refs %v", out.ArtifactRefs)
 	}
 }
+
+// Qwen-Image 2.1 templates: without control_image or fix_lora the ControlNet,
+// its loader and the LoRA are gone and the sampler takes the cached model;
+// with them, the chain is LoRA -> cache -> ControlNet -> sampler.
+func TestQwen21ControlNetAndFixLoRAOptional(t *testing.T) {
+	registry, err := LoadDir(filepath.Join("..", "..", "configs", "comfy-bootstrap", "workflows"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"image-qwen21@1", "image-qwen21-photoreal@1", "image-qwen21-edit@1"} {
+		tpl, err := registry.Get(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := map[string]any{"prompt": "a hand", "image": "art-a"}
+		if !tpl.HasParam("image") {
+			delete(base, "image")
+		}
+		plain, err := tpl.Compile(base)
+		if err != nil {
+			t.Fatalf("%s: %v", ref, err)
+		}
+		for _, id := range []string{"40", "41", "42", "43"} {
+			if _, ok := plain.Graph[id]; ok {
+				t.Fatalf("%s: node %s left without control/LoRA", ref, id)
+			}
+		}
+		with := map[string]any{"control_image": "art-pose", "fix_lora": "v2"}
+		for k, v := range base {
+			with[k] = v
+		}
+		full, err := tpl.Compile(with)
+		if err != nil {
+			t.Fatalf("%s: %v", ref, err)
+		}
+		for _, id := range []string{"40", "41", "42", "43"} {
+			if _, ok := full.Graph[id]; !ok {
+				t.Fatalf("%s: node %s missing with control_image and fix_lora", ref, id)
+			}
+		}
+		for id, node := range full.Graph {
+			n := node.(map[string]any)
+			if n["class_type"] == "KSampler" {
+				if m := n["inputs"].(map[string]any)["model"].([]any); m[0] != "43" {
+					t.Fatalf("%s: sampler %s takes %v, not the ControlNet", ref, id, m)
+				}
+			}
+		}
+	}
+}

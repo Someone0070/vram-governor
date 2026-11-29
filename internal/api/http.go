@@ -116,6 +116,16 @@ func (s *Server) routes(dashboardFS http.FileSystem) {
 	s.mux.HandleFunc("GET /queue", s.handleComfyQueue)
 	s.mux.HandleFunc("POST /queue", s.handleComfyQueueMutation)
 	s.mux.HandleFunc("GET /ws", s.handleComfyWS)
+	// ComfyUI also serves its API under /api (the current frontend and many
+	// clients call /api/object_info); same handlers.
+	s.mux.HandleFunc("POST /api/prompt", s.handleComfyPrompt)
+	s.mux.HandleFunc("GET /api/object_info", s.handleComfyObjectInfo)
+	s.mux.HandleFunc("GET /api/system_stats", s.handleComfySystemStats)
+	s.mux.HandleFunc("GET /api/history", s.handleComfyHistoryAll)
+	s.mux.HandleFunc("GET /api/history/{id}", s.handleComfyHistory)
+	s.mux.HandleFunc("GET /api/queue", s.handleComfyQueue)
+	s.mux.HandleFunc("POST /api/queue", s.handleComfyQueueMutation)
+	s.mux.HandleFunc("GET /api/ws", s.handleComfyWS)
 	s.mux.HandleFunc("POST /upload/image", s.handleUploadImage)
 	s.mux.HandleFunc("POST /upload/mask", s.handleUploadImage)
 	s.mux.HandleFunc("GET /view", s.handleViewArtifact)
