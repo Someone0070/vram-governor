@@ -32,7 +32,7 @@ func TestStarvedModelGetsADrainedRoute(t *testing.T) {
 	// model once its wait passes the bound; a failed claim no longer does
 	// (two reservers made cards flip-flop, 2026-11-22)
 	m.simpleLLM.mu.Lock()
-	m.reserveSimpleLLMRouteLocked("qwen", candidates, now)
+	m.reserveSimpleLLMRouteLocked("qwen", candidates, now, nil)
 	m.simpleLLM.mu.Unlock()
 	reserved := ""
 	for id, state := range m.simpleLLM.routes {
@@ -84,7 +84,7 @@ func TestReservationOnlyOnACardThatServesTheModel(t *testing.T) {
 	m.simpleLLM.routes["worker-gpu3"] = &simpleLLMRouteState{currentModel: "qwen27", failedUntil: map[string]time.Time{}}
 	m.simpleLLM.routes["780m"] = &simpleLLMRouteState{currentModel: "other", failedUntil: map[string]time.Time{}}
 	m.simpleLLM.mu.Lock()
-	m.reserveSimpleLLMRouteLocked("qwen9", []simpleLLMCandidate{worker, igpu}, now)
+	m.reserveSimpleLLMRouteLocked("qwen9", []simpleLLMCandidate{worker, igpu}, now, nil)
 	m.simpleLLM.mu.Unlock()
 	if got := m.simpleLLM.routes["worker-gpu3"].reservedFor; got != "" {
 		t.Fatalf("worker card reserved for %q, which it does not serve", got)

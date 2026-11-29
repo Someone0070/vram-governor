@@ -56,7 +56,7 @@ func TestSimpleLLMSwapLoneRequestGetsOneCard(t *testing.T) {
 	}
 	now := time.Now()
 	m.simpleLLM.mu.Lock()
-	m.reserveSimpleLLMRouteLocked("y", candidates, now)
+	m.reserveSimpleLLMRouteLocked("y", candidates, now, nil)
 	m.simpleLLM.mu.Unlock()
 	reserved := 0
 	for _, c := range candidates {
@@ -276,26 +276,31 @@ func TestSimpleLLMSwapDwellStopsFlipFlop(t *testing.T) {
 	target := simpleTestTarget("r", "", "x", []string{"x", "y"}, 2)
 	now := time.Now()
 	m.simpleLLM.routes["r"] = &simpleLLMRouteState{currentModel: "x", inFlight: 2, reservedAt: now.Add(-3 * time.Minute), failedUntil: map[string]time.Time{}}
-	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now)
+	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now, nil)
 	if got := m.simpleLLM.routes["r"].reservedFor; got != "" {
 		t.Fatalf("busy route reserved again for %q within the dwell time", got)
 	}
-	// an idle card has nothing to drain: it may swap at once
+	// idle between jobs while its model still has queued work: it keeps it
 	m.simpleLLM.routes["r"].inFlight = 0
-	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now)
+	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now, map[string]int{"x": 97, "y": 2})
+	if got := m.simpleLLM.routes["r"].reservedFor; got != "" {
+		t.Fatalf("an idle card whose model has queued work was taken for %q within the dwell", got)
+	}
+	// an idle card with nothing queued for its model may swap at once
+	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now, nil)
 	if got := m.simpleLLM.routes["r"].reservedFor; got != "y" {
 		t.Fatalf("an idle route should be reservable at once, got %q", got)
 	}
 	m.simpleLLM.routes["r"].reservedFor, m.simpleLLM.routes["r"].inFlight = "", 2
 	m.simpleLLM.routes["r"].reservedAt = now.Add(-9 * time.Minute)
-	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now)
+	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: target, slots: 2}}, now, nil)
 	if got := m.simpleLLM.routes["r"].reservedFor; got != "y" {
 		t.Fatalf("after the dwell the route should be reservable, got %q", got)
 	}
 	mining := simpleTestTarget("m", "", "x", []string{"x", "y"}, 2)
 	m.acceleratorReservations = map[string]store.AcceleratorReservation{"m-gpu": {AcceleratorID: "m-gpu", ReservedFor: "mining"}}
 	m.simpleLLM.routes["m"] = &simpleLLMRouteState{currentModel: "x", failedUntil: map[string]time.Time{}}
-	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: mining, slots: 2}}, now)
+	m.reserveSimpleLLMRouteLocked("y", []simpleLLMCandidate{{target: mining, slots: 2}}, now, nil)
 	if got := m.simpleLLM.routes["m"].reservedFor; got != "" {
 		t.Fatalf("a Mining-only card was reserved for %q", got)
 	}

@@ -338,7 +338,7 @@ func (m *Manager) preplanSimpleLLMSwaps(ctx context.Context, queue []*domain.Wor
 			continue
 		}
 		if wanted > current[model] {
-			m.reserveSimpleLLMRouteLocked(model, toSimpleLLMCandidates(targets), now)
+			m.reserveSimpleLLMRouteLocked(model, toSimpleLLMCandidates(targets), now, waiting)
 			m.log.Debug("simple llm route decision", "model", model, "decision", "reserve one route", "reason", map[bool]string{true: "wait bound exceeded", false: "demand allocation"}[aged], "wait_bound", bound)
 		}
 	}

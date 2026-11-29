@@ -1389,7 +1389,7 @@ func fairSimpleLLMOrder(queue []*domain.Workload, running map[string]int) []*dom
 // other model waits forever (a qwen3.8 request starved behind 50+ gemma jobs on
 // both cards, 2026-11-15). Prefers a route whose model is also on another route,
 // then the fewest jobs in flight. Caller holds m.simpleLLM.mu.
-func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleLLMCandidate, now time.Time) {
+func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleLLMCandidate, now time.Time, waiting map[string]int) {
 	current := make(map[string]int)
 	for _, candidate := range candidates {
 		if candidate.target.Cloud {
@@ -1420,9 +1420,12 @@ func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleL
 		// for a dwell: 8x its load time, at least 8 minutes, so a swap's drain
 		// and load (~1-2 min) are a small share of the card's time. The old
 		// 2 min let three backlogged models trade the worker's two cards every
-		// ~2 min (13 swaps in 29 min, 2026-11-22). An idle card swaps at once.
+		// ~2 min (13 swaps in 29 min, 2026-11-22). An idle card swaps at once
+		// only when its model has nothing queued: a card that just swapped runs
+		// one warming job, and between that job and the next it looked idle, so
+		// the 3090 ran one qwen3-vl job of 98 and went to gemma-26b (2026-11-29).
 		dwell := max(simpleLLMSwapDwell, 8*state.swapDuration)
-		if state.inFlight == 0 {
+		if state.inFlight == 0 && waiting[state.currentModel] == 0 {
 			dwell = 0
 		}
 		if !state.lastSwap.IsZero() && now.Sub(state.lastSwap) < dwell || !state.reservedAt.IsZero() && now.Sub(state.reservedAt) < dwell {
