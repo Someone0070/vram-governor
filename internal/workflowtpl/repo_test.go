@@ -1,6 +1,7 @@
 package workflowtpl
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -106,5 +107,34 @@ func TestOmittedImagesLeaveNoDanglingLinks(t *testing.T) {
 		if _, ok := out.Graph["s351"]; id == "video-ltx25-msr-multishot" && ok {
 			t.Errorf("multishot without start_image kept the start-image resize node")
 		}
+	}
+}
+
+// The Qwen-Image 2.1 multi-reference template keeps only the images given:
+// a gap (pictures 1 and 3) leaves no LoadImage or encoder link for picture 2.
+func TestQwen21EditKeepsOnlyGivenReferences(t *testing.T) {
+	registry, err := LoadDir(filepath.Join("..", "..", "configs", "comfy-bootstrap", "workflows"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl, err := registry.Get("image-qwen21-edit@1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := tpl.Compile(map[string]any{"image": "art-a", "image_3": "art-c", "prompt": "put picture 1 in picture 3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := out.Graph["4"].(map[string]any)["inputs"].(map[string]any)
+	for i := 1; i <= 16; i++ {
+		key := fmt.Sprintf("images.image_%d", i)
+		_, linked := enc[key]
+		_, loader := out.Graph[fmt.Sprint(100+i)]
+		if want := i == 1 || i == 3; linked != want || loader != want {
+			t.Fatalf("picture %d: linked=%v loader=%v", i, linked, loader)
+		}
+	}
+	if len(out.ArtifactRefs) != 2 {
+		t.Fatalf("artifact refs %v", out.ArtifactRefs)
 	}
 }
