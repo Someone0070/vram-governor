@@ -13,8 +13,8 @@ import (
 func TestStarvedModelGetsADrainedRoute(t *testing.T) {
 	m := NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)), store.NewMemoryStore(), time.Second)
 	now := time.Now()
-	a := simpleLLMCandidate{target: Target{ID: "n-llm-gpu0", Adapter: "llamacpp", AcceleratorID: "n-gpu0"}, slots: 2}
-	b := simpleLLMCandidate{target: Target{ID: "n-llm-gpu3", Adapter: "llamacpp", AcceleratorID: "n-gpu3"}, slots: 2}
+	a := simpleLLMCandidate{target: Target{ID: "n-llm-gpu0", Adapter: "llamacpp", AcceleratorID: "n-gpu0", Models: []string{"gemma", "qwen"}}, slots: 2}
+	b := simpleLLMCandidate{target: Target{ID: "n-llm-gpu3", Adapter: "llamacpp", AcceleratorID: "n-gpu3", Models: []string{"gemma", "qwen"}}, slots: 2}
 	candidates := []simpleLLMCandidate{a, b}
 	job := func(id string) *domain.Workload { return &domain.Workload{Request: domain.WorkloadRequest{ID: id}} }
 	gemma, qwen := Requirements{Model: "gemma"}, Requirements{Model: "qwen"}
@@ -71,5 +71,25 @@ func TestStarvedModelGetsADrainedRoute(t *testing.T) {
 	m.clearStaleSimpleLLMReservations(map[string]int{"gemma": 3})
 	if m.simpleLLM.routes[reserved].reservedFor != "" {
 		t.Fatal("stale reservation not cleared")
+	}
+}
+
+// A card is never reserved for a model it does not serve: the worker's only
+// LLM card was held for a model only the 780M node runs and sat idle.
+func TestReservationOnlyOnACardThatServesTheModel(t *testing.T) {
+	m := NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)), store.NewMemoryStore(), time.Second)
+	now := time.Now()
+	worker := simpleLLMCandidate{target: Target{ID: "worker-gpu3", Adapter: "llamacpp", AcceleratorID: "w-gpu3", Models: []string{"qwen27", "gemma"}}, slots: 2}
+	igpu := simpleLLMCandidate{target: Target{ID: "780m", Adapter: "llamacpp", AcceleratorID: "780m-gpu", Models: []string{"qwen9"}}, slots: 1}
+	m.simpleLLM.routes["worker-gpu3"] = &simpleLLMRouteState{currentModel: "qwen27", failedUntil: map[string]time.Time{}}
+	m.simpleLLM.routes["780m"] = &simpleLLMRouteState{currentModel: "other", failedUntil: map[string]time.Time{}}
+	m.simpleLLM.mu.Lock()
+	m.reserveSimpleLLMRouteLocked("qwen9", []simpleLLMCandidate{worker, igpu}, now)
+	m.simpleLLM.mu.Unlock()
+	if got := m.simpleLLM.routes["worker-gpu3"].reservedFor; got != "" {
+		t.Fatalf("worker card reserved for %q, which it does not serve", got)
+	}
+	if got := m.simpleLLM.routes["780m"].reservedFor; got != "qwen9" {
+		t.Fatalf("the 780M should be reserved for qwen9, got %q", got)
 	}
 }

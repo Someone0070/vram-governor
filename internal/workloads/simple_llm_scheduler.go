@@ -1406,6 +1406,12 @@ func (m *Manager) reserveSimpleLLMRouteLocked(model string, candidates []simpleL
 		if candidate.target.Cloud {
 			continue
 		}
+		// only a card that can run the model: the worker's only LLM card was
+		// reserved for qwen3.8-9b (served by the 780M node alone) and sat idle
+		// with 600 jobs queued, while gemma-31b reserved the 780M (2026-11-29)
+		if !containsString(candidate.target.Models, model) {
+			continue
+		}
 		state := m.simpleLLM.routes[candidate.target.ID]
 		if state == nil || state.currentModel == model || state.reservedFor != "" || state.failedUntil[model].After(now) {
 			continue
