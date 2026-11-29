@@ -199,6 +199,13 @@ func (p *PostgresWorkloadStore) PruneControllerHistory(ctx context.Context, now 
 		}
 	}()
 	if err := historyConnTransaction(ctx, conn, func(tx *sql.Tx) error {
+		// The 2 s statement cap is for row deletes on busy journals. Building
+		// the keep set is one read-only statement that took 3-5 s on the
+		// production journals, so every pass failed "statement timeout"
+		// (~9k times a day, 2026-11-29); the caller's context still bounds it.
+		if _, err := tx.ExecContext(ctx, "SET LOCAL statement_timeout = '30s'"); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, "CREATE TEMP TABLE controller_history_kept ON COMMIT PRESERVE ROWS AS "+controllerHistoryKeepSQL(), now, DurationEvidenceSamples, ControllerHistoryLimit, now.Add(-FleetHistoryWindow))
 		if err != nil {
 			return err

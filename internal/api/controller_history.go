@@ -36,7 +36,9 @@ func (s *Server) pruneControllerHistory(ctx context.Context) {
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Building the keep set alone takes 3-5 s on the production journals; 5 s
+	// for the whole pass failed it every time (2026-11-29).
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	now := time.Now().UTC()
 	// One pass is one bounded transaction per journal, using the largest admin

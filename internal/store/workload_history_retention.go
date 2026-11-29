@@ -236,11 +236,43 @@ const prunePlannerActionsSQL = `DELETE FROM planner_actions a USING (
 // oldest walks workloads_finished_trace_idx (finished_at, id) and stops after a
 // few batches' worth of ids, before any jsonb body is read: filtering first made
 // one 500-row batch read and sort all 35k expired bodies (>120 s, 2026-11-22).
+// The live-edge-reference check joins two id lists, each read once: checking
+// every live body per old job took 96 s with 1,192 queued jobs, so the 10 s
+// pass failed ~9k times a day from 2026-11-26 and the table grew to 16 GB
+// (2026-11-29; now 0.4 s for the same 100 rows).
 const pruneFinishedWorkloadsSQL = `WITH oldest AS MATERIALIZED (
 		SELECT id FROM workloads
 		WHERE finished_at < $1 AND status IN ('succeeded','failed','cancelled','rejected')
 		ORDER BY finished_at, id
 		LIMIT $2 * 4
+	), active_edges AS MATERIALIZED (
+		-- every edge request id a live job carries, read once per pass: the
+		-- per-candidate scan of live bodies timed out with 1,191 queued jobs
+		-- (retention failed ~9k times a day from 2026-11-26)
+		SELECT active.body->'request'->>'principal_id' AS principal_id, edge.id AS edge_id
+		FROM workloads active
+		CROSS JOIN LATERAL (
+			SELECT active.body->'request'->>'edge_request_id'
+			UNION ALL
+			SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(active.body->'request'->'edge_request_ids')='array' THEN active.body->'request'->'edge_request_ids' ELSE '[]'::jsonb END)
+		) edge(id)
+		WHERE active.status IN ('queued','waiting','pending_approval','running') AND edge.id IS NOT NULL
+	), old_edges AS MATERIALIZED (
+		-- the same ids of the oldest finished jobs, also read once
+		SELECT o.id, w.body->'request'->>'principal_id' AS principal_id, edge.id AS edge_id
+		FROM oldest o JOIN workloads w ON w.id = o.id
+		CROSS JOIN LATERAL (
+			SELECT w.body->'request'->>'edge_request_id'
+			UNION ALL
+			SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(w.body->'request'->'edge_request_ids')='array' THEN w.body->'request'->'edge_request_ids' ELSE '[]'::jsonb END)
+		) edge(id)
+		WHERE edge.id IS NOT NULL
+	), still_referenced AS MATERIALIZED (
+		-- a finished job whose edge request a live job still carries (same
+		-- principal) is kept: one hash join of two small id lists, not a
+		-- body read per (old, live) pair (461k pairs, 21 s, 2026-11-29)
+		SELECT DISTINCT oe.id FROM old_edges oe
+		JOIN active_edges ae ON ae.principal_id = oe.principal_id AND ae.edge_id = oe.edge_id
 	), candidates AS MATERIALIZED (
 		SELECT w.id FROM workloads w JOIN oldest o ON o.id = w.id
 		WHERE w.status IN ('succeeded','failed','cancelled','rejected')
@@ -254,16 +286,7 @@ const pruneFinishedWorkloadsSQL = `WITH oldest AS MATERIALIZED (
 		  AND NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.workload_id=w.id AND n.delivered_at IS NULL)
 		  AND NOT EXISTS (SELECT 1 FROM workload_transition_plans tp WHERE tp.workload_id=w.id AND tp.status IN ('planned','executing'))
 		  AND NOT EXISTS (SELECT 1 FROM workload_transition_plans tp WHERE tp.victim_workload_id=w.id AND tp.status IN ('planned','executing'))
-		  AND NOT EXISTS (
-			SELECT 1 FROM workloads active
-			WHERE active.id<>w.id AND active.status IN ('queued','waiting','pending_approval','running')
-			  AND active.body->'request'->>'principal_id'=w.body->'request'->>'principal_id'
-			  AND ((w.body->'request'->>'edge_request_id' IS NOT NULL AND
-				(active.body->'request'->>'edge_request_id'=w.body->'request'->>'edge_request_id'
-				 OR COALESCE(active.body->'request'->'edge_request_ids','[]'::jsonb) ? (w.body->'request'->>'edge_request_id')))
-				OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(w.body->'request'->'edge_request_ids')='array' THEN w.body->'request'->'edge_request_ids' ELSE '[]'::jsonb END) edge(id)
-				 WHERE active.body->'request'->>'edge_request_id'=edge.id OR COALESCE(active.body->'request'->'edge_request_ids','[]'::jsonb) ? edge.id))
-		  )
+		  AND NOT EXISTS (SELECT 1 FROM still_referenced r WHERE r.id = w.id)
 		ORDER BY w.finished_at,w.id
 		LIMIT $2
 		FOR UPDATE OF w SKIP LOCKED
