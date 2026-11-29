@@ -110,3 +110,12 @@ func TestImageJobPrefersCardsReportingVision(t *testing.T) {
 		t.Fatal("a text job keeps every card")
 	}
 }
+
+func TestSimpleLLMModelTakesImages(t *testing.T) {
+	m := NewManager(slog.New(slog.NewTextHandler(io.Discard, nil)), store.NewMemoryStore(), time.Second)
+	no, yes := false, true
+	m.targets["a"] = (Target{ID: "a", Adapter: "llamacpp", Enabled: true, Models: []string{"text", "vl"}, ModelPools: map[string]ModelPool{"text": {PoolTokens: 1, MaxRequestTokens: 1, Slots: 1, Vision: &no}, "vl": {PoolTokens: 1, MaxRequestTokens: 1, Slots: 1, Vision: &yes}}})
+	if m.simpleLLMModelTakesImages("text") || !m.simpleLLMModelTakesImages("vl") {
+		t.Fatal("vision per model wrong")
+	}
+}

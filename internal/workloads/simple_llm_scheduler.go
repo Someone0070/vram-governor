@@ -741,7 +741,9 @@ func (m *Manager) reconcileSimpleLLM(ctx context.Context, rows []*domain.Workloa
 		target, slots, claimed := m.claimSimpleLLMRoute(w, req, candidates, queuedModels, time.Now())
 		if !claimed {
 			blocker := "no eligible simple llama.cpp route"
-			if contextTooLarge {
+			if contextTooLarge && req.ImageInput && !m.simpleLLMModelTakesImages(req.Model) {
+				blocker = fmt.Sprintf("%s does not accept images on any route (no vision projector); send it to a vision model", req.Model)
+			} else if contextTooLarge {
 				blocker = fmt.Sprintf("request context %d exceeds every eligible route for %s", req.ContextTokens, req.Model)
 			} else {
 				blocker = m.simpleLLMBlocker(req.Model, blocker, candidates...)
@@ -1531,4 +1533,21 @@ func (m *Manager) SetPausedPrincipals(ids []string) {
 func (m *Manager) principalPaused(id string) bool {
 	paused := m.pausedPrincipals.Load()
 	return paused != nil && (*paused)[id]
+}
+
+// simpleLLMModelTakesImages: some llama.cpp route may take images for the
+// model (vision reported or unknown). An image job for a text-only model
+// said "request context 2464 exceeds every eligible route" (2026-11-29).
+func (m *Manager) simpleLLMModelTakesImages(model string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, target := range m.targets {
+		if target.Adapter != "llamacpp" || target.Cloud || !containsString(target.Models, model) {
+			continue
+		}
+		if pool, ok := modelPool(target, model); !ok || pool.Vision == nil || *pool.Vision {
+			return true
+		}
+	}
+	return false
 }
