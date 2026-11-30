@@ -201,7 +201,7 @@ func TestMiniMaxH3ImageEnhancerOptional(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		base := map[string]any{"prompt": "a fox"}
+		base := map[string]any{"prompt": "a fox", "enhance_prompt": "on"}
 		if tpl.HasParam("image") {
 			base["image"] = "art-a"
 		}

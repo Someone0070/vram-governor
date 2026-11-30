@@ -26,7 +26,7 @@
   {
    "name": "enhance_prompt",
    "type": "enum",
-   "default": "on",
+   "default": "off",
    "values": [
     "on",
     "off"
@@ -42,7 +42,7 @@
      }
     }
    ],
-   "description": "MiniMax's prompt enhancer (Qwen3.5-9B) first rewrites the prompt into a detailed caption, as the official workflow does; off uses the prompt as written (faster).",
+   "description": "on: MiniMax's prompt enhancer (Qwen3.5-9B, with thinking) first rewrites the prompt into a detailed caption, as the official workflow does. ComfyUI generates it at about 4 tokens/s, so it adds roughly 10-30 minutes per image. off (default): the prompt is used as written; write a detailed prompt instead.",
    "bind": [
     {
      "node": "22",
