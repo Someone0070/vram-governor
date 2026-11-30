@@ -188,3 +188,50 @@ func TestQwen21ControlNetAndFixLoRAOptional(t *testing.T) {
 		}
 	}
 }
+
+// MiniMax H3 Image: enhance_prompt off removes the prompt-enhancer chain
+// (so the 9B enhancer never loads); on keeps it. Omitted references go.
+func TestMiniMaxH3ImageEnhancerOptional(t *testing.T) {
+	registry, err := LoadDir(filepath.Join("..", "..", "configs", "comfy-bootstrap", "workflows"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"image-minimax-h3@1", "image-minimax-h3-edit@1"} {
+		tpl, err := registry.Get(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := map[string]any{"prompt": "a fox"}
+		if tpl.HasParam("image") {
+			base["image"] = "art-a"
+		}
+		on, err := tpl.Compile(base)
+		if err != nil {
+			t.Fatalf("%s: %v", ref, err)
+		}
+		for _, id := range []string{"15", "16", "19", "26", "22"} {
+			if _, ok := on.Graph[id]; !ok {
+				t.Fatalf("%s: enhancer node %s missing with enhance_prompt on", ref, id)
+			}
+		}
+		base["enhance_prompt"] = "off"
+		off, err := tpl.Compile(base)
+		if err != nil {
+			t.Fatalf("%s: %v", ref, err)
+		}
+		for _, id := range []string{"15", "16", "19", "26", "22"} {
+			if _, ok := off.Graph[id]; ok {
+				t.Fatalf("%s: enhancer node %s left with enhance_prompt off", ref, id)
+			}
+		}
+		prompt := off.Graph["32"].(map[string]any)["inputs"].(map[string]any)["prompt"].([]any)
+		if prompt[0] != "43" {
+			t.Fatalf("%s: conditioning prompt from %v, want the raw prompt node", ref, prompt)
+		}
+		if tpl.HasParam("image") {
+			if _, ok := off.Graph["102"]; ok {
+				t.Fatalf("%s: unused reference loader left", ref)
+			}
+		}
+	}
+}
