@@ -219,7 +219,7 @@ func TestMiniMaxH3ImageEnhancerOptional(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", ref, err)
 		}
-		for _, id := range []string{"15", "16", "19", "26", "22"} {
+		for _, id := range []string{"15", "16", "17", "19", "20", "26", "22"} {
 			if _, ok := off.Graph[id]; ok {
 				t.Fatalf("%s: enhancer node %s left with enhance_prompt off", ref, id)
 			}
