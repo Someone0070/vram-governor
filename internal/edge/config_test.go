@@ -33,6 +33,28 @@ func TestHTTPListenerRejectsTLSPortCollision(t *testing.T) {
 	}
 }
 
+func TestHTTPListenerRequiresValidNumericPorts(t *testing.T) {
+	for _, tc := range []struct{ httpAddr, tlsAddr string }{
+		{"192.168.1.10:https", ":443"},
+		{"192.168.1.10:https", ":https"},
+		{"192.168.1.10:", ":8443"},
+		{"192.168.1.10:0", ":8443"},
+		{"192.168.1.10:8083", ":"},
+		{"192.168.1.10:8083", ":https"},
+	} {
+		t.Run(tc.httpAddr+" tls "+tc.tlsAddr, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "edge.yaml")
+			contents := "listen_addr: '" + tc.tlsAddr + "'\ntls_cert_file: cert.pem\ntls_key_file: key.pem\nhttp_listen_addr: '" + tc.httpAddr + "'\nhttp_allowed_cidrs: ['192.168.1.0/24']\n"
+			if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadConfig(path); err == nil {
+				t.Fatal("invalid or named port was accepted")
+			}
+		})
+	}
+}
+
 func TestHTTPListenerRequiresSourceCIDRs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "edge.yaml")
 	if err := os.WriteFile(path, []byte("tls_cert_file: cert.pem\ntls_key_file: key.pem\nhttp_listen_addr: '192.168.1.10:8083'\n"), 0600); err != nil {

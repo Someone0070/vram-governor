@@ -222,11 +222,25 @@ func TestHTTPListenerRejectsCredentials(t *testing.T) {
 		method          string
 		path            string
 		auth            string
+		csrf            string
 		emptyAuthHeader bool
 	}{
 		{name: "authorization", method: http.MethodGet, path: "/api/v1/health", auth: "Bearer secret"},
 		{name: "empty authorization header", method: http.MethodGet, path: "/api/v1/health", emptyAuthHeader: true},
+		{name: "CSRF token", method: http.MethodPost, path: "/admin/api/clients", csrf: "csrf-secret"},
 		{name: "session exchange", method: http.MethodPost, path: "/auth/session"},
+		{name: "node join", method: http.MethodPost, path: "/api/v1/nodes/join"},
+		{name: "node enrollment", method: http.MethodPost, path: "/api/v1/nodes/enroll"},
+		{name: "creator workload token", method: http.MethodPost, path: "/api/v1/workloads"},
+		{name: "creator batch token", method: http.MethodPost, path: "/api/v1/workloads/batch"},
+		{name: "creator preview token", method: http.MethodPost, path: "/api/v1/workloads/preview"},
+		{name: "join code creation", method: http.MethodPost, path: "/admin/api/node-join-codes"},
+		{name: "join code listing", method: http.MethodGet, path: "/admin/api/node-join-codes/"},
+		{name: "join code revocation", method: http.MethodPost, path: "/admin/api/node-join-codes/hash/revoke"},
+		{name: "provider update", method: http.MethodPut, path: "/api/v1/admin/cloud-providers/provider"},
+		{name: "provider test", method: http.MethodPost, path: "/api/v1/admin/cloud-providers/provider/test"},
+		{name: "provider catalog", method: http.MethodPost, path: "/api/v1/admin/cloud-providers/provider/catalog"},
+		{name: "normalized node join", method: http.MethodPost, path: "//API//v1/./nodes/../nodes/join/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(tc.method, "http://127.0.0.1:8083"+tc.path, nil)
@@ -234,6 +248,9 @@ func TestHTTPListenerRejectsCredentials(t *testing.T) {
 			r.Host = "127.0.0.1:8083"
 			if tc.auth != "" {
 				r.Header.Set("Authorization", tc.auth)
+			}
+			if tc.csrf != "" {
+				r.Header.Set("X-CSRF-Token", tc.csrf)
 			}
 			if tc.emptyAuthHeader {
 				r.Header[http.CanonicalHeaderKey("Authorization")] = []string{""}
@@ -244,6 +261,115 @@ func TestHTTPListenerRejectsCredentials(t *testing.T) {
 				t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
 			}
 		})
+	}
+	for _, name := range []string{"vg_ui_session", "vg_admin_session"} {
+		t.Run("session cookie "+name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8083/api/v1/health", nil)
+			r.RemoteAddr = "127.0.0.1:4000"
+			r.Host = "127.0.0.1:8083"
+			r.AddCookie(&http.Cookie{Name: name, Value: "session-secret"})
+			w := httptest.NewRecorder()
+			p.HTTPHandler().ServeHTTP(w, r)
+			if w.Code != http.StatusUpgradeRequired {
+				t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestReverseProxyPreservesClientHostForAllForwardingPaths(t *testing.T) {
+	dir, err := os.MkdirTemp("", "edge-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "core.sock")
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Host; got != "images.example:8083" {
+			t.Errorf("%s core Host=%q", r.URL.Path, got)
+		}
+		if r.URL.Path == "/v1/images/generations" {
+			fmt.Fprintf(w, "%s://%s/api/v1/artifacts/image/content", r.Header.Get(SchemeHeader), r.Host)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}, HTTPAllowedHosts: []string{"images.example"}})
+	defer p.Close()
+	public := httptest.NewServer(p.HTTPHandler())
+	defer public.Close()
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/plain", ""},
+		{http.MethodPost, "/v1/chat/completions", `{"stream":false}`},
+		{http.MethodPost, "/v1/audio/speech", `{"input":"hello"}`},
+	} {
+		req, err := http.NewRequest(tc.method, public.URL+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "images.example:8083"
+		resp, err := public.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("%s status=%d", tc.path, resp.StatusCode)
+		}
+	}
+	req, _ := http.NewRequest(http.MethodPost, public.URL+"/v1/images/generations", strings.NewReader(`{"response_format":"url"}`))
+	req.Host = "images.example:8083"
+	resp, err := public.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if got, want := string(body), "http://images.example:8083/api/v1/artifacts/image/content"; got != want {
+		t.Fatalf("image URL=%q want %q", got, want)
+	}
+}
+
+func TestSameOriginWebsocketPassesThroughWithoutOriginBypass(t *testing.T) {
+	dir, err := os.MkdirTemp("", "edge-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "core.sock")
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept same-origin websocket: %v", err)
+			return
+		}
+		defer c.CloseNow()
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		kind, data, err := c.Read(ctx)
+		if err == nil {
+			_ = c.Write(ctx, kind, data)
+		}
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer p.Close()
+	public := httptest.NewServer(p.HTTPHandler())
+	defer public.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(public.URL, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if err := c.Write(ctx, websocket.MessageText, []byte("same origin")); err != nil {
+		t.Fatal(err)
+	}
+	_, got, err := c.Read(ctx)
+	if err != nil || string(got) != "same origin" {
+		t.Fatalf("echo=%q err=%v", got, err)
 	}
 }
 

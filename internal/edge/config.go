@@ -58,9 +58,15 @@ func LoadConfig(path string) (Config, error) {
 		if err != nil {
 			return c, fmt.Errorf("listen_addr must be a valid host:port address: %w", err)
 		}
-		httpPortNumber, httpPortErr := strconv.Atoi(httpPort)
-		tlsPortNumber, tlsPortErr := strconv.Atoi(tlsPort)
-		if httpPortErr == nil && tlsPortErr == nil && httpPortNumber == tlsPortNumber {
+		httpPortNumber, httpPortErr := numericPort(httpPort)
+		if httpPortErr != nil {
+			return c, fmt.Errorf("http_listen_addr must use a numeric port from 1 to 65535")
+		}
+		tlsPortNumber, tlsPortErr := numericPort(tlsPort)
+		if tlsPortErr != nil {
+			return c, fmt.Errorf("listen_addr must use a numeric port from 1 to 65535 when http_listen_addr is enabled")
+		}
+		if httpPortNumber == tlsPortNumber {
 			return c, fmt.Errorf("http_listen_addr and listen_addr must use different ports")
 		}
 		if len(c.HTTPAllowedCIDRs) == 0 {
@@ -82,6 +88,22 @@ func LoadConfig(path string) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+func numericPort(raw string) (int, error) {
+	if raw == "" {
+		return 0, fmt.Errorf("port is empty")
+	}
+	for _, char := range raw {
+		if char < '0' || char > '9' {
+			return 0, fmt.Errorf("port %q is not numeric", raw)
+		}
+	}
+	port, err := strconv.Atoi(raw)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("invalid port %q", raw)
+	}
+	return port, nil
 }
 
 func privateCIDR(block *net.IPNet) bool {

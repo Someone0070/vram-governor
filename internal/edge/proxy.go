@@ -16,6 +16,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -113,6 +114,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ErrorLog: log.New(io.Discard, "", 0),
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(&url.URL{Scheme: "http", Host: "core"})
+				// SetURL also changes the outbound Host header. The controller
+				// uses the public authority for same-origin websocket checks and
+				// for URLs in image responses.
+				pr.Out.Host = pr.In.Host
 				pr.Out.Header.Set(SchemeHeader, r.Header.Get(SchemeHeader))
 				pr.Out.Header.Set("X-VRAM-Edge-Remote", r.Header.Get("X-VRAM-Edge-Remote"))
 			},
@@ -319,13 +324,48 @@ func (p *Proxy) HTTPHandler() http.Handler {
 			}
 		}
 		_, hasAuthorization := r.Header[http.CanonicalHeaderKey("Authorization")]
-		if hasAuthorization || r.URL.Path == "/auth/session" {
+		_, hasCSRFToken := r.Header[http.CanonicalHeaderKey("X-CSRF-Token")]
+		if hasAuthorization || hasCSRFToken || hasSessionCookie(r) || rejectsPlainHTTPPath(r.Method, r.URL.Path) {
 			http.Error(w, "LAN HTTP listener accepts tokenless requests only; use HTTPS for authentication", http.StatusUpgradeRequired)
 			return
 		}
 		ctx := context.WithValue(r.Context(), listenerSchemeKey{}, "http")
 		p.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func hasSessionCookie(r *http.Request) bool {
+	for _, cookie := range r.Cookies() {
+		if cookie.Name == "vg_ui_session" || cookie.Name == "vg_admin_session" {
+			return true
+		}
+	}
+	return false
+}
+
+// rejectsPlainHTTPPath covers API routes that carry credentials in a body
+// or return one-time credentials. Normalize before matching so URL spelling
+// cannot bypass the restriction.
+func rejectsPlainHTTPPath(method, requestPath string) bool {
+	p := path.Clean("/" + strings.TrimLeft(strings.ToLower(requestPath), "/"))
+	if p == "/auth/session" ||
+		(method == http.MethodPost && (p == "/api/v1/nodes/join" || p == "/api/v1/nodes/enroll" ||
+			p == "/api/v1/workloads" || p == "/api/v1/workloads/batch" || p == "/api/v1/workloads/preview")) {
+		return true
+	}
+	if p == "/admin/api/node-join-codes" || strings.HasPrefix(p, "/admin/api/node-join-codes/") {
+		return true
+	}
+	const cloudProviders = "/api/v1/admin/cloud-providers/"
+	if !strings.HasPrefix(p, cloudProviders) {
+		return false
+	}
+	remainder := strings.TrimPrefix(p, cloudProviders)
+	parts := strings.Split(remainder, "/")
+	if len(parts) == 1 && method == http.MethodPut {
+		return parts[0] != ""
+	}
+	return len(parts) == 2 && method == http.MethodPost && (parts[1] == "test" || parts[1] == "catalog")
 }
 
 // TLSHandler marks requests with the client-facing scheme before they reach
