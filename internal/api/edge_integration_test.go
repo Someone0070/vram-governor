@@ -158,9 +158,11 @@ func TestPlainHTTPEdgeRejectsEncodedCloudProviderWritesBeforeCoreHandler(t *test
 	defer proxy.Close()
 	public := httptest.NewServer(proxy.HTTPHandler())
 	defer public.Close()
+	client := public.Client()
+	client.Timeout = 10 * time.Second
 
 	// A real core response confirms that this edge is connected to the API router.
-	read, err := public.Client().Get(public.URL + "/api/v1/admin/cloud-providers")
+	read, err := client.Get(public.URL + "/api/v1/admin/cloud-providers")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +198,7 @@ func TestPlainHTTPEdgeRejectsEncodedCloudProviderWritesBeforeCoreHandler(t *test
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Idempotency-Key", "edge-regression")
-			resp, err := public.Client().Do(req)
+			resp, err := client.Do(req)
 			if err != nil {
 				t.Fatal(err)
 			}

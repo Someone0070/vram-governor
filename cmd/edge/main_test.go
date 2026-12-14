@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHTTPBindFailureIsLoggedAndDoesNotBlockHTTPS(t *testing.T) {
@@ -31,7 +32,9 @@ func TestHTTPBindFailureIsLoggedAndDoesNotBlockHTTPS(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer tls.Close()
-	response, err := tls.Client().Get(tls.URL)
+	client := tls.Client()
+	client.Timeout = 10 * time.Second
+	response, err := client.Get(tls.URL)
 	if err != nil {
 		t.Fatalf("HTTPS did not remain available after optional bind failure: %v", err)
 	}

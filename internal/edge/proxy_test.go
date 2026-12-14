@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,7 +93,11 @@ func TestHTTPAndTLSListenersShareProxyAndScheme(t *testing.T) {
 	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/chat/completions" {
 			close(entered)
-			<-release
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		w.Header().Set("X-Core-Edge-Scheme", r.Header.Get(SchemeHeader))
 		io.WriteString(w, "served")
@@ -794,6 +799,7 @@ func TestTokenlessForwarding(t *testing.T) {
 	}
 	for i := range listeners {
 		listeners[i].server = httptest.NewServer(listeners[i].handler)
+		listeners[i].server.Client().Timeout = 10 * time.Second
 		defer listeners[i].server.Close()
 	}
 	for _, listener := range listeners {
@@ -820,26 +826,31 @@ func TestTokenlessForwarding(t *testing.T) {
 
 func TestMultipartJobReattachesWithSameIdentity(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "core.sock")
+	var mu sync.Mutex
 	calls := 0
 	var id string
 	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		calls++
+		call := calls
+		mu.Unlock()
 		got, _ := io.ReadAll(r.Body)
 		if !strings.Contains(r.Header.Get("Content-Type"), "multipart/form-data; boundary=") || !strings.Contains(string(got), `name="file"`) || !strings.Contains(string(got), `filename="clip.wav"`) {
 			t.Error("multipart body missing")
 		}
-		if calls == 1 {
+		if call == 1 {
+			mu.Lock()
 			id = r.Header.Get(RequestHeader)
-			c, buf, err := w.(http.Hijacker).Hijack()
-			if err == nil {
-				buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npartial")
-				buf.Flush()
-				c.Close()
-			}
+			mu.Unlock()
+			w.Header().Set(DrainingHeader, "true")
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if r.Header.Get(RequestHeader) != id || id == "" {
-			t.Errorf("edge id changed: first=%q second=%q", id, r.Header.Get(RequestHeader))
+		mu.Lock()
+		firstID := id
+		mu.Unlock()
+		if r.Header.Get(RequestHeader) != firstID || firstID == "" {
+			t.Errorf("edge id changed: first=%q second=%q", firstID, r.Header.Get(RequestHeader))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"text":"ok"}`)
@@ -864,8 +875,11 @@ func TestMultipartJobReattachesWithSameIdentity(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	got, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 || !strings.Contains(string(got), "ok") || calls != 2 {
-		t.Fatalf("status=%d body=%s calls=%d", resp.StatusCode, got, calls)
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if resp.StatusCode != 200 || !strings.Contains(string(got), "ok") || gotCalls != 2 {
+		t.Fatalf("status=%d body=%s calls=%d", resp.StatusCode, got, gotCalls)
 	}
 }
 
