@@ -59,7 +59,7 @@ class RoleEstimateTests(unittest.TestCase):
             "load_roles": lambda _cards: resolved,
             "device_identities": lambda _cards: P.DeviceIdentityMap({}, unresolved=unresolved or set()),
             "load_calibration": lambda: records or {},
-            "role_key": lambda _role, _model, _path, _cards, _resolved: f"role|{role}|model",
+            "role_key": lambda _role, model, _path, _cards, _resolved: f"role|{role}|{model}",
             "placement": lambda _model, _path, _base, available, _context: ({"device": available[0][0]}, "estimate"),
             "context_pool": fit_pool,
             "with_mtp": P.with_mtp if real_mtp else lambda _m, _p, placed, _b, _c, p, s, mr, extra: (p, s, mr, extra, ""),
@@ -240,23 +240,22 @@ class RoleEstimateTests(unittest.TestCase):
                                           {"cache-idle-slots": "0"},
                                           {"cache-idle-slots": "1"}))
 
-    def test_spent_estimate_budget_skips_mtp_preflight_for_remaining_model(self):
+    def test_spent_estimate_budget_keeps_calibrated_model_and_skips_uncalibrated(self):
         second = self.root / "second.gguf"
         second.write_bytes(b"other")
         third = self.root / "third.gguf"
         third.write_bytes(b"another")
         model_paths = {"model": str(self.model), "second": str(second), "third": str(third)}
-        preflights = []
+        calibrated = {"pool": 8192, "slots": 1, "device": "CUDA1", "tg1": 20, "pp": 100}
+        records = {"role|gpu1|second": calibrated}
         ticks = iter((0, 1, 2, 421, 510))
-        with patch.object(P.time, "monotonic", side_effect=lambda: next(ticks)), \
-             patch.object(P, "mtp_supported", side_effect=lambda path: preflights.append(path) or False):
-            out, pools, _, _ = self.run_role(real_mtp=True, mtp_metadata=True,
-                                              model_paths=model_paths)
+        with patch.object(P.time, "monotonic", side_effect=lambda: next(ticks)):
+            out, pools, links, _ = self.run_role(records=records, model_paths=model_paths)
         self.assertIn("[model]", out)
-        self.assertNotIn("[second]", out)
+        self.assertIn("[second]", out)
         self.assertNotIn("[third]", out)
-        self.assertEqual(pools.keys(), {"model"})
-        self.assertEqual(preflights, [str(self.model)] * 3)
+        self.assertEqual(pools.keys(), {"model", "second"})
+        self.assertEqual([name for name, _ in links], ["model", "second"])
 
     def test_prefix_probe_is_skipped_for_rejected_estimate(self):
         calls = []

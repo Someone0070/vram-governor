@@ -1681,26 +1681,25 @@ def main():
         if allowed is not None and model not in allowed:
             continue
         resolved = resolved_roles.get(role, []) if role else []
-        # Stop all further role-model work once the startup budget is spent.
-        # This must precede placement/metadata work because preflight can
-        # itself start a CPU-only MTP support load.
+        options = base[model] if role and base.has_section(model) else {}
+        record = load_calibration().get(role_key(role, model, path, cards, resolved)) if role else None
+        if record and record.get("skip"):
+            continue  # judged for this route and not worth a copy
+        # Keep already-calibrated models eligible for placement after the
+        # estimate budget expires. Only uncalibrated models can require the
+        # expensive fit-params and MTP preflight work below.
         elapsed = time.monotonic() - estimate_started if role else 0
-        if role and elapsed >= ESTIMATE_STARTUP_BUDGET_SECONDS:
+        if role and not record and elapsed >= ESTIMATE_STARTUP_BUDGET_SECONDS:
             if not estimate_budget_logged:
-                print(f"{role}: skipping remaining models; startup budget exhausted after {elapsed:.0f}s", file=sys.stderr)
+                print(f"{role}: skipping remaining uncalibrated estimates; startup budget exhausted after {elapsed:.0f}s", file=sys.stderr)
                 estimate_budget_logged = True
             continue
         cards_by_name = dict(cards)
         own_cards = [(name, cards_by_name[name]) for name in resolved if name in cards_by_name] if role else cards
         placement_cards = own_cards if role and len(own_cards) == 1 else cards
         placed, note = placement(model, path, base, placement_cards, MIN_CONTEXT)
-        record = None
         estimate = False
         if role:
-            options = base[model] if base.has_section(model) else {}
-            record = load_calibration().get(role_key(role, model, path, cards, resolved))
-            if record and record.get("skip"):
-                continue  # judged for this route and not worth a copy
             if record:
                 kept = reserved_pool(path, options, record, cards)
                 if kept is None:
