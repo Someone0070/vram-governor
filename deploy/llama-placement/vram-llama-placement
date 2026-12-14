@@ -892,7 +892,12 @@ def with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra):
         return pool, slots, max_request, extra, "; MTP uncalibrated (run --calibrate)" if mtp else "; pool not measured (run --calibrate)"
     pool = cached["pool"]
     slots = cached.get("slots", max(1, min(slots, pool // 2048)))
-    return pool, slots, min(trained, pool), dict(mtp), "; MTP, measured pool" if mtp else "; measured pool"
+    # The shared record contributes its MTP/speed settings, while the fresh
+    # fit may have capacity-derived placement settings (for example CPU spill).
+    # Keep those settings so a whole-node record cannot undo this card's fit.
+    record_extra = dict(extra)
+    record_extra.update(mtp)
+    return pool, slots, min(trained, pool), record_extra, "; MTP, measured pool" if mtp else "; measured pool"
 
 
 def split_candidates(need, capacities):
@@ -1676,6 +1681,15 @@ def main():
         if allowed is not None and model not in allowed:
             continue
         resolved = resolved_roles.get(role, []) if role else []
+        # Stop all further role-model work once the startup budget is spent.
+        # This must precede placement/metadata work because preflight can
+        # itself start a CPU-only MTP support load.
+        elapsed = time.monotonic() - estimate_started if role else 0
+        if role and elapsed >= ESTIMATE_STARTUP_BUDGET_SECONDS:
+            if not estimate_budget_logged:
+                print(f"{role}: skipping remaining models; startup budget exhausted after {elapsed:.0f}s", file=sys.stderr)
+                estimate_budget_logged = True
+            continue
         cards_by_name = dict(cards)
         own_cards = [(name, cards_by_name[name]) for name in resolved if name in cards_by_name] if role else cards
         placement_cards = own_cards if role and len(own_cards) == 1 else cards
@@ -1798,7 +1812,8 @@ def main():
                     if prefix_calibrate:
                         changed |= prefix_changed(running[model] if running.has_section(model) else {}, flags, options)
                     placed.update(flags)
-                    merged.update(flags)
+                    for key, value in flags.items():
+                        merged.setdefault(key, value)
             except Exception as error:
                 note += f"; prefix reuse unmeasured ({error})"
                 if prefix_calibrate:

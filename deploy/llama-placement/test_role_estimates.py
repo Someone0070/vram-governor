@@ -30,7 +30,7 @@ class RoleEstimateTests(unittest.TestCase):
     def run_role(self, role="gpu1", *, records=None, override=None, metadata=True,
                  pool=(16384, 2, 8192, {}), resolved=None, cards=None, vision=False,
                  embedded=False, unresolved=None, kv=None, real_mtp=False,
-                 argv_extra=None):
+                 argv_extra=None, model_paths=None, mtp_metadata=False):
         cards = cards or self.cards
         resolved = resolved or self.resolved
         out = self.root / "preset.ini"
@@ -55,7 +55,7 @@ class RoleEstimateTests(unittest.TestCase):
             "BASE": str(self.root / "base.ini"), "OUT": str(out), "POOLS": str(pools),
             "ROLES": str(roles_file), "GPU_VRAM_RESERVE": str(self.root / "reserve.json"),
             "SLOT_SAVE_PATH": "", "role_model_allowlist": lambda _: None,
-            "devices": lambda: cards, "models": lambda: {"model": str(self.model)},
+            "devices": lambda: cards, "models": lambda: model_paths or {"model": str(self.model)},
             "load_roles": lambda _cards: resolved,
             "device_identities": lambda _cards: P.DeviceIdentityMap({}, unresolved=unresolved or set()),
             "load_calibration": lambda: records or {},
@@ -64,7 +64,7 @@ class RoleEstimateTests(unittest.TestCase):
             "context_pool": fit_pool,
             "with_mtp": P.with_mtp if real_mtp else lambda _m, _p, placed, _b, _c, p, s, mr, extra: (p, s, mr, extra, ""),
             "reserved_pool": lambda _p, _o, record, _cards: record["pool"],
-            "read_gguf_metadata": (lambda _p: {"general.architecture": "test", "test.context_length": 32768}) if metadata else (lambda _p: (_ for _ in ()).throw(ValueError("bad metadata"))),
+            "read_gguf_metadata": (lambda _p: {"general.architecture": "test", "test.context_length": 32768, **({"test.nextn_predict_layers": 1} if mtp_metadata else {})}) if metadata else (lambda _p: (_ for _ in ()).throw(ValueError("bad metadata"))),
             "kv_cache_bytes": kv or (lambda _meta, tokens, *_args: tokens * 1024),
             "mtp_settings": P.mtp_settings if real_mtp else lambda *_args: {},
             "mmproj_path": lambda _p: str(self.root / "mmproj.gguf") if vision else None,
@@ -200,20 +200,63 @@ class RoleEstimateTests(unittest.TestCase):
         self.assertEqual(links, [])
 
     def test_whole_node_mtp_pool_is_clamped_to_smaller_role_card_fit(self):
+        for capacity, fit_pool in ((521, 8192), (8000, 16384), (24000, 32768)):
+            with self.subTest(capacity=capacity, fit_pool=fit_pool):
+                cards = [("CUDA0", 24000), ("CUDA1", capacity)]
+                stat = self.model.stat()
+                key = (f"mtp|model|{stat.st_size}|{int(stat.st_mtime)}|"
+                       f"CUDA0:24000;CUDA1:{capacity}|")
+                records = {key: {"pool": 46336, "slots": 2, "device": "CUDA0"}}
+
+                out, pools, _, _ = self.run_role(role="gpu1", cards=cards, records=records,
+                                                 real_mtp=True,
+                                                 pool=(fit_pool, 2, fit_pool, {}))
+
+                # The role's own fit remains the hard ceiling across different
+                # card capacities, even when the shared record is much larger.
+                self.assertIn("measured pool", out)
+                self.assertLessEqual(pools["model"]["pool_tokens"], fit_pool)
+                self.assertLess(pools["model"]["pool_tokens"], records[key]["pool"])
+
+    def test_whole_node_mtp_record_preserves_fresh_cpu_spill_fit(self):
         cards = [("CUDA0", 24000), ("CUDA1", 521)]
         stat = self.model.stat()
         key = (f"mtp|model|{stat.st_size}|{int(stat.st_mtime)}|"
                "CUDA0:24000;CUDA1:521|")
-        records = {key: {"pool": 46336, "slots": 2, "device": "CUDA0"}}
+        records = {key: {"pool": 16384, "slots": 2, "device": "CUDA0"}}
 
         out, pools, _, _ = self.run_role(role="gpu1", cards=cards, records=records,
-                                         real_mtp=True, pool=(8192, 1, 8192, {}))
+                                         real_mtp=True,
+                                         pool=(8192, 1, 8192, {"n-gpu-layers": "20"}))
 
-        # The role's fresh fit is 8192 tokens; the shared MTP record measured
-        # on the 24 GiB CUDA0 card must not raise CUDA1 above that fit.
-        self.assertIn("measured pool", out)
-        self.assertLessEqual(pools["model"]["pool_tokens"], 8192)
-        self.assertLess(pools["model"]["pool_tokens"], records[key]["pool"])
+        self.assertEqual(pools["model"]["pool_tokens"], 8192)
+        self.assertIn("n-gpu-layers = 20", out)
+
+    def test_base_pinned_prefix_flag_survives_measured_cached_value(self):
+        with patch.object(P, "measured_prefix_settings", return_value={"cache-idle-slots": "0"}):
+            out, _, _, _ = self.run_role(override={"cache-idle-slots": "1"})
+        self.assertIn("cache-idle-slots = 1", out)
+        self.assertFalse(P.prefix_changed({"cache-idle-slots": "1"},
+                                          {"cache-idle-slots": "0"},
+                                          {"cache-idle-slots": "1"}))
+
+    def test_spent_estimate_budget_skips_mtp_preflight_for_remaining_model(self):
+        second = self.root / "second.gguf"
+        second.write_bytes(b"other")
+        third = self.root / "third.gguf"
+        third.write_bytes(b"another")
+        model_paths = {"model": str(self.model), "second": str(second), "third": str(third)}
+        preflights = []
+        ticks = iter((0, 1, 2, 421, 510))
+        with patch.object(P.time, "monotonic", side_effect=lambda: next(ticks)), \
+             patch.object(P, "mtp_supported", side_effect=lambda path: preflights.append(path) or False):
+            out, pools, _, _ = self.run_role(real_mtp=True, mtp_metadata=True,
+                                              model_paths=model_paths)
+        self.assertIn("[model]", out)
+        self.assertNotIn("[second]", out)
+        self.assertNotIn("[third]", out)
+        self.assertEqual(pools.keys(), {"model"})
+        self.assertEqual(preflights, [str(self.model)] * 3)
 
     def test_prefix_probe_is_skipped_for_rejected_estimate(self):
         calls = []

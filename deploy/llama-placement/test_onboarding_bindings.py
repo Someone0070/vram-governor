@@ -1,4 +1,6 @@
 import os
+import importlib.machinery
+import importlib.util
 import unittest
 
 from test_roles_stability import HERE, selected_module
@@ -7,14 +9,24 @@ from test_roles_stability import HERE, selected_module
 class OnboardingBindingTests(unittest.TestCase):
     def test_router_template_has_shared_and_cuda_only_bindings(self):
         onboard = selected_module("vram-gpu-onboard", {"router_device_environment"})
+        loader = importlib.machinery.SourceFileLoader(
+            "onboard_template_test", os.path.join(HERE, "vram-gpu-onboard"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        template_module = importlib.util.module_from_spec(spec)
+        loader.exec_module(template_module)
         with open(os.path.join(HERE, "vram-gpu-onboard"), encoding="utf-8") as f:
             source = f.read()
         for setting in (
             "Environment=LLAMA_ARG_BACKEND_SAMPLING=1",
             "Environment=LLAMA_ARG_CACHE_RAM=0",
             "Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID",
+            "TimeoutStartSec=600s",
         ):
             self.assertIn(setting, source)
+        generated = template_module.UNIT.format(label="GPU 9", role="gpu9", port=8209,
+                                                env="", cuda_cache_env="")
+        self.assertIn("TimeoutStartSec=600s", generated)
+        self.assertIn("llama.cpp router: GPU 9", generated)
         env, cuda = onboard.router_device_environment(["CUDA0"], vk_visible="")
         self.assertEqual(env, "")
         self.assertIn("CUDA_CACHE_MAXSIZE=4294967296", cuda)

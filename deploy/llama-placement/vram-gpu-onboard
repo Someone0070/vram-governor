@@ -86,6 +86,7 @@ Environment=VG_LLAMA_PRESETS=/etc/vram-governor/llama-presets-{role}.ini
 Environment=VG_LLAMA_POOLS=/etc/vram-governor/llama-model-pools-{role}.json
 ExecStartPre=/usr/local/sbin/vram-llama-placement
 ExecStart={env}""" + SERVER + """ --host 127.0.0.1 --port {port} --no-webui --models-dir /etc/vram-governor/llama-models-{role} --models-preset /etc/vram-governor/llama-presets-{role}.ini --models-max 1 --metrics
+TimeoutStartSec=600s
 Restart=on-failure
 
 [Install]
