@@ -16,6 +16,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	pathpkg "path"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -368,12 +369,18 @@ func IsPlainHTTPProtectedPath(r *http.Request) bool {
 }
 
 // rejectsPlainHTTPPath blocks protected routes and ambiguous encoded path
-// separators/dot segments before the plaintext listener forwards anything.
+// separators/dot segments beneath protected route prefixes. Other LAN traffic
+// may legitimately use encoded separators and dots in model and workflow IDs.
 func rejectsPlainHTTPPath(r *http.Request) bool {
-	escapedPath := r.URL.EscapedPath()
-	lowerEscapedPath := strings.ToLower(escapedPath)
+	if IsPlainHTTPProtectedPath(r) {
+		return true
+	}
+	if !underPlainHTTPProtectedPrefix(r.URL.Path) {
+		return false
+	}
+	escapedPath := strings.ToLower(r.URL.EscapedPath())
 	for _, encoded := range []string{"%2f", "%5c", "%2e"} {
-		if strings.Contains(lowerEscapedPath, encoded) {
+		if strings.Contains(escapedPath, encoded) {
 			return true
 		}
 	}
@@ -382,7 +389,24 @@ func rejectsPlainHTTPPath(r *http.Request) bool {
 			return true
 		}
 	}
-	return IsPlainHTTPProtectedPath(r)
+	return false
+}
+
+func underPlainHTTPProtectedPrefix(path string) bool {
+	path = strings.ToLower(pathpkg.Clean(path))
+	for _, route := range securedroutes.Patterns() {
+		fields := strings.Fields(route)
+		pattern := strings.ToLower(fields[len(fields)-1])
+		prefix := pattern
+		if wildcard := strings.IndexByte(prefix, '{'); wildcard >= 0 {
+			prefix = prefix[:wildcard]
+		}
+		prefix = strings.TrimSuffix(prefix, "/") + "/"
+		if path == strings.TrimSuffix(prefix, "/") || strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // TLSHandler marks requests with the client-facing scheme before they reach

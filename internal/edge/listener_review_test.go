@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBothListenersPreserveForwardingMetadata(t *testing.T) {
@@ -32,12 +33,14 @@ func TestBothListenersPreserveForwardingMetadata(t *testing.T) {
 	for _, secure := range []bool{false, true} {
 		t.Run(fmt.Sprintf("TLS=%t", secure), func(t *testing.T) {
 			public := httptest.NewServer(p.HTTPHandler())
+			public.Client().Timeout = 20 * time.Second
 			scheme := "http"
 			if secure {
 				public.Close()
 				public = httptest.NewTLSServer(p.TLSHandler())
 				scheme = "https"
 			}
+			public.Client().Timeout = 20 * time.Second
 			defer public.Close()
 			for _, route := range []struct{ method, path, body string }{
 				{http.MethodGet, "/ordinary", ""},

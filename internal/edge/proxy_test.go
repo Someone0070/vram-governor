@@ -38,6 +38,7 @@ func TestCoreDownFiveSecondsHoldsNewRequest(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket})
 	defer p.Close()
 	public := httptest.NewServer(p)
+	public.Client().Timeout = 20 * time.Second
 	defer public.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -100,8 +101,10 @@ func TestHTTPAndTLSListenersShareProxyAndScheme(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket, MaxHeldRequests: 1, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
 	defer p.Close()
 	plain := httptest.NewServer(p.HTTPHandler())
+	plain.Client().Timeout = 20 * time.Second
 	defer plain.Close()
 	tls := httptest.NewTLSServer(p.TLSHandler())
+	tls.Client().Timeout = 20 * time.Second
 	defer tls.Close()
 
 	done := make(chan error, 1)
@@ -215,6 +218,91 @@ func TestHTTPListenerRejectsOutsideCIDRAndCrossOrigin(t *testing.T) {
 	}
 }
 
+func TestHTTPListenerAllowsEncodedWorkflowAndModelPaths(t *testing.T) {
+	socket := filepath.Join(os.TempDir(), fmt.Sprintf("vg-encoded-%x.sock", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.Remove(socket) })
+	forwarded := make(chan string, 8)
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwarded <- r.Method + " " + r.URL.RequestURI()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer p.Close()
+	public := httptest.NewServer(p.HTTPHandler())
+	defer public.Close()
+	public.Client().Timeout = 3 * time.Second
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/comfy/api/userdata/workflows%2Fmy.json"},
+		{http.MethodPost, "/comfy/api/userdata/workflows%2Fmy.json?overwrite=true"},
+		{http.MethodGet, "/v1/models/Qwen%2FQwen2.5-7B"},
+		{http.MethodGet, "/api/v1/workflows/comfy%2Fflux"},
+		{http.MethodGet, "/v1/models/Qwen2%2E5-7B-Instruct"},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, public.URL+tc.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := public.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("status=%d; wanted forwarded request", resp.StatusCode)
+			}
+			select {
+			case got := <-forwarded:
+				if got != tc.method+" "+tc.path {
+					t.Fatalf("core received %q; wanted %q", got, tc.method+" "+tc.path)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("request did not reach core")
+			}
+		})
+	}
+}
+
+func TestHTTPListenerRejectsEncodedProtectedPathVariants(t *testing.T) {
+	socket := filepath.Join(os.TempDir(), fmt.Sprintf("vg-protected-%x.sock", time.Now().UnixNano()))
+	t.Cleanup(func() { _ = os.Remove(socket) })
+	coreCalls := make(chan struct{}, 1)
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		coreCalls <- struct{}{}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer p.Close()
+	public := httptest.NewServer(p.HTTPHandler())
+	defer public.Close()
+	public.Client().Timeout = 3 * time.Second
+
+	for _, path := range []string{
+		"/api/v1/admin/cloud-providers/a%2Fb/test",
+		"/api/v1/admin/cloud-providers/a%2Eb/test",
+		"/admin/api/node-join-codes/a%2Fb/revoke",
+	} {
+		t.Run(path, func(t *testing.T) {
+			resp, err := public.Client().Get(public.URL + path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusUpgradeRequired {
+				t.Fatalf("status=%d; wanted 426", resp.StatusCode)
+			}
+			select {
+			case <-coreCalls:
+				t.Fatal("protected path reached core")
+			default:
+			}
+		})
+	}
+}
+
 func TestHTTPListenerRejectsCredentials(t *testing.T) {
 	p := New(Config{HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
 	for _, tc := range []struct {
@@ -286,6 +374,7 @@ func TestHTTPListenerAllowsJobAndOpenAIRequests(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
 	defer p.Close()
 	public := httptest.NewServer(p.HTTPHandler())
+	public.Client().Timeout = 20 * time.Second
 	defer public.Close()
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodPost, "/api/v1/workloads", `{}`},
@@ -346,6 +435,7 @@ func TestReverseProxyPreservesClientHostForAllForwardingPaths(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}, HTTPAllowedHosts: []string{"images.example"}})
 	defer p.Close()
 	public := httptest.NewServer(p.HTTPHandler())
+	public.Client().Timeout = 20 * time.Second
 	defer public.Close()
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/plain", ""},
@@ -404,6 +494,7 @@ func TestSameOriginWebsocketPassesThroughWithoutOriginBypass(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
 	defer p.Close()
 	public := httptest.NewServer(p.HTTPHandler())
+	public.Client().Timeout = 20 * time.Second
 	defer public.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -443,6 +534,7 @@ func TestWebsocketOriginChecksOnBothListeners(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			public := httptest.NewServer(tc.handler)
+			public.Client().Timeout = 20 * time.Second
 			defer public.Close()
 			wsURL := "ws" + strings.TrimPrefix(public.URL, "http") + "/ws"
 			host := strings.TrimPrefix(public.URL, "http://")
@@ -498,6 +590,7 @@ func TestHTTPTrustedHeadersSurviveConnectionTokensOnAllForwardingPaths(t *testin
 	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
 	defer p.Close()
 	server := httptest.NewServer(p.HTTPHandler())
+	server.Client().Timeout = 20 * time.Second
 	defer server.Close()
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodGet, "/plain", ""},
@@ -532,6 +625,7 @@ func TestHTTPListenerStreamsSSE(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
 	defer p.Close()
 	plain := httptest.NewServer(p.HTTPHandler())
+	plain.Client().Timeout = 20 * time.Second
 	defer plain.Close()
 	resp, err := plain.Client().Post(plain.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":true}`))
 	if err != nil {
@@ -571,6 +665,7 @@ func TestDrainingCoreReplaysIdenticalBody(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket})
 	defer p.Close()
 	public := httptest.NewServer(p)
+	public.Client().Timeout = 20 * time.Second
 	defer public.Close()
 	resp, err := public.Client().Post(public.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
 	if err != nil {
@@ -605,6 +700,7 @@ func TestGenericWebsocketPassesThrough(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket})
 	defer p.Close()
 	public := httptest.NewServer(p)
+	public.Client().Timeout = 20 * time.Second
 	defer public.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -638,6 +734,7 @@ func TestStreamingHoldSendsKeepalive(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket})
 	defer p.Close()
 	public := httptest.NewServer(p)
+	public.Client().Timeout = 20 * time.Second
 	defer public.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 13*time.Second)
 	defer cancel()
@@ -751,6 +848,7 @@ func TestMultipartJobReattachesWithSameIdentity(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket})
 	defer p.Close()
 	pub := httptest.NewServer(p)
+	pub.Client().Timeout = 20 * time.Second
 	defer pub.Close()
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -795,6 +893,7 @@ func TestSynchronousJobPreservesListenerScheme(t *testing.T) {
 	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
 	defer p.Close()
 	server := httptest.NewServer(p.HTTPHandler())
+	server.Client().Timeout = 20 * time.Second
 	defer server.Close()
 	resp, err := server.Client().Post(server.URL+"/v1/audio/speech", "application/json", strings.NewReader(`{"input":"hello"}`))
 	if err != nil {
