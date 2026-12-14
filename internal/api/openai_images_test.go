@@ -1,12 +1,41 @@
 package api
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"vram-governor/internal/workflowtpl"
 )
+
+func TestImageURLSchemeUsesEdgeMetadataOnlyOnTrustedCoreSocket(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	request.Host = "controller.example:8083"
+	request.Header.Set("X-VRAM-Edge-Scheme", "http")
+	if got := imageURLScheme(request); got != "http" {
+		t.Fatalf("direct plaintext scheme=%q want http", got)
+	}
+	request = request.WithContext(context.WithValue(request.Context(), trustedSocketKey{}, true))
+	if got := imageURLScheme(request); got != "http" {
+		t.Fatalf("trusted edge scheme=%q want http", got)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	request.Header.Set("X-VRAM-Edge-Scheme", "http")
+	request = request.WithContext(context.WithValue(request.Context(), trustedSocketKey{}, true))
+	request.Header.Set("X-VRAM-Edge-Scheme", "https")
+	if got := imageURLScheme(request); got != "https" {
+		t.Fatalf("trusted TLS edge scheme=%q want https", got)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	request.Header.Set("X-VRAM-Edge-Scheme", "http")
+	request.TLS = &tls.ConnectionState{}
+	if got := imageURLScheme(request); got != "https" {
+		t.Fatalf("untrusted spoofed header scheme=%q want https from TLS", got)
+	}
+}
 
 func TestOpenAIImageParamsMapping(t *testing.T) {
 	tpl := &workflowtpl.Template{}

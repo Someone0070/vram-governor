@@ -2,6 +2,26 @@
 
 The public edge owns TLS and client connections. The controller continues to serve its TCP listener and adds a private Unix listener. Only that Unix listener trusts edge replay headers. The edge does not inspect credentials or log request headers or bodies.
 
+## Optional plaintext LAN listener
+
+The edge can additionally listen on plain HTTP port **8083** for tokenless API clients on a trusted LAN. Configure `http_listen_addr` with a specific local interface IP (for example, `192.168.1.10:8083`) and set `http_allowed_cidrs` to the exact client subnets permitted to connect. The listener rejects peers outside those CIDRs even when routing or port forwarding makes the port reachable elsewhere. Do not bind it to `0.0.0.0`.
+
+For non-GET/HEAD/OPTIONS requests, the listener checks that `Host` names its configured IP or one of `http_allowed_hosts`, and rejects a supplied `Origin` that does not match the request host. Clients that omit `Origin`, such as curl and SDKs, can still use it. This guard limits browser-driven cross-site requests and DNS rebinding.
+
+Use this listener only for tokenless LAN API requests. Any client sending a bearer token, including node enrollment and scoped credentials, must use HTTPS on `:8443`, because bearer tokens would otherwise travel in cleartext. Browser login sessions also remain on HTTPS: production session cookies are Secure and are not sent over this listener. The HTTP and HTTPS listeners share the same proxy instance and request limits; this does not make the plaintext listener suitable for credentialed API traffic.
+
+Enable it in `edge.yaml` (replace the example interface and subnet with the actual LAN values):
+
+```yaml
+http_listen_addr: "192.168.1.10:8083"
+http_allowed_cidrs:
+  - "192.168.1.0/24"
+# Optional DNS names accepted by the HTTP Host guard:
+http_allowed_hosts: []
+```
+
+If port 8083 cannot bind, the edge logs the failure and continues serving HTTPS on `:8443`.
+
 Inference carries a random per-request edge identity. Reconnection reuses that identity and complete SSE events already delivered to the client. The core attaches to its live journal or requeues after restart and uses assistant prefill. Partial tool calls after a restart return `edge_tool_resume_unsafe`; both the edge and the core count that error.
 
 Disconnected inference continues. The principal, endpoint, and original body bytes identify a held answer; a retry claims it once. Another identical request then starts new work. Explicit DELETE/cancel behavior remains, and OpenAI requests can use `{"governor":{"cancel":"<workload-id>"}}` or `{"governor":{"cancel":true,"workload_id":"<workload-id>"}}`. The response header `X-VRAM-Workload-ID` supplies that ID. A cancellation must belong to the same authenticated principal.
@@ -71,7 +91,7 @@ No migration was executed against a production database, and no service was depl
 | File:line | Change |
 | --- | --- |
 | [cmd/edge/main.go:10](main.go#L10) | TLS edge binary entry point |
-| [internal/edge/config.go:9](../../internal/edge/config.go#L9) | YAML listener, TLS, socket and hold limits |
+| [internal/edge/config.go:9](../../internal/edge/config.go#L9) | YAML TLS and optional LAN HTTP listener, CIDR/Host allowlists, socket and hold limits |
 | [internal/edge/proxy.go:67](../../internal/edge/proxy.go#L67) | Request replay, retry backoff, SSE delivery tracking and websocket forwarding |
 | [cmd/controller/main.go:382](../../cmd/controller/main.go#L382) | Separate signal handling from backend lifetime and bound worker shutdown |
 | [cmd/controller/core_listener.go:16](../../cmd/controller/core_listener.go#L16) | Unix socket permissions, safe stale socket handling and draining HTTP shutdown |

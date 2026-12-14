@@ -8,17 +8,18 @@ import (
 	"time"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/securedroutes"
 	"vram-governor/internal/store"
 )
 
 func (s *Server) cloudProviderRoutes() {
 	s.mux.HandleFunc("GET /api/v1/admin/cloud-providers", s.handleCloudProviders)
 	s.mux.HandleFunc("GET /api/v1/admin/cloud-providers/{id}", s.handleCloudProviders)
-	s.mux.HandleFunc("PUT /api/v1/admin/cloud-providers/{id}", s.handleCloudProviders)
-	s.mux.HandleFunc("DELETE /api/v1/admin/cloud-providers/{id}", s.handleCloudProviders)
-	s.mux.HandleFunc("POST /api/v1/admin/cloud-providers/{id}/test", s.handleCloudProviderTest)
-	s.mux.HandleFunc("POST /api/v1/admin/cloud-providers/{id}/catalog", s.handleCloudProviderCatalog)
-	s.mux.HandleFunc("POST /api/v1/admin/cloud-providers/{id}/grant", s.handleCloudProviderGrant)
+	s.mux.HandleFunc(securedroutes.PutCloudProvider, s.handleCloudProviders)
+	s.mux.HandleFunc(securedroutes.DeleteCloudProvider, s.handleCloudProviders)
+	s.mux.HandleFunc(securedroutes.TestCloudProvider, s.handleCloudProviderTest)
+	s.mux.HandleFunc(securedroutes.CatalogCloudProvider, s.handleCloudProviderCatalog)
+	s.mux.HandleFunc(securedroutes.GrantCloudProvider, s.handleCloudProviderGrant)
 }
 
 func (s *Server) cloudAdmin(w http.ResponseWriter, r *http.Request) (Principal, bool) {

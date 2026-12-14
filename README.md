@@ -311,6 +311,15 @@ development storage and session behavior available without sending node
 credentials over plaintext WebSockets. Configuring only one TLS file is
 rejected.
 
+The optional plain-HTTP LAN port is for tokenless job use. It allows workload
+submission and reads, batch and artifact access, and OpenAI-compatible requests.
+It returns `426 Upgrade Required` for any `Authorization` header (including an
+empty one), `X-CSRF-Token`, UI or admin session cookies, `/auth/session`, node
+join or enrollment, node-join-code management, and every cloud-provider write.
+Those routes exchange, accept, or change credentials and long-lived secrets;
+job traffic remains available without TLS or authentication friction on the
+configured private LAN. Source CIDR, Host, and same-origin checks still apply.
+
 Generate a credential digest, for example:
 
 ```powershell
@@ -339,6 +348,16 @@ priority and concurrency limits. Requests outside those CIDRs and all node
 authentication (`/ws/node`, enrollment/reporting tokens and command signing)
 remain protected. The edge trusts its own private core-socket peer metadata,
 not caller-supplied `X-Forwarded-For`.
+
+The optional edge HTTP listener (`http_listen_addr`) is restricted to an
+explicit interface IP and private or loopback source CIDRs. That default
+intentionally excludes link-local ranges and `100.64.0.0/10` (including
+Tailscale addresses); configure a separately reviewed network path if clients
+using those ranges need access. Every request, including reads and websocket
+upgrades, must use the listener IP or a configured `http_allowed_hosts` name.
+The plaintext listener accepts tokenless requests only: bearer authorization
+and `/auth/session` require HTTPS. Use the TLS listener for authenticated
+clients.
 
 Browser mutations made through a browser session also require the session's
 `X-CSRF-Token`. Chat and Activity share a scoped UI session; Fleet at

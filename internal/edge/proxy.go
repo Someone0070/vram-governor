@@ -14,15 +14,22 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"os"
+	pathpkg "path"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"vram-governor/internal/securedroutes"
 )
 
 const RequestHeader = "X-VRAM-Edge-Request"
 const DeliveredHeader = "X-VRAM-Edge-Delivered"
 const DrainingHeader = "X-VRAM-Core-Draining"
+const SchemeHeader = "X-VRAM-Edge-Scheme"
+
+type listenerSchemeKey struct{}
 
 // Proxy keeps public connections independent of the core's lifetime.
 type Proxy struct {
@@ -74,11 +81,31 @@ func stripEdge(h http.Header) {
 			delete(h, k)
 		}
 	}
+	// net/http removes headers named by Connection before forwarding. Do not
+	// let an untrusted Connection token nominate the edge's trusted metadata.
+	for _, key := range []string{"Connection", "Proxy-Connection"} {
+		var keep []string
+		for _, value := range h.Values(key) {
+			for _, token := range strings.Split(value, ",") {
+				token = strings.TrimSpace(token)
+				if token != "" && !strings.HasPrefix(strings.ToLower(token), "x-vram-edge-") {
+					keep = append(keep, token)
+				}
+			}
+		}
+		h.Del(key)
+		if len(keep) > 0 {
+			h.Set(key, strings.Join(keep, ", "))
+		}
+	}
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Public callers cannot choose trusted replay identity.
 	stripEdge(r.Header)
+	if scheme, _ := r.Context().Value(listenerSchemeKey{}).(string); scheme != "" {
+		r.Header.Set(SchemeHeader, scheme)
+	}
 	r.Header.Set("X-VRAM-Edge-Remote", r.RemoteAddr)
 	if synchronousJob(r) {
 		p.serveJob(w, r)
@@ -86,8 +113,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !inference(r) {
 		proxy := &httputil.ReverseProxy{
-			ErrorLog:      log.New(io.Discard, "", 0),
-			Director:      func(req *http.Request) { req.URL.Scheme = "http"; req.URL.Host = "core" },
+			ErrorLog: log.New(io.Discard, "", 0),
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(&url.URL{Scheme: "http", Host: "core"})
+				// SetURL also changes the outbound Host header. The controller
+				// uses the public authority for same-origin websocket checks and
+				// for URLs in image responses.
+				pr.Out.Host = pr.In.Host
+				pr.Out.Header.Set(SchemeHeader, r.Header.Get(SchemeHeader))
+				pr.Out.Header.Set("X-VRAM-Edge-Remote", r.Header.Get("X-VRAM-Edge-Remote"))
+			},
 			Transport:     roundTripperFunc(p.forward),
 			FlushInterval: -1,
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -261,6 +296,158 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// HTTPHandler exposes the proxy on the explicitly LAN-scoped plaintext
+// listener. Its network and browser-origin checks run before any core request.
+func (p *Proxy) HTTPHandler() http.Handler {
+	addr, _, _ := net.SplitHostPort(p.cfg.HTTPListenAddr)
+	listenerIP := net.ParseIP(addr)
+	allowed := make([]*net.IPNet, 0, len(p.cfg.HTTPAllowedCIDRs))
+	for _, raw := range p.cfg.HTTPAllowedCIDRs {
+		_, block, err := net.ParseCIDR(raw)
+		if err == nil {
+			allowed = append(allowed, block)
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerHost, _, err := net.SplitHostPort(r.RemoteAddr)
+		peer := net.ParseIP(peerHost)
+		if err != nil || peer == nil || !inCIDRs(peer, allowed) {
+			http.Error(w, "LAN HTTP listener: source is outside the allowed CIDRs", http.StatusForbidden)
+			return
+		}
+		if !allowedHTTPHost(r.Host, listenerIP, p.cfg.HTTPAllowedHosts) {
+			http.Error(w, "LAN HTTP listener: Host is not allowed", http.StatusForbidden)
+			return
+		}
+		if !replayable(r.Method) {
+			if origin := r.Header.Get("Origin"); origin != "" && !originMatchesHost(origin, r.Host) {
+				http.Error(w, "LAN HTTP listener: cross-origin request is not allowed", http.StatusForbidden)
+				return
+			}
+		}
+		_, hasAuthorization := r.Header[http.CanonicalHeaderKey("Authorization")]
+		_, hasCSRFToken := r.Header[http.CanonicalHeaderKey("X-CSRF-Token")]
+		if hasAuthorization || hasCSRFToken || hasSessionCookie(r) || rejectsPlainHTTPPath(r) {
+			http.Error(w, "LAN HTTP listener accepts tokenless requests only; use HTTPS for authentication", http.StatusUpgradeRequired)
+			return
+		}
+		ctx := context.WithValue(r.Context(), listenerSchemeKey{}, "http")
+		p.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func hasSessionCookie(r *http.Request) bool {
+	for _, cookie := range r.Cookies() {
+		if cookie.Name == "vg_ui_session" || cookie.Name == "vg_admin_session" {
+			return true
+		}
+	}
+	return false
+}
+
+var plainHTTPProtectedMux, plainHTTPProtectedPatterns = makePlainHTTPProtectedMux()
+
+func makePlainHTTPProtectedMux() (*http.ServeMux, map[string]struct{}) {
+	mux := http.NewServeMux()
+	patterns := make(map[string]struct{})
+	for _, pattern := range securedroutes.Patterns() {
+		mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
+		patterns[pattern] = struct{}{}
+	}
+	return mux, patterns
+}
+
+// IsPlainHTTPProtectedPath reports whether the same method and path pattern
+// matching used by the core router classifies a request as credential-bearing.
+func IsPlainHTTPProtectedPath(r *http.Request) bool {
+	_, pattern := plainHTTPProtectedMux.Handler(r)
+	_, ok := plainHTTPProtectedPatterns[pattern]
+	if ok && replayable(r.Method) && (pattern == securedroutes.CloudProviderCollection || pattern == securedroutes.CloudProviderSubtree) {
+		return false
+	}
+	return ok
+}
+
+// rejectsPlainHTTPPath blocks protected routes and ambiguous encoded path
+// separators/dot segments beneath protected route prefixes. Other LAN traffic
+// may legitimately use encoded separators and dots in model and workflow IDs.
+func rejectsPlainHTTPPath(r *http.Request) bool {
+	if IsPlainHTTPProtectedPath(r) {
+		return true
+	}
+	if !underPlainHTTPProtectedPrefix(r.URL.Path) {
+		return false
+	}
+	escapedPath := strings.ToLower(r.URL.EscapedPath())
+	for _, encoded := range []string{"%2f", "%5c", "%2e"} {
+		if strings.Contains(escapedPath, encoded) {
+			return true
+		}
+	}
+	for _, segment := range strings.Split(r.URL.Path, "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func underPlainHTTPProtectedPrefix(path string) bool {
+	path = strings.ToLower(pathpkg.Clean(path))
+	for _, route := range securedroutes.Patterns() {
+		fields := strings.Fields(route)
+		pattern := strings.ToLower(fields[len(fields)-1])
+		prefix := pattern
+		if wildcard := strings.IndexByte(prefix, '{'); wildcard >= 0 {
+			prefix = prefix[:wildcard]
+		}
+		prefix = strings.TrimSuffix(prefix, "/") + "/"
+		if path == strings.TrimSuffix(prefix, "/") || strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// TLSHandler marks requests with the client-facing scheme before they reach
+// the controller over the trusted Unix socket.
+func (p *Proxy) TLSHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), listenerSchemeKey{}, "https")
+		p.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func inCIDRs(ip net.IP, blocks []*net.IPNet) bool {
+	for _, block := range blocks {
+		if block.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func allowedHTTPHost(requestHost string, listenerIP net.IP, names []string) bool {
+	host, _, err := net.SplitHostPort(requestHost)
+	if err != nil {
+		host = requestHost
+	}
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil && ip.Equal(listenerIP) {
+		return true
+	}
+	for _, name := range names {
+		if strings.EqualFold(strings.TrimSuffix(host, "."), strings.TrimSuffix(name, ".")) {
+			return true
+		}
+	}
+	return false
+}
+
+func originMatchesHost(origin, requestHost string) bool {
+	parsed, err := url.Parse(origin)
+	return err == nil && parsed.Scheme != "" && parsed.Host != "" && strings.EqualFold(parsed.Host, requestHost)
+}
+
 // serveJob holds synchronous job calls over controller restarts. Large bodies
 // spill to disk so multipart uploads do not occupy hundreds of MiB of RAM.
 func (p *Proxy) serveJob(w http.ResponseWriter, r *http.Request) {
@@ -338,7 +525,8 @@ func (p *Proxy) serveJob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request identity unavailable", 500)
 		return
 	}
-	stripEdge(r.Header)
+	// ServeHTTP already removed caller-supplied edge metadata. Preserve the
+	// listener scheme and remote identity while assigning this path's request ID.
 	r.Header.Set(RequestHeader, hex.EncodeToString(rid[:]))
 	r.Header.Set("X-VRAM-Edge-Remote", r.RemoteAddr)
 	delay := 100 * time.Millisecond
