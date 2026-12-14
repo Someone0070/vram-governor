@@ -713,7 +713,7 @@ def fitted_context(path, device, slots, options, cards, context=None):
     return tuple(cache[key]) if cache[key] else None
 
 
-def context_pool(model, path, placed, base, cards):
+def context_pool(model, path, placed, base, cards, fit_cache_cards=None):
     """Shared context pool for a placed model: (pool_tokens, slots, max_request).
 
     The pool is every byte the model's GPUs have left after its weights and
@@ -736,8 +736,9 @@ def context_pool(model, path, placed, base, cards):
     slots = 8 if weights < 6 * GIB else 4
     names = placed.get("device", cards[0][0] if cards else "").split(",")
     capacities = {name: (total - reserve_mib(name, cards)) << 20 for name, total in cards}
-    if cards:
-        capacities[cards[0][0]] -= mmproj_bytes(path)
+    projector_device = placed.get("mmproj-device", cards[0][0] if cards else "")
+    if projector_device in capacities:
+        capacities[projector_device] -= mmproj_bytes(path)
     margin = GIB // 2 + weights // 50
     layers = int(meta.get(f"{arch}.block_count", 0) or 0)
     gpu_layers = int(placed.get("n-gpu-layers", "99"))
@@ -745,11 +746,11 @@ def context_pool(model, path, placed, base, cards):
         # One device: llama.cpp sizes the pool itself (the estimate below
         # missed per-slot state: a 4B pool sized to 210k tokens with 8 slots
         # made auto-fit move layers to the CPU, 104 -> 38 tok/s).
-        fitted = fitted_context(path, names[0], slots, options, cards)
+        fitted = fitted_context(path, names[0], slots, options, fit_cache_cards or cards)
         if fitted and fitted[1] == -1:
             pool = fitted[0]
             if pool >= trained:
-                bigger = fitted_context(path, names[0], slots, options, cards, context=trained * slots)
+                bigger = fitted_context(path, names[0], slots, options, fit_cache_cards or cards, context=trained * slots)
                 if bigger and bigger[1] == -1:
                     pool = trained * slots
             pool -= pool % 256
@@ -780,6 +781,59 @@ def context_pool(model, path, placed, base, cards):
         pool = 2048
     slots = max(1, min(slots, pool // 2048))
     return pool, slots, min(trained, pool), {}
+
+
+def estimated_role_pool(model, path, placed, base, role, role_cards, fit_cache_cards):
+    """Estimate a pool only when the role's one card has real VRAM headroom."""
+    if len(role_cards) != 1 or not placed.get("device"):
+        return None
+    device, total = role_cards[0]
+    if placed.get("device") != device:
+        return None
+    options = base[model] if base.has_section(model) else {}
+    meta = read_gguf_metadata(path)
+    weights = os.path.getsize(path)
+    projector = mmproj_bytes(path)
+    if projector:
+        placed["mmproj-device"] = device
+    reserve = reserve_mib(device, role_cards)
+    capacity = (total - reserve) << 20
+    margin = GIB // 2 + weights // 50
+    kv_at = lambda tokens: kv_cache_bytes(meta, tokens, options.get("cache-type-k", "f16"), options.get("cache-type-v", "f16"))
+    if weights + margin + projector + kv_at(MIN_CONTEXT) > capacity:
+        return None
+
+    mtp = mtp_settings(meta, weights, options, path)
+    if role != "gpu0" and needs_measured_pool(path, placed, mtp):
+        return None
+    pool, slots, max_request, extra = context_pool(
+        model, path, placed, base, role_cards, fit_cache_cards=fit_cache_cards)
+
+    return pool, slots, max_request, extra
+
+
+def clamp_estimated_pool(path, placed, options, role_cards, pool, slots, max_request):
+    """Reapply reserve bounds after optional MTP settings change the pool."""
+    if len(role_cards) != 1:
+        return None
+    device, total = role_cards[0]
+    meta = read_gguf_metadata(path)
+    weights = os.path.getsize(path)
+    projector = mmproj_bytes(path) if placed.get("mmproj-device") == device else 0
+    room = ((total - reserve_mib(device, role_cards)) << 20) - weights - GIB // 2 - weights // 50 - projector
+    kv_at = lambda tokens: kv_cache_bytes(meta, tokens, options.get("cache-type-k", "f16"), options.get("cache-type-v", "f16"))
+    if room < kv_at(MIN_CONTEXT):
+        return None
+    per_token = max(1, (kv_at(65536) - kv_at(32768)) // 32768)
+    fixed_kv = max(0, kv_at(32768) - per_token * 32768)
+    maximum = max(0, (room - fixed_kv) // per_token)
+    maximum -= maximum % 256
+    pool = min(pool, maximum)
+    if pool < MIN_CONTEXT:
+        return None
+    pool -= pool % 256
+    slots = max(1, min(slots, pool // 2048))
+    return pool, slots, min(max_request, pool)
 
 
 def measured_pool(fits, start, limit, floor=4096, confirmations=1):
@@ -1618,10 +1672,16 @@ def main():
             break
         if allowed is not None and model not in allowed:
             continue
-        placed, note = placement(model, path, base, cards, MIN_CONTEXT)
+        resolved = resolved_roles.get(role, []) if role else []
+        cards_by_name = dict(cards)
+        own_cards = [(name, cards_by_name[name]) for name in resolved if name in cards_by_name] if role else cards
+        placement_cards = own_cards if role and len(own_cards) == 1 else cards
+        placed, note = placement(model, path, base, placement_cards, MIN_CONTEXT)
+        record = None
+        estimate = False
         if role:
             options = base[model] if base.has_section(model) else {}
-            record = load_calibration().get(role_key(role, model, path, cards))
+            record = load_calibration().get(role_key(role, model, path, cards, resolved))
             if record and record.get("skip"):
                 continue  # judged for this route and not worth a copy
             if record:
@@ -1634,11 +1694,24 @@ def main():
                     print(f"{role}: {model} pool {kept} tokens (card VRAM reserve)", file=sys.stderr)
                 placed = sweep_placed(record)
                 note = f"role {role}: calibrated {record['tg1']:.0f} tok/s single, {record['pp']:.0f} tok/s prompt"
-            elif role == "gpu0" and cards and (options.get("embeddings") in ("1", "true", "on") or placed.get("device") == cards[0][0]):
+            elif len(own_cards) == 1 and options.get("embeddings") in ("1", "true", "on"):
+                if role != "gpu0":
+                    continue
                 note += f"; role {role}: not calibrated, estimated"
+                estimate = True
+            elif len(own_cards) == 1 and placed.get("device") == own_cards[0][0]:
+                try:
+                    meta = read_gguf_metadata(path)
+                    mtp = mtp_settings(meta, os.path.getsize(path), options, path)
+                    if role != "gpu0" and needs_measured_pool(path, placed, mtp):
+                        continue
+                    note += f"; role {role}: not calibrated, estimated"
+                    estimate = True
+                except Exception as error:
+                    print(f"{role}: {model} skipped; estimate metadata unavailable ({error})", file=sys.stderr)
+                    continue
             else:
                 continue
-            included.append((model, path))
         swept = None
         try:
             swept = (record if role else load_calibration().get(sweep_key(model, path, cards)))
@@ -1650,20 +1723,37 @@ def main():
                 max_request, extra = min(trained, pool), dict(mtp)
                 mtp_note = "; MTP" if mtp else ""
             else:
-                pool, slots, max_request, extra = context_pool(model, path, placed, base, cards)
-                pool, slots, max_request, extra, mtp_note = with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra)
+                if estimate:
+                    fitted = estimated_role_pool(model, path, placed, base, role, own_cards, cards)
+                    if fitted is None:
+                        print(f"{role}: {model} skipped; estimated pool does not fit card reserve", file=sys.stderr)
+                        continue
+                    pool, slots, max_request, extra = fitted
+                    pool, slots, max_request, extra, mtp_note = with_mtp(model, path, placed, base, own_cards, pool, slots, max_request, extra)
+                    clamped = clamp_estimated_pool(path, placed, options, own_cards, pool, slots, max_request)
+                    if clamped is None:
+                        print(f"{role}: {model} skipped; estimated pool exceeds card reserve", file=sys.stderr)
+                        continue
+                    pool, slots, max_request = clamped
+                else:
+                    pool, slots, max_request, extra = context_pool(model, path, placed, base, cards)
+                    pool, slots, max_request, extra, mtp_note = with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra)
             placed.update({"ctx-size": str(pool), "parallel": str(slots), "kv-unified": "1"})
             placed.update(extra)
-            pools[model] = {"pool_tokens": pool, "slots": slots, "max_request_tokens": max_request,
+            model_pool = {"pool_tokens": pool, "slots": slots, "max_request_tokens": max_request,
                             # the LB never routes image input to a text-only copy
                             "vision": bool(mmproj_path(path))}
             if swept and swept.get("tg1") and swept.get("pp"):
                 # measured speeds: the controller sends work to the copy that
                 # finishes it soonest
-                pools[model].update(decode_tps=round(swept["tg1"], 1), prompt_tps=round(swept["pp"], 1))
+                model_pool.update(decode_tps=round(swept["tg1"], 1), prompt_tps=round(swept["pp"], 1))
             note += f"; pool {pool} tokens, {slots} slots, up to {max_request} per request" + mtp_note
         except Exception as error:
+            if role:
+                print(f"{role}: {model} skipped; context pool failed ({error})", file=sys.stderr)
+                continue
             note += f"; no context pool ({error})"
+            model_pool = None
         if "ctx-size" in placed:
             options = base[model] if base.has_section(model) else {}
             try:
@@ -1681,6 +1771,23 @@ def main():
                     print(f"{model}: prefix calibration error {error}; keeping plain preset", flush=True)
         merged = dict(placed)
         merged.update(sections.pop(model, {}))
+        if estimate:
+            try:
+                final_context = int(merged.get("ctx-size", "0"))
+            except (TypeError, ValueError):
+                final_context = 0
+            if final_context < MIN_CONTEXT or final_context > model_pool["pool_tokens"]:
+                print(f"{role}: {model} skipped; final context exceeds the validated pool", file=sys.stderr)
+                continue
+        if role and ("ctx-size" not in merged or merged.get("device") != ",".join(resolved)):
+            print(f"{role}: {model} skipped; final device does not match resolved role cards", file=sys.stderr)
+            continue
+        if role and merged.get("mmproj-device") and merged["mmproj-device"] not in resolved:
+            print(f"{role}: {model} skipped; final projector device does not match resolved role cards", file=sys.stderr)
+            continue
+        if role:
+            pools[model] = model_pool
+            included.append((model, path))
         # Paused (parked) LB jobs keep their KV here: slot save/restore needs a
         # save path, and /dev/shm keeps it in RAM (owner: "pause and offload").
         if SLOT_SAVE_PATH:
