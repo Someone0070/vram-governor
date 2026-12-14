@@ -77,6 +77,25 @@ class PrefixTests(unittest.TestCase):
                 self.assertNotIn("swa-full", Path(out).read_text())
                 self.assertNotIn("cache-idle-slots", Path(out).read_text())
 
+    def test_non_role_run_publishes_placed_model_pool(self):
+        out = str(Path(self.tmp.name) / "preset.ini")
+        pools_path = str(Path(self.tmp.name) / "pools.json")
+        expected = {"pool_tokens": 12288, "slots": 3, "max_request_tokens": 8192, "vision": False}
+        with patch.multiple(
+            P,
+            BASE=out + ".base",
+            OUT=out,
+            POOLS=pools_path,
+            models=lambda: {"model": self.model},
+            devices=lambda: self.cards,
+            placement=lambda *a: (dict(self.placed), "test placement"),
+            context_pool=lambda *a: (12288, 3, 8192, {}),
+            with_mtp=lambda *a: (12288, 3, 8192, {}, ""),
+        ), patch.dict(os.environ, {"VG_LLAMA_ROLE": ""}), patch.object(sys, "argv", ["placement"]):
+            P.main()
+
+        self.assertEqual(json.loads(Path(pools_path).read_text()), {"model": expected})
+
     def test_mismatched_identity_uses_plain_preset(self):
         self.measure()
         with patch.object(P, "loads_on_gpus", side_effect=AssertionError("cache miss probed")):

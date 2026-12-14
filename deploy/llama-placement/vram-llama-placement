@@ -1818,8 +1818,8 @@ def main():
                 if prefix_calibrate:
                     changed |= prefix_changed(running[model] if running.has_section(model) else {}, {}, options)
                     print(f"{model}: prefix calibration error {error}; keeping plain preset", flush=True)
+        pools[model] = model_pool
         if role:
-            pools[model] = model_pool
             included.append((model, path))
         # Paused (parked) LB jobs keep their KV here: slot save/restore needs a
         # save path, and /dev/shm keeps it in RAM (owner: "pause and offload").
