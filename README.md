@@ -311,6 +311,15 @@ development storage and session behavior available without sending node
 credentials over plaintext WebSockets. Configuring only one TLS file is
 rejected.
 
+The optional plain-HTTP LAN port is for tokenless job use. It allows workload
+submission and reads, batch and artifact access, and OpenAI-compatible requests.
+It returns `426 Upgrade Required` for any `Authorization` header (including an
+empty one), `X-CSRF-Token`, UI or admin session cookies, `/auth/session`, node
+join or enrollment, node-join-code management, and every cloud-provider write.
+Those routes exchange, accept, or change credentials and long-lived secrets;
+job traffic remains available without TLS or authentication friction on the
+configured private LAN. Source CIDR, Host, and same-origin checks still apply.
+
 Generate a credential digest, for example:
 
 ```powershell

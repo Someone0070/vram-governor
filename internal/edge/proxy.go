@@ -325,7 +325,7 @@ func (p *Proxy) HTTPHandler() http.Handler {
 		}
 		_, hasAuthorization := r.Header[http.CanonicalHeaderKey("Authorization")]
 		_, hasCSRFToken := r.Header[http.CanonicalHeaderKey("X-CSRF-Token")]
-		if hasAuthorization || hasCSRFToken || hasSessionCookie(r) || rejectsPlainHTTPPath(r.Method, r.URL.Path) {
+		if hasAuthorization || hasCSRFToken || hasSessionCookie(r) || rejectsPlainHTTPPath(r.Method, r.URL.Path, r.URL.EscapedPath()) {
 			http.Error(w, "LAN HTTP listener accepts tokenless requests only; use HTTPS for authentication", http.StatusUpgradeRequired)
 			return
 		}
@@ -344,28 +344,30 @@ func hasSessionCookie(r *http.Request) bool {
 }
 
 // rejectsPlainHTTPPath covers API routes that carry credentials in a body
-// or return one-time credentials. Normalize before matching so URL spelling
-// cannot bypass the restriction.
-func rejectsPlainHTTPPath(method, requestPath string) bool {
-	p := path.Clean("/" + strings.TrimLeft(strings.ToLower(requestPath), "/"))
-	if p == "/auth/session" ||
-		(method == http.MethodPost && (p == "/api/v1/nodes/join" || p == "/api/v1/nodes/enroll" ||
-			p == "/api/v1/workloads" || p == "/api/v1/workloads/batch" || p == "/api/v1/workloads/preview")) {
-		return true
+// or return long-lived credentials. Check both URL forms because ServeMux
+// matches escaped path segments while handlers receive decoded path values.
+func rejectsPlainHTTPPath(method, requestPath, escapedPath string) bool {
+	paths := []string{cleanRequestPath(requestPath), cleanRequestPath(escapedPath)}
+	for _, p := range paths {
+		if p == "/auth/session" {
+			return true
+		}
+		if method == http.MethodPost && (p == "/api/v1/nodes/join" || p == "/api/v1/nodes/enroll") {
+			return true
+		}
+		if p == "/admin/api/node-join-codes" || strings.HasPrefix(p, "/admin/api/node-join-codes/") {
+			return true
+		}
+		const cloudProviders = "/api/v1/admin/cloud-providers"
+		if !replayable(method) && (p == cloudProviders || strings.HasPrefix(p, cloudProviders+"/")) {
+			return true
+		}
 	}
-	if p == "/admin/api/node-join-codes" || strings.HasPrefix(p, "/admin/api/node-join-codes/") {
-		return true
-	}
-	const cloudProviders = "/api/v1/admin/cloud-providers/"
-	if !strings.HasPrefix(p, cloudProviders) {
-		return false
-	}
-	remainder := strings.TrimPrefix(p, cloudProviders)
-	parts := strings.Split(remainder, "/")
-	if len(parts) == 1 && method == http.MethodPut {
-		return parts[0] != ""
-	}
-	return len(parts) == 2 && method == http.MethodPost && (parts[1] == "test" || parts[1] == "catalog")
+	return false
+}
+
+func cleanRequestPath(requestPath string) string {
+	return path.Clean("/" + strings.TrimLeft(strings.ToLower(requestPath), "/"))
 }
 
 // TLSHandler marks requests with the client-facing scheme before they reach

@@ -229,17 +229,17 @@ func TestHTTPListenerRejectsCredentials(t *testing.T) {
 		{name: "empty authorization header", method: http.MethodGet, path: "/api/v1/health", emptyAuthHeader: true},
 		{name: "CSRF token", method: http.MethodPost, path: "/admin/api/clients", csrf: "csrf-secret"},
 		{name: "session exchange", method: http.MethodPost, path: "/auth/session"},
+		{name: "session endpoint all methods", method: http.MethodGet, path: "/auth/session"},
 		{name: "node join", method: http.MethodPost, path: "/api/v1/nodes/join"},
 		{name: "node enrollment", method: http.MethodPost, path: "/api/v1/nodes/enroll"},
-		{name: "creator workload token", method: http.MethodPost, path: "/api/v1/workloads"},
-		{name: "creator batch token", method: http.MethodPost, path: "/api/v1/workloads/batch"},
-		{name: "creator preview token", method: http.MethodPost, path: "/api/v1/workloads/preview"},
 		{name: "join code creation", method: http.MethodPost, path: "/admin/api/node-join-codes"},
 		{name: "join code listing", method: http.MethodGet, path: "/admin/api/node-join-codes/"},
 		{name: "join code revocation", method: http.MethodPost, path: "/admin/api/node-join-codes/hash/revoke"},
 		{name: "provider update", method: http.MethodPut, path: "/api/v1/admin/cloud-providers/provider"},
 		{name: "provider test", method: http.MethodPost, path: "/api/v1/admin/cloud-providers/provider/test"},
 		{name: "provider catalog", method: http.MethodPost, path: "/api/v1/admin/cloud-providers/provider/catalog"},
+		{name: "provider namespace POST", method: http.MethodPost, path: "/api/v1/admin/cloud-providers"},
+		{name: "provider namespace DELETE", method: http.MethodDelete, path: "/api/v1/admin/cloud-providers/provider"},
 		{name: "normalized node join", method: http.MethodPost, path: "//API//v1/./nodes/../nodes/join/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -272,6 +272,43 @@ func TestHTTPListenerRejectsCredentials(t *testing.T) {
 			p.HTTPHandler().ServeHTTP(w, r)
 			if w.Code != http.StatusUpgradeRequired {
 				t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestHTTPListenerAllowsJobAndOpenAIRequests(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "core.sock")
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer p.Close()
+	public := httptest.NewServer(p.HTTPHandler())
+	defer public.Close()
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/v1/workloads", `{}`},
+		{http.MethodPost, "/api/v1/workloads/batch", `{}`},
+		{http.MethodPost, "/api/v1/workloads/preview", `{}`},
+		{http.MethodGet, "/api/v1/workloads/job-1", ""},
+		{http.MethodGet, "/api/v1/artifacts/job-1", ""},
+		{http.MethodGet, "/api/v1/batches/batch-1", ""},
+		{http.MethodGet, "/v1/models", ""},
+		{http.MethodPost, "/v1/responses", `{"stream":false}`},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, public.URL+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := public.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("status=%d", resp.StatusCode)
 			}
 		})
 	}
@@ -370,6 +407,63 @@ func TestSameOriginWebsocketPassesThroughWithoutOriginBypass(t *testing.T) {
 	_, got, err := c.Read(ctx)
 	if err != nil || string(got) != "same origin" {
 		t.Fatalf("echo=%q err=%v", got, err)
+	}
+}
+
+func TestWebsocketOriginChecksOnBothListeners(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "core.sock")
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		<-r.Context().Done()
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer p.Close()
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+	}{
+		{name: "plain HTTP", handler: p.HTTPHandler()},
+		{name: "TLS", handler: p.TLSHandler()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			public := httptest.NewServer(tc.handler)
+			defer public.Close()
+			wsURL := "ws" + strings.TrimPrefix(public.URL, "http") + "/ws"
+			host := strings.TrimPrefix(public.URL, "http://")
+			for _, originCase := range []struct {
+				name       string
+				origin     string
+				wantStatus int
+			}{
+				{name: "matching origin", origin: "http://" + host, wantStatus: http.StatusSwitchingProtocols},
+				{name: "mismatched origin", origin: "http://attacker.example", wantStatus: http.StatusForbidden},
+			} {
+				t.Run(originCase.name, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+					defer cancel()
+					headers := http.Header{"Origin": []string{originCase.origin}}
+					c, response, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: headers})
+					if err != nil {
+						if response == nil || response.StatusCode != originCase.wantStatus {
+							t.Fatalf("dial error=%v response=%v", err, response)
+						}
+						return
+					}
+					defer c.CloseNow()
+					if originCase.wantStatus != http.StatusSwitchingProtocols {
+						t.Fatalf("mismatched origin upgraded with status=%d", response.StatusCode)
+					}
+					if response.StatusCode != http.StatusSwitchingProtocols {
+						t.Fatalf("status=%d", response.StatusCode)
+					}
+				})
+			}
+		})
 	}
 }
 

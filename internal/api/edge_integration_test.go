@@ -129,6 +129,74 @@ func phaseDelta(w http.ResponseWriter, text string) {
 	w.(http.Flusher).Flush()
 }
 
+func TestPlainHTTPEdgeRejectsEncodedCloudProviderWritesBeforeCoreHandler(t *testing.T) {
+	backing := store.NewMemoryStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &Config{}
+	cfg.Auth.OpenLANAPI = true
+	cfg.Auth.AdminPrivateCIDRs = []string{"127.0.0.0/8"}
+	api := NewServer(cfg, logger, backing, nil, nil)
+	defer api.Close()
+	var coreCalls atomic.Int32
+	coreHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		coreCalls.Add(1)
+		api.SocketHandler().ServeHTTP(w, r)
+	})
+	socket := filepath.Join(os.TempDir(), fmt.Sprintf("vg-edge-%x.sock", time.Now().UnixNano()))
+	defer os.Remove(socket)
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core := httptest.NewUnstartedServer(coreHandler)
+	core.Listener.Close()
+	core.Listener = listener
+	core.Start()
+	defer core.Close()
+	proxy := edge.New(edge.Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer proxy.Close()
+	public := httptest.NewServer(proxy.HTTPHandler())
+	defer public.Close()
+
+	// A real core response confirms that this edge is connected to the API router.
+	read, err := public.Client().Get(public.URL + "/api/v1/admin/cloud-providers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read.Body.Close()
+	if read.StatusCode != http.StatusOK {
+		t.Fatalf("core router health request status=%d", read.StatusCode)
+	}
+	coreCalls.Store(0)
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPut, "/api/v1/admin/cloud-providers/a%2Fb"},
+		{http.MethodPut, "/api/v1/admin/cloud-providers/a%5Cb"},
+		{http.MethodPost, "/api/v1/admin/cloud-providers/a%2Fb/test"},
+		{http.MethodPost, "/api/v1/admin/cloud-providers/a%2Fb/catalog"},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, public.URL+tc.path, strings.NewReader(`{"api_key":"must-not-reach-core"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", "edge-regression")
+			resp, err := public.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusUpgradeRequired {
+				t.Fatalf("encoded path reached core API handler: status=%d", resp.StatusCode)
+			}
+			if calls := coreCalls.Load(); calls != 0 {
+				t.Fatalf("core API handler ran %d times for rejected encoded path", calls)
+			}
+		})
+	}
+}
+
 func TestPhase4aCoreRestartQueuedAndStreaming(t *testing.T) {
 	const answer = "alpha beta gamma delta "
 	backing := store.NewMemoryStore()
