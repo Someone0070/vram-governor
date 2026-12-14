@@ -16,10 +16,11 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"path"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"vram-governor/internal/securedroutes"
 )
 
 const RequestHeader = "X-VRAM-Edge-Request"
@@ -325,7 +326,7 @@ func (p *Proxy) HTTPHandler() http.Handler {
 		}
 		_, hasAuthorization := r.Header[http.CanonicalHeaderKey("Authorization")]
 		_, hasCSRFToken := r.Header[http.CanonicalHeaderKey("X-CSRF-Token")]
-		if hasAuthorization || hasCSRFToken || hasSessionCookie(r) || rejectsPlainHTTPPath(r.Method, r.URL.Path, r.URL.EscapedPath()) {
+		if hasAuthorization || hasCSRFToken || hasSessionCookie(r) || rejectsPlainHTTPPath(r) {
 			http.Error(w, "LAN HTTP listener accepts tokenless requests only; use HTTPS for authentication", http.StatusUpgradeRequired)
 			return
 		}
@@ -343,31 +344,45 @@ func hasSessionCookie(r *http.Request) bool {
 	return false
 }
 
-// rejectsPlainHTTPPath covers API routes that carry credentials in a body
-// or return long-lived credentials. Check both URL forms because ServeMux
-// matches escaped path segments while handlers receive decoded path values.
-func rejectsPlainHTTPPath(method, requestPath, escapedPath string) bool {
-	paths := []string{cleanRequestPath(requestPath), cleanRequestPath(escapedPath)}
-	for _, p := range paths {
-		if p == "/auth/session" {
-			return true
-		}
-		if method == http.MethodPost && (p == "/api/v1/nodes/join" || p == "/api/v1/nodes/enroll") {
-			return true
-		}
-		if p == "/admin/api/node-join-codes" || strings.HasPrefix(p, "/admin/api/node-join-codes/") {
-			return true
-		}
-		const cloudProviders = "/api/v1/admin/cloud-providers"
-		if !replayable(method) && (p == cloudProviders || strings.HasPrefix(p, cloudProviders+"/")) {
+var plainHTTPProtectedMux, plainHTTPProtectedPatterns = makePlainHTTPProtectedMux()
+
+func makePlainHTTPProtectedMux() (*http.ServeMux, map[string]struct{}) {
+	mux := http.NewServeMux()
+	patterns := make(map[string]struct{})
+	for _, pattern := range securedroutes.Patterns() {
+		mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
+		patterns[pattern] = struct{}{}
+	}
+	return mux, patterns
+}
+
+// IsPlainHTTPProtectedPath reports whether the same method and path pattern
+// matching used by the core router classifies a request as credential-bearing.
+func IsPlainHTTPProtectedPath(r *http.Request) bool {
+	_, pattern := plainHTTPProtectedMux.Handler(r)
+	_, ok := plainHTTPProtectedPatterns[pattern]
+	if ok && replayable(r.Method) && (pattern == securedroutes.CloudProviderCollection || pattern == securedroutes.CloudProviderSubtree) {
+		return false
+	}
+	return ok
+}
+
+// rejectsPlainHTTPPath blocks protected routes and ambiguous encoded path
+// separators/dot segments before the plaintext listener forwards anything.
+func rejectsPlainHTTPPath(r *http.Request) bool {
+	escapedPath := r.URL.EscapedPath()
+	lowerEscapedPath := strings.ToLower(escapedPath)
+	for _, encoded := range []string{"%2f", "%5c", "%2e"} {
+		if strings.Contains(lowerEscapedPath, encoded) {
 			return true
 		}
 	}
-	return false
-}
-
-func cleanRequestPath(requestPath string) string {
-	return path.Clean("/" + strings.TrimLeft(strings.ToLower(requestPath), "/"))
+	for _, segment := range strings.Split(r.URL.Path, "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return IsPlainHTTPProtectedPath(r)
 }
 
 // TLSHandler marks requests with the client-facing scheme before they reach

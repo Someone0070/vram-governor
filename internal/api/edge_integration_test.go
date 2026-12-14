@@ -20,6 +20,7 @@ import (
 
 	"vram-governor/internal/domain"
 	"vram-governor/internal/edge"
+	"vram-governor/internal/securedroutes"
 	"vram-governor/internal/store"
 	"vram-governor/internal/workloads"
 )
@@ -171,9 +172,22 @@ func TestPlainHTTPEdgeRejectsEncodedCloudProviderWritesBeforeCoreHandler(t *test
 
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodPut, "/api/v1/admin/cloud-providers/a%2Fb"},
+		{http.MethodPut, "/api/v1/admin/cloud-providers/a%2fb"},
 		{http.MethodPut, "/api/v1/admin/cloud-providers/a%5Cb"},
+		{http.MethodPut, "/api/v1/admin/cloud-providers/a%5cb"},
+		{http.MethodDelete, "/api/v1/admin/cloud-providers/a%2Fb"},
 		{http.MethodPost, "/api/v1/admin/cloud-providers/a%2Fb/test"},
 		{http.MethodPost, "/api/v1/admin/cloud-providers/a%2Fb/catalog"},
+		{http.MethodPost, "/api/v1/admin/cloud-providers/a%2fb/grant"},
+		{http.MethodPost, "/api/v1/admin/cloud%2Dproviders/%2E%2E/test"},
+		{http.MethodPost, "/api/v1/admin/cloud%2dproviders/%2e%2e/test"},
+		{http.MethodPost, "/api/v1/admin/cloud%2dproviders/%2e%2e/catalog"},
+		{http.MethodPut, "/api/v1/admin/cloud%2Dproviders/%2E%2E"},
+		{http.MethodDelete, "/api/v1/admin/cloud%2dproviders/%2e%2e"},
+		{http.MethodPost, "/api/v1/admin/cloud%2Dproviders/%2E%2E/grant"},
+		{http.MethodPost, "/api/v1/admin/cloud%2dproviders/%2e%2e/grant"},
+		{http.MethodPost, "/admin/api/node-join-codes/%2D/%2E%2E/revoke"},
+		{http.MethodPost, "/admin/api/node%2Djoin-codes/%2E%2E/revoke"},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			req, err := http.NewRequest(tc.method, public.URL+tc.path, strings.NewReader(`{"api_key":"must-not-reach-core"}`))
@@ -194,6 +208,30 @@ func TestPlainHTTPEdgeRejectsEncodedCloudProviderWritesBeforeCoreHandler(t *test
 				t.Fatalf("core API handler ran %d times for rejected encoded path", calls)
 			}
 		})
+	}
+}
+
+func TestEdgeProtectedMuxCoversCoreCredentialRoutes(t *testing.T) {
+	backing := store.NewMemoryStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	api := NewServer(&Config{}, logger, backing, nil, nil)
+	defer api.Close()
+	for _, route := range securedroutes.CorePatterns() {
+		fields := strings.Fields(route)
+		method, path := http.MethodGet, fields[0]
+		if len(fields) == 2 {
+			method, path = fields[0], fields[1]
+		}
+		path = strings.ReplaceAll(path, "{id}", "provider")
+		path = strings.ReplaceAll(path, "{code_hash}", "hash")
+		r := httptest.NewRequest(method, "http://controller.example"+path, nil)
+		_, corePattern := api.mux.Handler(r)
+		if corePattern == "" {
+			t.Fatalf("core router did not match credential route %q", route)
+		}
+		if !edge.IsPlainHTTPProtectedPath(r) {
+			t.Errorf("edge protected mux did not match core route %q (core pattern %q)", route, corePattern)
+		}
 	}
 }
 

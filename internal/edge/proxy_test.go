@@ -292,10 +292,21 @@ func TestHTTPListenerAllowsJobAndOpenAIRequests(t *testing.T) {
 		{http.MethodPost, "/api/v1/workloads/batch", `{}`},
 		{http.MethodPost, "/api/v1/workloads/preview", `{}`},
 		{http.MethodGet, "/api/v1/workloads/job-1", ""},
+		{http.MethodGet, "/api/v1/workloads", ""},
+		{http.MethodGet, "/api/v1/workloads/job-1/artifacts", ""},
 		{http.MethodGet, "/api/v1/artifacts/job-1", ""},
+		{http.MethodGet, "/api/v1/artifacts/job-1/content", ""},
 		{http.MethodGet, "/api/v1/batches/batch-1", ""},
 		{http.MethodGet, "/v1/models", ""},
+		{http.MethodPost, "/v1/chat/completions", `{"stream":false}`},
+		{http.MethodPost, "/v1/completions", `{"stream":false}`},
 		{http.MethodPost, "/v1/responses", `{"stream":false}`},
+		{http.MethodPost, "/v1/embeddings", `{}`},
+		{http.MethodPost, "/v1/images/generations", `{}`},
+		{http.MethodPost, "/v1/audio/speech", `{}`},
+		{http.MethodPost, "/v1/audio/transcriptions", `{}`},
+		{http.MethodPost, "/v1/audio/translations", `{}`},
+		{http.MethodPost, "/v1/ocr", `{}`},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			req, err := http.NewRequest(tc.method, public.URL+tc.path, strings.NewReader(tc.body))

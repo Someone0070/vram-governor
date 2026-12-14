@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/securedroutes"
 	"vram-governor/internal/store"
 )
 
@@ -36,18 +37,18 @@ func (s *Server) routes(dashboardFS http.FileSystem) {
 	s.mux.HandleFunc("GET /v1/admin/planner/decisions", s.handlePlannerDecisions)
 	s.mux.HandleFunc("GET /v1/admin/capability/predict", s.handleCapabilityPredict)
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealthz)
-	s.mux.HandleFunc("POST /auth/session", s.handleCreateSession)
+	s.mux.HandleFunc(securedroutes.CreateSession, s.handleCreateSession)
 	s.mux.HandleFunc("GET /auth/whoami", s.handleWhoAmI)
-	s.mux.HandleFunc("DELETE /auth/session", s.handleDeleteSession)
+	s.mux.HandleFunc(securedroutes.DeleteSession, s.handleDeleteSession)
 	s.mux.HandleFunc("/ws/node", s.handleNodeWS)
-	s.mux.HandleFunc("POST /api/v1/nodes/enroll", s.handleEnrollNode)
-	s.mux.HandleFunc("POST /api/v1/nodes/join", s.handleJoinNode)
+	s.mux.HandleFunc(securedroutes.EnrollNode, s.handleEnrollNode)
+	s.mux.HandleFunc(securedroutes.JoinNode, s.handleJoinNode)
 	s.mux.HandleFunc("GET /api/v1/nodes/join/status", s.handleNodeJoinStatus)
 	s.mux.HandleFunc("GET /api/v1/nodes/join/cert", s.handleJoinCertificate)
 	s.mux.HandleFunc("GET /api/v1/nodes/join/assets/{name}", s.handleJoinAsset)
-	s.mux.HandleFunc("POST /admin/api/node-join-codes", s.handleCreateNodeJoinCode)
-	s.mux.HandleFunc("GET /admin/api/node-join-codes", s.handleListNodeJoinCodes)
-	s.mux.HandleFunc("POST /admin/api/node-join-codes/{code_hash}/revoke", s.handleRevokeNodeJoinCode)
+	s.mux.HandleFunc(securedroutes.CreateJoinCode, s.handleCreateNodeJoinCode)
+	s.mux.HandleFunc(securedroutes.ListJoinCodes, s.handleListNodeJoinCodes)
+	s.mux.HandleFunc(securedroutes.RevokeJoinCode, s.handleRevokeNodeJoinCode)
 	s.mux.HandleFunc("GET /node/join.sh", s.handleServeJoinInstaller)
 	s.mux.HandleFunc("GET /admin/api/node-enrollments", s.handleListNodeEnrollments)
 	s.mux.HandleFunc("POST /admin/api/node-enrollments/{node_id}/revoke", s.handleRevokeNodeEnrollment)
