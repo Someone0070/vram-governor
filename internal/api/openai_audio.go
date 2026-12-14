@@ -12,6 +12,7 @@ import (
 
 	"vram-governor/internal/domain"
 	"vram-governor/internal/workflowtpl"
+	"vram-governor/internal/workloads"
 )
 
 const (
@@ -39,13 +40,15 @@ func (s *Server) runWorkflowAndWait(r *http.Request, p Principal, template *work
 	if err := s.prepareRequest(r, p, &req); err != nil {
 		return nil, creatorWorkloadResponse{}, http.StatusForbidden, err
 	}
-	row, _, err := s.workloads.Submit(r.Context(), req)
+	row, err := s.submitEdgeAware(r, req)
 	if err != nil {
 		return nil, creatorWorkloadResponse{}, http.StatusBadRequest, err
 	}
 	row, err = s.workloads.Wait(r.Context(), row.Request.ID)
 	if err != nil {
-		_ = s.workloads.Cancel(context.Background(), req.ID, p.OwnerID, false)
+		if r.Context().Err() != nil && req.EdgeRequestID == "" {
+			_ = s.workloads.CancelWithReason(context.Background(), req.ID, p.OwnerID, false, "HTTP audio client disconnected")
+		}
 		return nil, creatorWorkloadResponse{}, http.StatusServiceUnavailable, err
 	}
 	if row.Status != domain.WorkloadSucceeded {
@@ -168,6 +171,16 @@ func openAISpeechParams(template *workflowtpl.Template, input, requested, instru
 }
 
 func (s *Server) handleOpenAITranscriptions(w http.ResponseWriter, r *http.Request) {
+	s.transcribe(w, r, "transcribe")
+}
+
+// handleOpenAITranslations is /v1/audio/translations: speech in any language
+// to English text, on a workflow with a task parameter (Whisper).
+func (s *Server) handleOpenAITranslations(w http.ResponseWriter, r *http.Request) {
+	s.transcribe(w, r, "translate")
+}
+
+func (s *Server) transcribe(w http.ResponseWriter, r *http.Request, task string) {
 	if s.workloadsUnavailable(w) {
 		return
 	}
@@ -180,7 +193,14 @@ func (s *Server) handleOpenAITranscriptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxTranscriptionUpload+(1<<20))
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	release, ok := acquireUploadParse(r.Context())
+	if !ok {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "client went away while waiting to upload", "server_error")
+		return
+	}
+	parseErr := r.ParseMultipartForm(uploadMemory)
+	release() // the file is on disk now; the job wait below needs no slot
+	if err := parseErr; err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "expected multipart/form-data with a file of at most 25 MB", "invalid_request_error")
 		return
 	}
@@ -188,14 +208,27 @@ func (s *Server) handleOpenAITranscriptions(w http.ResponseWriter, r *http.Reque
 	if responseFormat == "" {
 		responseFormat = "json"
 	}
-	if responseFormat != "json" && responseFormat != "text" && responseFormat != "verbose_json" {
-		writeOpenAIError(w, http.StatusBadRequest, "response_format must be json, verbose_json or text", "invalid_request_error")
+	switch responseFormat {
+	case "json", "text", "verbose_json", "srt", "vtt":
+	default:
+		writeOpenAIError(w, http.StatusBadRequest, "response_format must be json, verbose_json, text, srt or vtt", "invalid_request_error")
 		return
 	}
-	template, err := s.audioWorkflow(r.FormValue("model"), defaultTranscribeWorkflow, "audio.transcribe")
-	if err != nil {
-		writeOpenAIError(w, http.StatusNotFound, err.Error(), "invalid_request_error")
+	// A rig's speech server runs the model directly; ComfyUI workflows are
+	// the fallback (and the only route for Qwen2.5-Omni).
+	viaSpeech := s.speechTargetServes(p, speechModel(r.FormValue("model")))
+	var template *workflowtpl.Template
+	if !viaSpeech && (responseFormat == "srt" || responseFormat == "vtt") {
+		writeOpenAIError(w, http.StatusBadRequest, "subtitles need timestamps, which "+r.FormValue("model")+" does not give; use whisper-1, parakeet-tdt-0.6b-v3 or cohere-transcribe", "invalid_request_error")
 		return
+	}
+	if !viaSpeech {
+		var err error
+		template, err = s.audioWorkflow(r.FormValue("model"), defaultTranscribeWorkflow, "audio.transcribe")
+		if err != nil {
+			writeOpenAIError(w, http.StatusNotFound, err.Error(), "invalid_request_error")
+			return
+		}
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -212,16 +245,34 @@ func (s *Server) handleOpenAITranscriptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	artifact, err := s.artifacts.Put(r.Context(), p.OwnerID, "", filepath.Base(header.Filename), strings.SplitN(mediaType, ";", 2)[0], file)
+	dropUploadTemp(r, file)
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "store upload: "+err.Error(), "server_error")
 		return
 	}
+	if viaSpeech {
+		out, status, err := s.runSpeech(r, p, workloads.SpeechRequest{Operation: task, Model: speechModel(r.FormValue("model")), Artifact: artifact.ID, Filename: filepath.Base(header.Filename), Language: strings.TrimSpace(r.FormValue("language")), Prompt: strings.TrimSpace(r.FormValue("prompt"))})
+		if err != nil {
+			writeOpenAIError(w, status, err.Error(), "server_error")
+			return
+		}
+		writeTranscription(w, out, responseFormat, task)
+		return
+	}
+	if task == "translate" && !template.HasParam("task") {
+		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("model %q cannot translate; use whisper-1", template.ID), "invalid_request_error")
+		return
+	}
+	// Only what the workflow takes: Parakeet detects the language itself.
 	params := map[string]any{"audio": artifact.ID}
-	if language := strings.TrimSpace(r.FormValue("language")); language != "" {
+	if language := strings.TrimSpace(r.FormValue("language")); language != "" && template.HasParam("language") {
 		params["language"] = language
 	}
-	if prompt := strings.TrimSpace(r.FormValue("prompt")); prompt != "" {
+	if prompt := strings.TrimSpace(r.FormValue("prompt")); prompt != "" && template.HasParam("context") {
 		params["context"] = prompt
+	}
+	if template.HasParam("task") {
+		params["task"] = task
 	}
 	_, response, status, err := s.runWorkflowAndWait(r, p, template, params, "")
 	if err != nil {
@@ -240,4 +291,35 @@ func (s *Server) handleOpenAITranscriptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"text": strings.TrimSpace(string(text))})
+}
+
+// Uploads are parsed one bounded batch at a time with little of each file in
+// memory (the rest spills to a temp file). After a restart the edge resends
+// every held transcription at once; ~300 parsed with 8 MB in memory each
+// pushed the controller past its 2.56 GB cap, it was OOM-killed, the edge
+// resent them all again: 2,800 restarts in 6.5 h (2026-11-24/25).
+const (
+	uploadMemory       = 256 << 10
+	uploadParsesAtOnce = 16
+)
+
+var uploadParses = make(chan struct{}, uploadParsesAtOnce)
+
+// dropUploadTemp deletes the request's spilled upload once it is stored as
+// an artifact: the handler then waits for the job, and ~640 held
+// transcriptions kept 5 GB of copies in the controller's temp dir.
+func dropUploadTemp(r *http.Request, file io.Closer) {
+	_ = file.Close()
+	if r.MultipartForm != nil {
+		_ = r.MultipartForm.RemoveAll()
+	}
+}
+
+func acquireUploadParse(ctx context.Context) (func(), bool) {
+	select {
+	case uploadParses <- struct{}{}:
+		return func() { <-uploadParses }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }

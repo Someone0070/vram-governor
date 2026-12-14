@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Run one editable calibration job while safely cycling its affected routers."""
+try:
+    import fcntl
+except ImportError:  # test hosts may be Windows; deployed nodes are Linux
+    fcntl = None
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+STATE = os.environ.get("QUICKCAL_PROGRESS_FILE", "/run/vram-governor/calibration.json")
+RUN_DIR = os.environ.get("CALRUN_DIR", "/var/lib/vram-governor/calibration-runs")
+LOCK = os.path.join(RUN_DIR, "active.lock")
+PID = os.path.join(RUN_DIR, "active.pid")
+ACTIVE_RUN = os.path.join(RUN_DIR, "active.run_id")
+QUICKCAL = os.environ.get("QUICKCAL", "/usr/local/sbin/vram-llama-quickcal")
+AGENT_CONFIG = os.environ.get("CALRUN_AGENT_CONFIG", "/etc/vram-governor/node-agent.yaml")
+
+
+def parse_job(path):
+    with open(path, encoding="utf-8") as stream:
+        job = json.load(stream)
+    required = ("run_id", "accelerator_ids", "models", "prompt_tokens", "output_tokens", "slots", "speckv", "kv_types", "draft", "budget_seconds", "apply")
+    if not isinstance(job, dict) or any(key not in job for key in required):
+        raise ValueError("job is missing required fields")
+    if not isinstance(job["run_id"], str) or not job["run_id"] or any(c in job["run_id"] for c in "/\\\0"):
+        raise ValueError("unsafe run_id")
+    for key, limit in (("accelerator_ids", 32), ("models", 8), ("prompt_tokens", 16), ("slots", 32), ("kv_types", 14)):
+        values = job[key]
+        if not isinstance(values, list) or (key != "slots" and not values) or len(values) > limit:
+            raise ValueError("invalid " + key)
+    for key in ("accelerator_ids", "models", "kv_types"):
+        values = job[key]
+        if any(not isinstance(value, str) or not value.strip() for value in values) or len(set(values)) != len(values):
+            raise ValueError("invalid " + key)
+    if any(isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 131072 for value in job["prompt_tokens"]):
+        raise ValueError("invalid prompt_tokens")
+    if any(isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 128 for value in job["slots"]):
+        raise ValueError("invalid slots")
+    if any(value not in {"f16", "bf16", "q8_0", "q4_0", "q5_0", "q4_1", "q5_1"} for value in job["kv_types"]):
+        raise ValueError("invalid kv_types")
+    if isinstance(job["output_tokens"], bool) or not isinstance(job["output_tokens"], int) or not 1 <= job["output_tokens"] <= 32768:
+        raise ValueError("invalid output_tokens")
+    if isinstance(job["budget_seconds"], bool) or not isinstance(job["budget_seconds"], int) or not 1 <= job["budget_seconds"] <= 14400:
+        raise ValueError("invalid budget_seconds")
+    for key in ("speckv", "draft", "apply"):
+        if not isinstance(job[key], bool):
+            raise ValueError("invalid " + key)
+    return job
+
+
+def lock_exclusive(lock, nonblocking=False):
+    if fcntl is None:
+        return
+    flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+    fcntl.flock(lock, flags)
+
+
+def router_units(job):
+    try:
+        import yaml
+        with open(AGENT_CONFIG, encoding="utf-8") as stream:
+            config = yaml.safe_load(stream) or {}
+    except (OSError, ImportError, ValueError) as error:
+        raise RuntimeError("cannot read configured router map: " + str(error))
+    card_key = lambda value: str(value).rsplit("-", 1)[-1]
+    selected = {card_key(value) for value in job["accelerator_ids"]}
+    units = []
+    for server in (config.get("llamacpp") or {}).get("servers", []):
+        cards = {card_key(value) for value in server.get("accelerator_ids", [])}
+        if not cards:
+            indexes = [server.get("accelerator_index", 0)] + server.get("companion_accelerator_indexes", [])
+            cards = {"gpu%d" % index for index in indexes}
+        unit = server.get("journal_unit")
+        if unit and cards.intersection(selected):
+            units.append(unit)
+    if not units:
+        raise RuntimeError("no configured router uses the selected accelerators")
+    return sorted(set(units))
+
+
+def reject_reserved_cards(job, path=None):
+    path = path or os.environ.get("VRAM_CARD_RESERVATIONS_FILE", "/var/lib/vram-governor/card-reservations.json")
+    existed = os.path.exists(path) or os.path.exists(path + ".previous")
+    reservations = {}
+    loaded = False
+    for candidate in (path, path + ".previous"):
+        try:
+            with open(candidate, encoding="utf-8") as stream:
+                doc = json.load(stream)
+            if isinstance(doc.get("cards"), dict):
+                reservations = doc["cards"]
+                loaded = True
+                break
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError):
+            continue
+    if not loaded and existed:
+        raise RuntimeError("calibration refused: card reservation state exists but cannot be read")
+    for accelerator in job["accelerator_ids"]:
+        key = str(accelerator).rsplit("-", 1)[-1]
+        owner = str(reservations.get(key, "none")).strip().lower()
+        if owner not in ("", "none", "llm"):
+            raise RuntimeError(f"calibration refused: {key} is reserved for {owner}")
+
+
+def write_state(job, state, summary=None, error=None):
+    os.makedirs(RUN_DIR, exist_ok=True)
+    body = {"run_id": job["run_id"], "state": state, "summary": summary or []}
+    if error:
+        body["error"] = str(error)[:512]
+    path = os.path.join(os.path.dirname(STATE) or ".", "calibration-run-" + job["run_id"] + ".json")
+    temp = path + ".tmp"
+    with open(temp, "w", encoding="utf-8") as stream:
+        json.dump(body, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, path)
+
+
+def wait_for_routers_idle(job, units):
+    """Wait within the run budget until selected routers have no processing slots."""
+    try:
+        import yaml
+        with open(AGENT_CONFIG, encoding="utf-8") as stream:
+            config = yaml.safe_load(stream) or {}
+    except (OSError, ImportError, ValueError) as error:
+        raise RuntimeError("cannot read router endpoints: " + str(error))
+    servers = (config.get("llamacpp") or {}).get("servers", [])
+    endpoints = {server.get("journal_unit"): server.get("endpoint") for server in servers}
+    selected = [(unit, endpoints.get(unit)) for unit in units]
+    if any(not endpoint for _, endpoint in selected):
+        raise RuntimeError("selected router endpoint is missing; cannot drain safely")
+    deadline = time.monotonic() + job["budget_seconds"]
+    while True:
+        idle = True
+        for _, endpoint in selected:
+            try:
+                with urllib.request.urlopen(endpoint.rstrip("/") + "/slots", timeout=2) as response:
+                    slots = json.loads(response.read(1024 * 1024))
+                if not isinstance(slots, list) or any(not isinstance(slot, dict) for slot in slots):
+                    raise RuntimeError("invalid /slots response")
+                if any(slot.get("is_processing") for slot in slots):
+                    idle = False
+            except Exception as error:
+                raise RuntimeError("cannot inspect router slots before drain: " + str(error))
+        if idle:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("router drain exceeded calibration budget")
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+
+def run_job(job_path):
+    job = parse_job(job_path)
+    reject_reserved_cards(job)
+    os.makedirs(RUN_DIR, exist_ok=True)
+    lock = open(LOCK, "a+")
+    try:
+        lock_exclusive(lock, nonblocking=True)
+    except BlockingIOError:
+        raise RuntimeError("a calibration run is already active")
+    with open(PID, "w", encoding="ascii") as stream:
+        stream.write(str(os.getpid()))
+    with open(ACTIVE_RUN, "w", encoding="utf-8") as stream:
+        stream.write(job["run_id"])
+    units = router_units(job)
+    stopped = []
+    child = None
+    cancelled = [False]
+    def stop(signum, frame):
+        cancelled[0] = True
+        if child and child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    signal.signal(signal.SIGTERM, stop)
+    result_state, error = "failed", None
+    try:
+        wait_for_routers_idle(job, units)
+        for unit in units:
+            subprocess.run(["systemctl", "stop", unit], check=True)
+            stopped.append(unit)
+        env = os.environ.copy()
+        env.update({"QUICKCAL_JOB": os.path.abspath(job_path), "QUICKCAL_TRIGGER": "admin",
+                    "QUICKCAL_BUDGET_SECONDS": str(job["budget_seconds"])})
+        child = subprocess.Popen([QUICKCAL], env=env, start_new_session=True)
+        code = child.wait()
+        if cancelled[0]:
+            result_state = "cancelled"
+        elif code == 0:
+            result_state = "succeeded"
+        else:
+            error = "quickcal exited with status %d" % code
+    except BaseException as exc:
+        error = str(exc)
+        result_state = "cancelled" if cancelled[0] else "failed"
+    finally:
+        for unit in reversed(stopped):
+            subprocess.run(["systemctl", "start", unit], check=False)
+        try:
+            with open(STATE, encoding="utf-8") as stream:
+                progress = json.load(stream)
+            summary = progress.get("models", [])
+        except (OSError, ValueError):
+            summary = []
+        write_state(job, result_state, summary, error)
+        try:
+            os.unlink(PID)
+        except OSError:
+            pass
+        try:
+            os.unlink(ACTIVE_RUN)
+        except OSError:
+            pass
+        lock.close()
+
+
+def start(job_path):
+    job = parse_job(job_path)
+    reject_reserved_cards(job)
+    os.makedirs(RUN_DIR, exist_ok=True)
+    probe = open(LOCK, "a+")
+    try:
+        lock_exclusive(probe, nonblocking=True)
+    except BlockingIOError:
+        raise RuntimeError("a calibration run is already active")
+    if fcntl is not None:
+        fcntl.flock(probe, fcntl.LOCK_UN)
+    subprocess.Popen(["setsid", sys.executable, os.path.abspath(__file__), "run", job_path],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True)
+    print(json.dumps({"run_id": job["run_id"], "state": "starting"}))
+
+
+def cancel(run_id):
+    lock = open(LOCK, "a+")
+    try:
+        lock_exclusive(lock, nonblocking=True)
+    except BlockingIOError:
+        lock.close()
+    else:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+        raise RuntimeError("no calibration run is active")
+    with open(ACTIVE_RUN, encoding="utf-8") as stream:
+        if stream.read().strip() != run_id:
+            raise RuntimeError("run_id does not match active run")
+    with open(PID, encoding="ascii") as stream:
+        pid = int(stream.read().strip())
+    os.kill(pid, signal.SIGTERM)
+    print(json.dumps({"run_id": run_id, "state": "cancelling"}))
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in ("start", "run", "cancel"):
+        print("usage: vram-llama-calrun start JOB | run JOB | cancel RUN_ID", file=sys.stderr)
+        return 2
+    try:
+        if sys.argv[1] == "start": start(sys.argv[2])
+        elif sys.argv[1] == "run": run_job(sys.argv[2])
+        else: cancel(sys.argv[2])
+    except Exception as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

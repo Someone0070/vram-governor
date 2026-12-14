@@ -1,319 +1,210 @@
-import React, { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, Login, Status, usePoll } from "./common";
-import { observedResidentModels } from "./modelVisibility";
-import { recoverRuntimeTransition, requestRuntimeTransition, retireSettledRequestKeys, type RuntimeControlTier } from "./runtimeControls";
+import { IncidentDesk, ResidencyRow, TargetPolicyCard, TransitionRow } from "./controls";
+import { cardServes, cardUsesOf, clock, emptyOverview, gb, gpuChip, gpuName, kTokens, median, nodeTargets, normalizeNodes, routeName, sum, targetGPUs, tps, waitingStatuses, when } from "./helpers";
+import { describeJob, interrupted, JobTable, plainBlocker, typicalByModel } from "./jobs";
+import { CalibrationActivity, type ActiveCalibrations } from "./calibration";
+import { gpuColors, RigPage, rigLiveTPS, rigState, rigTabs, type RigTab } from "./rig";
+import type { CloudProvider, FleetNode, Integrations, NodeEnrollment, Overview, SmartPlug, Target, Workload } from "./types";
+import { PowerChip } from "./power";
+import { FleetPage } from "./fleet";
+import { ClientsPage } from "./clients";
+import { AddRigCard } from "./setup";
+import { CloudProviderBox, CloudProvidersCard } from "./cloudProviders";
 import "./residency.css";
+import "./console.css";
 
-type RuntimeCapabilities = Record<string, boolean>;
-type Accelerator = {
-  id:string; node_id:string; vendor:string; model:string; driver?:string;memory_kind?:string;
-  vram_used_mb:number; vram_total_mb:number; vram_free_mb:number;
-  utilization_pct:number; temperature_c:number; runtime_capabilities?:RuntimeCapabilities;
-  power_draw_w?:number;power_limit_w?:number;fan_speed_pct?:number;graphics_clock_mhz?:number;memory_clock_mhz?:number;pcie_generation?:number;pcie_width?:number;performance_state?:string;
-};
-type SystemTelemetry = {hostname?:string;os?:string;kernel?:string;architecture?:string;cpu_model?:string;cpu_logical?:number;cpu_utilization_pct?:number;load_1?:number;load_5?:number;load_15?:number;ram_total_mb?:number;ram_used_mb?:number;ram_available_mb?:number;swap_total_mb?:number;swap_used_mb?:number;root_disk_total_mb?:number;root_disk_used_mb?:number;root_disk_free_mb?:number;network_addresses?:string[];network_rx_bytes_per_second?:number;network_tx_bytes_per_second?:number;uptime_seconds?:number;sampled_at?:string};
-type LogEntry = {timestamp:string;level:string;message:string;attributes?:Record<string,unknown>};
-type FleetNode = {
-  id:string; name:string; location_class:"local"|"remote"; priority_tier:string; scheduling_state:string;
-  desired:{scheduling_enabled:boolean;power:string;desired_pool?:string;auto_reconcile:boolean;power_control_mode:string};
-  observed:{connectivity:string;lifecycle:string;power:string;ready?:boolean;last_heartbeat?:string;last_seen_at?:string;agent_version?:string;system?:SystemTelemetry;agent_logs?:LogEntry[]};
-  accelerators:Accelerator[]; registered_at:string; updated_at:string;
-};
-type Target = {
-  id:string;adapter:string;endpoint?:string;accelerator_id?:string;models?:string[];resident_models?:string[];cloud:boolean;
-  enabled:boolean;quarantined:boolean;context_limit?:number;slots:number;active?:number;capacity_source?:string;
-  capacity_verified:boolean;supports_model_lifecycle:boolean;supports_accelerator_reclaim?:boolean;supports_runtime_profile_switch?:boolean;sharing_enabled:boolean;guarded_exploration:boolean;
-  standalone_vram_mb?:number;standalone_vram_source?:string;standalone_vram_verified?:boolean;accelerator_vram_mb?:number;vram_reserve_mb?:number;predicted_slowdown?:number;
-  max_slowdown?:number;safety_critical?:boolean;circuit_state?:string;circuit_open_until?:string;circuit_failures?:number;queue_running?:number;queue_pending?:number;
-  runtime_profiles?:{id:string;context_limit:number;slots:number}[];active_runtime_profile?:string;
-  model_pools?:Record<string,ModelPool>;comfy_ui?:boolean;
-};
-// Per-model shared context pool (llama.cpp unified KV): requests draw tokens
-// from pool_tokens, at most max_request_tokens each, up to slots at once.
-type ModelPool = {pool_tokens:number;slots:number;max_request_tokens:number};
-type ExecutionPerformance = {duration_ms?:number;ttft_ms?:number;prompt_tokens?:number;completion_tokens?:number;total_tokens?:number;prompt_tps?:number;decode_tps?:number;total_tps?:number;source?:string};
-type Workload = {
-  request:{id:string;owner_id:string;plane:string;adapter:string;workload_type:string;priority:number;qos?:string;disruption?:string;created_at:string;bounds?:{context_tokens?:number;max_output?:number;frames?:number;width?:number;height?:number;steps?:number}};
-  status:string;progress?:number;progress_stage?:string;progress_current?:number;progress_total?:number;error?:string;
-  decision?:{blocker?:string;target_id?:string;accelerator_id?:string;estimated_start?:string;estimated_end?:string;confidence?:number};
-  plan?:{target_id:string;accelerator_id?:string;model?:string;target_context_limit?:number;target_slots?:number};
-  execution?:{external_id?:string;started_at:string;performance?:ExecutionPerformance};
-  created_at:string;started_at?:string;updated_at:string;finished_at?:string;execution_attempts?:number;actual_cost_cents?:number;
-};
-type Residency = {id:string;target_id:string;accelerator_id?:string;model:string;desired_tier:string;observed_tier:string;policy:string;use_count:number;last_used_at?:string;last_error?:string;warm_ram_supported:boolean};
-type ResidencyTransition = {id:string;idempotency_key:string;target_id:string;accelerator_id?:string;model:string;from_tier:string;to_tier:string;reason:string;status:"planned"|"running"|"succeeded"|"failed";error?:string;created_at:string;started_at?:string;finished_at?:string};
-type AuditEvent = {id:string;type:string;severity:string;timestamp:string;workload_id?:string;actor_id?:string;payload?:unknown};
-type Incident = {id:string;severity:string;confidence:number;summary:string;evidence_refs?:string[];status:string;proposal?:unknown;analysis_workload_id?:string;actual_provider?:string;actual_model?:string;updated_at:string};
-type Readiness = {mode:string;state_backend:string;artifact_backend:string;release_gate:string;checks:{id:string;label:string;status:"ready"|"partial"|"missing"|"off";detail:string}[]};
-type Integrations = {integrations:{id:string;label:string;enabled:boolean;ready:boolean;detail:string;secret_bindings?:Record<string,boolean>;allowed?:string[]}[];residency:{enabled:boolean;idle_unload_seconds:number;min_residency_seconds:number;quiet_hours_start?:string;quiet_hours_end?:string};restart_required_fields:string[]};
-type Overview = {
-  readiness?:Readiness;nodes:FleetNode[];targets:Target[];workloads:Workload[];events:AuditEvent[];
-  model_residencies:Residency[];residency_transitions:ResidencyTransition[];
-  budget_reservations:{workload_id:string;reserved_cents:number;actual_cents:number;status:string}[];
-  scheduler_learning_samples:{id:number;accelerator_id:string;workload_class:string;outcome:string;created_at:string}[];
-  interference_profiles:{key:string;accelerator_id:string;runtime_version:string;workload_classes:string[];p95_vram_mb:number;p95_duration_ms:number;predicted_slowdown:number;samples:number;successes:number;rollbacks:number;confidence:number;version:number}[];
-  performance_profiles:{id:string;hardware:{gpu_model:string;vram_total_mb:number;host_cpu?:string;host_ram_mb?:number;pcie_info?:string};runtime_name:string;runtime_version:string;model_artifact_id:string;context_profile:number;concurrency:number;prefill:{context_tokens?:number;tok_per_sec:number}[];decode:{concurrency?:number;tok_per_sec:number}[];measured_at:string;sample_count:number;notes?:string[]}[];
-  transition_plans:{id:string;workload_id:string;victim_workload_id?:string;reason:string;status:string;error?:string;created_at:string}[];
-  node_commands:{id:string;node_id:string;command:string;args?:Record<string,unknown>;issued_by:string;status:string;created_at:string;completed_at?:string;result?:unknown;error?:string}[];
-  incidents:Incident[];incident_counts?:{total:number;unresolved?:number};notifications:{id:string;event_type:string;attempts:number;last_error?:string;delivered_at?:string}[];
-};
-type TelemetrySnapshot = {timestamp:string;system:SystemTelemetry;accelerators:Accelerator[]};
-type TelemetryHistory = {node_id:string;range_minutes:number;samples:TelemetrySnapshot[]};
-type SmartPlug = {node_id:string;configured:boolean;control_enabled:boolean;reachable:boolean;power:string;voltage_v?:number;current_a?:number;active_power_w?:number;apparent_power_va?:number;reactive_power_var?:number;power_factor?:number;energy_today_kwh?:number;energy_yesterday_kwh?:number;energy_total_kwh?:number;observed_at?:string;error?:string};
-type NodeEnrollment = {node_id:string;node_name:string;status:"active"|"revoked";created_at:string;updated_at:string};
-
-const emptyOverview:Overview={nodes:[],targets:[],workloads:[],events:[],model_residencies:[],residency_transitions:[],budget_reservations:[],scheduler_learning_samples:[],interference_profiles:[],performance_profiles:[],transition_plans:[],node_commands:[],incidents:[],notifications:[]};
-const topTabs=["Overview","Machines","Jobs","Scheduler","Models"] as const;
-type TopTab=typeof topTabs[number];
-const activeStatuses=new Set(["queued","waiting","admitted","starting","running","cancel_requested","yielding","checkpointing"]);
-const terminalStatuses=new Set(["succeeded","failed","cancelled"]);
-
-const gb=(mb:number)=>`${(mb/1024).toFixed(mb>=10240?0:1)} GB`;
-const rate=(bytes?:number)=>bytes===undefined?"not reported":bytes>=1e9?`${(bytes/1e9).toFixed(2)} GB/s`:bytes>=1e6?`${(bytes/1e6).toFixed(1)} MB/s`:bytes>=1e3?`${(bytes/1e3).toFixed(1)} KB/s`:`${Math.round(bytes)} B/s`;
-const duration=(seconds?:number)=>seconds===undefined?"not reported":seconds>=86400?`${Math.floor(seconds/86400)}d ${Math.floor(seconds%86400/3600)}h`:seconds>=3600?`${Math.floor(seconds/3600)}h ${Math.floor(seconds%3600/60)}m`:`${Math.floor(seconds/60)}m`;
-const kTokens=(n:number)=>`${Math.round(n/1024)}K`;
-const poolText=(pool:ModelPool)=>`${kTokens(pool.pool_tokens)} pool · ${pool.slots} slots`;
-const maxRequest=(target:Target)=>{const pools=Object.values(target.model_pools||{});return pools.length?Math.max(...pools.map(pool=>pool.max_request_tokens)):0};
-const shortId=(id:string)=>id.length>20?`${id.slice(0,10)}…${id.slice(-6)}`:id;
-const when=(value?:string)=>value?new Date(value).toLocaleString():"—";
-const pct=(job:Workload)=>Math.max(0,Math.min(100,job.progress_total?Math.round((job.progress_current||0)/job.progress_total*100):Math.round((job.progress||0)*100)));
-const nodeTargets=(node:FleetNode,targets:Target[])=>targets.filter(target=>node.accelerators.some(gpu=>gpu.id===target.accelerator_id));
-const nodeJobs=(node:FleetNode,jobs:Workload[])=>jobs.filter(job=>node.accelerators.some(gpu=>gpu.id===(job.plan?.accelerator_id||job.decision?.accelerator_id)));
-function machineState(node:FleetNode,jobs:Workload[]){
-  if(["lost","offline"].includes(node.observed.connectivity))return "OFFLINE";
-  if(node.scheduling_state==="draining")return "DRAINING";
-  if(node.scheduling_state==="disabled")return "DISABLED";
-  if(nodeJobs(node,jobs).some(job=>activeStatuses.has(job.status)))return "BUSY";
-  return node.observed.ready?"READY":"ONLINE";
+type Route = {view:"farm"|"fleet"|"jobs"|"clients"|"models"|"settings"}|{view:"rig";id:string;tab:RigTab};
+function parseRoute(hash:string):Route{
+  const [view,id,tab]=hash.replace(/^#\/?/,"").split("/");
+  if(view==="rig"&&id)return {view:"rig",id,tab:(rigTabs.some(([k])=>k===tab)?tab:"stats") as RigTab};
+  if(view==="fleet"||view==="jobs"||view==="clients"||view==="models"||view==="settings")return {view};
+  return {view:"farm"};
 }
-function currentAssignment(node:FleetNode,targets:Target[],jobs:Workload[]){
-  const active=nodeJobs(node,jobs).filter(job=>activeStatuses.has(job.status));
-  if(active.length)return `${active.length} active · ${[...new Set(active.map(job=>job.plan?.model||job.request.workload_type))].join(", ")}`;
-  const resident=[...new Set(nodeTargets(node,targets).flatMap(target=>target.resident_models||[]))];
-  return resident.length?`${resident.length} resident · ${resident.slice(0,2).join(", ")}`:"No active assignment";
+function useRoute():[Route,(hash:string)=>void]{
+  const [route,setRoute]=useState(()=>parseRoute(location.hash));
+  useEffect(()=>{const on=()=>setRoute(parseRoute(location.hash));addEventListener("hashchange",on);return()=>removeEventListener("hashchange",on)},[]);
+  return [route,(hash:string)=>{if(location.hash!==hash){location.hash=hash;scrollTo(0,0)}else setRoute(parseRoute(hash))}];
 }
+function useNow(interval=1000){const [now,setNow]=useState(Date.now());useEffect(()=>{const id=setInterval(()=>setNow(Date.now()),interval);return()=>clearInterval(id)},[interval]);return now}
 
-function StatCard({label,value,subtext,tone}:{label:string;value:string;subtext?:string;tone?:string}){return <article className={`vg-stat ${tone||""}`}><small>{label}</small><strong>{value}</strong>{subtext&&<span>{subtext}</span>}</article>}
-function Metric({label,value,subtext}:{label:string;value:string;subtext?:string}){return <div className="vg-metric"><small>{label}</small><strong>{value}</strong>{subtext&&<span>{subtext}</span>}</div>}
-function Empty({children}:{children:ReactNode}){return <div className="vg-empty">{children}</div>}
-function Panel({title,kicker,action,children,className=""}:{title:string;kicker?:string;action?:ReactNode;children:ReactNode;className?:string}){return <section className={`vg-panel ${className}`}><div className="vg-panel-head"><div>{kicker&&<small>{kicker}</small>}<h2>{title}</h2></div>{action}</div>{children}</section>}
+function Strip({items}:{items:[string,React.ReactNode,string?][]}){return <div className="c-strip">{items.map(([label,value,tone])=><div key={label}><span className="c-lbl">{label}</span><span className="c-big" style={tone?{color:tone}:undefined}>{value}</span></div>)}</div>}
 
-function MachineCard({node,targets,jobs,plug,onClick}:{node:FleetNode;targets:Target[];jobs:Workload[];plug?:SmartPlug;onClick:()=>void}){
-  const total=node.accelerators.reduce((n,g)=>n+g.vram_total_mb,0), used=node.accelerators.reduce((n,g)=>n+g.vram_used_mb,0);
-  const util=node.accelerators.length?Math.round(node.accelerators.reduce((n,g)=>n+g.utilization_pct,0)/node.accelerators.length):0;
-  const hot=node.accelerators.length?Math.round(Math.max(...node.accelerators.map(g=>g.temperature_c))):0;
-  const routes=nodeTargets(node,targets);
-  const state=machineState(node,jobs);
-  return <button className="vg-machine-card" onClick={onClick}>
-    <div className="vg-machine-head"><div><strong>{node.name}</strong><small>{node.location_class} · {node.desired.power_control_mode} · {node.priority_tier}</small></div><div className={`vg-state ${state.toLowerCase()}`}><b>●</b> {state}<small>{util}% GPU</small></div></div>
-    <div className="vg-machine-metrics"><Metric label="VRAM" value={`${gb(used)} / ${gb(total)}`}/><Metric label="GPU load" value={`${util}%`}/><Metric label="Hottest" value={`${hot}°C`}/><Metric label="Wall power" value={plug?(plug.reachable?`${plug.active_power_w??"?"} W · ${plug.power}`:"plug offline"):"not mapped"}/></div>
-    <div className="vg-bar"><i style={{width:`${total?Math.min(100,used/total*100):0}%`}}/></div>
-    <p>{currentAssignment(node,targets,jobs)}</p>
+function RigBox({node,data,plug,live,calibrating,onOpen}:{node:FleetNode;data:Overview;plug?:SmartPlug;live:number;calibrating:boolean;onOpen:()=>void}){
+  const state=rigState(node,data,calibrating),off=state.tone==="p-fail";
+  const used=sum(node.accelerators.map(g=>g.vram_used_mb)),total=sum(node.accelerators.map(g=>g.vram_total_mb));
+  const loaded=[...new Set(nodeTargets(node,data.targets).flatMap(t=>t.resident_models||[]))];
+  return <button className={`c-rig ${off?"off":""}`} onClick={onOpen}>
+    <div className="c-rig-h"><div><b>{node.name}</b><span className="c-sub">{node.observed.system?.cpu_model?.replace(/\(R\)|\(TM\)|CPU|@.*$/g,"").replace(/\s+/g," ").trim()||node.location_class}{node.observed.system?.ram_total_mb?` · ${gb(node.observed.system.ram_total_mb)} RAM`:""}</span></div><div className="c-rig-pills"><span className={`c-pill ${state.tone}`}>{state.label}</span><PowerChip node={node}/></div></div>
+    <div className="c-rig-gpus">{node.accelerators.map((g,i)=><div className="c-rg" key={g.id}><span><i style={{background:gpuColors[i%gpuColors.length]}}/>{gpuName(g.model)}</span><em>{Math.round(g.utilization_pct)}% · {g.power_draw_w!==undefined?`${Math.round(g.power_draw_w)} W`:"– W"} · {Math.round(g.temperature_c)}°C</em><div className="c-bar"><i style={{width:`${g.utilization_pct}%`}}/></div></div>)}
+      {!node.accelerators.length&&<span className="c-sub">No GPUs reported.</span>}
+      <span className="c-loaded">{loaded.length?`Loaded: ${loaded.slice(0,3).join(", ")}${loaded.length>3?` +${loaded.length-3}`:""}`:"Nothing loaded"}</span></div>
+    <div className="c-rig-f"><div><span className="c-lbl">VRAM GB</span><b>{(used/1024).toFixed(used>=10240?0:1)}/{Math.round(total/1024)}</b></div><div><span className="c-lbl">tok/s</span><b>{live?tps(live):"–"}</b></div><div><span className="c-lbl">Wall</span><b>{plug?.reachable&&plug.active_power_w!==undefined?`${Math.round(plug.active_power_w)} W`:"–"}</b></div><div><span className="c-lbl">GPUs</span><b>{node.accelerators.length}</b></div></div>
   </button>;
 }
 
-function WorkloadCard({job}:{job:Workload}){
-  const progress=pct(job), active=activeStatuses.has(job.status);
-  return <article className="vg-job">
-    <div className="vg-job-head"><div><strong>{job.plan?.model||job.request.workload_type}</strong><small>{job.request.adapter} · {shortId(job.request.id)} · owner {job.request.owner_id}</small></div><Status value={job.status}/></div>
-    <div className="vg-job-progress"><i style={{width:`${progress}%`}}/></div>
-    <div className="vg-job-facts"><Metric label="Progress" value={`${progress}%`}/><Metric label="Target" value={job.plan?.target_id||job.decision?.target_id||"waiting"}/><Metric label="Priority" value={`P${job.request.priority}`}/><Metric label={active?"Estimated end":"Finished"} value={active?when(job.decision?.estimated_end):when(job.finished_at)}/></div>
-    {job.decision?.blocker&&<p className="vg-callout amber">{job.decision.blocker}</p>}{job.error&&<p className="vg-callout red">{job.error}</p>}
-  </article>;
+type Attention={tone:string;label:string;text:React.ReactNode;action?:[string,string]};
+function attentionItems(data:Overview,now:number):Attention[]{
+  const out:Attention[]=[];
+  for(const node of data.nodes)if(["lost","offline"].includes(node.observed.connectivity))out.push({tone:"p-fail",label:"Offline",text:<><b>{node.name}</b> stopped answering{node.observed.last_seen_at?` at ${new Date(node.observed.last_seen_at).toLocaleTimeString()}`:""}.</>,action:["Open rig",`#rig/${node.id}/stats`]});
+  for(const check of data.readiness?.checks||[])if(check.status==="missing")out.push({tone:"p-fail",label:"Health",text:<><b>{check.label}</b>: {check.detail}</>,action:["Settings","#settings"]});
+  const waiting=data.workloads.filter(j=>waitingStatuses.has(j.status));
+  if(waiting.length){const blockers=new Map<string,number>();waiting.forEach(j=>{const raw=j.decision?.blocker||"waiting for a slot",plain=plainBlocker(raw,data.nodes);const b=plain!==raw?plain:raw.replace(/\d[\d,]*/g,"#");blockers.set(b,(blockers.get(b)||0)+1)});const top=[...blockers.entries()].sort((a,b)=>b[1]-a[1])[0];
+    const oldest=Math.max(...waiting.map(j=>(now-new Date(j.created_at).getTime())/1000));
+    out.push({tone:"p-wait",label:"Backlog",text:<><b>{waiting.length} job{waiting.length>1?"s":""}</b> waiting, oldest {clock(oldest)}. Most common reason: {top[0].replaceAll("#","…")}</>,action:["See jobs","#jobs"]})}
+  const failed=data.workloads.filter(j=>j.status==="failed"&&!interrupted(j)&&j.finished_at&&now-new Date(j.finished_at).getTime()<86_400_000);
+  if(failed.length)out.push({tone:"p-fail",label:"Failed",text:<><b>{failed.length} job{failed.length>1?"s":""}</b> failed in the last 24 h. Latest: {failed[0].error?.slice(0,140)||"no error recorded"}</>,action:["See jobs","#jobs/failed"]});
+  const loadFails=data.residency_transitions.filter(t=>t.status==="failed"&&now-new Date(t.created_at).getTime()<3_600_000);
+  if(loadFails.length)out.push({tone:"p-wait",label:"Model load",text:<><b>{loadFails[0].model}</b> failed to load {loadFails.length>1?`(${loadFails.length} failures in the last hour)`:""}: {loadFails[0].error?.slice(0,120)}</>,action:["Models","#models"]});
+  const open=data.incident_counts?.unresolved??data.incidents.filter(i=>!["closed","recovered"].includes(i.status)).length;
+  if(open)out.push({tone:"p-wait",label:"Incidents",text:<><b>{open}</b> open incident{open>1?"s":""} for review.</>,action:["Review","#settings"]});
+  return out;
 }
 
-function OverviewPage({data,plugs,onMachine,refresh}:{data:Overview;plugs:SmartPlug[];onMachine:(id:string)=>void;refresh:()=>void}){
-  const accelerators=data.nodes.flatMap(node=>node.accelerators), total=accelerators.reduce((n,g)=>n+g.vram_total_mb,0), used=accelerators.reduce((n,g)=>n+g.vram_used_mb,0);
-  const online=accelerators.filter(g=>data.nodes.find(n=>n.id===g.node_id)?.observed.connectivity==="connected").length;
-  const queue=data.workloads.filter(job=>["queued","waiting","admitted","starting"].includes(job.status));
-  const running=data.workloads.filter(job=>activeStatuses.has(job.status));
-  const activeOps=data.residency_transitions.filter(row=>["planned","running"].includes(row.status));
+function FarmPage({data,plugs,typical,calibrations,now,go,cloudProviders}:{data:Overview;plugs:SmartPlug[];typical:ReturnType<typeof typicalByModel>;calibrations:ActiveCalibrations;now:number;go:(h:string)=>void;cloudProviders:CloudProvider[]}){
+  const gpus=data.nodes.flatMap(n=>n.accelerators),online=data.nodes.filter(n=>n.observed.connectivity==="connected").flatMap(n=>n.accelerators).length;
+  const live=new Map(data.nodes.map(n=>[n.id,rigLiveTPS(n,data,typical,now)]));
+  // waiting jobs in the scheduler's dispatch order (grouped by model), not arrival order
+  const place=(j:Workload)=>data.queue_order?.[j.request.id]??Number.MAX_SAFE_INTEGER;
+  const active=data.workloads.filter(j=>j.status==="running"||waitingStatuses.has(j.status)).sort((a,b)=>(a.status==="running"?0:1)-(b.status==="running"?0:1)||place(a)-place(b)||new Date(a.created_at).getTime()-new Date(b.created_at).getTime());
+  const attention=attentionItems(data,now);
+  const wall=sum(plugs.filter(p=>p.reachable).map(p=>p.active_power_w||0));
   return <>
-    <div className="vg-stat-grid"><StatCard label="Active GPUs" value={`${online} / ${accelerators.length}`} subtext={`${data.nodes.filter(n=>n.observed.connectivity==="connected").length} connected nodes`}/><StatCard label="VRAM Used" value={gb(used)} subtext={`of ${gb(total)}`}/><StatCard label="Running" value={`${running.length}`} subtext="unified workloads"/><StatCard label="Queue" value={`${queue.length}`} subtext="durable waiting decisions"/><StatCard label="Model state" value={activeOps.length?"TRANSITIONING":"STEADY"} subtext={activeOps.length?`${activeOps.length} operation${activeOps.length===1?"":"s"}`:`${data.model_residencies.filter(r=>r.observed_tier==="hot_vram").length} hot`}/></div>
-    <div className="vg-section-line"><div><h2>Machines</h2><p>One card per physical node. Every route shares the same accelerator inventory.</p></div><button className="vg-quiet" onClick={refresh}>Refresh now</button></div>
-    <div className="vg-machine-grid">{data.nodes.map(node=><MachineCard node={node} targets={data.targets} jobs={data.workloads} plug={plugs.find(p=>p.node_id===node.id)} onClick={()=>onMachine(node.id)} key={node.id}/>)}{!data.nodes.length&&<Empty>No node agents connected.</Empty>}</div>
-    <Panel title="Active work" kicker="Unified scheduler" action={<span className="vg-count">{running.length} active</span>}><div className="vg-job-list">{running.slice(0,5).map(job=><WorkloadCard job={job} key={job.request.id}/>)}{!running.length&&<Empty>The fleet is idle. Queued work will appear here as placement begins.</Empty>}</div></Panel>
-    <div className="vg-two-col">
-      <Panel title="System health" kicker="Live deployment facts"><div className="vg-readiness-summary"><Metric label="Overall" value={data.readiness?.release_gate||"unknown"}/><Metric label="State" value={data.readiness?.state_backend||"unknown"}/><Metric label="Outputs" value={data.readiness?.artifact_backend||"unknown"}/></div><div className="vg-check-list">{data.readiness?.checks.map(check=><article key={check.id}><i className={check.status}/><div><strong>{check.label}</strong><p>{check.detail}</p></div><Status value={check.status}/></article>)}</div></Panel>
-      <Panel title="Attention" kicker="Incidents & notifications"><div className="vg-attention"><StatCard label="Open incidents" value={`${data.incident_counts?.unresolved??data.incidents.filter(i=>!["closed","recovered"].includes(i.status)).length}`} subtext={`${data.incident_counts?.total??data.incidents.length} recorded`}/><StatCard label="Failed jobs (24 h)" value={`${data.workloads.filter(job=>job.status==="failed"&&job.finished_at&&Date.now()-new Date(job.finished_at).getTime()<86_400_000).length}`}/><StatCard label="Waiting jobs" value={`${data.workloads.filter(job=>["queued","waiting"].includes(job.status)).length}`}/><StatCard label="Failed model loads" value={`${data.residency_transitions.filter(t=>t.status==="failed").length}`} subtext="last 50 transitions"/></div></Panel>
-    </div>
+    <div className="c-head"><div><h1>Farm</h1><div className="c-sub">{data.nodes.length} rig{data.nodes.length===1?"":"s"} · {gpus.length} GPU{gpus.length===1?"":"s"} · updated every 2 s · click a rig for its full stats</div></div></div>
+    <Strip items={[["GPUs online",<>{online} <small>/ {gpus.length}</small></>],["VRAM in use",<>{gb(sum(gpus.map(g=>g.vram_used_mb)))} <small>/ {gb(sum(gpus.map(g=>g.vram_total_mb)))}</small></>],["Generating now",<>{tps(sum([...live.values()]))} <small>tok/s</small></>],["Running",`${data.workloads.filter(j=>j.status==="running").length}`],["Waiting",`${data.workloads.filter(j=>waitingStatuses.has(j.status)).length}`,data.workloads.some(j=>waitingStatuses.has(j.status))?"var(--amber)":undefined],["Wall power",wall?<>{Math.round(wall)} <small>W</small></>:"–"]]}/>
+    {attention.length>0&&<section className="c-card"><div className="c-card-h"><h2>Needs attention</h2><span className="c-sub">{attention.length} item{attention.length>1?"s":""}</span></div>
+      {attention.map((a,i)=><div className="c-attn" key={i}><span className={`c-pill ${a.tone}`}>{a.label}</span><span>{a.text}</span>{a.action&&<button className="c-btn ghost" onClick={()=>go(a.action![1])}>{a.action[0]}</button>}</div>)}</section>}
+    <div className="c-farm">{data.nodes.map(node=><RigBox node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} live={live.get(node.id)||0} calibrating={Boolean(calibrations[node.id])} onOpen={()=>go(`#rig/${node.id}/stats`)} key={node.id}/>)}
+      {cloudProviders.map(p=><CloudProviderBox p={p} now={now} onOpen={()=>go("#settings")} key={p.id}/>)}
+      <div className="c-add"><b>Add a rig</b><span className="c-sub">Create a join code in Settings and run its one-line command on the new machine. It shows up here, then its Set up tab installs runtimes and models.</span><a className="c-chip link" href="#settings">Settings · Add a rig</a></div></div>
+    <CalibrationActivity active={calibrations} nodes={data.nodes} now={now} go={go}/>
+    <section className="c-card"><div className="c-card-h"><h2>Running now</h2><span className="c-sub">across the whole farm · tok/s measured live</span></div>
+      <JobTable views={active.slice(0,40).map(j=>describeJob(j,data,typical,now))} now={now} empty="The farm is idle. New work shows up here as it is placed."/></section>
   </>;
 }
 
-function MachinesPage({data,plugs,enrollments,refreshEnrollments,onMachine}:{data:Overview;plugs:SmartPlug[];enrollments:NodeEnrollment[];refreshEnrollments:()=>void;onMachine:(id:string)=>void}){
-  const [filter,setFilter]=useState<"all"|"local"|"remote">("all");
-  const [enrollmentError,setEnrollmentError]=useState("");
-  async function revoke(nodeID:string){if(!window.confirm(`Revoke ${nodeID}'s node credential and disconnect it?`))return;try{await api(`/admin/api/node-enrollments/${encodeURIComponent(nodeID)}/revoke`,{method:"POST"});setEnrollmentError("");refreshEnrollments()}catch(error){setEnrollmentError((error as Error).message)}}
-  const rows=data.nodes.filter(node=>filter==="all"||node.location_class===filter);
-  return <><div className="vg-section-line"><div><h1>Machines</h1><p>Physical hosts, scheduling state, and accelerator telemetry.</p></div><div className="vg-pills">{(["all","local","remote"] as const).map(value=><button className={filter===value?"active":""} onClick={()=>setFilter(value)} key={value}>{value} {value==="all"?data.nodes.length:data.nodes.filter(n=>n.location_class===value).length}</button>)}</div></div><div className="vg-machine-grid">{rows.map(node=><MachineCard node={node} targets={data.targets} jobs={data.workloads} plug={plugs.find(p=>p.node_id===node.id)} onClick={()=>onMachine(node.id)} key={node.id}/>)}</div><Panel title="Self-enrolled nodes" kicker="Fleet credentials" action={<button className="vg-quiet" onClick={refreshEnrollments}>Refresh</button>}><p>New machines join with the shared enrollment credential and receive their own node-bound token. Revoke here to disconnect one.</p>{enrollmentError&&<p className="vg-error banner">{enrollmentError}</p>}<div className="vg-check-list">{enrollments.map(entry=><article key={entry.node_id}><i className={entry.status==="active"?"ready":"missing"}/><div><strong>{entry.node_name}</strong><p>{entry.node_id} · {when(entry.created_at)}</p></div><Status value={entry.status}/>{entry.status==="active"&&<button className="vg-quiet" onClick={()=>revoke(entry.node_id)}>Revoke</button>}</article>)}{!enrollments.length&&<Empty>No self-enrolled nodes yet.</Empty>}</div></Panel></>;
+const jobFilters=[["active","Active"],["waiting","Waiting"],["running","Running"],["failed","Failed 24 h"],["all","All"]] as const;
+function JobsPage({data,typical,calibrations,now,filter,go}:{data:Overview;typical:ReturnType<typeof typicalByModel>;calibrations:ActiveCalibrations;now:number;filter:string;go:(h:string)=>void}){
+  const [kind,setKind]=useState("all");
+  const kinds=[...new Set(data.workloads.map(j=>j.request.workload_type))];
+  const rows=[...data.workloads].sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime()).filter(j=>{
+    if(kind!=="all"&&j.request.workload_type!==kind)return false;
+    if(filter==="active")return j.status==="running"||waitingStatuses.has(j.status);
+    if(filter==="waiting")return waitingStatuses.has(j.status);
+    if(filter==="running")return j.status==="running";
+    if(filter==="failed")return j.status==="failed"&&!interrupted(j)&&Boolean(j.finished_at)&&now-new Date(j.finished_at!).getTime()<86_400_000;
+    return true;});
+  const count=(f:string)=>data.workloads.filter(j=>f==="active"?j.status==="running"||waitingStatuses.has(j.status):f==="waiting"?waitingStatuses.has(j.status):f==="running"?j.status==="running":f==="failed"?j.status==="failed"&&!interrupted(j)&&Boolean(j.finished_at)&&now-new Date(j.finished_at!).getTime()<86_400_000:true).length;
+  return <>
+    <div className="c-head"><div><h1>Jobs</h1><div className="c-sub">Everything sent to the LB: chat, API, images, speech and video. The newest {data.workloads.length} are kept here.</div></div>
+      <div className="c-actions"><div className="c-seg">{jobFilters.map(([f,label])=><button className={filter===f?"on":""} onClick={()=>go(`#jobs/${f}`)} key={f}>{label} {count(f)}</button>)}</div>
+        <select className="c-select" value={kind} onChange={e=>setKind(e.target.value)} aria-label="Kind"><option value="all">All kinds</option>{kinds.map(k=><option value={k} key={k}>{k}</option>)}</select></div></div>
+    <CalibrationActivity active={calibrations} nodes={data.nodes} now={now} go={go}/>
+    <section className="c-card"><JobTable views={rows.slice(0,200).map(j=>describeJob(j,data,typical,now))} now={now} empty="No jobs match this filter."/></section>
+  </>;
 }
 
-function JobsPage({jobs}:{jobs:Workload[]}){
-  const [filter,setFilter]=useState("active");
-  const rows=[...jobs].sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime()).filter(job=>filter==="all"||(filter==="active"&&activeStatuses.has(job.status))||(filter==="finished"&&terminalStatuses.has(job.status))||job.status===filter);
-  return <><div className="vg-section-line"><div><h1>Jobs</h1><p>LLM, ComfyUI, batch, and agent work in the same durable queue.</p></div><div className="vg-pills">{["active","waiting","running","finished","all"].map(value=><button className={filter===value?"active":""} onClick={()=>setFilter(value)} key={value}>{value}</button>)}</div></div><div className="vg-job-list page">{rows.map(job=><WorkloadCard job={job} key={job.request.id}/>)}{!rows.length&&<Empty>No workloads match this filter.</Empty>}</div></>;
-}
-
-function TargetPolicyCard({target,refresh}:{target:Target;refresh:()=>void}){
-  const initial=()=>({enabled:target.enabled,quarantined:target.quarantined,sharing_enabled:target.sharing_enabled,guarded_exploration:target.guarded_exploration,vram_reserve_mb:target.vram_reserve_mb||0,max_slowdown:target.max_slowdown||0});
-  const [policy,setPolicy]=useState(initial),[busy,setBusy]=useState(false),[message,setMessage]=useState("");
-  useEffect(()=>setPolicy(initial()),[target]);
-  async function save(){setBusy(true);setMessage("");try{await api(`/admin/api/targets/${target.id}/policy`,{method:"PUT",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify(policy)});setMessage("Policy saved");refresh()}catch(e){setMessage((e as Error).message)}finally{setBusy(false)}}
-  return <article className="vg-policy"><div className="vg-card-head"><div><strong>{target.id}</strong><small>{target.adapter} · {target.accelerator_id||"virtual provider"}</small></div><Status value={target.enabled?"enabled":"disabled"}/></div><div className="vg-four">{target.model_pools?<Metric label="Context" value={`up to ${kTokens(maxRequest(target))}`} subtext="per-model pools"/>:<Metric label="Context" value={target.context_limit?.toLocaleString()||"unknown"}/>}<Metric label="Slots" value={`${target.active||0} / ${target.slots}`}/><Metric label="Envelope" value={`${target.standalone_vram_mb||0} MB`} subtext={target.standalone_vram_verified?target.standalone_vram_source||"runtime measured":"learning / configured"}/><Metric label="Capacity" value={target.capacity_verified?"verified":"configured"}/></div><div className="vg-model-chips">{target.models?.map(model=><span className={target.resident_models?.includes(model)?"hot":""} key={model}>{model}<small>{target.resident_models?.includes(model)?"VRAM":"loadable"}{target.model_pools?.[model]?` · ${poolText(target.model_pools[model])}`:""}</small></span>)}</div><div className="vg-policy-form"><label><input type="checkbox" checked={policy.enabled} onChange={e=>setPolicy({...policy,enabled:e.target.checked})}/>Enabled</label><label><input type="checkbox" checked={policy.quarantined} onChange={e=>setPolicy({...policy,quarantined:e.target.checked})}/>Quarantined</label><label><input type="checkbox" checked={policy.sharing_enabled} onChange={e=>setPolicy({...policy,sharing_enabled:e.target.checked})}/>Adaptive sharing</label><label><input type="checkbox" checked={policy.guarded_exploration} disabled={!policy.sharing_enabled} onChange={e=>setPolicy({...policy,guarded_exploration:e.target.checked})}/>Guarded learning</label><label>VRAM reserve MB<input type="number" min="0" value={policy.vram_reserve_mb} onChange={e=>setPolicy({...policy,vram_reserve_mb:Number(e.target.value)})}/></label><label>Maximum slowdown<input type="number" min="0" step="0.05" value={policy.max_slowdown} onChange={e=>setPolicy({...policy,max_slowdown:Number(e.target.value)})}/></label></div><div className="vg-policy-foot"><span>{target.supports_model_lifecycle?"Cold models can be loaded after safe reclaim.":"Externally managed runtime."}</span><button className="vg-quiet" disabled={busy} onClick={save}>{busy?"Saving…":"Save policy"}</button></div>{message&&<p className={message.includes("saved")?"vg-success":"vg-error"}>{message}</p>}</article>;
-}
-
-function IncidentActions({row,verifier,refresh}:{row:Incident;verifier?:{adapter:string;model:string};refresh:()=>void}){
-  const [editing,setEditing]=useState(false),[proposal,setProposal]=useState('{"action":"operator_review","requires_approval":true}'),[busy,setBusy]=useState(false),[message,setMessage]=useState("");
-  async function attachProposal(){setBusy(true);setMessage("");try{const parsed=JSON.parse(proposal);await api(`/admin/api/incidents/${row.id}/proposal`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(parsed)});setMessage("Proposal attached for review");setEditing(false);refresh()}catch(e){setMessage((e as Error).message)}finally{setBusy(false)}}
-  async function escalate(){if(!verifier)return;setBusy(true);setMessage("");try{await api(`/admin/api/incidents/${row.id}/escalate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({adapter:verifier.adapter,provider:"local",model:verifier.model,requested_model_tier:"local-verifier",evidence_classification:"sensitive"})});setMessage(`Verifier queued on ${verifier.model}`);refresh()}catch(e){setMessage((e as Error).message)}finally{setBusy(false)}}
-  return <div className="vg-incident-actions"><div><button className="vg-quiet" disabled={busy||!verifier||row.status==="analyzing"} onClick={escalate} title={verifier?`Analyze with ${verifier.model}`:"No enabled local LLM verifier route"}>Ask local verifier</button><button className="vg-quiet" disabled={busy} onClick={()=>setEditing(value=>!value)}>Attach proposal</button></div>{editing&&<div className="vg-proposal-editor"><textarea value={proposal} onChange={event=>setProposal(event.target.value)} spellCheck={false}/><button className="vg-quiet" disabled={busy} onClick={attachProposal}>Save review proposal</button></div>}{message&&<small className={message.includes("queued")||message.includes("attached")?"vg-success":"vg-error"}>{message}</small>}</div>;
-}
-
-function IncidentDesk({rows,targets,refresh}:{rows:Incident[];targets:Target[];refresh:()=>void}){
-  const [summary,setSummary]=useState(""),[severity,setSeverity]=useState("S1"),[busy,setBusy]=useState(false),[error,setError]=useState(""),[filter,setFilter]=useState<"active"|"all">("active");
-  const verifierTarget=targets.find(target=>target.enabled&&!target.cloud&&target.adapter==="llamacpp"&&Boolean(target.models?.length));
-  const verifier=verifierTarget?{adapter:verifierTarget.adapter,model:verifierTarget.models![0]}:undefined;
-  const ordered=[...rows].sort((a,b)=>new Date(b.updated_at).getTime()-new Date(a.updated_at).getTime());
-  const visible=ordered.filter(row=>filter==="all"||!["closed","recovered"].includes(row.status)).slice(0,filter==="all"?20:12);
-  async function create(e:FormEvent){e.preventDefault();setBusy(true);setError("");try{await api("/admin/api/incidents",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({summary,severity,confidence:.8,evidence_refs:[]})});setSummary("");refresh()}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
-  return <Panel title="System-agent incidents" kicker="Observe · verify · propose" action={<div className="vg-pills"><button className={filter==="active"?"active":""} onClick={()=>setFilter("active")}>Active</button><button className={filter==="all"?"active":""} onClick={()=>setFilter("all")}>All</button></div>}><form className="vg-incident-create" onSubmit={create}><select value={severity} onChange={e=>setSeverity(e.target.value)}><option>S0</option><option>S1</option><option>S2</option><option>S3</option><option>S4</option></select><input value={summary} onChange={e=>setSummary(e.target.value)} placeholder="Create incident from operator evidence" required/><button disabled={busy}>Create</button></form>{error&&<p className="vg-error pad">{error}</p>}<div className="vg-incident-list">{visible.map(row=><article key={row.id}><div><span className={`vg-severity ${row.severity}`}>{row.severity}</span><strong>{row.summary}</strong></div><Status value={row.status}/><p>{Math.round(row.confidence*100)}% confidence · {row.evidence_refs?.length||0} evidence refs · {row.actual_model||"local evidence"}</p><IncidentActions row={row} verifier={verifier} refresh={refresh}/></article>)}{!visible.length&&<Empty>No {filter==="active"?"active ":""}incidents.</Empty>}</div></Panel>;
-}
-
-function SchedulerPage({data,integrations,refresh}:{data:Overview;integrations:Integrations;refresh:()=>void}){
-  return <><div className="vg-section-line"><div><h1>Scheduler</h1><p>Admission, context-aware routing, sharing safety, fallback, and learning.</p></div><span className="vg-count">{data.targets.filter(t=>t.enabled).length} enabled routes</span></div><div className="vg-stat-grid four"><StatCard label="Learning samples" value={`${data.scheduler_learning_samples.length}`}/><StatCard label="Profiles" value={`${data.interference_profiles.length}`} subtext={`${data.interference_profiles.filter(p=>p.confidence>=.5).length} trusted`}/><StatCard label="Transition plans" value={`${data.transition_plans.length}`}/><StatCard label="Cloud ledger" value={`${data.budget_reservations.reduce((n,r)=>n+(r.status==="settled"?r.actual_cents:r.reserved_cents),0)}¢`}/></div><Panel title="Context-aware routes" kicker="Narrowest eligible profile first"><div className="vg-policy-grid">{data.targets.map(target=><TargetPolicyCard target={target} refresh={refresh} key={target.id}/>)}</div></Panel><div className="vg-two-col"><Panel title="Interference profiles" kicker="Conservative p95 composition"><div className="vg-table">{data.interference_profiles.map(row=><article key={row.key}><div><strong>{row.workload_classes.join(" + ")}</strong><small>{row.accelerator_id} · v{row.version}</small></div><Metric label="p95 VRAM" value={`${row.p95_vram_mb} MB`}/><Metric label="Slowdown" value={`${row.predicted_slowdown.toFixed(2)}×`}/><Metric label="Confidence" value={`${Math.round(row.confidence*100)}%`}/></article>)}{!data.interference_profiles.length&&<Empty>Profiles appear after measured executions.</Empty>}</div></Panel><Panel title="Integrations" kicker="Secrets never displayed"><div className="vg-integration-list">{integrations.integrations.map(item=><article key={item.id}><div><strong>{item.label}</strong><Status value={item.ready?"ready":item.enabled?"partial":"disabled"}/></div><p>{item.detail}</p></article>)}</div><div className="vg-residency-rule"><Metric label="Idle unload" value={`${integrations.residency.idle_unload_seconds}s`}/><Metric label="Min residency" value={`${integrations.residency.min_residency_seconds}s`}/><Metric label="Quiet hours" value={integrations.residency.quiet_hours_start&&integrations.residency.quiet_hours_end?`${integrations.residency.quiet_hours_start}–${integrations.residency.quiet_hours_end}`:"not configured"}/></div></Panel></div><IncidentDesk rows={data.incidents} targets={data.targets} refresh={refresh}/></>;
-}
-
-function TransitionRow({row,history}:{row:ResidencyTransition;history:ResidencyTransition[]}){
-  const start=new Date(row.started_at||row.created_at).getTime(),elapsed=Math.max(0,Date.now()-start);
-  const samples=history.filter(x=>x.id!==row.id&&x.model===row.model&&x.to_tier===row.to_tier&&x.status==="succeeded"&&x.started_at&&x.finished_at).map(x=>new Date(x.finished_at!).getTime()-new Date(x.started_at!).getTime()).sort((a,b)=>a-b);
-  const expected=samples[Math.floor(samples.length/2)]||0,active=["planned","running"].includes(row.status),percent=row.status==="succeeded"?100:active&&expected?Math.min(95,Math.max(3,Math.round(elapsed/expected*100))):0;
-  return <article className={`vg-operation ${row.status}`}><div className="vg-card-head"><div><strong>{row.model}</strong><small>{row.from_tier.replaceAll("_"," ")} → {row.to_tier.replaceAll("_"," ")} · {row.accelerator_id||row.target_id}</small></div><Status value={row.status}/></div><div className={`vg-job-progress ${active&&!expected?"indeterminate":""}`}><i style={{width:`${percent}%`}}/></div><p>{active?`${Math.round(elapsed/1000)}s elapsed · ${expected?`${percent}% historical ETA`:"waiting for runtime readiness"}`:`${row.reason.replaceAll("_"," ")} · ${when(row.finished_at)}`}</p>{row.error&&<p className="vg-error">{row.error}</p>}</article>;
-}
-function ResidencyRow({row,refresh}:{row:Residency;refresh:()=>void}){
-  const [policy,setPolicy]=useState(row.policy),[busy,setBusy]=useState(false),[error,setError]=useState("");
-  useEffect(()=>setPolicy(row.policy),[row.policy]);
-  async function change(tier:string){setBusy(true);setError("");try{await api("/admin/api/residency/transition",{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({target_id:row.target_id,model:row.model,desired_tier:tier,policy})});refresh()}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
-  return <article className="vg-residency"><div className="vg-card-head"><div><strong>{row.model}</strong><small>{row.target_id} · {row.accelerator_id||"virtual"}</small></div><Status value={row.observed_tier}/></div><div className="vg-residency-actions"><label>Policy<select value={policy} onChange={e=>setPolicy(e.target.value)}><option value="auto">Auto</option><option value="pinned">Pinned</option><option value="manual">Manual</option><option value="off">Off</option></select></label><button className="vg-quiet" disabled={busy||policy===row.policy} onClick={()=>change(row.observed_tier)}>Apply policy</button><button className="vg-quiet" disabled={busy||row.observed_tier==="hot_vram"} onClick={()=>change("hot_vram")}>Load to VRAM</button>{row.warm_ram_supported&&<button className="vg-quiet" disabled={busy||row.observed_tier==="warm_ram"} onClick={()=>change("warm_ram")}>Offload to RAM</button>}<button className="vg-quiet danger" disabled={busy||row.observed_tier==="cold_disk"} onClick={()=>change("cold_disk")}>Unload</button></div><p>{row.use_count} completed uses · last {when(row.last_used_at)}</p>{(error||row.last_error)&&<p className="vg-error">{error||row.last_error}</p>}</article>;
-}
-function RuntimeControlCard({target,node,refresh,residencyTransitions}:{target:Target;node:FleetNode;refresh:()=>void;residencyTransitions:ResidencyTransition[]}){
-  const models=target.models||[],resident=target.resident_models||[];
-  const [model,setModel]=useState(models[0]||""),[busy,setBusy]=useState(false),[message,setMessage]=useState(""),[messageKind,setMessageKind]=useState<"success"|"pending"|"error">("success");
-  const requestKeys=useRef(new Map<string,string>());
-  useEffect(()=>{if(!models.includes(model))setModel(models[0]||"")},[target.models]);
-  useEffect(()=>{retireSettledRequestKeys(requestKeys.current,residencyTransitions,target.id)},[residencyTransitions,target.id]);
-  async function changeResidency(tier:RuntimeControlTier){
-    setBusy(true);setMessage("");retireSettledRequestKeys(requestKeys.current,residencyTransitions,target.id);
-    const keyScope=JSON.stringify([target.id,model,tier]);let requestKey=requestKeys.current.get(keyScope);const isRecovery=Boolean(requestKey);
-    if(!requestKey){requestKey=crypto.randomUUID();requestKeys.current.set(keyScope,requestKey)}
-    try{
-      const result=isRecovery?await recoverRuntimeTransition(api,target.id,model,tier,requestKey):await requestRuntimeTransition(api,target.id,model,tier,requestKey);
-      if(result.state==="recorded"){
-        setMessageKind("success");setMessage(`Request ${requestKey}: controller has a stored residency projection of ${result.observedTier}${result.transitionId?` (transition ${result.transitionId})`:""}. This is not a fresh runtime query; confirm current state under Loaded now.`);requestKeys.current.delete(keyScope);
-      }else if(result.state==="pending"){
-        setMessageKind("pending");setMessage(`Request ${requestKey} ${isRecovery?"is still":"was accepted"}; transition ${result.transitionId} is ${result.transitionStatus}. Current controller projection: ${result.observedTier||"not reported"}; waiting for runtime discovery.`);
-      }else if(result.state==="terminal"){
-        const failed=result.transitionStatus==="failed";
-        setMessageKind(failed?"error":"success");
-        setMessage(failed
-          ?`Request ${requestKey}: original transition failed${result.transitionId?` (${result.transitionId})`:""}. Current controller projection: ${result.currentTier||"not reported"}. This stored status does not prove no runtime effect occurred; this request key is retained for reconciliation. Recheck with this same key; no new POST will be sent.${result.message?` ${result.message}`:""}`
-          :`Request ${requestKey}: original transition succeeded${result.transitionId?` (${result.transitionId})`:""}. Current controller projection: ${result.currentTier||"not reported"}. This is stored state, not a fresh runtime query.${result.message?` ${result.message}`:""}`);
-        if(!failed)requestKeys.current.delete(keyScope);
-      }else if(result.state==="attention"){
-        setMessageKind("error");setMessage(`Request ${requestKey} needs manual reconciliation at transition ${result.transitionId}: ${result.message}`);
-      }else{
-        setMessageKind("error");setMessage(`Request ${requestKey} outcome is unknown: ${result.message} ${isRecovery?"No new POST was sent; resolve this request before starting another.":"Retry/recover only with this same request key."}`);
-      }
-    }catch(error){
-      setMessageKind("error");setMessage(`Request ${requestKey} outcome is unknown: ${(error as Error).message} No new request identity was created.`);
-    }finally{try{refresh()}finally{setBusy(false)}}
-  }
-  async function switchProfile(profileId:string){setBusy(true);setMessage("");try{const result=await api<{id:string;status:string}>(`/admin/api/nodes/${encodeURIComponent(node.id)}/commands`,{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({command:"switch_runtime_profile",args:{target_id:target.id,profile_id:profileId},ttl_seconds:180})});setMessageKind("pending");setMessage(`Signed profile command ${shortId(result.id)} ${result.status}; waiting for runtime-observed profile.`);refresh()}catch(error){setMessageKind("error");setMessage((error as Error).message)}finally{setBusy(false)}}
-  return <article className="vg-residency"><div className="vg-card-head"><div><strong>{target.id}</strong><small>{node.name} · {target.accelerator_id}</small></div><Status value={target.capacity_verified?"verified":"configured"}/></div><div className="vg-four"><Metric label="Loaded" value={resident.join(", ")||"none"}/>{target.model_pools?<Metric label="Context pool" value={target.model_pools[resident[0]]?poolText(target.model_pools[resident[0]]):"per model"} subtext={model&&target.model_pools[model]?`${model}: up to ${kTokens(target.model_pools[model].max_request_tokens)} per request`:undefined}/>:<Metric label="Context / slot" value={target.context_limit?.toLocaleString()||"unknown"}/>}<Metric label="Slots" value={`${target.active||0} / ${target.slots}`}/><Metric label="Profile" value={target.active_runtime_profile||"none"}/></div>{target.supports_model_lifecycle&&<div className="vg-residency-actions"><label>Model<select value={model} onChange={event=>setModel(event.target.value)}>{models.map(value=><option value={value} key={value}>{value}</option>)}</select></label><button className="vg-quiet" disabled={busy||!model||resident.includes(model)} onClick={()=>changeResidency("hot_vram")}>Load model</button><button className="vg-quiet danger" disabled={busy||!model||!resident.includes(model)} onClick={()=>changeResidency("cold_disk")}>Unload model</button></div>}{target.supports_runtime_profile_switch&&<div className="vg-residency-actions">{(target.runtime_profiles||[]).map(profile=><button className="vg-quiet" disabled={busy||target.active_runtime_profile===profile.id} onClick={()=>switchProfile(profile.id)} key={profile.id}>{profile.id} · {profile.slots}×{Math.round(profile.context_limit/1024)}K</button>)}</div>}{message&&<p className={messageKind==="error"?"vg-error":messageKind==="pending"?"vg-count":"vg-success"}>{message}</p>}</article>;
-}
-function ModelsPage({data,refresh}:{data:Overview;refresh:()=>void}){
+type ModelCatalog={data:{id:string;owned_by?:string;workflow?:{title:string;operation:string;endpoint:string;realtime_by_route?:Record<string,number>}}[]};
+function ModelsPage({data,go,refresh}:{data:Overview;go:(h:string)=>void;refresh:()=>void}){
+  const {data:catalog}=usePoll<ModelCatalog>("/v1/models",{data:[]},30000);
+  const llm=data.targets.filter(t=>t.adapter==="llamacpp");
+  const names=[...new Set(llm.flatMap(t=>[...(t.models||[]),...Object.keys(t.model_pools||{})]))].sort();
+  const loadTimes=(model:string)=>median(data.residency_transitions.filter(t=>t.model===model&&t.to_tier==="hot_vram"&&t.status==="succeeded"&&t.started_at&&t.finished_at).map(t=>(new Date(t.finished_at!).getTime()-new Date(t.started_at!).getTime())/1000));
   const operations=[...data.residency_transitions].sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime());
-  const observed=observedResidentModels(data.targets);
-  const controllable=data.targets.filter(target=>target.supports_model_lifecycle||target.supports_runtime_profile_switch).map(target=>({target,node:data.nodes.find(node=>node.accelerators.some(accelerator=>accelerator.id===target.accelerator_id))})).filter((row):row is {target:Target;node:FleetNode}=>Boolean(row.node));
-  return <><div className="vg-section-line"><div><h1>Models</h1><p>Currently loaded models and guarded runtime controls.</p></div><button className="vg-quiet" onClick={refresh}>Refresh</button></div><Panel title="Runtime controls" kicker="Guarded load/unload and signed profile controls"><div className="vg-residency-grid">{controllable.map(({target,node})=><RuntimeControlCard target={target} node={node} refresh={refresh} residencyTransitions={operations} key={target.id}/>)}{!controllable.length&&<Empty>No controllable runtimes are connected.</Empty>}</div></Panel><Panel title="Loaded now" kicker="Observed from runtime discovery" action={<span className="vg-count">{observed.length} resident</span>}><div className="vg-residency-grid">{observed.map(({target,model})=><article className="vg-residency" key={`${target.id}:${model}`}><div className="vg-card-head"><div><strong>{model}</strong><small>{target.id} · {target.accelerator_id||"virtual provider"}</small></div><Status value="resident"/></div><div className="vg-four">{target.model_pools?.[model]?<Metric label="Context pool" value={poolText(target.model_pools[model])} subtext={`up to ${kTokens(target.model_pools[model].max_request_tokens)} per request`}/>:<Metric label="Context per slot" value={target.context_limit?.toLocaleString()||"unknown"}/>}<Metric label="Slots" value={`${target.active||0} / ${target.slots}`}/><Metric label="Capacity" value={target.capacity_verified?"runtime verified":"not verified"}/><Metric label="Control" value={target.supports_model_lifecycle?"managed":"read-only"}/></div></article>)}{!observed.length&&<Empty>No loaded models reported by connected runtimes.</Empty>}</div></Panel><Panel title="Load & unload status" kicker="Runtime-confirmed transitions" action={<span className="vg-count">{operations.filter(o=>["planned","running"].includes(o.status)).length} active</span>}><div className="vg-operation-list">{operations.slice(0,10).map(row=><TransitionRow row={row} history={operations} key={row.id}/>)}{!operations.length&&<Empty>No model transitions recorded.</Empty>}</div></Panel><Panel title="Residency policies" kicker="Automatic placement"><div className="vg-residency-grid">{data.model_residencies.map(row=><ResidencyRow row={row} refresh={refresh} key={row.id}/>)}{!data.model_residencies.length&&<Empty>No automatic residency records yet; use the direct controls above.</Empty>}</div></Panel></>;
+  const workflows=catalog.data.filter(m=>m.workflow);
+  return <>
+    <div className="c-head"><div><h1>Models</h1><div className="c-sub">Every model the farm can run, where it fits, and how fast it is there. Speeds come from calibration, then from live jobs.</div></div></div>
+    <section className="c-card"><div className="c-card-h"><h2>Language models</h2><span className="c-sub">{names.length} models on {llm.length} routes</span></div>
+      <div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model</th><th>Where it runs</th><th>Best context pool</th><th>Now</th><th>Typical load</th></tr></thead><tbody>
+        {names.map(model=>{const routes=llm.filter(t=>t.models?.includes(model)||t.model_pools?.[model]);const loadedOn=routes.filter(t=>t.resident_models?.includes(model));const noAvailableRoute=routes.length>0&&routes.every(t=>targetGPUs(t).some(id=>!cardServes(cardUsesOf(data,id),"llm")));const best=Math.max(0,...routes.map(t=>t.model_pools?.[model]?.pool_tokens||0));const load=loadTimes(model);
+          return <tr key={model}><td><b>{model}</b></td>
+            <td>{routes.sort((a,b)=>(b.model_pools?.[model]?.decode_tps||0)-(a.model_pools?.[model]?.decode_tps||0)).map(t=>{const node=data.nodes.find(n=>targetGPUs(t).some(id=>n.accelerators.some(g=>g.id===id)));const gpus=targetGPUs(t).map(id=>{const g=node?.accelerators.find(a=>a.id===id);return g?gpuChip(g.model):id}).join("+");const pool=t.model_pools?.[model];
+              return <button className="c-chip link" onClick={()=>node&&go(`#rig/${node.id}/models`)} key={t.id} title={t.id}>{node?.name} {gpus}{pool?.decode_tps?` · ${tps(pool.decode_tps)} tok/s`:""}</button>})}</td>
+            <td className="c-mono">{best?kTokens(best):"–"}</td>
+            <td>{noAvailableRoute?<span className="c-pill p-wait">No available route (cards do not take LLMs)</span>:loadedOn.length?<span className="c-pill p-run">Loaded · {loadedOn.map(t=>routeName(t,data.nodes.find(n=>targetGPUs(t).some(id=>n.accelerators.some(g=>g.id===id))))).join(", ")}</span>:<span className="c-pill p-idle">On disk</span>}</td>
+            <td className="c-mono">{load?`~${clock(load)}`:"–"}</td></tr>})}
+      </tbody></table></div>
+      <div className="c-card-f"><span>New model in a models folder? It is calibrated at the next idle window (nightly 04:30) and then shows its speeds here.</span></div></section>
+    {workflows.length>0&&<section className="c-card"><div className="c-card-h"><h2>Speech, OCR and workflows</h2><span className="c-sub">transcription and OCR run on each rig's speech server; images, video and music are ComfyUI workflows</span></div>
+      <div className="c-scroll"><table className="c-tbl"><thead><tr><th>Model or workflow</th><th>Does</th><th>Use with</th><th>Speed</th></tr></thead><tbody>
+        {workflows.map(w=><tr key={w.id}><td><b>{w.id}</b><div className="c-step">{w.workflow!.title}</div></td><td className="c-mono">{w.workflow!.operation}</td><td className="c-mono">{w.workflow!.endpoint}</td><td>{w.workflow!.realtime_by_route?Object.entries(w.workflow!.realtime_by_route).map(([route,x])=><span className="c-chip" key={route} title={route}>{routeName({id:route} as Target)} · {x}× real time</span>):<span className="c-mono">{w.owned_by==="vram-governor-speech"?"learns from jobs":"–"}</span>}</td></tr>)}</tbody></table></div></section>}
+    <section className="c-card"><div className="c-card-h"><h2>Load and unload history</h2><span className="c-sub">{operations.filter(o=>["planned","running"].includes(o.status)).length} in progress</span></div><div className="vg-operation-list c-pad">{operations.slice(0,10).map(row=><TransitionRow row={row} history={operations} key={row.id}/>)}{!operations.length&&<div className="c-empty">No model loads recorded yet.</div>}</div></section>
+    {data.model_residencies.length>0&&<section className="c-card"><div className="c-card-h"><h2>Residency rules</h2><span className="c-sub">pin a model in VRAM or let the scheduler decide</span></div><div className="vg-residency-grid c-pad">{data.model_residencies.map(row=><ResidencyRow row={row} refresh={refresh} key={row.id}/>)}</div></section>}
+  </>;
 }
 
-function TelemetryChart({snapshots,gpuID,range}:{snapshots:TelemetrySnapshot[];gpuID?:string;range:number}){
-  const [hover,setHover]=useState<number|null>(null);
-  const width=720,height=260,left=46,right=14,top=12,bottom=30,plotW=width-left-right,plotH=height-top-bottom;
-  const end=Date.now(),start=end-range*60_000;
-  const points=snapshots.map(sample=>{const gpu=sample.accelerators.find(item=>item.id===gpuID);const system=sample.system||{};return {time:new Date(sample.timestamp).getTime(),util:gpu?.utilization_pct||0,vram:gpu?.vram_total_mb?gpu.vram_used_mb/gpu.vram_total_mb*100:0,temp:gpu?.temperature_c||0,cpu:system.cpu_utilization_pct||0,ram:system.ram_total_mb?(system.ram_used_mb||0)/system.ram_total_mb*100:0}}).filter(point=>point.time>=start);
-  const x=(time:number)=>left+Math.max(0,Math.min(1,(time-start)/(end-start)))*plotW;
-  const y=(value:number)=>top+(1-Math.max(0,Math.min(100,value))/100)*plotH;
-  const path=(key:"util"|"vram"|"temp"|"cpu"|"ram")=>points.map((point,index)=>`${index?"L":"M"}${x(point.time).toFixed(1)},${y(point[key]).toFixed(1)}`).join(" ");
-  function move(event:React.MouseEvent<SVGSVGElement>){if(!points.length)return;const rect=event.currentTarget.getBoundingClientRect();const mouse=((event.clientX-rect.left)/rect.width)*width;let nearest=0,distance=Infinity;points.forEach((point,index)=>{const value=Math.abs(x(point.time)-mouse);if(value<distance){distance=value;nearest=index}});setHover(nearest)}
-  const selected=hover===null?null:points[hover];
-  return <div className="vg-chart"><div className="vg-chart-stage"><svg viewBox={`0 0 ${width} ${height}`} onMouseMove={move} onMouseLeave={()=>setHover(null)} aria-label="Live GPU, memory, temperature and host telemetry">
-    <g className="gridlines">{[0,25,50,75,100].map(value=><g key={value}><line x1={left} x2={width-right} y1={y(value)} y2={y(value)}/><text x={left-9} y={y(value)+3}>{value}%</text></g>)}</g>
-    <g className="x-axis"><text x={left} y={height-8}>{new Date(start).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}</text><text x={left+plotW/2} y={height-8} textAnchor="middle">{new Date(start+(end-start)/2).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}</text><text x={width-right} y={height-8} textAnchor="end">now</text></g>
-    {points.length>1&&<><path className="util" d={path("util")}/><path className="vram" d={path("vram")}/><path className="temp" d={path("temp")}/><path className="cpu" d={path("cpu")}/><path className="ram" d={path("ram")}/></>}
-    {selected&&<g className="hover-line"><line x1={x(selected.time)} x2={x(selected.time)} y1={top} y2={top+plotH}/>{(["util","vram","temp","cpu","ram"] as const).map(key=><circle className={key} cx={x(selected.time)} cy={y(selected[key])} r="3" key={key}/>)}</g>}
-  </svg>{selected&&<div className="vg-chart-tooltip" style={{left:`${Math.min(78,Math.max(9,x(selected.time)/width*100))}%`}}><strong>{new Date(selected.time).toLocaleTimeString()}</strong><span>GPU <b>{selected.util.toFixed(1)}%</b></span><span>VRAM <b>{selected.vram.toFixed(1)}%</b></span><span>Temperature <b>{selected.temp.toFixed(1)}°C</b></span><span>CPU <b>{selected.cpu.toFixed(1)}%</b></span><span>Host RAM <b>{selected.ram.toFixed(1)}%</b></span></div>}</div>
-    <div className="vg-chart-legend"><span className="util">GPU</span><span className="vram">VRAM</span><span className="temp">Temperature</span><span className="cpu">CPU</span><span className="ram">Host RAM</span><small>{points.length} controller samples · {range<60?`${range} minutes`:range===60?"1 hour":range===360?"6 hours":"24 hours"}</small></div>
-  </div>;
+function SettingsPage({data,integrations,enrollments,refreshEnrollments,refresh}:{data:Overview;integrations:Integrations;enrollments:NodeEnrollment[];refreshEnrollments:()=>void;refresh:()=>void}){
+  const [error,setError]=useState("");
+  const base=`${location.origin}/v1`;
+  async function revoke(id:string){if(!window.confirm(`Revoke ${id}'s node credential and disconnect it?`))return;try{await api(`/admin/api/node-enrollments/${encodeURIComponent(id)}/revoke`,{method:"POST"});setError("");refreshEnrollments()}catch(e){setError((e as Error).message)}}
+  const copy=(text:string)=>navigator.clipboard?.writeText(text).catch(()=>{});
+  const endpoints:[string,string][]=[["Chat","POST /v1/chat/completions"],["Responses","POST /v1/responses"],["Completions","POST /v1/completions"],["Embeddings","POST /v1/embeddings"],["Images","POST /v1/images/generations"],["Speech to text","POST /v1/audio/transcriptions"],["Translate speech","POST /v1/audio/translations"],["Text to speech","POST /v1/audio/speech"],["Read text (OCR)","POST /v1/ocr"],["Workflows (video, music)","POST /api/v1/workloads"],["Model list","GET /v1/models"]];
+  const r=integrations.residency;
+  return <>
+    <div className="c-head"><div><h1>Settings</h1><div className="c-sub">How clients connect, how the scheduler behaves, and what is plugged in. Secrets are never shown here.</div></div></div>
+    <div className="c-two">
+      <section className="c-card"><div className="c-card-h"><h2>Connect a client</h2><span className="c-sub">OpenAI-compatible</span></div><div className="c-kv">
+        <span>Base URL</span><b className="c-mono"><button className="c-copy" onClick={()=>copy(base)} title="Copy">{base}</button></b>
+        {endpoints.map(([label,path])=><React.Fragment key={label}><span>{label}</span><b className="c-mono">{path}</b></React.Fragment>)}
+        <span>API key</span><b>Bearer token (interactive or workflow)</b></div></section>
+      <section className="c-card"><div className="c-card-h"><h2>Health</h2><Status value={data.readiness?.release_gate||"unknown"}/></div>
+        {(data.readiness?.checks||[]).map(check=><div className="c-attn" key={check.id}><span className={`c-pill ${check.status==="ready"?"p-run":check.status==="partial"?"p-wait":check.status==="off"?"p-idle":"p-fail"}`}>{check.status}</span><span><b>{check.label}</b> · {check.detail}</span></div>)}</section>
+      <section className="c-card"><div className="c-card-h"><h2>Scheduler</h2><span className="c-sub">set in controller.yaml</span></div>
+        <div className="c-ctl-row"><div><b>Unload idle models after</b><p>Frees VRAM for other jobs when nothing has used a model for this long.</p></div><span className="c-clock">{r.enabled?clock(r.idle_unload_seconds):"off"}</span></div>
+        <div className="c-ctl-row"><div><b>Keep a loaded model at least</b><p>Stops a model from being swapped out right after it loaded.</p></div><span className="c-clock">{clock(r.min_residency_seconds)}</span></div>
+        <div className="c-ctl-row"><div><b>Quiet hours</b><p>No automatic model loads in this window.</p></div><span className="c-clock">{r.quiet_hours_start&&r.quiet_hours_end?`${r.quiet_hours_start}–${r.quiet_hours_end}`:"none"}</span></div>
+        {integrations.restart_required_fields.length>0&&<div className="c-card-f"><span>Changing {integrations.restart_required_fields.join(", ")} needs a controller restart.</span></div>}</section>
+      <section className="c-card"><div className="c-card-h"><h2>Integrations</h2></div>
+        {integrations.integrations.map(item=><div className="c-attn" key={item.id}><span className={`c-pill ${item.ready?"p-run":item.enabled?"p-wait":"p-idle"}`}>{item.ready?"Ready":item.enabled?"Partial":"Off"}</span><span><b>{item.label}</b> · {item.detail}</span></div>)}</section>
+    </div>
+    <CloudProvidersCard/>
+    <AddRigCard/>
+    <section className="c-card"><div className="c-card-h"><h2>Rigs with their own credential</h2><button className="c-btn ghost" onClick={refreshEnrollments}>Refresh</button></div>
+      {error&&<p className="c-bad c-pad">{error}</p>}
+      {enrollments.length?enrollments.map(e=><div className="c-attn" key={e.node_id}><span className={`c-pill ${e.status==="active"?"p-run":"p-idle"}`}>{e.status}</span><span><b>{e.node_name}</b> · {e.node_id} · joined {when(e.created_at)}</span>{e.status==="active"&&<button className="c-btn danger" onClick={()=>revoke(e.node_id)}>Revoke</button>}</div>):<div className="c-empty">No self-enrolled rigs yet. Rigs set up by hand use tokens from controller.yaml.</div>}</section>
+    <details className="c-card c-details"><summary><h2>Route policies</h2><span className="c-sub">{data.targets.length} routes · sharing, reserves, quarantine</span></summary><div className="vg-policy-grid c-pad">{data.targets.map(t=><TargetPolicyCard target={t} refresh={refresh} key={t.id}/>)}</div></details>
+    <IncidentDesk rows={data.incidents} targets={data.targets} refresh={refresh}/>
+  </>;
 }
-
-function MachinePage({node,data,plug,onBack,refresh}:{node:FleetNode;data:Overview;plug?:SmartPlug;onBack:()=>void;refresh:()=>void}){
-  const tabs=["Telemetry","Overview","Details","Logs","Jobs","Events"] as const; const [tab,setTab]=useState<typeof tabs[number]>("Telemetry"),[busy,setBusy]=useState(false),[draining,setDraining]=useState(false),[commanding,setCommanding]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState(""),[range,setRange]=useState(5),[logFilter,setLogFilter]=useState("All");
-  const {data:telemetry,error:telemetryError}=usePoll<TelemetryHistory>(`/admin/api/nodes/${node.id}/telemetry?range_minutes=${range}`,{node_id:node.id,range_minutes:range,samples:[]},2000);
-  const targets=nodeTargets(node,data.targets),jobs=nodeJobs(node,data.workloads),active=jobs.filter(j=>activeStatuses.has(j.status));
-  const controllable=targets.some(target=>target.supports_model_lifecycle||target.supports_runtime_profile_switch);
-  const drainable=controllable;
-  const unreachableTargets=targets.filter(target=>target.enabled&&target.id.endsWith("-comfy")&&target.endpoint&&/^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(target.endpoint));
-  const gpu=node.accelerators[0],total=node.accelerators.reduce((n,g)=>n+g.vram_total_mb,0),used=node.accelerators.reduce((n,g)=>n+g.vram_used_mb,0),util=node.accelerators.length?Math.round(node.accelerators.reduce((n,g)=>n+g.utilization_pct,0)/node.accelerators.length):0;
-  const system=node.observed.system||{};
-  const measured=jobs.map(job=>job.execution?.performance).filter((value):value is ExecutionPerformance=>Boolean(value));
-  const median=(values:number[])=>{const sorted=values.filter(value=>value>0).sort((a,b)=>a-b);return sorted.length?sorted[Math.floor(sorted.length/2)]:0};
-  const profile=[...data.performance_profiles].filter(row=>!gpu||row.hardware.gpu_model===gpu.model).sort((a,b)=>new Date(b.measured_at).getTime()-new Date(a.measured_at).getTime())[0];
-  const promptTPS=median(measured.map(row=>row.prompt_tps||0))||median(profile?.prefill.map(point=>point.tok_per_sec)||[]),decodeTPS=median(measured.map(row=>row.decode_tps||0))||median(profile?.decode.map(point=>point.tok_per_sec)||[]),totalTPS=median(measured.map(row=>row.total_tps||0)),ttft=median(measured.map(row=>row.ttft_ms||0));
-  const fmtTPS=(value:number)=>value?value>=1000?`${(value/1000).toFixed(1)}K`:`${value.toFixed(1)}`:"not measured";
-  const eventText=(event:AuditEvent)=>JSON.stringify(event.payload||{}); const relevantEvents=data.events.filter(event=>event.workload_id&&jobs.some(j=>j.request.id===event.workload_id)||eventText(event).includes(node.id)||node.accelerators.some(g=>eventText(event).includes(g.id)));
-  const nodeCommands=data.node_commands.filter(command=>command.node_id===node.id).sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime());
-  async function schedule(state:string){setBusy(true);setError("");try{await api(`/admin/api/nodes/${node.id}/scheduling`,{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({state})});refresh()}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
-  async function drain(){setDraining(true);setError("");setNotice("");try{const result=await api<{transition_ids:string[]}>(`/admin/api/nodes/${node.id}/drain`,{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:"{}"});setNotice(`Runtime drained without disabling scheduling · ${result.transition_ids.length} transitions`);refresh()}catch(e){setError((e as Error).message)}finally{setDraining(false)}}
-  async function refreshAgent(){setCommanding(true);setError("");setNotice("");try{const result=await api<{id:string;status:string}>(`/admin/api/nodes/${node.id}/commands`,{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({command:"refresh_capabilities",ttl_seconds:120})});setNotice(`Signed node command ${shortId(result.id)} ${result.status}`);refresh()}catch(e){setError((e as Error).message)}finally{setCommanding(false)}}
-  async function setPlugPower(state:"ON"|"OFF"){
-    const warning=state==="OFF"?`Cut AC power to ${node.name}? This is a hard power cut. Disable scheduling and shut the OS down first; unsaved work can be lost.`:`Turn AC power ON for ${node.name}?`;
-    if(!window.confirm(warning))return;
-    setCommanding(true);setError("");setNotice("");
-    try{await api(`/admin/api/smart-plugs/${node.id}/power`,{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({state,acknowledge_hard_power_cut:state==="OFF"})});setNotice(`Plug confirmed ${state}`);refresh()}
-    catch(e){setError((e as Error).message)}finally{setCommanding(false)}
-  }
-  const acceptsWork=node.scheduling_state==="enabled";
-  return <><div className="vg-machine-page-head"><div><button className="vg-back" onClick={onBack}>← Machines</button><h1>{node.name}</h1><p>{node.location_class} · {node.desired.power_control_mode} · {node.priority_tier} · {machineState(node,data.workloads)}</p></div><div><button className="vg-quiet" disabled={commanding||node.observed.connectivity!=="connected"} onClick={refreshAgent}>{commanding?"Contacting agent…":"Refresh agent"}</button><button className="vg-quiet" disabled={draining||!drainable||active.length>0} onClick={drain} title={!drainable?"No safe managed model unload is available on this node":active.length>0?"Active governor workload prevents drain":"Unload managed runtime models without changing scheduler admission"}>{draining?"Draining runtimes…":"Drain runtimes"}</button><button className={`vg-work-toggle ${acceptsWork?"on":"off"}`} disabled={busy} onClick={()=>schedule(acceptsWork?"disabled":"enabled")}>Use for work: {acceptsWork?"ON":"OFF"}</button></div></div>{!drainable&&<p className="vg-callout amber">This node has no safely managed model unload. Scheduling and signed agent refresh work, but this panel cannot load, unload, or resize its runtime process yet.</p>}{unreachableTargets.length>0&&<p className="vg-callout amber">{unreachableTargets.map(target=>target.id).join(", ")} advertises a loopback endpoint; the LB cannot send inference to it until the node exposes a controller-reachable address.</p>}{error&&<p className="vg-error banner">{error}</p>}{notice&&<p className="vg-success banner">{notice}</p>}<div className="vg-subtabs">{tabs.map(value=><button className={tab===value?"active":""} onClick={()=>setTab(value)} key={value}>{value}</button>)}</div>
-  {tab==="Telemetry"&&<>
-    <Panel title="Wall power" kicker="Tasmota smart plug" action={plug?.control_enabled?<div><button className="vg-quiet" disabled={commanding||!plug.reachable||plug.power==="ON"||node.desired.power_control_mode!=="manual"} onClick={()=>setPlugPower("ON")}>Power ON</button><button className="vg-quiet" disabled={commanding||!plug.reachable||plug.power==="OFF"||node.desired.power_control_mode!=="manual"||node.scheduling_state!=="disabled"||node.desired.scheduling_enabled||active.length>0} onClick={()=>setPlugPower("OFF")}>Power OFF</button></div>:undefined}>
-      {plug?<><div className="vg-four pad"><Metric label="Relay" value={plug.reachable?plug.power:"UNREACHABLE"}/><Metric label="Active power" value={plug.active_power_w===undefined?"not reported":`${plug.active_power_w} W`}/><Metric label="Apparent power" value={plug.apparent_power_va===undefined?"not reported":`${plug.apparent_power_va} VA`}/><Metric label="Reactive power" value={plug.reactive_power_var===undefined?"not reported":`${plug.reactive_power_var} var`}/><Metric label="Voltage" value={plug.voltage_v===undefined?"not reported":`${plug.voltage_v} V`}/><Metric label="Current" value={plug.current_a===undefined?"not reported":`${plug.current_a} A`}/><Metric label="Power factor" value={plug.power_factor===undefined?"not reported":`${plug.power_factor}`}/><Metric label="Today" value={plug.energy_today_kwh===undefined?"not reported":`${plug.energy_today_kwh} kWh`}/><Metric label="Yesterday" value={plug.energy_yesterday_kwh===undefined?"not reported":`${plug.energy_yesterday_kwh} kWh`}/><Metric label="Total" value={plug.energy_total_kwh===undefined?"not reported":`${plug.energy_total_kwh} kWh`}/></div>{plug.error&&<p className="vg-error pad">{plug.error}</p>}{!plug.control_enabled&&<p className="vg-callout amber">Power control is disabled in controller configuration.</p>}{plug.control_enabled&&node.desired.power_control_mode!=="manual"&&<p className="vg-callout amber">Set this rig's power-control mode to manual before using plug controls.</p>}</>:<p className="vg-empty">No smart plug is mapped to this rig.</p>}
-    </Panel>
-    <div className="vg-stat-grid six"><StatCard label="GPU utilization" value={`${util}%`} subtext={gpu?.performance_state||"live nvidia-smi"}/><StatCard label="VRAM" value={`${gb(used)} / ${gb(total)}`} subtext={`${total?Math.round(used/total*100):0}% allocated`}/><StatCard label="Prompt TPS" value={fmtTPS(promptTPS)} subtext={measured.some(row=>row.prompt_tps)?"p50 of completed jobs":profile?`measured profile · ${profile.sample_count} samples`:"runtime has not reported prefill timing"}/><StatCard label="Decode TPS" value={fmtTPS(decodeTPS)} subtext={measured.length?"p50 end-to-end completions":"no completed token sample"}/><StatCard label="Total TPS" value={fmtTPS(totalTPS)} subtext="prompt + completion, end-to-end"/><StatCard label="TTFT p50" value={ttft?`${Math.round(ttft)} ms`:"not measured"} subtext="streaming requests only"/></div>
-    <div className="vg-three-col"><Panel title="Inference" kicker="Live runtime routes"><div className="vg-info-rows"><InfoRow label="Active sequences" value={`${targets.reduce((n,t)=>n+(t.active||0),0)} / ${targets.reduce((n,t)=>n+t.slots,0)}`}/><InfoRow label="Runtime queue" value={`${targets.reduce((n,t)=>n+(t.queue_running||0),0)} running · ${targets.reduce((n,t)=>n+(t.queue_pending||0),0)} pending`}/><InfoRow label="Prompt throughput" value={fmtTPS(promptTPS)}/><InfoRow label="Decode throughput" value={fmtTPS(decodeTPS)}/><InfoRow label="TTFT p50" value={ttft?`${Math.round(ttft)} ms`:"not measured"}/><InfoRow label="Resident models" value={`${new Set(targets.flatMap(t=>t.resident_models||[])).size}`}/></div></Panel><Panel title="Host system" kicker="Measured by node agent"><div className="vg-info-rows"><InfoRow label="CPU" value={system.cpu_model||"not reported"}/><InfoRow label="CPU utilization" value={system.cpu_utilization_pct===undefined?"not reported":`${system.cpu_utilization_pct.toFixed(1)}% · ${system.cpu_logical||0} logical`}/><InfoRow label="Host RAM" value={system.ram_total_mb?`${gb(system.ram_used_mb||0)} / ${gb(system.ram_total_mb)}`:"not reported"}/><InfoRow label="RAM available" value={system.ram_available_mb===undefined?"not reported":gb(system.ram_available_mb)}/><InfoRow label="Load average" value={system.load_1===undefined?"not reported":`${system.load_1.toFixed(2)} · ${system.load_5?.toFixed(2)} · ${system.load_15?.toFixed(2)}`}/><InfoRow label="Uptime" value={duration(system.uptime_seconds)}/></div></Panel><Panel title="Network & agent" kicker="Current sample"><div className="vg-info-rows"><InfoRow label="RX" value={rate(system.network_rx_bytes_per_second)}/><InfoRow label="TX" value={rate(system.network_tx_bytes_per_second)}/><InfoRow label="Connectivity" value={node.observed.connectivity}/><InfoRow label="Lifecycle" value={node.observed.lifecycle}/><InfoRow label="Agent version" value={node.observed.agent_version||"unknown"}/><InfoRow label="Last telemetry" value={when(node.observed.last_heartbeat)}/></div></Panel></div>
-    <Panel title="VRAM composition" kicker="Current physical allocation"><div className="vg-vram-stack">{node.accelerators.map(g=><div style={{width:`${total?g.vram_used_mb/total*100:0}%`}} title={`${g.model}: ${gb(g.vram_used_mb)} (${g.vram_total_mb?g.vram_used_mb/g.vram_total_mb*100:0}%)`} key={g.id}/>)}</div><div className="vg-four pad">{node.accelerators.map(g=><Metric label={g.model} value={`${gb(g.vram_used_mb)} used · ${g.vram_total_mb?Math.round(g.vram_used_mb/g.vram_total_mb*100):0}%`} key={g.id}/>) }<Metric label="Free" value={gb(Math.max(0,total-used))}/><Metric label="Power" value={gpu?.power_draw_w?`${gpu.power_draw_w.toFixed(1)} / ${gpu.power_limit_w?.toFixed(0)||"?"} W`:"not reported"}/><Metric label="Clocks" value={gpu?.graphics_clock_mhz?`${gpu.graphics_clock_mhz.toFixed(0)} / ${gpu.memory_clock_mhz?.toFixed(0)||"?"} MHz`:"not reported"}/></div></Panel>
-    <Panel title="Performance" kicker="Controller-retained telemetry" action={<div className="vg-pills">{[5,15,60,360,1440].map(value=><button className={range===value?"active":""} onClick={()=>setRange(value)} key={value}>{value<60?`${value}m`:value===60?"1h":value===360?"6h":"24h"}</button>)}</div>}><TelemetryChart snapshots={telemetry.samples||[]} gpuID={gpu?.id} range={range}/>{telemetryError&&<p className="vg-error pad">{telemetryError}</p>}</Panel>
-  </>}
-  {tab==="Overview"&&<div className="vg-two-col"><Panel title="Current state"><div className="vg-info-rows"><InfoRow label="State" value={machineState(node,data.workloads)}/><InfoRow label="Scheduler priority" value={node.priority_tier}/><InfoRow label="Control mode" value={node.desired.power_control_mode}/><InfoRow label="Node control" value={nodeCommands[0]?`${nodeCommands[0].command} · ${nodeCommands[0].status}`:"ready · no commands yet"}/><InfoRow label="Location" value={node.location_class}/><InfoRow label="Power" value={node.observed.power}/></div></Panel><Panel title="Current assignment"><div className="vg-info-rows"><InfoRow label="Pool" value={node.desired.desired_pool||"default"}/><InfoRow label="Logical slots" value={`${targets.reduce((n,t)=>n+t.slots,0)}`}/><InfoRow label="Adapters" value={[...new Set(targets.map(t=>t.adapter))].join(", ")||"none"}/><InfoRow label="Active work" value={`${active.length}`}/><InfoRow label="Auto reconcile" value={node.desired.auto_reconcile?"enabled":"disabled"}/></div></Panel></div>}
-  {tab==="Details"&&<div className="vg-two-col">{node.accelerators.map(g=><Panel title={g.model} kicker="Accelerator hardware" key={g.id}><div className="vg-info-rows"><InfoRow label="ID" value={g.id}/><InfoRow label="Vendor" value={g.vendor}/><InfoRow label="VRAM" value={gb(g.vram_total_mb)}/><InfoRow label="Memory type" value={g.memory_kind==="unified"?"Unified / shared with host RAM":g.memory_kind||"not reported"}/><InfoRow label="Driver" value={g.driver||"not reported"}/><InfoRow label="PCIe link" value={g.pcie_generation?`Gen ${g.pcie_generation} ×${g.pcie_width||"?"}`:"not reported"}/><InfoRow label="Power" value={g.power_draw_w?`${g.power_draw_w.toFixed(1)} / ${g.power_limit_w?.toFixed(1)||"?"} W`:"not reported"}/><InfoRow label="Fan" value={g.fan_speed_pct?`${g.fan_speed_pct.toFixed(0)}%`:"not reported"}/><InfoRow label="Graphics / memory clock" value={g.graphics_clock_mhz?`${g.graphics_clock_mhz.toFixed(0)} / ${g.memory_clock_mhz?.toFixed(0)||"?"} MHz`:"not reported"}/><InfoRow label="Performance state" value={g.performance_state||"not reported"}/><InfoRow label="Temperature" value={`${g.temperature_c}°C`}/></div></Panel>)}<Panel title="Host system" kicker="Operating system"><div className="vg-info-rows"><InfoRow label="Hostname" value={system.hostname||"not reported"}/><InfoRow label="Operating system" value={system.os||"not reported"}/><InfoRow label="Kernel" value={system.kernel||"not reported"}/><InfoRow label="Architecture" value={system.architecture||"not reported"}/><InfoRow label="IP addresses" value={system.network_addresses?.join(", ")||"not reported"}/><InfoRow label="CPU" value={system.cpu_model||"not reported"}/><InfoRow label="Logical CPUs" value={system.cpu_logical?.toString()||"not reported"}/><InfoRow label="Host RAM" value={system.ram_total_mb?gb(system.ram_total_mb):"not reported"}/><InfoRow label="Swap" value={system.swap_total_mb?`${gb(system.swap_used_mb||0)} / ${gb(system.swap_total_mb)}`:"none reported"}/><InfoRow label="Root disk" value={system.root_disk_total_mb?`${gb(system.root_disk_used_mb||0)} / ${gb(system.root_disk_total_mb)} · ${gb(system.root_disk_free_mb||0)} free`:"not reported"}/><InfoRow label="Uptime" value={duration(system.uptime_seconds)}/></div></Panel><Panel title="Software & control"><div className="vg-info-rows"><InfoRow label="Node agent" value={node.observed.agent_version||"unknown"}/><InfoRow label="Adapters" value={[...new Set(targets.map(t=>t.adapter))].join(", ")||"none"}/><InfoRow label="Runtime versions" value={[...new Set(targets.map(t=>t.capacity_source||"unreported"))].join(", ")}/><InfoRow label="Registered" value={when(node.registered_at)}/><InfoRow label="Last seen" value={when(node.observed.last_seen_at)}/><InfoRow label="Scheduling" value={node.scheduling_state}/><InfoRow label="Auto reconcile" value={node.desired.auto_reconcile?"enabled":"disabled"}/></div></Panel>{gpu?.runtime_capabilities&&<Panel title="Runtime capabilities"> <div className="vg-capabilities">{Object.entries(gpu.runtime_capabilities).map(([key,value])=><span className={value?"yes":"no"} key={key}>{key.replaceAll("_"," ")}<b>{value?"yes":"no"}</b></span>)}</div></Panel>}</div>}
-  {tab==="Logs"&&<Panel title="Logs" kicker="Node agent output, controller audit, and command results" action={<div className="vg-pills">{["All","Agent","Runtime","Scheduler","Jobs","System","Raw"].map(v=><button className={logFilter===v?"active":""} onClick={()=>setLogFilter(v)} key={v}>{v}</button>)}</div>}><div className={`vg-log ${logFilter==="Raw"?"raw":""}`}>{(node.observed.agent_logs||[]).filter(entry=>logFilter==="All"||logFilter==="Agent"||logFilter==="Raw"||entry.message.toLowerCase().includes(logFilter.toLowerCase())).map((entry,index)=><details open={logFilter==="Raw"} key={`agent-${entry.timestamp}-${index}`}><summary><time>{new Date(entry.timestamp).toLocaleTimeString()}</time><b>{entry.level}</b><span>{entry.message}</span><code>node agent</code></summary><pre>{JSON.stringify(entry,null,2)}</pre></details>)}{relevantEvents.filter(event=>logFilter==="All"||logFilter==="Raw"||event.type.toLowerCase().includes(logFilter.toLowerCase().replace("jobs","workload").replace("system","node"))).map(event=><details open={logFilter==="Raw"} key={event.id}><summary><time>{new Date(event.timestamp).toLocaleTimeString()}</time><b>{event.severity}</b><span>{event.type}</span><code>{event.workload_id||"controller"}</code></summary><pre>{JSON.stringify(event,null,2)}</pre></details>)}{data.node_commands.filter(command=>command.node_id===node.id&&(logFilter==="All"||logFilter==="Agent"||logFilter==="Runtime"||logFilter==="Raw")).map(command=><details open={logFilter==="Raw"} key={command.id}><summary><time>{new Date(command.created_at).toLocaleTimeString()}</time><b>{command.status}</b><span>command · {command.command}</span><code>{command.id}</code></summary><pre>{JSON.stringify(command,null,2)}</pre></details>)}{!(node.observed.agent_logs||[]).length&&!relevantEvents.length&&<Empty>No machine logs recorded.</Empty>}</div></Panel>}
-  {tab==="Jobs"&&<div className="vg-job-list page">{jobs.map(job=><WorkloadCard job={job} key={job.request.id}/>)}{!jobs.length&&<Empty>No work has been assigned to this machine.</Empty>}</div>}
-  {tab==="Events"&&<Panel title="Machine events"><div className="vg-timeline">{relevantEvents.map(event=><article key={event.id}><time>{new Date(event.timestamp).toLocaleString()}</time><i className={event.severity}/><div><strong>{event.type}</strong><small>{event.workload_id||node.id}</small></div></article>)}{!relevantEvents.length&&<Empty>No machine events recorded.</Empty>}</div></Panel>}</>;
-}
-function InfoRow({label,value}:{label:string;value:string}){return <div><span>{label}</span><strong>{value}</strong></div>}
 
 function Admin(){
-  const [ready,setReady]=useState(false),[topTab,setTopTab]=useState<TopTab>("Overview"),[selected,setSelected]=useState<string|null>(null);
+  const [ready,setReady]=useState(false);
+  const [route,go]=useRoute();
+  const now=useNow();
   const {data:raw,error,refresh}=usePoll<Overview>(ready?"/admin/api/overview":null,emptyOverview,2000);
-  const {data:integrations}=usePoll<Integrations>(ready?"/admin/api/integrations":null,{integrations:[],residency:{enabled:false,idle_unload_seconds:0,min_residency_seconds:0},restart_required_fields:[]},10000);
+  const {data:integrations}=usePoll<Integrations>(ready?"/admin/api/integrations":null,{integrations:[],residency:{enabled:false,idle_unload_seconds:0,min_residency_seconds:0},restart_required_fields:[]},15000);
   const {data:plugData,refresh:refreshPlugs}=usePoll<{smart_plugs:SmartPlug[]}>(ready?"/admin/api/smart-plugs":null,{smart_plugs:[]},5000);
-  const {data:enrollmentData,refresh:refreshEnrollments}=usePoll<{nodes:NodeEnrollment[]}>(ready?"/admin/api/node-enrollments":null,{nodes:[]},5000);
-  const plugs=plugData.smart_plugs||[];
-  const data=useMemo<Overview>(()=>({...emptyOverview,...raw,nodes:raw.nodes||[],targets:raw.targets||[],workloads:raw.workloads||[],events:raw.events||[],model_residencies:raw.model_residencies||[],residency_transitions:raw.residency_transitions||[],budget_reservations:raw.budget_reservations||[],scheduler_learning_samples:raw.scheduler_learning_samples||[],interference_profiles:raw.interference_profiles||[],performance_profiles:raw.performance_profiles||[],transition_plans:raw.transition_plans||[],node_commands:raw.node_commands||[],incidents:raw.incidents||[],notifications:raw.notifications||[]}),[raw]);
+  const {data:enrollmentData,refresh:refreshEnrollments}=usePoll<{nodes:NodeEnrollment[]}>(ready?"/admin/api/node-enrollments":null,{nodes:[]},15000);
+  // Same cadence as the farm overview; an unavailable endpoint (eg. not admin) just keeps this empty.
+  const {data:cloudData,error:cloudError}=usePoll<{providers:CloudProvider[]}>(ready?"/api/v1/admin/cloud-providers":null,{providers:[]},2000);
+  const cloudProviders=cloudError?[]:(cloudData.providers||[]);
+  const data=useMemo<Overview>(()=>({...emptyOverview,...raw,nodes:normalizeNodes(raw.nodes),targets:raw.targets||[],workloads:raw.workloads||[],events:raw.events||[],model_residencies:raw.model_residencies||[],residency_transitions:raw.residency_transitions||[],budget_reservations:raw.budget_reservations||[],scheduler_learning_samples:raw.scheduler_learning_samples||[],interference_profiles:raw.interference_profiles||[],performance_profiles:raw.performance_profiles||[],transition_plans:raw.transition_plans||[],node_commands:raw.node_commands||[],incidents:raw.incidents||[],notifications:raw.notifications||[]}),[raw]);
+  const typical=useMemo(()=>typicalByModel(data.workloads),[data.workloads]);
+  // Active calibrations ride on the fleet report; poll faster while one runs.
+  const [calibrating,setCalibrating]=useState(false);
+  const {data:fleet}=usePoll<{active_calibrations?:ActiveCalibrations|null}>(ready?"/v1/admin/fleet?window=1h":null,{},calibrating?5000:15000);
+  const calibrations=fleet.active_calibrations||{};
+  useEffect(()=>setCalibrating(Object.keys(fleet.active_calibrations||{}).length>0),[fleet]);
   if(!ready)return <Login kind="admin" onReady={()=>setReady(true)}/>;
-  const node=selected?data.nodes.find(n=>n.id===selected):undefined;
-  return <div className="vg-admin"><header className="vg-admin-header"><a href="/admin/" className="vg-logo"><span>VG</span><div><strong>VRAM GOVERNOR</strong><small>UNIFIED CONTROL PLANE</small></div></a><nav>{topTabs.map(tab=><button className={!selected&&topTab===tab?"active":""} onClick={()=>{setTopTab(tab);setSelected(null)}} key={tab}>{tab}</button>)}<a href="/studio/">Activity</a><a href="/chat/">Chat</a>{data.targets.some(target=>target.comfy_ui)&&<a href="/comfy/">ComfyUI</a>}</nav><div className="vg-live"><i className={error?"error":""}/>{error?"TELEMETRY DEGRADED":"CONTROL ONLINE"}</div></header><main className="vg-admin-main">{error&&<p className="vg-error banner">{error}</p>}{node?<MachinePage node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} onBack={()=>setSelected(null)} refresh={()=>{refresh();refreshPlugs()}}/>:<>{topTab==="Overview"&&<OverviewPage data={data} plugs={plugs} onMachine={setSelected} refresh={()=>{refresh();refreshPlugs()}}/>} {topTab==="Machines"&&<MachinesPage data={data} plugs={plugs} enrollments={enrollmentData.nodes||[]} refreshEnrollments={refreshEnrollments} onMachine={setSelected}/>} {topTab==="Jobs"&&<JobsPage jobs={data.workloads}/>} {topTab==="Scheduler"&&<SchedulerPage data={data} integrations={integrations} refresh={refresh}/>} {topTab==="Models"&&<ModelsPage data={data} refresh={refresh}/>}</>}</main></div>;
+  const plugs=plugData.smart_plugs||[];
+  const both=()=>{refresh();refreshPlugs()};
+  const node=route.view==="rig"?data.nodes.find(n=>n.id===route.id):undefined;
+  const jobFilter=location.hash.split("/")[1]||"active";
+  const nav:[string,string,boolean][]=[["Farm","#farm",route.view==="farm"||route.view==="rig"],["Fleet","#fleet",route.view==="fleet"],["Jobs","#jobs",route.view==="jobs"],["Clients","#clients",route.view==="clients"],["Models","#models",route.view==="models"]];
+  return <div className="vg-admin c-root">
+    <header className="c-header"><a href="#farm" className="c-logo"><span>VG</span><b>VRAM GOVERNOR</b></a>
+      <nav>{nav.map(([label,hash,on])=><a className={on?"on":""} href={hash} key={label}>{label}</a>)}<i className="sep"/><a href="/chat/">Chat</a>{data.targets.some(t=>t.comfy_ui)&&<a href="/comfy/" target="_blank" rel="noreferrer">ComfyUI ↗</a>}<i className="sep"/><a className={route.view==="settings"?"on":""} href="#settings">Settings</a></nav>
+      <div className={`c-live ${error?"bad":""}`}><i/>{error?"TELEMETRY DEGRADED":"CONTROL ONLINE"}</div></header>
+    <main className="c-main">{error&&<p className="c-bad banner">{error}</p>}
+      {route.view==="farm"&&<FarmPage data={data} plugs={plugs} typical={typical} calibrations={calibrations} now={now} go={go} cloudProviders={cloudProviders}/>}
+      {route.view==="rig"&&(node?<RigPage node={node} data={data} plug={plugs.find(p=>p.node_id===node.id)} tab={route.tab} typical={typical} calibration={calibrations[node.id]} now={now} refresh={both} go={go}/>:<div className="c-empty">{data.nodes.length?"That rig is not registered.":"Loading…"} <button className="c-btn ghost" onClick={()=>go("#farm")}>Back to the farm</button></div>)}
+      {route.view==="fleet"&&<FleetPage/>}
+      {route.view==="jobs"&&<JobsPage data={data} typical={typical} calibrations={calibrations} now={now} filter={jobFilter} go={go}/>}
+      {route.view==="clients"&&<ClientsPage now={now}/>}
+      {route.view==="models"&&<ModelsPage data={data} go={go} refresh={refresh}/>}
+      {route.view==="settings"&&<SettingsPage data={data} integrations={integrations} enrollments={enrollmentData.nodes||[]} refreshEnrollments={refreshEnrollments} refresh={refresh}/>}
+    </main></div>;
 }
 
 createRoot(document.getElementById("root")!).render(<Admin/>);

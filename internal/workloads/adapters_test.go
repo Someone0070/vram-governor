@@ -1,6 +1,7 @@
 package workloads
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,9 +12,49 @@ import (
 	"testing"
 	"time"
 
+	"vram-governor/internal/artifacts"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
 )
+
+func TestComfyInputStagingUsesGraphFilenameAndSubfolder(t *testing.T) {
+	var gotName, gotSubfolder string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/upload/image" {
+			t.Errorf("unexpected request path %s", r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("parse upload: %v", err)
+			return
+		}
+		_, header, err := r.FormFile("image")
+		if err != nil {
+			t.Errorf("read image part: %v", err)
+			return
+		}
+		_ = r.MultipartForm.RemoveAll()
+		gotName, gotSubfolder = header.Filename, r.FormValue("subfolder")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+	backing, err := artifacts.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := backing.Put(context.Background(), "owner", "", "porsche_car_01.png", "image/png", bytes.NewReader([]byte("image bytes")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewHTTPAdapter("comfy", "comfy", backend.Client())
+	adapter.SetArtifactStore(backing)
+	request := domain.WorkloadRequest{ArtifactRefs: []string{artifact.ID}, ComfyInputPaths: map[string]string{artifact.ID: "cars/porsche_car_01.png"}, Payload: json.RawMessage(`{"prompt":{"4":{"class_type":"LoadImage","inputs":{"image":"porsche_car_01.png","subfolder":"cars"}}}}`)}
+	if err := adapter.stageComfyInputs(context.Background(), request, Target{ID: "comfy", Endpoint: backend.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if gotName != "porsche_car_01.png" || gotSubfolder != "cars" {
+		t.Fatalf("staged path=%s/%s", gotSubfolder, gotName)
+	}
+}
 
 func TestLocalLLMInstantPerformanceIsAlwaysPublished(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -31,6 +72,20 @@ func TestLocalLLMInstantPerformanceIsAlwaysPublished(t *testing.T) {
 		if handle.Performance == nil || handle.Performance.DurationMS < 1 || handle.Performance.TotalTPS <= 0 {
 			t.Fatalf("instant local LLM request %d published incomplete performance: %+v", i, handle.Performance)
 		}
+	}
+}
+
+func TestLlamaSamplerInit400IsMarkedRetryable(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"code":400,"message":"Failed to initialize samplers: std::exception","type":"invalid_request_error"}}`))
+	}))
+	defer backend.Close()
+	adapter := NewHTTPAdapter("llamacpp", "llama", backend.Client())
+	_, err := adapter.Start(context.Background(), domain.WorkloadRequest{Payload: json.RawMessage(`{"model":"model","messages":[{"role":"user","content":"hi"}]}`)}, nil, Target{ID: "router", Endpoint: backend.URL})
+	var backendErr *BackendError
+	if !errors.As(err, &backendErr) || backendErr.Status != http.StatusBadRequest || !backendErr.Retryable {
+		t.Fatalf("sampler initialization rejection was not classified transient: %v", err)
 	}
 }
 
@@ -131,19 +186,21 @@ func TestLocalLLMInjectedClockReceivesRawTokensAcrossAllPaths(t *testing.T) {
 		finish := clockSample{wall: finishWall, token: 101}
 		first := clockSample{wall: startWall.Add(time.Minute), token: 102}
 
+		// Sync and async chat now stream upstream too, so they sample the
+		// first token like the stream path.
 		runSync := func() {
-			clock := &rawClockFixture{times: []clockSample{start, finish}}
+			clock := &rawClockFixture{times: []clockSample{start, first, finish}}
 			adapter := NewHTTPAdapter("llamacpp", "llama", backend.Client())
 			adapter.setClockForTest(clock.now, clock.elapsed)
 			handle, err := adapter.Start(context.Background(), request, nil, Target{ID: "clocked", Endpoint: backend.URL})
-			if err != nil || !exactLLMPerformance(handle.Performance, "gateway_wall_clock", false) || !clock.valid(1, 2) {
+			if err != nil || !exactLLMPerformance(handle.Performance, "gateway_wall_clock", true) || !clock.valid(2, 3) {
 				t.Fatalf("sync path transformed raw clock tokens or measured wall time: handle=%+v err=%v", handle, err)
 			}
 		}
 		runSync()
 
 		runAsync := func() {
-			clock := &rawClockFixture{times: []clockSample{start, finish}}
+			clock := &rawClockFixture{times: []clockSample{start, first, finish}}
 			adapter := NewHTTPAdapter("llamacpp", "llama", backend.Client())
 			adapter.setClockForTest(clock.now, clock.elapsed)
 			handle, err := adapter.StartAsync(context.Background(), request, nil, Target{ID: "clocked", Endpoint: backend.URL})
@@ -164,7 +221,7 @@ func TestLocalLLMInjectedClockReceivesRawTokensAcrossAllPaths(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
-			if !exactLLMPerformance(handle.Performance, "gateway_wall_clock_async", false) || !clock.valid(1, 2) {
+			if !exactLLMPerformance(handle.Performance, "gateway_wall_clock_async", true) || !clock.valid(2, 3) {
 				t.Fatalf("async path transformed raw clock tokens or measured wall time: handle=%+v", handle)
 			}
 		}
@@ -342,7 +399,7 @@ func TestStartStreamLiveReturnsTransportFailureAtStart(t *testing.T) {
 }
 
 func exactLLMPerformance(performance *domain.ExecutionPerformance, source string, expectTTFT bool) bool {
-	if performance == nil || performance.Source != source || performance.DurationMS != 125 || performance.PromptTokens != 2 || performance.CompletionTokens != 3 || performance.TotalTokens != 5 || performance.PromptTPS != 16 || performance.DecodeTPS != 24 || performance.TotalTPS != 40 {
+	if performance == nil || performance.Source != source || performance.DurationMS != 125 || performance.PromptTokens != 2 || performance.CompletionTokens != 3 || performance.TotalTokens != 5 || performance.PromptTPS != 50 || performance.DecodeTPS != float64(3000)/85 || performance.TotalTPS != 40 {
 		return false
 	}
 	if expectTTFT {

@@ -33,6 +33,7 @@ type Principal struct {
 	DefaultPriority     int
 	DefaultQueuePolicy  string
 	MaxQueueWaitSeconds int
+	openLAN             bool
 }
 
 type storedCredential struct {
@@ -51,6 +52,7 @@ const (
 	uiSessionCookie     = "vg_ui_session"
 	adminSessionCookie  = "vg_admin_session"
 	passwordlessAdminID = "lan-passwordless-admin"
+	lanPrincipalID      = "lan"
 )
 
 func bearerToken(r *http.Request) (string, bool) {
@@ -92,13 +94,46 @@ func (s *Server) buildCredentials() {
 	}
 }
 
-func (s *Server) authenticate(r *http.Request) (Principal, bool) {
+// authenticateConfigured preserves the pre-open-LAN authentication paths.
+// Node-agent endpoints use it directly so LAN API access cannot become a node
+// token, websocket identity, or reporting credential.
+func (s *Server) authenticateConfigured(r *http.Request) (Principal, bool) {
 	token, ok := bearerToken(r)
 	if ok {
 		return s.authenticateTokenContext(r.Context(), token)
 	}
 	if session, found := s.browserSessionForRequest(r); found {
 		return session.Principal, true
+	}
+	return Principal{}, false
+}
+
+func lanPrincipal() Principal {
+	return Principal{
+		ID:                  lanPrincipalID,
+		Plane:               "admin",
+		OwnerID:             lanPrincipalID,
+		Scopes:              map[string]struct{}{"*": {}},
+		Adapters:            map[string]struct{}{"*": {}},
+		MaxPriority:         100,
+		MaxIncidentSeverity: "S4",
+		EgressPolicy:        string(domain.EgressAllowed),
+		PreemptionBudget:    100,
+		// Zero is the controller's normal requested-priority default. Interactive
+		// handlers still assign QoSInteractive, which supplies the normal boost.
+		DefaultPriority: 0,
+		openLAN:         true,
+	}
+}
+
+func (s *Server) authenticate(r *http.Request) (Principal, bool) {
+	if principal, ok := s.authenticateConfigured(r); ok {
+		return principal, true
+	}
+	// An explicit Authorization value must never fall through to network
+	// authentication. Invalid bearer tokens therefore fail exactly as before.
+	if s.cfg.Auth.OpenLANAPI && r.Header.Get("Authorization") == "" && s.adminRemoteAllowed(r) {
+		return lanPrincipal(), true
 	}
 	return Principal{}, false
 }
@@ -141,6 +176,10 @@ func (s *Server) browserSessionForRequest(r *http.Request) (browserSession, bool
 			_ = s.authSessions.DeleteBrowserSession(r.Context(), stored.IDHash)
 			continue
 		}
+		if stored.OpenLAN && (!s.cfg.Auth.OpenLANAPI || !s.adminRemoteAllowed(r)) {
+			_ = s.authSessions.DeleteBrowserSession(r.Context(), stored.IDHash)
+			continue
+		}
 		return browserSession{Principal: principalFromSession(stored), Kind: stored.Kind, CSRFHash: stored.CSRFHash, ExpiresAt: stored.ExpiresAt}, true
 	}
 	return browserSession{}, false
@@ -168,6 +207,7 @@ func storedBrowserSession(id, csrf, kind string, principal Principal, now, expir
 		MaxPriority: principal.MaxPriority, MaxIncidentSeverity: principal.MaxIncidentSeverity,
 		EgressPolicy: principal.EgressPolicy, ConcurrencyLimit: principal.ConcurrencyLimit,
 		BudgetCents: principal.BudgetCents, PreemptionBudget: principal.PreemptionBudget,
+		OpenLAN:   principal.openLAN,
 		CreatedAt: now, ExpiresAt: expiry,
 	}
 }
@@ -178,7 +218,8 @@ func principalFromSession(session *domain.BrowserSession) Principal {
 		MaxPriority: session.MaxPriority, MaxIncidentSeverity: session.MaxIncidentSeverity,
 		EgressPolicy: session.EgressPolicy, ConcurrencyLimit: session.ConcurrencyLimit,
 		BudgetCents: session.BudgetCents, PreemptionBudget: session.PreemptionBudget,
-		Scopes: map[string]struct{}{}, Adapters: map[string]struct{}{},
+		openLAN: session.OpenLAN,
+		Scopes:  map[string]struct{}{}, Adapters: map[string]struct{}{},
 	}
 	for _, scope := range session.Scopes {
 		principal.Scopes[scope] = struct{}{}
@@ -232,6 +273,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, ok := s.authenticateToken(body.Token)
+	if !ok && body.Token == "" && s.cfg.Auth.OpenLANAPI && s.adminRemoteAllowed(r) {
+		p, ok = lanPrincipal(), true
+	}
 	if !ok && body.Token == "" && body.Kind == "admin" && s.cfg.Auth.PasswordlessAdminLAN && s.adminRemoteAllowed(r) {
 		p = Principal{
 			ID: passwordlessAdminID, Plane: "admin", OwnerID: "local-operator",
@@ -304,7 +348,7 @@ func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.Production && r.TLS == nil {
+		if s.cfg.Production && r.TLS == nil && !trustedCoreSocket(r) {
 			writeJSON(w, http.StatusUpgradeRequired, map[string]string{"error": "https_required"})
 			return
 		}
@@ -349,7 +393,16 @@ func allowsAdapter(p Principal, adapter string) bool {
 }
 
 func (s *Server) requirePrincipal(w http.ResponseWriter, r *http.Request, scope string) (Principal, bool) {
-	p, ok := s.authenticate(r)
+	var p Principal
+	var ok bool
+	if strings.HasPrefix(scope, "node:") {
+		p, ok = s.authenticateConfigured(r)
+		// A LAN principal stored in a browser session is still not a node
+		// identity. Other existing session/credential behavior is unchanged.
+		ok = ok && !p.openLAN
+	} else {
+		p, ok = s.authenticate(r)
+	}
 	// OpenAI SDKs read error.message/error.code; the console reads the flat
 	// error string, so only the OpenAI-compatible routes change shape.
 	openAI := strings.HasPrefix(r.URL.Path, "/v1/")

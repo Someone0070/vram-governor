@@ -82,6 +82,109 @@ func (s *Server) handleAdminNodeTelemetry(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"node_id": r.PathValue("id"), "range_minutes": minutes, "samples": jsonSlice(rows)})
 }
 
+func (s *Server) handleAdminGetAcceleratorReservation(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	backend, ok := s.workloadStore.(store.AcceleratorReservationStore)
+	if !ok {
+		http.Error(w, "accelerator reservations are unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	if !s.acceleratorExists(r, id) {
+		http.NotFound(w, r)
+		return
+	}
+	row, err := backend.GetAcceleratorReservation(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		row = &store.AcceleratorReservation{AcceleratorID: id, Uses: []string{}, ReservedFor: "none"}
+	} else if err != nil {
+		http.Error(w, "could not read accelerator reservation", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) handleAdminPutAcceleratorReservation(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	if s.workloads == nil {
+		http.Error(w, "accelerator reservations are unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	backend, ok := s.workloadStore.(store.AcceleratorReservationStore)
+	if !ok {
+		http.Error(w, "accelerator reservations are unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	id := r.PathValue("id")
+	if !s.acceleratorExists(r, id) {
+		http.NotFound(w, r)
+		return
+	}
+	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if key == "" {
+		http.Error(w, "Idempotency-Key is required", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		Uses        *[]string `json:"uses"`
+		ReservedFor *string   `json:"reserved_for"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		http.Error(w, "invalid reservation body", http.StatusBadRequest)
+		return
+	}
+	if body.Uses != nil && body.ReservedFor != nil {
+		http.Error(w, "provide uses or reserved_for, not both", http.StatusBadRequest)
+		return
+	}
+	requested := &store.AcceleratorReservation{AcceleratorID: id, SetBy: principal.ID, SetAt: time.Now().UTC()}
+	if body.Uses != nil {
+		requested.Uses = *body.Uses
+	} else {
+		requested.ReservedFor = "none"
+		if body.ReservedFor != nil {
+			requested.ReservedFor = strings.ToLower(strings.TrimSpace(*body.ReservedFor))
+		}
+	}
+	row, err := backend.PutAcceleratorReservation(r.Context(), requested, key)
+	s.invalidateCardReservationInputs()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rows, listErr := backend.ListAcceleratorReservations(r.Context())
+	if listErr != nil {
+		s.workloads.MarkAcceleratorReservationsUnavailable()
+		http.Error(w, "reservation saved but scheduler refresh failed", http.StatusServiceUnavailable)
+		return
+	}
+	s.workloads.SetAcceleratorReservations(rows)
+	go s.workloads.ReconcileAcceleratorReservations(s.recoveryCtx)
+	writeJSON(w, http.StatusOK, row)
+}
+
+func (s *Server) acceleratorExists(r *http.Request, id string) bool {
+	nodes, err := s.nodes.ListNodes(r.Context())
+	if err != nil {
+		return false
+	}
+	for _, node := range nodes {
+		for _, card := range node.Accelerators {
+			if card.ID == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // readiness is the console's health summary: live facts about this
 // deployment (nodes, GPUs, routes, storage, recent job outcomes). Optional
 // features that are not configured are "off", not "missing", so the overall
@@ -323,7 +426,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodes, _ := s.nodes.ListNodes(r.Context())
-	workloads, _ := s.workloads.List(r.Context())
+	workloads, _ := s.workloads.ListRecentSummariesPerClient(r.Context(), overviewRecentWorkloads)
 	events, _ := s.workloadStore.ListAuditEvents(r.Context(), "", 50)
 	residencies, _ := s.workloads.ListResidencies(r.Context())
 	transitions, _ := s.workloads.ListResidencyTransitions(r.Context(), 50)
@@ -335,12 +438,31 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	incidents, _ := s.incidentStore.ListIncidents(r.Context(), "")
 	performanceProfiles, _ := s.profiles.ListAllProfiles(r.Context())
 	nodeCommands, _ := s.workloadStore.ListNodeCommands(r.Context(), "", 100)
+	var acceleratorReservations []*store.AcceleratorReservation
+	if reservationStore, ok := s.workloadStore.(store.AcceleratorReservationStore); ok {
+		acceleratorReservations, _ = reservationStore.ListAcceleratorReservations(r.Context())
+	}
 	targets := s.workloads.Targets()
 	readiness := s.readiness(nodes, targets, workloads)
 	// The console polls this every two seconds: send what it shows, not the
 	// full history (452 jobs with base64 payloads and 11.6k recovered
 	// node-loss incidents made it 15 MB).
 	workloads = overviewWorkloads(workloads, overviewRecentWorkloads)
+	for _, row := range workloads {
+		// Streaming requests report tokens as they pass through the gateway.
+		// While the prompt is read, current/total are prompt tokens.
+		if live, ok := s.workloads.LiveProgress(row.Request.ID); ok && row.Status == domain.WorkloadRunning {
+			row.ProgressCurrent, row.ProgressTotal = int(live.Tokens), int(live.MaxTokens)
+			row.ProgressStage = "generating"
+			if live.MaxTokens > 0 {
+				row.Progress = min(0.99, float64(live.Tokens)/float64(live.MaxTokens))
+			}
+			if live.Tokens == 0 {
+				row.ProgressStage = "reading prompt"
+				row.ProgressCurrent, row.ProgressTotal, row.Progress = int(live.PromptProcessed), int(live.PromptTotal), 0
+			}
+		}
+	}
 	incidentCounts := map[string]int{"total": len(incidents)}
 	incidents = overviewIncidents(incidents, overviewRecentIncidents)
 	for index, incident := range incidents {
@@ -363,7 +485,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	incidents = jsonSlice(incidents)
 	performanceProfiles = jsonSlice(performanceProfiles)
 	nodeCommands = jsonSlice(nodeCommands)
-	writeJSON(w, http.StatusOK, map[string]any{"principal": p.ID, "readiness": readiness, "nodes": nodes, "targets": targets, "workloads": workloads, "events": events, "model_residencies": residencies, "residency_transitions": transitions, "notifications": notifications, "budget_reservations": budgets, "scheduler_learning_samples": learning, "interference_profiles": profiles, "performance_profiles": performanceProfiles, "transition_plans": transitionPlans, "node_commands": nodeCommands, "incidents": incidents, "incident_counts": incidentCounts})
+	writeJSON(w, http.StatusOK, map[string]any{"principal": p.ID, "readiness": readiness, "nodes": nodes, "targets": targets, "workloads": workloads, "events": events, "model_residencies": residencies, "residency_transitions": transitions, "notifications": notifications, "budget_reservations": budgets, "scheduler_learning_samples": learning, "interference_profiles": profiles, "performance_profiles": performanceProfiles, "transition_plans": transitionPlans, "node_commands": nodeCommands, "accelerator_reservations": jsonSlice(acceleratorReservations), "incidents": incidents, "incident_counts": incidentCounts, "queue_order": s.workloads.QueueOrder()})
 }
 
 const (
@@ -473,6 +595,15 @@ func (s *Server) handleAdminIntegrations(w http.ResponseWriter, r *http.Request)
 		{ID: "webhooks", Label: "Signed webhook outbox", Enabled: s.cfg.Notifications.Enabled, Ready: s.cfg.Notifications.Enabled && notificationSecretReady && len(s.cfg.Notifications.AllowedHosts) > 0, Detail: fmt.Sprintf("%d allowlisted destinations; at most %d attempts per delivery", len(s.cfg.Notifications.AllowedHosts), s.cfg.Notifications.MaxAttempts), SecretBindings: map[string]bool{"signing_secret": notificationSecretReady}, Allowed: append([]string(nil), s.cfg.Notifications.AllowedHosts...)},
 		{ID: "system_agent", Label: "System-agent escalation", Enabled: true, Ready: len(s.cfg.Agents.LocalVerifierModels) > 0, Detail: fmt.Sprintf("%d local verifiers; %d allowed cloud models; paid emergency %t", len(s.cfg.Agents.LocalVerifierModels), len(s.cfg.Agents.AllowedCloudModels), s.cfg.Agents.PaidEmergencyFallback), Allowed: append([]string(nil), s.cfg.Agents.AllowedCloudProviders...)},
 	}
+	if providers, err := s.cloudProviders.List(r.Context()); err == nil {
+		for _, provider := range providers {
+			ready, reason := s.cloudProviders.Ready(provider)
+			if ready {
+				reason = "Runtime cloud provider is ready"
+			}
+			statuses = append(statuses, integrationStatus{ID: "cloud-" + provider.ID, Label: provider.Label, Enabled: provider.Enabled, Ready: ready, Detail: reason})
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"integrations": statuses, "residency": map[string]any{"enabled": s.cfg.Workloads.Residency.Enabled == nil || *s.cfg.Workloads.Residency.Enabled, "idle_unload_seconds": s.cfg.Workloads.Residency.IdleUnloadSeconds, "min_residency_seconds": s.cfg.Workloads.Residency.MinResidencySeconds, "quiet_hours_start": s.cfg.Workloads.Residency.QuietHoursStart, "quiet_hours_end": s.cfg.Workloads.Residency.QuietHoursEnd}, "restart_required_fields": []string{"target endpoints", "credentials", "database URL", "artifact backend", "provider allowlists", "webhook allowlists"}})
 }
 
@@ -517,6 +648,28 @@ func (s *Server) handleAdminTargetPolicy(w http.ResponseWriter, r *http.Request)
 	payload, _ := json.Marshal(stored)
 	_ = s.workloadStore.AppendAuditEvent(r.Context(), &domain.AuditEvent{ID: "evt-" + randomSecret()[:24], Timestamp: policy.UpdatedAt, ActorID: p.ID, Type: "target.policy.changed", Severity: "info", Payload: payload})
 	writeJSON(w, http.StatusOK, map[string]any{"policy": stored, "target": updated})
+}
+
+func (s *Server) handleClearDispatchQuarantine(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	var body struct {
+		Model string `json:"model"`
+	}
+	if err := decodeJSONLimit(r, &body, 16<<10); err != nil || strings.TrimSpace(body.Model) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "model is required"})
+		return
+	}
+	if s.workloads == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "workload manager is unavailable"})
+		return
+	}
+	if !s.workloads.ClearDispatchRouteQuarantine(r.PathValue("id"), body.Model) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "dispatch route quarantine not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared", "target_id": r.PathValue("id"), "model": body.Model})
 }
 
 func jsonSlice[T any](values []T) []T {

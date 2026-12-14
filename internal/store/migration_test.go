@@ -71,3 +71,17 @@ func TestWorkloadRevisionMigrationBackfillsLegacyJSONAtomically(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeJoinMigrationUsesConcurrentIndexAndPersistsSetupPlans(t *testing.T) {
+	path := filepath.Join("..", "..", "migrations", "0038_node_join_codes.sql")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := strings.ToLower(string(body))
+	for _, fragment := range []string{"set lock_timeout = '120s'", "create index concurrently", "node_join_codes", "node_join_failures", "node_runtime_tunnel_ranges", "node_setup_plans", "primary key(node_id, idempotency_key)"} {
+		if !strings.Contains(sql, fragment) {
+			t.Fatalf("node join migration missing %q", fragment)
+		}
+	}
+}

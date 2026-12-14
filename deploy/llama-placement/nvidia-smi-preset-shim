@@ -1,0 +1,22 @@
+#!/bin/bash
+# Monitoring calls stay a direct exec: no Python startup or extra process.
+REAL=${VG_REAL_NVIDIA_SMI:-/usr/bin/nvidia-smi}
+tuning=0
+for arg in "$@"; do
+    case "$arg" in
+        -pl|--power-limit|--power-limit=*|-lgc|--lock-gpu-clocks|--lock-gpu-clocks=*|\
+        -lmc|--lock-memory-clocks|--lock-memory-clocks=*|-rgc|--reset-gpu-clocks|\
+        -rmc|--reset-memory-clocks) tuning=1 ;;
+    esac
+done
+if [ "$tuning" -eq 0 ] || [ -n "$VG_GPU_PRESETS_INTERNAL" ]; then
+    exec "$REAL" "$@"
+fi
+"$REAL" "$@"
+status=$?
+if [ "$status" -eq 0 ]; then
+    helper=${VG_GPU_PRESETS_HELPER:-/usr/local/sbin/vram-gpu-presets}
+    python=${VG_PYTHON:-/usr/bin/python3}
+    "$python" "$helper" --shim-record "$@" >/dev/null 2>&1 || true
+fi
+exit "$status"

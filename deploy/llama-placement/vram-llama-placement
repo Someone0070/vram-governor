@@ -50,29 +50,85 @@ usage: vram-llama-placement [--dry-run | --calibrate | --sweep [model ...]]
 import configparser
 import io
 import json
+import math
 import os
 import re
 import struct
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import urllib.request
+import importlib.machinery
+import importlib.util
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 MODELS_DIR = os.environ.get("VG_LLAMA_MODELS_DIR", "/etc/vram-governor/llama-models")
 BASE = os.environ.get("VG_LLAMA_PRESETS_BASE", "/etc/vram-governor/llama-presets.base.ini")
 OUT = os.environ.get("VG_LLAMA_PRESETS", "/etc/vram-governor/llama-presets.ini")
-SERVER = os.environ.get("VG_LLAMA_SERVER", "/root/llama.cpp-mixed/build/bin/llama-server")
+SLOT_SAVE_PATH = os.environ.get("VG_LLAMA_SLOT_SAVE_PATH", "/dev/shm/llama-slots")
+# The fleet build (build-llama-master.sh) once installed, else the old one.
+LLAMA_DIR = os.environ.get("VG_LLAMA_DIR") or next((d for d in ("/root/llama.cpp-master", "/root/llama.cpp-mixed") if os.path.isfile(d + "/build/bin/llama-server")), "/root/llama.cpp-mixed")
+SERVER = os.environ.get("VG_LLAMA_SERVER", LLAMA_DIR + "/build/bin/llama-server")
 RESERVE_MIB = int(os.environ.get("VG_LLAMA_RESERVE_MIB", "512"))
+# Extra MiB per card kept free for non-llama work on it, by stable ID:
+# {"gpu0": 5632} (speech on the Quadro, 2026-11-16). Part of the card's
+# Calibration measures the whole card; placement takes the extra out of the
+# measured KV pool (reserved_pool), so no recalibration is needed.
+GPU_VRAM_RESERVE = os.environ.get("VG_GPU_VRAM_RESERVE_FILE", "/etc/vram-governor/gpu-vram-reserve.json")
 POOLS = os.environ.get("VG_LLAMA_POOLS", "/etc/vram-governor/llama-model-pools.json")
 # Placement only needs room for this much context; the pool then takes all
 # VRAM left on the chosen GPUs.
 MIN_CONTEXT = int(os.environ.get("VG_LLAMA_MIN_CONTEXT", "8192"))
+ESTIMATE_STARTUP_BUDGET_SECONDS = 420
 CALIBRATION = os.environ.get("VG_LLAMA_CALIBRATION", "/var/lib/vram-governor/llama-placement-calibration.json")
+# Which stable card identities each router role uses, e.g. {"gpu0": ["gpu0"],
+# "gpu1": ["gpu1"], "split": ["gpu0", "gpu1"]}; resolved by PCI at runtime.
+# Without it: gpu0 = first card, gpu1 = second, split = both.
+ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
+# {"gpu4": ["qwen3.8-27b-q5_k_m"], ...}: a role listed here serves only these
+# models. Without it a router took every model calibrated for its card, and the
+# 5090/4090 meant for qwen alone swapped to gemma for the LB (2026-11-19).
+ROLE_MODELS = os.environ.get("VG_LLAMA_ROLE_MODELS", "/etc/vram-governor/llama-role-models.json")
+
+
+def role_model_allowlist(role):
+    """Models a role may serve, or None when the role is not restricted."""
+    try:
+        with open(ROLE_MODELS, encoding="utf-8") as f:
+            table = json.load(f)
+    except FileNotFoundError:
+        return None
+    except ValueError as error:
+        raise ValueError(f"invalid role model list {ROLE_MODELS}: {error}")
+    allowed = table.get(role) if isinstance(table, dict) else None
+    if allowed is None:
+        return None
+    if not isinstance(allowed, list) or not all(isinstance(m, str) for m in allowed):
+        raise ValueError(f"invalid role model list for {role} in {ROLE_MODELS}")
+    return set(allowed)
+GPU_INDEX = os.environ.get("VG_GPU_INDEX_TABLE", "/var/lib/vram-governor/gpu-index.json")
+GPU_RESERVED = os.environ.get("VG_GPU_RESERVED_FILE", "/etc/vram-governor/gpu-reserved.json")
+# no llama.cpp placement or calibration on these cards (ComfyUI/speech only)
+GPU_NO_LLM = os.environ.get("VG_GPU_NO_LLM_FILE", "/etc/vram-governor/gpu-no-llm.json")
 CACHE_BYTES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 34 / 32, "q5_1": 24 / 32, "q5_0": 22 / 32, "q4_1": 20 / 32, "q4_0": 18 / 32, "iq4_nl": 18 / 32}
 GIB = 1 << 30
 # This tool's own keys; llama-server would reject them.
 OWN_KEYS = ("placement", "mtp")
+_CALIBRATION_CACHE = {}
+
+
+class DiscoveryIncomplete(RuntimeError):
+    pass
+
+
+class DeviceIdentityMap(dict):
+    def __init__(self, *args, pci_present=(), unresolved=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pci_present = set(pci_present)
+        self.unresolved = set(unresolved)
 
 
 def read_gguf_metadata(path):
@@ -157,10 +213,65 @@ def kv_cache_bytes(meta, context, k_type, v_type):
     return int(sum(h * (head_dim * k + value_dim * v) for h in per_layer) * context)
 
 
-def mtp_settings(meta, weights, options):
+MTP_SUPPORT = os.environ.get("VG_LLAMA_MTP_SUPPORT", "/var/lib/vram-governor/mtp-support.json")
+
+
+def mtp_supported(path):
+    """Whether this llama.cpp build can draft with the model's MTP layers.
+
+    Having nextn layers is not enough: the 2026-11 fleet build ignores GLM-OCR's
+    (unused tensor blk.16.nextn.*) and every MTP load failed with "failed to
+    create MTP context", so glm-ocr could not load at all (2026-11-22). One
+    CPU-only load (no VRAM, 512 tokens, one slot) answers it per model file and
+    build; only that exact message counts as unsupported."""
+    if not path or not os.path.isfile(path):
+        return True
+    try:
+        build = subprocess.run([SERVER, "--version"], capture_output=True, text=True, timeout=15)
+        stat = os.stat(path)
+        key = json.dumps([os.path.realpath(path), stat.st_size, int(stat.st_mtime), build.stdout + build.stderr])
+        try:
+            with open(MTP_SUPPORT) as f:
+                cache = json.load(f)
+        except (OSError, ValueError):
+            cache = {}
+        if key in cache:
+            return bool(cache[key])
+        port = 31000 + os.getpid() % 1000
+        proc = subprocess.Popen([SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui",
+                                 "-dev", "none", "-ngl", "0", "-c", "512", "-np", "1",
+                                 "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        supported, deadline = None, time.time() + 90
+        for line in proc.stdout:
+            if "failed to create MTP context" in line:
+                supported = False
+                break
+            if "server is listening" in line or "listening on http" in line:
+                supported = True
+                break
+            if time.time() > deadline:
+                break
+        proc.kill()
+        proc.wait(timeout=10)
+        if supported is None:
+            return True  # inconclusive (other load error): keep today's behaviour
+        cache[key] = supported
+        tmp = MTP_SUPPORT + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(cache, f)
+        os.replace(tmp, MTP_SUPPORT)
+        return supported
+    except Exception:
+        return True
+
+
+def mtp_settings(meta, weights, options, path=None):
     """Speculative-decoding keys for a model with MTP layers, else {}."""
     arch = meta.get("general.architecture", "")
     if options.get("mtp") in ("0", "off", "false", "no") or not meta.get(f"{arch}.nextn_predict_layers"):
+        return {}
+    if path and not mtp_supported(path):
         return {}
     # Drafting 3 tokens is fastest on the small model; on the 27B split 2 is
     # as fast and steadier (prose 30.7 / code 32.6 vs 31.1 / 28.7 at 3).
@@ -169,8 +280,14 @@ def mtp_settings(meta, weights, options):
 
 def devices():
     """[(name, total_mib)] for llama.cpp's devices, one entry per physical card."""
+    # Same Vulkan numbering as the routers, and every llama-server this
+    # process starts (calibration loads) inherits it: integrated GPUs hidden.
     try:
-        out = subprocess.run([SERVER, "--list-devices"], capture_output=True, text=True, timeout=60).stdout
+        onboard_module().hide_integrated_vulkan()
+    except Exception:
+        pass
+    try:
+        out = subprocess.run([SERVER, "--list-devices"], capture_output=True, text=True, errors="replace", timeout=60, env=dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID")).stdout
     except Exception:
         return []
     found = []
@@ -178,12 +295,117 @@ def devices():
         match = re.match(r"\s+(\w+): (.+?) \((\d+) MiB, \d+ MiB free\)", line)
         if match:
             found.append((match.group(1), match.group(2), int(match.group(3))))
-    cards = []
+    # An NVIDIA card shows up twice (CUDA and Vulkan): drop one Vulkan entry
+    # per CUDA device of the same name, so identical cards all stay.
+    cards, shadowed = [], {}
     for name, label, total in sorted(found, key=lambda d: not d[0].startswith("CUDA")):
-        card = re.sub(r"\s*\(.*\)$", "", label)
-        if card not in [c[1] for c in cards]:
-            cards.append((name, card, total))
-    return [(name, total) for name, _, total in cards]
+        card = re.sub(r"\s*\([^()]*\)$", "", label)
+        if name.startswith("CUDA"):
+            shadowed[card] = shadowed.get(card, 0) + 1
+        elif shadowed.get(card):
+            shadowed[card] -= 1
+            continue
+        cards.append((name, card, total))
+    cards = drop_integrated_vulkan(cards, integrated_vulkan_names())
+    global _DEVICE_LABELS
+    _DEVICE_LABELS = {name: label for name, label, _ in cards}
+    return filter_reserved_devices([(name, total) for name, _, total in cards])
+
+
+_DEVICE_LABELS = {}
+
+
+def device_labels():
+    """{llama.cpp device name: card name} from the last devices() call, e.g.
+    {"CUDA1": "NVIDIA GeForce RTX 5090"}. Device numbers change when cards are
+    added or moved, so anything shown to people names the card, not the number."""
+    return dict(_DEVICE_LABELS)
+
+
+_ONBOARD = []
+
+
+def onboard_module():
+    if not _ONBOARD:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vram-gpu-onboard")
+        loader = importlib.machinery.SourceFileLoader("llama_onboard_vulkan", path)
+        spec = importlib.util.spec_from_loader("llama_onboard_vulkan", loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        _ONBOARD.append(module)
+    return _ONBOARD[0]
+
+
+def integrated_vulkan_names():
+    """Names of integrated Vulkan GPUs, when the machine also has a discrete one.
+
+    Same rule as vram-gpu-onboard's vulkan_pci: GPUs only, the discrete ones
+    when there are any."""
+    try:
+        out = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, errors="replace", timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    kinds = {}
+    current = None
+    for line in out.splitlines():
+        if re.match(r"^GPU\d+:", line):
+            current = {}
+        elif current is not None:
+            match = re.match(r"\s+(deviceType|deviceName)\s*=\s*(.+)", line)
+            if match:
+                current[match.group(1)] = match.group(2).strip()
+                if "deviceType" in current and "deviceName" in current:
+                    kinds[re.sub(r"\s*\([^()]*\)$", "", current["deviceName"])] = current["deviceType"]
+                    current = None
+    if not any(kind.endswith("DISCRETE_GPU") for kind in kinds.values()):
+        return set()
+    return {name for name, kind in kinds.items() if kind.endswith("INTEGRATED_GPU")}
+
+
+def drop_integrated_vulkan(cards, integrated):
+    """An integrated GPU is never a placement or calibration target.
+
+    llama.cpp lists an Intel UHD 630 as a 48 GiB Vulkan device (shared system
+    RAM); calibrating models on it hard-froze the USB worker repeatedly
+    (2026-11-13)."""
+    return [(name, card, total) for name, card, total in cards
+            if not (name.startswith("Vulkan") and card in integrated)]
+
+
+def filter_reserved_devices(cards):
+    """Drop reserved and no-LLM physical cards before placement or any calibration work."""
+    paths = [path for path in (GPU_RESERVED, GPU_NO_LLM) if os.path.lexists(path)]
+    if not paths:
+        return cards
+    try:
+        entries = []
+        for path in paths:
+            with open(path, encoding="utf-8") as source:
+                listed = json.load(source)
+            entries += listed if isinstance(listed, list) else [None]
+        if not isinstance(entries, list) or any(not isinstance(e, dict) or not isinstance(e.get("id"), str) or not re.fullmatch(r"(?:GPU-[^\s]+|[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])", e["id"]) or not isinstance(e.get("use"), str) or not e["use"].strip() for e in entries):
+            raise ValueError("expected [{\"id\": ..., \"use\": ...}]")
+        path = os.path.join(os.path.dirname(__file__), "vram-gpu-onboard")
+        loader = importlib.machinery.SourceFileLoader("llama_onboard_reserved", path)
+        spec = importlib.util.spec_from_loader("llama_onboard_reserved", loader)
+        onboard = importlib.util.module_from_spec(spec)
+        loader.exec_module(onboard)
+        reserved = {entry["id"] if entry["id"].startswith("GPU-") else onboard.normalize_pci(entry["id"]) for entry in entries}
+        with open(GPU_INDEX, encoding="utf-8") as source:
+            table = json.load(source)
+        physical = onboard.physical_gpus()
+        labels = onboard.llama_devices()
+        hidden = set()
+        for pci, vendor, name, uuid in physical:
+            key = onboard.uuid_key(uuid)
+            index = table.get(key, table.get(pci))
+            if pci in reserved or (uuid and key in reserved) or (index is not None and f"gpu{index}" in reserved):
+                device = onboard.device_for(pci, vendor, name, labels, set())
+                if device:
+                    hidden.add(device)
+        return [card for card in cards if card[0] not in hidden]
+    except Exception as error:
+        raise RuntimeError(f"invalid or unreadable GPU reservation state: {error}") from error
 
 
 def models():
@@ -191,10 +413,15 @@ def models():
     out = {}
     for entry in sorted(os.listdir(MODELS_DIR)):
         path = os.path.join(MODELS_DIR, entry)
+        if not os.path.exists(path):
+            # a link whose file is not there (yet): skip it, never fail the
+            # router start for one missing or still-copying model
+            print(f"skipping {entry}: model file missing", file=sys.stderr)
+            continue
         if entry.endswith(".gguf"):
             out[entry[:-5]] = path
         elif os.path.isdir(path):
-            weights = [f for f in sorted(os.listdir(path)) if f.endswith(".gguf") and "mmproj" not in f.lower()]
+            weights = [f for f in sorted(os.listdir(path)) if f.endswith(".gguf") and "mmproj" not in f.lower() and os.path.exists(os.path.join(path, f))]
             if weights:
                 out[entry] = os.path.join(path, weights[0])
     return out
@@ -205,7 +432,7 @@ def mmproj_path(path):
     folder = os.path.dirname(path)
     if os.path.realpath(folder) == os.path.realpath(MODELS_DIR):
         return None
-    found = sorted(f for f in os.listdir(folder) if f.endswith(".gguf") and "mmproj" in f.lower())
+    found = sorted(f for f in os.listdir(folder) if f.endswith(".gguf") and "mmproj" in f.lower() and os.path.exists(os.path.join(folder, f)))
     return os.path.join(folder, found[0]) if found else None
 
 
@@ -244,7 +471,7 @@ def placement(model, path, base, cards, context):
     # Margin calibrated on the RTX 4070 SUPER: qwen2.5-14b (8.4 GiB weights,
     # 1.7 GiB q4_0 KV at 32k) runs fully on the card using 10.0 GiB.
     need = weights + kv + GIB // 2 + weights // 50 + mmproj_bytes(path)
-    capacities = [(name, (total - RESERVE_MIB) << 20) for name, total in cards]
+    capacities = [(name, (total - reserve_mib(name, cards)) << 20) for name, total in cards]
     note = f"weights {weights / GIB:.1f} GiB + KV {kv / GIB:.1f} GiB at ctx {context} = {need / GIB:.1f} GiB"
     if need <= capacities[0][1] or len(cards) == 1:
         return {"device": cards[0][0]}, note + f" -> {cards[0][0]}"
@@ -278,20 +505,167 @@ def sweep_key(model, path, cards):
     return "sweep|" + calibration_key(model, path, cards)
 
 
-def role_key(role, model, path, cards):
-    """Calibrated placement of a model for one router role: gpu0, gpu1, split."""
-    return f"role|{role}|" + calibration_key(model, path, cards)
+def load_roles(cards):
+    """Resolve stable gpuN role identities to current llama.cpp device names."""
+    try:
+        with open(ROLES) as f:
+            roles = json.load(f)
+        if roles:
+            identities = device_identities(cards)
+            return resolve_role_cards(roles, identities)
+    except (OSError, ValueError):
+        pass
+    stable = device_identities(cards)
+    ordered = sorted(stable.items(), key=lambda item: int(item[0][3:]) if re.fullmatch(r"gpu\d+", item[0]) else 1 << 30)
+    roles = {identity: [device] for identity, device in ordered}
+    if len(ordered) > 1:
+        roles["split"] = [device for _, device in ordered[:2]]
+    return roles
+
+
+def resolve_role_cards(roles, identities):
+    """Resolve each role only when all of its stable cards are available."""
+    resolved = {}
+    for role, value in roles.items():
+        if role.startswith("_"):
+            continue
+        stable = value.get("cards", []) if isinstance(value, dict) else value
+        found = [identities.get(card) for card in stable]
+        if len(found) != len(stable) or any(not name for name in found):
+            resolved[role] = []
+            print(f"{role}: skipped; absent/unresolved cards " + ", ".join(str(c) for c, n in zip(stable, found) if not n), file=sys.stderr)
+        else:
+            resolved[role] = found
+    return resolved
+
+
+_IDENTITY_CACHE = {}
+
+
+def card_reserve_table():
+    try:
+        with open(GPU_VRAM_RESERVE, encoding="utf-8") as source:
+            table = json.load(source)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(table, dict) or any(not isinstance(v, int) or v < 0 for v in table.values()):
+        raise ValueError(f"invalid per-card VRAM reserve file: {GPU_VRAM_RESERVE}")
+    return table
+
+
+def reserve_mib(name, cards):
+    """MiB kept free on one card: the global reserve plus its own extra."""
+    table = card_reserve_table()
+    if not table:
+        return RESERVE_MIB
+    try:
+        stable = {device: identity for identity, device in device_identities(cards).items()}
+    except DiscoveryIncomplete:
+        stable = {}
+    return RESERVE_MIB + table.get(stable.get(name, name), 0)
+
+
+def reserved_pool(path, options, record, cards):
+    """Calibrated pool of a record, shrunk when weights + KV + margin would
+    not leave the card's extra reserve free (pools measured on the whole
+    card). None when not even MIN_CONTEXT fits: no copy on this card."""
+    names = [n for n in record.get("device", "").split(",") if n]
+    totals = dict(cards)
+    if not names or all(reserve_mib(n, cards) <= RESERVE_MIB for n in names) or any(n not in totals for n in names):
+        return record["pool"]
+    meta = read_gguf_metadata(path)
+    kv_at = lambda tokens: kv_cache_bytes(meta, tokens, options.get("cache-type-k", "f16"), options.get("cache-type-v", "f16"))
+    weights = os.path.getsize(path)
+    margin = GIB // 2 + weights // 50
+    # the tightest card bounds a split; each card holds 1/len of weights and KV
+    room = min((totals[n] - reserve_mib(n, cards)) << 20 for n in names) * len(names) - mmproj_bytes(path) - weights - margin
+    if room >= kv_at(record["pool"]):
+        return record["pool"]
+    if room < kv_at(MIN_CONTEXT):
+        return None
+    per_token = max(1, (kv_at(65536) - kv_at(32768)) // 32768)
+    fixed_kv = max(0, kv_at(32768) - per_token * 32768)
+    pool = min(record["pool"], (room - fixed_kv) // per_token)
+    return max(MIN_CONTEXT, pool - pool % 256)
+
+
+def device_identities(cards):
+    """Map stable gpuN IDs to current llama device names (cached per process).
+
+    Discovery runs nvidia-smi, reads PCI and lists llama.cpp devices; doing it
+    for every calibration key made a router's ExecStartPre exceed its start
+    timeout. Cards cannot change within one placement run."""
+    key = tuple(cards)
+    if key not in _IDENTITY_CACHE:
+        try:
+            _IDENTITY_CACHE[key] = _discover_device_identities(cards)
+        except DiscoveryIncomplete as error:
+            _IDENTITY_CACHE[key] = error
+    value = _IDENTITY_CACHE[key]
+    if isinstance(value, DiscoveryIncomplete):
+        raise value
+    return value
+
+
+def _discover_device_identities(cards):
+    try:
+        path = os.path.join(os.path.dirname(__file__), "vram-gpu-onboard")
+        loader = importlib.machinery.SourceFileLoader("llama_onboard", path)
+        spec = importlib.util.spec_from_loader("llama_onboard", loader)
+        onboard = importlib.util.module_from_spec(spec)
+        loader.exec_module(onboard)
+        onboard.INDEX = GPU_INDEX
+        with open(GPU_INDEX, encoding="utf-8") as f:
+            table = json.load(f)
+        if not isinstance(table, dict):
+            raise ValueError("GPU index table is not an object")
+        physical = onboard.physical_gpus()
+        if not physical and table:
+            raise ValueError("physical GPU discovery returned zero cards with a populated index")
+        if not physical:
+            raise ValueError("physical GPU discovery returned zero cards")
+        devices = onboard.llama_devices()
+        mapping, present, unresolved = {}, set(), set()
+        for pci, vendor, name, uuid in physical:
+            stable_index = table.get(onboard.uuid_key(uuid), table.get(pci))
+            if stable_index is None:
+                raise ValueError(f"GPU identity {uuid or pci} is missing from the GPU index table")
+            identity = f"gpu{stable_index}"
+            present.add(identity)
+            device = onboard.device_for(pci, vendor, name, devices, set())
+            if device and any(d == device for d, _ in cards):
+                mapping[identity] = device
+            else:
+                unresolved.add(identity)
+        return DeviceIdentityMap(mapping, pci_present=present, unresolved=unresolved)
+    except Exception as error:
+        raise DiscoveryIncomplete(f"GPU/device discovery incomplete: {error}") from error
+
+
+def role_cards(role, cards, devices=None):
+    """The cards a role uses, so adding a card elsewhere keeps its records."""
+    devices = devices or load_roles(cards).get(role)
+    return cards if devices is None else [c for c in cards if c[0] in devices]
+
+
+def role_key(role, model, path, cards, devices=None):
+    """Calibrated placement of a model for one router role (gpu0, gpu1,
+    split, gpus0-2...), keyed by that role's own cards only. devices names
+    the cards of a role not (yet) in the roles file."""
+    return f"role|{role}|" + calibration_key(model, path, role_cards(role, cards, devices))
 
 
 def sweep_placed(record):
+    flash_attn = {"flash-attn": record["flash-attn"]} if record.get("flash-attn") in ("on", "off") else {}
+    speckv = {key: record[key] for key in ("cache-type-k", "cache-type-v", "model-draft", "draft-max", "draft-min", "draft-p-min", "spec-type", "spec-draft-n-max") if record.get(key) is not None}
     if record.get("tensor-split"):
-        placed = {"device": record["device"], "tensor-split": record["tensor-split"], "n-gpu-layers": "99", "fit": "off"}
+        placed = {"device": record["device"], "tensor-split": record["tensor-split"], "n-gpu-layers": "99", "fit": "off", **flash_attn, **speckv}
         if record.get("projector_device"):
             placed["mmproj-device"] = record["projector_device"]
         return placed
     # Measured with every layer on the GPU and auto-fit off; auto-fit could
     # otherwise move layers to the CPU at the measured pool.
-    placed = {"device": record["device"], "n-gpu-layers": "99", "fit": "off"}
+    placed = {"device": record["device"], "n-gpu-layers": "99", "fit": "off", **flash_attn, **speckv}
     if record.get("projector"):
         # the vision projector stays on the model's GPU
         placed["mmproj-device"] = record["device"]
@@ -340,7 +714,7 @@ def fitted_context(path, device, slots, options, cards, context=None):
     return tuple(cache[key]) if cache[key] else None
 
 
-def context_pool(model, path, placed, base, cards):
+def context_pool(model, path, placed, base, cards, fit_cache_cards=None):
     """Shared context pool for a placed model: (pool_tokens, slots, max_request).
 
     The pool is every byte the model's GPUs have left after its weights and
@@ -362,9 +736,10 @@ def context_pool(model, path, placed, base, cards):
     fixed_kv = max(0, kv_at(32768) - per_token * 32768)
     slots = 8 if weights < 6 * GIB else 4
     names = placed.get("device", cards[0][0] if cards else "").split(",")
-    capacities = {name: (total - RESERVE_MIB) << 20 for name, total in cards}
-    if cards:
-        capacities[cards[0][0]] -= mmproj_bytes(path)
+    capacities = {name: (total - reserve_mib(name, cards)) << 20 for name, total in cards}
+    projector_device = placed.get("mmproj-device", cards[0][0] if cards else "")
+    if projector_device in capacities:
+        capacities[projector_device] -= mmproj_bytes(path)
     margin = GIB // 2 + weights // 50
     layers = int(meta.get(f"{arch}.block_count", 0) or 0)
     gpu_layers = int(placed.get("n-gpu-layers", "99"))
@@ -372,11 +747,11 @@ def context_pool(model, path, placed, base, cards):
         # One device: llama.cpp sizes the pool itself (the estimate below
         # missed per-slot state: a 4B pool sized to 210k tokens with 8 slots
         # made auto-fit move layers to the CPU, 104 -> 38 tok/s).
-        fitted = fitted_context(path, names[0], slots, options, cards)
+        fitted = fitted_context(path, names[0], slots, options, fit_cache_cards or cards)
         if fitted and fitted[1] == -1:
             pool = fitted[0]
             if pool >= trained:
-                bigger = fitted_context(path, names[0], slots, options, cards, context=trained * slots)
+                bigger = fitted_context(path, names[0], slots, options, fit_cache_cards or cards, context=trained * slots)
                 if bigger and bigger[1] == -1:
                     pool = trained * slots
             pool -= pool % 256
@@ -409,6 +784,97 @@ def context_pool(model, path, placed, base, cards):
     return pool, slots, min(trained, pool), {}
 
 
+def estimated_role_pool(model, path, placed, base, role, role_cards, fit_cache_cards):
+    """Estimate a pool only when the role's one card has real VRAM headroom."""
+    if len(role_cards) != 1 or not placed.get("device"):
+        return None
+    device, total = role_cards[0]
+    if placed.get("device") != device:
+        return None
+    options = base[model] if base.has_section(model) else {}
+    meta = read_gguf_metadata(path)
+    weights = os.path.getsize(path)
+    projector = mmproj_bytes(path)
+    if projector:
+        placed["mmproj-device"] = device
+    reserve = reserve_mib(device, role_cards)
+    capacity = (total - reserve) << 20
+    margin = GIB // 2 + weights // 50
+    kv_at = lambda tokens: kv_cache_bytes(meta, tokens, options.get("cache-type-k", "f16"), options.get("cache-type-v", "f16"))
+    if weights + margin + projector + kv_at(MIN_CONTEXT) > capacity:
+        return None
+
+    mtp = mtp_settings(meta, weights, options, path)
+    if role != "gpu0" and needs_measured_pool(path, placed, mtp):
+        return None
+    pool, slots, max_request, extra = context_pool(
+        model, path, placed, base, role_cards, fit_cache_cards=fit_cache_cards)
+
+    return pool, slots, max_request, extra
+
+
+def clamp_estimated_pool(path, placed, options, role_cards, pool, slots, max_request):
+    """Reapply reserve bounds after optional MTP settings change the pool."""
+    if len(role_cards) != 1:
+        return None
+    device, total = role_cards[0]
+    meta = read_gguf_metadata(path)
+    weights = os.path.getsize(path)
+    projector = mmproj_bytes(path) if placed.get("mmproj-device") == device else 0
+    room = ((total - reserve_mib(device, role_cards)) << 20) - weights - GIB // 2 - weights // 50 - projector
+    kv_at = lambda tokens: kv_cache_bytes(meta, tokens, options.get("cache-type-k", "f16"), options.get("cache-type-v", "f16"))
+    if room < kv_at(MIN_CONTEXT):
+        return None
+    per_token = max(1, (kv_at(65536) - kv_at(32768)) // 32768)
+    fixed_kv = max(0, kv_at(32768) - per_token * 32768)
+    maximum = max(0, (room - fixed_kv) // per_token)
+    maximum -= maximum % 256
+    pool = min(pool, maximum)
+    if pool < MIN_CONTEXT:
+        return None
+    pool -= pool % 256
+    slots = max(1, min(slots, pool // 2048))
+    return pool, slots, min(max_request, pool)
+
+
+def measured_pool(fits, start, limit, floor=4096, confirmations=1):
+    """Search both sides of a hint; only successful loads establish a pool."""
+    limit = max(0, int(limit) // 256 * 256)
+    floor = min(floor, limit)
+    if not floor:
+        return 0
+    start = max(floor, min(limit, int(start) // 256 * 256))
+    low, high = 0, start
+    if fits(start):
+        low = start
+        while low < limit:
+            high = min(limit, low * 2)
+            if not fits(high):
+                break
+            low = high
+    else:
+        if start == floor or not fits(floor):
+            return 0
+        low = floor
+    # Doubling and bisection each take at most ceil(log2(limit / 256)) loads.
+    while high - low > 256:
+        middle = (low + high) // 2 // 256 * 256
+        if fits(middle):
+            low = middle
+        else:
+            high = middle
+    # A trained-context cap is not a memory edge; the VRAM reserve still applies.
+    pool = low
+    for attempt in range(4):
+        if pool < limit or attempt:
+            pool = max(floor, int(pool * 0.9) // 256 * 256)
+        if all(fits(pool) for _ in range(confirmations)):
+            return pool
+        if pool == floor:
+            break
+    return 0
+
+
 def mtp_key(model, path, cards, placed):
     return "mtp|" + calibration_key(model, path, cards) + "|" + placed.get("tensor-split", "")
 
@@ -416,15 +882,22 @@ def mtp_key(model, path, cards, placed):
 def with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra):
     """Apply the calibrated MTP pool, if this model has one."""
     options = base[model] if base.has_section(model) else {}
-    mtp = mtp_settings(read_gguf_metadata(path), os.path.getsize(path), options)
-    if not needs_measured_pool(path, placed, mtp) or extra or placed.get("n-gpu-layers", "99") != "99":
+    meta = read_gguf_metadata(path)
+    trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
+    mtp = mtp_settings(meta, os.path.getsize(path), options, path)
+    if placed.get("n-gpu-layers", "99") != "99":
         return pool, slots, max_request, extra, ""
     cached = load_calibration().get(mtp_key(model, path, cards, placed))
     if not cached:
         return pool, slots, max_request, extra, "; MTP uncalibrated (run --calibrate)" if mtp else "; pool not measured (run --calibrate)"
-    pool = min(pool, cached["pool"])
-    slots = max(1, min(slots, pool // 2048))
-    return pool, slots, min(max_request, pool), dict(extra, **mtp), "; MTP, measured pool" if mtp else "; measured pool"
+    pool = cached["pool"]
+    slots = cached.get("slots", max(1, min(slots, pool // 2048)))
+    # The shared record contributes its MTP/speed settings, while the fresh
+    # fit may have capacity-derived placement settings (for example CPU spill).
+    # Keep those settings so a whole-node record cannot undo this card's fit.
+    record_extra = dict(extra)
+    record_extra.update(mtp)
+    return pool, slots, min(trained, pool), record_extra, "; MTP, measured pool" if mtp else "; measured pool"
 
 
 def split_candidates(need, capacities):
@@ -446,15 +919,144 @@ def split_candidates(need, capacities):
 
 def calibration_key(model, path, cards):
     stat = os.stat(path)
-    return "|".join([model, str(stat.st_size), str(int(stat.st_mtime)), ";".join(f"{n}:{t}" for n, t in cards)])
+    try:
+        identities = device_identities(cards)
+    except DiscoveryIncomplete:
+        identities = {}
+    # device_identities maps stable id -> current device name; keys use the
+    # stable id so records survive renumbering (quickcal writes them that way).
+    stable_by_device = {name: identity for identity, name in identities.items()}
+    return "|".join([model, str(stat.st_size), str(int(stat.st_mtime)), ";".join(f"{stable_by_device.get(n, n)}:{t}" for n, t in cards)])
+
+
+def rekey_calibration_records(data, stable_names, current_names=None):
+    """Rewrite legacy device-name suffixes, preserving collisions safely."""
+    current_names = current_names or {}
+    def rename_devices(value):
+        if isinstance(value, dict):
+            result = {}
+            for name, item in value.items():
+                if name in ("device", "projector_device") and isinstance(item, str):
+                    item = ",".join(current_names.get(stable_names.get(part, ""), part) for part in item.split(","))
+                else:
+                    item = rename_devices(item)
+                result[name] = item
+            return result
+        if isinstance(value, list):
+            return [rename_devices(item) for item in value]
+        return value
+    migrated, changed = {}, False
+    for key, value in data.items():
+        parts = key.split("|")
+        if len(parts) < 4:
+            migrated[key] = value
+            continue
+        rewritten = []
+        for item in parts[-1].split(";"):
+            name, sep, capacity = item.partition(":")
+            rewritten.append(stable_names.get(name, name) + (sep + capacity if sep else ""))
+        new_key = "|".join(parts[:-1] + [";".join(rewritten)])
+        if new_key in migrated and migrated[new_key] != value:
+            migrated[key] = value
+            continue
+        rewritten_value = rename_devices(value)
+        migrated[new_key] = rewritten_value
+        changed |= new_key != key or rewritten_value != value
+    return migrated, changed
+
+
+def repoint_single_card_records(data, current_names):
+    """A one-card record's key names its card by stable identity; its "device"
+    field holds the llama.cpp name the card had when measured. Adding a card
+    renumbers names (the Quadro was CUDA0 alone and is CUDA1 beside a 3090,
+    2026-11-13), so the key wins: point device fields at the card's current name."""
+    result, changed = {}, False
+    for key, value in data.items():
+        cards = key.split("|")[-1].split(";")
+        identity = cards[0].partition(":")[0] if len(cards) == 1 else ""
+        current = current_names.get(identity)
+        if current and isinstance(value, dict):
+            fixed = dict(value)
+            for field in ("device", "projector_device"):
+                old = fixed.get(field)
+                if isinstance(old, str) and old and "," not in old and old != current:
+                    fixed[field] = current
+            changed |= fixed != value
+            value = fixed
+        result[key] = value
+    return result, changed
+
+
+CAPACITY_DRIFT_MIB = int(os.environ.get("VG_CALIBRATION_CAPACITY_DRIFT_MIB", "512"))
+_CARD_LIST = re.compile(r"[^:;|]+:\d+(?:;[^:;|]+:\d+)*")
+
+
+def rekey_capacity_drift(data, capacity, tolerance=CAPACITY_DRIFT_MIB):
+    """Keep records whose card VRAM drifted by a few MiB.
+
+    Keys end in "card:MiB;card:MiB". A driver reporting 32106 instead of
+    32108 MiB orphaned every record of the RTX 5090 (2026-11); a change within
+    the tolerance is the same card, so the record moves to the current value.
+    Nothing is ever dropped: if the new key is taken, the record stays put."""
+    result, changed = {}, False
+    for key, value in data.items():
+        parts = key.split("|")
+        new_parts = []
+        for part in parts:
+            if _CARD_LIST.fullmatch(part):
+                cards = []
+                for item in part.split(";"):
+                    name, total = item.rsplit(":", 1)
+                    current = capacity.get(name)
+                    if current is not None and int(total) != current and abs(int(total) - current) <= tolerance:
+                        total = str(current)
+                    cards.append(f"{name}:{total}")
+                part = ";".join(cards)
+            new_parts.append(part)
+        new_key = "|".join(new_parts)
+        if new_key != key and new_key not in data and new_key not in result:
+            result[new_key] = value
+            changed = True
+        else:
+            result[key] = value
+    return result, changed
 
 
 def load_calibration():
     try:
+        stamp = os.stat(CALIBRATION).st_mtime_ns
+        cached = _CALIBRATION_CACHE.get(CALIBRATION)
+        if cached and cached[0] == stamp:
+            return cached[1]
         with open(CALIBRATION) as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, ValueError):
         return {}
+    # Re-key legacy device-name records when every name maps to one stable
+    # card. Keep the source file as a one-time rollback copy.
+    try:
+        cards = devices()
+        try:
+            names_by_identity = device_identities(cards)
+        except DiscoveryIncomplete:
+            names_by_identity = {}
+        stable = {name: identity for identity, name in names_by_identity.items()}
+        migrated, changed = rekey_calibration_records(data, stable, names_by_identity)
+        capacity = {name: int(total) for name, total in cards}
+        capacity.update({identity: capacity[name] for identity, name in names_by_identity.items() if name in capacity})
+        migrated, drifted = rekey_capacity_drift(migrated, capacity)
+        migrated, repointed = repoint_single_card_records(migrated, names_by_identity)
+        changed = changed or drifted or repointed
+        if changed:
+            if not os.path.exists(CALIBRATION + ".bak"):
+                import shutil
+                shutil.copy2(CALIBRATION, CALIBRATION + ".bak")
+            save_calibration(migrated)
+            return migrated
+    except (OSError, ValueError, TypeError):
+        pass
+    _CALIBRATION_CACHE[CALIBRATION] = (os.stat(CALIBRATION).st_mtime_ns, data)
+    return data
 
 
 def calibrate(base, cards, context):
@@ -465,7 +1067,7 @@ def calibrate(base, cards, context):
         if "tensor-split" not in placed:
             continue
         weights = os.path.getsize(path)
-        capacities = [(name, (total - RESERVE_MIB) << 20) for name, total in cards]
+        capacities = [(name, (total - reserve_mib(name, cards)) << 20) for name, total in cards]
         try:
             meta = read_gguf_metadata(path)
             options = base[model] if base.has_section(model) else {}
@@ -495,7 +1097,17 @@ def calibrate(base, cards, context):
         fastest = max((r["tg"] for r in tried), default=0)
         for r in tried:
             try:
-                r["pool"] = context_pool(model, path, dict(placed, **{"tensor-split": r["tensor_split"]}), base, cards)[0]
+                candidate = dict(placed, **{"tensor-split": r["tensor_split"]})
+                hint, slots, _, extra = context_pool(model, path, candidate, base, cards)
+                trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
+                mtp = mtp_settings(meta, weights, options, path)
+
+                def fits(size):
+                    preset = dict(candidate, **mtp)
+                    preset.update({"ctx-size": str(size), "parallel": str(max(1, min(slots, size // 2048))), "kv-unified": "1", "fit": "off"})
+                    return loads_on_gpus(path, preset, options, capacities={n: t - reserve_mib(n, cards) for n, t in cards})
+
+                r["pool"] = measured_pool(fits, hint, trained) if r["tg"] and gpu_layers == "99" else 0
             except Exception:
                 r["pool"] = 0
         # Prompt speed counts too: 27B Q5 at 42:58 generated at full speed but
@@ -511,47 +1123,25 @@ def calibrate(base, cards, context):
         options = base[model] if base.has_section(model) else {}
         if options.get("embeddings") in ("1", "true", "on"):
             continue
-        mtp = mtp_settings(read_gguf_metadata(path), os.path.getsize(path), options)
+        mtp = mtp_settings(read_gguf_metadata(path), os.path.getsize(path), options, path)
         placed, _ = placement(model, path, base, cards, MIN_CONTEXT)
-        if not needs_measured_pool(path, placed, mtp):
-            continue
         pool, slots, _, extra = context_pool(model, path, placed, base, cards)
-        if extra or placed.get("n-gpu-layers", "99") != "99":
+        if placed.get("n-gpu-layers", "99") != "99":
             continue
 
         def fits(size):
             preset = dict(placed, **mtp)
-            preset.update({"ctx-size": str(size), "parallel": str(max(1, min(slots, size // 2048))), "kv-unified": "1"})
-            ok = loads_on_gpus(path, preset, options)
+            preset.update({"ctx-size": str(size), "parallel": str(max(1, min(slots, size // 2048))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
+            ok = loads_on_gpus(path, preset, options, capacities={n: t - reserve_mib(n, cards) for n, t in cards})
             print(f"{model}: MTP pool {size}: {'fits' if ok else 'does not fit'}", flush=True)
             return ok
 
-        best = pool if fits(pool) else 0
-        low, high = 8192, pool
-        while not best and high - low >= 4096:
-            size = (low + high) // 2 // 256 * 256
-            if fits(size):
-                low = size
-            else:
-                high = size
-        best = best or (low if low > 8192 or fits(low) else 0)
-        # The largest size that loads once is an edge, not a setting: the 27B
-        # Q6 at its full pool passed here and then ran out of memory in the
-        # router. Keep 10% headroom and require two clean runs.
-        verified = 0
-        for _ in range(3):
-            if not best:
-                break
-            best = max(8192, int(best * 0.9) // 256 * 256)
-            if fits(best) and fits(best):
-                verified = best
-                break
-            if best == 8192:
-                break
-        best = verified
+        meta = read_gguf_metadata(path)
+        trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
+        best = measured_pool(fits, pool, trained, floor=8192, confirmations=2)
         key = mtp_key(model, path, cards, placed)
         if best:
-            results[key] = {"pool": best}
+            results[key] = {"pool": best, "slots": max(1, min(slots, best // 2048))}
             print(f"{model}: MTP pool {best} (without MTP {pool})", flush=True)
         else:
             results.pop(key, None)
@@ -592,7 +1182,7 @@ def sweep_candidates(model, path, base, cards):
     weights = os.path.getsize(path)
     meta = read_gguf_metadata(path)
     need = weights + kv_cache_bytes(meta, MIN_CONTEXT, options.get("cache-type-k", "f16"), options.get("cache-type-v", "f16")) + GIB // 2 + weights // 50 + mmproj_bytes(path)
-    capacities = [(name, (total - RESERVE_MIB) << 20) for name, total in cards]
+    capacities = [(name, (total - reserve_mib(name, cards)) << 20) for name, total in cards]
     if options.get("placement") == "single":
         capacities = capacities[:1]
     out = [{"device": name} for name, capacity in capacities if need <= capacity]
@@ -623,33 +1213,20 @@ def sweep(base, cards, only):
         if options.get("embeddings") in ("1", "true", "on"):
             continue
         meta = read_gguf_metadata(path)
-        mtp = mtp_settings(meta, os.path.getsize(path), options)
+        mtp = mtp_settings(meta, os.path.getsize(path), options, path)
         tried = []
         for placed in sweep_candidates(model, path, base, cards):
             label = placed["device"] + (" " + placed["tensor-split"] if placed.get("tensor-split") else "")
             estimate, slots, _, extra = context_pool(model, path, placed, base, cards)
-            if extra:
-                print(f"{model} [{label}]: would spill to the CPU, skipped", flush=True)
-                continue
 
             def fits(size):
                 preset = dict(placed, **mtp)
-                preset.update({"ctx-size": str(size), "parallel": str(max(1, min(8, size // 8192))), "kv-unified": "1"})
-                return loads_on_gpus(path, preset, options)
+                preset.update({"ctx-size": str(size), "parallel": str(max(1, min(8, size // 8192))), "kv-unified": "1", "n-gpu-layers": "99", "fit": "off"})
+                return loads_on_gpus(path, preset, options, capacities={n: t - reserve_mib(n, cards) for n, t in cards})
 
-            low, high, best = 8192, max(8192, estimate), 0
-            if fits(high):
-                best = high
-            else:
-                while high - low >= 4096:
-                    size = (low + high) // 2 // 256 * 256
-                    if fits(size):
-                        low = size
-                    else:
-                        high = size
-                best = low if low > 8192 or fits(low) else 0
-            pool = max(8192, int(best * 0.9) // 256 * 256) if best else 0
-            if not pool or not fits(pool):
+            trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
+            pool = measured_pool(fits, estimate, trained, floor=8192)
+            if not pool:
                 print(f"{model} [{label}]: does not load", flush=True)
                 continue
             slots = max(1, min(8, pool // 8192))
@@ -672,10 +1249,21 @@ def sweep(base, cards, only):
 
 def save_calibration(results):
     os.makedirs(os.path.dirname(CALIBRATION), exist_ok=True)
-    tmp = CALIBRATION + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(results, f, indent=1)
-    os.replace(tmp, CALIBRATION)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(CALIBRATION) + ".", dir=os.path.dirname(CALIBRATION))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        # previous version stays one step back: a bad write never wipes results
+        if os.path.exists(CALIBRATION):
+            import shutil
+            shutil.copy2(CALIBRATION, CALIBRATION + ".prev")
+        os.replace(tmp, CALIBRATION)
+        _CALIBRATION_CACHE[CALIBRATION] = (os.stat(CALIBRATION).st_mtime_ns, results)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _test_image():
@@ -694,38 +1282,66 @@ def _test_image():
 TEST_IMAGE = _test_image()
 
 
-def loads_on_gpus(path, preset, options):
+# Working room a confirmed load must leave on each card beyond the router
+# reserve. The probe has already loaded the model and served a real request
+# (image included for vision models), so this only covers driver slack:
+# production ran Gemma 4 31B at 49408 x4 for a day with 448 MiB left on the
+# 6900 XT, which the former 1 GiB rule refused.
+CONFIRM_HEADROOM_MIB = 256
+
+
+def loads_on_gpus(path, preset, options, memory=None, capacities=None, reuse_probe=None, port=8098, why=None, on_failure=None, log_out=None):
     """Start llama-server with these preset keys: healthy with every layer on the GPUs?"""
     # -lv 4: the "offloaded N/M layers" line is debug-level output.
-    args = [SERVER, "-m", path, "--host", "127.0.0.1", "--port", "8098", "--no-webui", "-lv", "4"]
+    args = [SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-lv", "4"]
     projector = mmproj_path(path)
     if projector:
         # The router loads the projector too; its buffers count.
         args += ["--mmproj", projector]
-    merged = dict(preset)
-    merged.update({k: v for k, v in options.items() if k not in OWN_KEYS})
+    merged = {k: v for k, v in options.items() if k not in OWN_KEYS}
+    # Probe the requested pool and placement, even if the base pins a size.
+    merged.update(preset)
     for key, value in merged.items():
-        if key == "kv-unified":
+        if key in ("kv-unified", "swa-full", "cache-idle-slots"):
             if value in ("1", "true", "on"):
                 args.append("--" + key)
+            elif key == "cache-idle-slots":
+                args.append("--no-cache-idle-slots")
         else:
             args += ["--" + key, value]
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     log, healthy = [], False
+    started = time.monotonic()
+    watchdog = None
+
+    def arm_deadline():
+        nonlocal watchdog
+        if watchdog is not None:
+            watchdog.cancel()
+        remaining = reuse_probe["budget"]["deadline"] - time.monotonic()
+        if remaining <= 0:
+            proc.kill()
+            raise TimeoutError("prefix probe budget exhausted")
+        watchdog = threading.Timer(remaining, proc.kill)
+        watchdog.daemon = True
+        watchdog.start()
     reader = threading.Thread(target=lambda: log.extend(proc.stderr), daemon=True)
     reader.start()
     try:
+        if reuse_probe is not None:
+            arm_deadline()
         for _ in range(300):
             if proc.poll() is not None:
                 break
             try:
-                healthy = urllib.request.urlopen("http://127.0.0.1:8098/health", timeout=2).status == 200
+                healthy = urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2).status == 200
             except Exception:
                 healthy = False
             if healthy:
                 break
             time.sleep(1)
-        if healthy:
+        load_s = time.monotonic() - started
+        if healthy and reuse_probe is None:
             # MTP allocates more on its first draft: a pool that loads can
             # still run out of memory on the first request (27B Q6 at 35584).
             body = json.dumps({"prompt": "Count from one to twenty in words:", "n_predict": 48}).encode()
@@ -735,24 +1351,284 @@ def loads_on_gpus(path, preset, options):
                 body = json.dumps({"messages": [{"role": "user", "content": [{"type": "text", "text": "Describe this image."}, {"type": "image_url", "image_url": {"url": TEST_IMAGE}}]}], "max_tokens": 48}).encode()
                 endpoint = "/v1/chat/completions"
             try:
-                request = urllib.request.Request("http://127.0.0.1:8098" + endpoint, data=body, headers={"Content-Type": "application/json"})
+                request = urllib.request.Request(f"http://127.0.0.1:{port}" + endpoint, data=body, headers={"Content-Type": "application/json"})
                 healthy = urllib.request.urlopen(request, timeout=300).status == 200 and proc.poll() is None
             except Exception:
                 healthy = False
+        if healthy and reuse_probe is not None:
+            try:
+                # Stable system first: llama.cpp checkpoints immediately before
+                # user-message batches, including hybrid recurrent state.
+                instruction = " shared" * reuse_probe["length"]
+                samples = []
+                for index, suffix in enumerate(("first data", "different data")):
+                    # Exercise projector buffers as well as MTP on these same
+                    # two requests, rather than adding an unbudgeted warm-up.
+                    content = suffix
+                    if projector:
+                        content = [{"type": "text", "text": suffix}, {"type": "image_url", "image_url": {"url": TEST_IMAGE}}]
+                    body = json.dumps({"messages": [{"role": "system", "content": instruction}, {"role": "user", "content": content}], "max_tokens": reuse_probe["warm_tokens"] if index == 0 else 1, "ignore_eos": True, "temperature": 0, "cache_prompt": True, "id_slot": 0}).encode()
+                    request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
+                    remaining = reuse_probe["budget"]["deadline"] - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("prefix probe budget exhausted")
+                    with urllib.request.urlopen(request, timeout=min(300, remaining)) as response:
+                        samples.append(json.load(response))
+                    if index == 0 and "load_s" not in reuse_probe["budget"]:
+                        budget = reuse_probe["budget"]
+                        prefill_s = float(samples[0]["timings"]["prompt_ms"]) / 1000
+                        if not math.isfinite(prefill_s) or prefill_s <= 0:
+                            raise ValueError("missing first-sample prefill time")
+                        budget.update(load_s=load_s, prefill_s=prefill_s)
+                        budget["deadline"] = budget["started"] + budget["candidates"] * (load_s + 2 * prefill_s)
+                        print(f"prefix probe budget: {budget}", flush=True)
+                        arm_deadline()
+                if samples[0].get("usage", {}).get("completion_tokens", 0) < reuse_probe["warm_tokens"]:
+                    raise ValueError("probe did not advance far enough to exercise prefix rewind")
+                response = samples[-1]
+                timings = response.get("timings", {})
+                usage = response.get("usage", {})
+                cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", timings.get("cache_n", 0))
+                elapsed = timings.get("prompt_ms")
+                if elapsed is None or not math.isfinite(elapsed) or elapsed <= 0:
+                    healthy = False
+                else:
+                    reuse_probe["result"].update(prompt_ms=elapsed, cached_tokens=cached, prompt_tokens=usage.get("prompt_tokens", 0), flags=dict(preset))
+            except Exception as error:
+                print(f"prefix probe failed: {error}", flush=True)
+                healthy = False
     finally:
-        proc.terminate()
+        if watchdog is not None:
+            watchdog.cancel()
+        if reuse_probe is not None:
+            proc.kill()
+        else:
+            proc.terminate()
         try:
             proc.wait(timeout=60)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
         reader.join(timeout=5)
+    if log_out is not None:
+        log_out.extend(log)
+    buffers = {}
+    for line in log:
+        match = re.search(r"(\S+) (?:(?:SWA|non-SWA) )?(model|KV|RS|compute|output) buffer size = +([0-9.]+) MiB", line)
+        if match:
+            device, kind, mib = match.groups()
+            kinds = buffers.setdefault(device, {})
+            kinds[kind] = kinds.get(kind, 0) + float(mib)
+    if projector:
+        clip = next((m.group(1) for line in log if (m := re.search(r"CLIP using (\S+) backend", line))), None)
+        if clip:
+            kinds = buffers.setdefault(clip, {})
+            kinds["projector"] = os.path.getsize(projector) / (1 << 20)
+    if memory is not None:
+        memory.update(buffers)
+    reasons = [] if healthy else ["server not healthy" + (": " + log[-1].strip()[:160] if log else "")]
+    # The router reserve and some working room must survive the real load.
+    if capacities is not None:
+        for d in preset["device"].split(","):
+            used = sum(buffers.get(d, {}).values())
+            if used > capacities[d] - CONFIRM_HEADROOM_MIB:
+                healthy = False
+                reasons.append(f"{d} needs {used:.0f} MiB > {capacities[d]} - {CONFIRM_HEADROOM_MIB} MiB")
     offloaded = [m.groups() for m in (re.search(r"offloaded (\d+)/(\d+) layers", line) for line in log) if m]
-    return healthy and bool(offloaded) and all(a == b for a, b in offloaded)
+    if not offloaded or not all(a == b for a, b in offloaded):
+        reasons.append("layers not all on GPUs: " + (", ".join("/".join(o) for o in offloaded) or "no offload line"))
+    if why is not None:
+        why.extend(reasons)
+    fits = healthy and bool(offloaded) and all(a == b for a, b in offloaded)
+    if not fits and on_failure is not None:
+        on_failure(log)
+    return fits
+
+
+# --- slots ------------------------------------------------------------------
+#
+# llama.cpp fixes a model's parallel slots when it loads. With the unified KV
+# cache a slot costs no context by itself, except on hybrid models (Qwen3.8
+# 27B), where each slot carries its own recurrent state in VRAM: measured in
+# tokens of pool it would have held (slotcost records, from vram-llama-quickcal).
+# The slot count is the one that runs the most jobs at once for the job sizes
+# this node has actually served for the model (each finished job's final
+# context, from the routers' journals), so a model serving short jobs gets
+# many slots and one serving long jobs keeps its memory for context.
+
+MAX_SEQ = 256  # llama.cpp's LLAMA_MAX_SEQ
+
+
+def slotcost_key(model, path, mtp=None):
+    # an MTP draft context keeps its own per-slot state: measured separately;
+    # v2: measured by memory growth, so sliding-window costs count too
+    stat = os.stat(path)
+    return f"slotcost|v2|{model}|{stat.st_size}|{int(stat.st_mtime)}" + ("|mtp" if mtp else "")
+
+
+_job_sizes = None
+
+
+def job_sizes():
+    """{model file realpath: [final context of each finished job]} from the
+    router journals of the last week."""
+    global _job_sizes
+    if _job_sizes is not None:
+        return _job_sizes
+    _job_sizes = {}
+    try:
+        out = subprocess.run(["journalctl", "-u", "llama-*", "--since", "-7d", "-o", "cat", "--no-pager"], capture_output=True, text=True, timeout=60).stdout
+    except Exception:
+        return _job_sizes
+    loaded = {}
+    for line in out.splitlines():
+        match = re.match(r"\[(\d+)\].*load_model: loading model '([^']+)'", line)
+        if match:
+            loaded[match.group(1)] = os.path.realpath(match.group(2))
+            continue
+        match = re.match(r"\[(\d+)\].*stop processing: n_tokens = (\d+)", line)
+        if match and match.group(1) in loaded:
+            _job_sizes.setdefault(loaded[match.group(1)], []).append(int(match.group(2)))
+    return _job_sizes
+
+
+def sized_slots(model, path, pool, slots, max_request, mtp=None):
+    """(pool, slots) for the jobs this model serves, from a calibrated
+    (pool, slots) and the model's measured per-slot cost."""
+    cost = load_calibration().get(slotcost_key(model, path, mtp))
+    if not cost:
+        return pool, slots  # not measured yet: keep the calibrated point
+    per_slot = cost.get("slot_tokens", 0)
+    sizes = sorted(job_sizes().get(os.path.realpath(path), [])[-500:])
+    # the typical job: what was served (see below); before any, the
+    # calibrated point's share of the pool
+    # the 80th percentile, not the median: sizing for the median job put gemma
+    # 31B at 5 slots on an 11.7k pool, and every larger-than-median job pushed
+    # the pool over ("Context size has been exceeded", 2026-11-22)
+    job = sizes[(len(sizes) * 4) // 5] if len(sizes) >= 20 else max(1, pool // max(1, slots))
+    job = max(job, 256)
+    # slots never squeeze out long jobs: a route sized for the typical job
+    # keeps twice the largest one served (Gemma 4 31B served 10.4k-token jobs
+    # and was cut to an 11.4k pool, one longer prompt from having no route).
+    # The largest of the whole week, not of the last 500 jobs: once a batch of
+    # 20-22k qwen prompts aged out of those, qwen went to 5 slots on a 19.6k
+    # pool that none of them would fit (2026-11-24).
+    week = job_sizes().get(os.path.realpath(path), [])
+    floor = min(max_request, max([4096] + [2 * s for s in week]))
+    best = (0.0, slots, pool)
+    for n in range(1, MAX_SEQ + 1):
+        room = pool - (n - slots) * per_slot
+        if room < floor:
+            break
+        jobs = min(n, room / job)
+        if jobs > best[0] + 1e-9:
+            best = (jobs, n, int(room))
+    return best[2], best[1]
+
+
+
+def measured_prefix_settings(model, path, placed, options, cards, allow_probe=False, check=False):
+    """Read the existing identity-bound cache; only fenced autocal may probe."""
+    meta = read_gguf_metadata(path)
+    arch = meta.get("general.architecture", "")
+    window = int(meta.get(arch + ".attention.sliding_window", 0) or 0)
+    hybrid = any("ssm" in key or "recurrent" in key for key in meta)
+    if not window and not hybrid:
+        return {}
+    pinned = ("swa-full", "ctx-checkpoints", "checkpoint-min-step", "slot-prompt-similarity")
+    if any(key in options for key in pinned):
+        return {}  # operator settings remain authoritative
+    # Use observed prompt length when available, otherwise probe at the model's
+    # current per-slot context share. No model-name-specific policies.
+    sizes = sorted(job_sizes().get(os.path.realpath(path), []))
+    budget = int(placed["ctx-size"]) // max(1, int(placed["parallel"]))
+    length = min(budget // 2, sizes[len(sizes) // 2] // 2 if sizes else budget // 4)
+    # Round down to a power of two: the length is part of the probe identity,
+    # and the raw weekly median moved with traffic, so every hourly check
+    # wanted a new probe (2026-10-28).
+    length = 1 << (length.bit_length() - 1) if length > 0 else 0
+    if length < 64:
+        return {}
+    # Advance beyond the reuse boundary: one output token cannot test SWA eviction.
+    warm_tokens = min(max(window + 1, length // 2), budget - length - 64)
+    if warm_tokens < max(1, window + 1):
+        return {}
+    build = subprocess.run([SERVER, "--version"], capture_output=True, text=True, timeout=15)
+    stat = os.stat(path)
+    identity = json.dumps([stat.st_size, stat.st_mtime_ns, placed, build.stdout, build.stderr, length, warm_tokens], sort_keys=True)
+    key = "prefix-reuse|v1|" + model + "|" + identity
+    calibration = load_calibration()
+    if key in calibration:
+        flags = calibration[key].get("flags", {})
+        return False if check else flags
+    if check:
+        return True
+    if not allow_probe:
+        return {}
+    # Each candidate must prove both a safe load and useful actual cache reuse.
+    baseline = {}
+    checkpoints = {"ctx-checkpoints": "8", "checkpoint-min-step": "0"}
+    retained = dict(checkpoints, **{"cache-idle-slots": "0"})
+    candidates = [baseline, checkpoints, retained]
+    if window:
+        candidates += [dict(retained, **{"swa-full": "1"})]
+    capacity = {name: total - reserve_mib(name, cards) for name, total in cards}
+    measured = []
+    started = time.monotonic()
+    # Bootstrap uses the existing load/request timeout ceilings. Once the first
+    # sample arrives, ALL candidates share a deadline derived only from its
+    # measured load and prefill, including time already spent and warm decoding.
+    budget = {"started": started, "deadline": started + 300 + 300, "candidates": len(candidates)}
+    failed = False
+    for flags in candidates:
+        result, memory = {}, {}
+        preset = dict(placed, **flags)
+        try:
+            safe = loads_on_gpus(path, preset, options, memory=memory, capacities=capacity,
+                                 reuse_probe={"length": length, "warm_tokens": warm_tokens, "result": result, "budget": budget})
+        except Exception as error:
+            print(f"{model}: prefix candidate {flags} failed: {error}", flush=True)
+            safe = False
+        if safe:
+            # Unknown device buffers must not certify fit.
+            if all(memory.get(device) for device in preset["device"].split(",")):
+                measured.append((result.get("prompt_ms", float("inf")), flags, result))
+                print(f"{model}: prefix candidate {flags}: {result}", flush=True)
+                continue
+        failed = True
+        break
+    if failed or not measured or time.monotonic() >= budget["deadline"]:
+        calibration[key] = {"flags": {}, "error": "probe failed or timed out", "candidates": measured, "budget": budget}
+        save_calibration(calibration)
+        print(f"{model}: prefix probe failed or timed out; keeping plain preset", flush=True)
+        return {}
+    measured.sort(key=lambda row: row[0])
+    _, chosen, evidence = measured[0]
+    # A zero cached-token response does not prove reuse, regardless of wall time.
+    if evidence.get("cached_tokens", 0) <= 0:
+        chosen = {}
+    calibration[key] = {"flags": chosen, "measurement": evidence, "candidates": measured}
+    save_calibration(calibration)
+    print(f"{model}: prefix winner {chosen}; measurements {measured}", flush=True)
+    return chosen
+
+
+def prefix_changed(running, flags, options):
+    keys = ("swa-full", "ctx-checkpoints", "checkpoint-min-step", "cache-idle-slots")
+    desired = {k: v for k, v in flags.items() if k in keys}
+    desired.update({k: options[k] for k in keys if k in options})
+    return {k: running[k] for k in keys if k in running} != desired
 
 
 def main():
+    estimate_started = time.monotonic()
     dry_run = "--dry-run" in sys.argv
+    prefix_check = "--prefix-check" in sys.argv
+    prefix_calibrate = "--calibrate-prefix" in sys.argv
+    pending = changed = False
+    running = configparser.ConfigParser(interpolation=None, strict=False)
+    if prefix_calibrate:
+        running.read(OUT, encoding="utf-8")
     base = configparser.ConfigParser(interpolation=None, strict=False)
     base.optionxform = str
     if os.path.exists(BASE):
@@ -770,57 +1646,216 @@ def main():
              "; GPUs: " + (", ".join(f"{n} {t} MiB" for n, t in cards) or "none found"), ""]
     sections = {s: {k: v for k, v in base[s].items() if k not in OWN_KEYS} for s in base.sections()}
     pools = {}
+    estimate_budget_logged = False
     # Role mode: one router per GPU plus a split router. Each gets only the
     # models calibrated for its role (the primary GPU's router also takes
     # uncalibrated models that fit it, and embedding models).
     role = os.environ.get("VG_LLAMA_ROLE", "")
     role_dir = os.environ.get("VG_LLAMA_ROLE_MODELS_DIR", "")
     included = []
+    try:
+        role_identities = device_identities(cards) if role else None
+    except DiscoveryIncomplete as error:
+        print(f"{error}; keeping previous preset for {OUT}", file=sys.stderr)
+        return 0
+    resolved_roles = load_roles(cards) if role else {}
+    if role and os.path.exists(ROLES):
+        try:
+            with open(ROLES, encoding="utf-8") as f:
+                role_definitions = json.load(f)
+            definition = role_definitions.get(role, [])
+            stable_cards = definition.get("cards", []) if isinstance(definition, dict) else definition
+            unresolved_present = set(stable_cards) & role_identities.unresolved
+        except (OSError, ValueError, TypeError):
+            unresolved_present = set()
+        if unresolved_present:
+            print(f"{role}: present card device match unresolved ({', '.join(sorted(unresolved_present))}); keeping previous preset", file=sys.stderr)
+            return 0
+    if role and not resolved_roles.get(role):
+        print(f"{role}: absent cards; writing empty model preset", file=sys.stderr)
+        sections = {}
+    allowed = role_model_allowlist(role) if role else None
     for model, path in models().items():
-        placed, note = placement(model, path, base, cards, MIN_CONTEXT)
+        if role and not resolved_roles.get(role):
+            break
+        if allowed is not None and model not in allowed:
+            continue
+        resolved = resolved_roles.get(role, []) if role else []
+        options = base[model] if role and base.has_section(model) else {}
+        record = load_calibration().get(role_key(role, model, path, cards, resolved)) if role else None
+        if record and record.get("skip"):
+            continue  # judged for this route and not worth a copy
+        # Keep already-calibrated models eligible for placement after the
+        # estimate budget expires. Only uncalibrated models can require the
+        # expensive fit-params and MTP preflight work below.
+        elapsed = time.monotonic() - estimate_started if role else 0
+        if role and not record and elapsed >= ESTIMATE_STARTUP_BUDGET_SECONDS:
+            if not estimate_budget_logged:
+                print(f"{role}: skipping remaining uncalibrated estimates; startup budget exhausted after {elapsed:.0f}s", file=sys.stderr)
+                estimate_budget_logged = True
+            continue
+        cards_by_name = dict(cards)
+        own_cards = [(name, cards_by_name[name]) for name in resolved if name in cards_by_name] if role else cards
+        placement_cards = own_cards if role and len(own_cards) == 1 else cards
+        placed, note = placement(model, path, base, placement_cards, MIN_CONTEXT)
+        estimate = False
         if role:
-            options = base[model] if base.has_section(model) else {}
-            record = load_calibration().get(role_key(role, model, path, cards))
             if record:
+                kept = reserved_pool(path, options, record, cards)
+                if kept is None:
+                    print(f"{role}: {model} skipped; does not fit beside the card's VRAM reserve", file=sys.stderr)
+                    continue
+                if kept < record["pool"]:
+                    record = dict(record, pool=kept, slots=max(1, min(record["slots"], kept // 2048)))
+                    print(f"{role}: {model} pool {kept} tokens (card VRAM reserve)", file=sys.stderr)
                 placed = sweep_placed(record)
                 note = f"role {role}: calibrated {record['tg1']:.0f} tok/s single, {record['pp']:.0f} tok/s prompt"
-            elif role == "gpu0" and cards and (options.get("embeddings") in ("1", "true", "on") or placed.get("device") == cards[0][0]):
+            elif len(own_cards) == 1 and options.get("embeddings") in ("1", "true", "on"):
+                if role != "gpu0":
+                    continue
                 note += f"; role {role}: not calibrated, estimated"
+                estimate = True
+            elif len(own_cards) == 1 and placed.get("device") == own_cards[0][0]:
+                try:
+                    meta = read_gguf_metadata(path)
+                    mtp = mtp_settings(meta, os.path.getsize(path), options, path)
+                    if role != "gpu0" and needs_measured_pool(path, placed, mtp):
+                        continue
+                    note += f"; role {role}: not calibrated, estimated"
+                    estimate = True
+                except Exception as error:
+                    print(f"{role}: {model} skipped; estimate metadata unavailable ({error})", file=sys.stderr)
+                    continue
             else:
                 continue
-            included.append((model, path))
+        swept = None
         try:
-            swept = load_calibration().get(role_key(role, model, path, cards)) if role else load_calibration().get(sweep_key(model, path, cards))
+            swept = (record if role else load_calibration().get(sweep_key(model, path, cards)))
             if swept:
                 meta = read_gguf_metadata(path)
                 trained = int(meta.get(f"{meta.get('general.architecture', '')}.context_length", 0) or 32768)
-                mtp = mtp_settings(meta, os.path.getsize(path), base[model] if base.has_section(model) else {})
-                pool, slots, max_request, extra = swept["pool"], swept["slots"], min(trained, swept["pool"]), dict(mtp)
+                mtp = mtp_settings(meta, os.path.getsize(path), base[model] if base.has_section(model) else {}, path)
+                pool, slots = sized_slots(model, path, swept["pool"], swept["slots"], min(trained, swept["pool"]), mtp)
+                max_request, extra = min(trained, pool), dict(mtp)
                 mtp_note = "; MTP" if mtp else ""
             else:
-                pool, slots, max_request, extra = context_pool(model, path, placed, base, cards)
-                pool, slots, max_request, extra, mtp_note = with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra)
+                if estimate:
+                    elapsed = time.monotonic() - estimate_started
+                    if elapsed >= ESTIMATE_STARTUP_BUDGET_SECONDS:
+                        if not estimate_budget_logged:
+                            print(f"{role}: skipping remaining uncalibrated estimates; startup budget exhausted after {elapsed:.0f}s", file=sys.stderr)
+                            estimate_budget_logged = True
+                        continue
+                    fitted = estimated_role_pool(model, path, placed, base, role, own_cards, cards)
+                    if fitted is None:
+                        print(f"{role}: {model} skipped; estimated pool does not fit card reserve", file=sys.stderr)
+                        continue
+                    pool, slots, max_request, extra = fitted
+                    fitted_pool, fitted_slots, fitted_max_request = pool, slots, max_request
+                    # The fit step can consume the remaining startup budget.
+                    # Do not start the more expensive MTP preflight afterward.
+                    elapsed = time.monotonic() - estimate_started
+                    if elapsed >= ESTIMATE_STARTUP_BUDGET_SECONDS:
+                        if not estimate_budget_logged:
+                            print(f"{role}: skipping remaining uncalibrated estimates; startup budget exhausted after {elapsed:.0f}s", file=sys.stderr)
+                            estimate_budget_logged = True
+                        continue
+                    # MTP records are keyed by the full node card set. They do
+                    # not identify which card the measurement used, so clamp
+                    # every role's result to that card's own fitted capacity.
+                    pool, slots, max_request, extra, mtp_note = with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra)
+                    pool = min(pool, fitted_pool)
+                    slots = max(1, min(slots, fitted_slots, pool // 2048))
+                    max_request = min(max_request, fitted_max_request, pool)
+                    clamped = clamp_estimated_pool(path, placed, options, own_cards, pool, slots, max_request)
+                    if clamped is None:
+                        print(f"{role}: {model} skipped; estimated pool exceeds card reserve", file=sys.stderr)
+                        continue
+                    pool, slots, max_request = clamped
+                else:
+                    pool, slots, max_request, extra = context_pool(model, path, placed, base, cards)
+                    pool, slots, max_request, extra, mtp_note = with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra)
             placed.update({"ctx-size": str(pool), "parallel": str(slots), "kv-unified": "1"})
             placed.update(extra)
-            pools[model] = {"pool_tokens": pool, "slots": slots, "max_request_tokens": max_request}
+            model_pool = {"pool_tokens": pool, "slots": slots, "max_request_tokens": max_request,
+                            # the LB never routes image input to a text-only copy
+                            "vision": bool(mmproj_path(path))}
             if swept and swept.get("tg1") and swept.get("pp"):
                 # measured speeds: the controller sends work to the copy that
                 # finishes it soonest
-                pools[model].update(decode_tps=round(swept["tg1"], 1), prompt_tps=round(swept["pp"], 1))
+                model_pool.update(decode_tps=round(swept["tg1"], 1), prompt_tps=round(swept["pp"], 1))
             note += f"; pool {pool} tokens, {slots} slots, up to {max_request} per request" + mtp_note
         except Exception as error:
+            if role:
+                print(f"{role}: {model} skipped; context pool failed ({error})", file=sys.stderr)
+                continue
             note += f"; no context pool ({error})"
+            model_pool = None
         merged = dict(placed)
         merged.update(sections.pop(model, {}))
+        if estimate:
+            try:
+                final_context = int(merged.get("ctx-size", "0"))
+            except (TypeError, ValueError):
+                final_context = 0
+            if final_context < MIN_CONTEXT or final_context > model_pool["pool_tokens"]:
+                print(f"{role}: {model} skipped; final context exceeds the validated pool", file=sys.stderr)
+                continue
+        if role:
+            device = merged.get("device", "")
+            device_cards = device.split(",") if device else []
+            if ("ctx-size" not in merged or not device_cards or
+                    len(device_cards) != len(set(device_cards)) or
+                    sorted(device_cards) != sorted(resolved)):
+                print(f"{role}: {model} skipped; final device does not match resolved role cards", file=sys.stderr)
+                continue
+        if role and merged.get("mmproj-device") and merged["mmproj-device"] not in resolved:
+            print(f"{role}: {model} skipped; final projector device does not match resolved role cards", file=sys.stderr)
+            continue
+        # Prefix probes can load models and trigger the autocal fencing path.
+        # Keep them behind all final role, device, projector, and pool checks.
+        if "ctx-size" in placed:
+            options = base[model] if base.has_section(model) else {}
+            try:
+                if prefix_check:
+                    pending |= bool(measured_prefix_settings(model, path, placed, options, cards, check=True))
+                else:
+                    flags = measured_prefix_settings(model, path, placed, options, cards, allow_probe=prefix_calibrate)
+                    if prefix_calibrate:
+                        changed |= prefix_changed(running[model] if running.has_section(model) else {}, flags, options)
+                    placed.update(flags)
+                    for key, value in flags.items():
+                        merged.setdefault(key, value)
+            except Exception as error:
+                note += f"; prefix reuse unmeasured ({error})"
+                if prefix_calibrate:
+                    changed |= prefix_changed(running[model] if running.has_section(model) else {}, {}, options)
+                    print(f"{model}: prefix calibration error {error}; keeping plain preset", flush=True)
+        if model_pool is not None:
+            pools[model] = model_pool
+        if role:
+            included.append((model, path))
+        # Paused (parked) LB jobs keep their KV here: slot save/restore needs a
+        # save path, and /dev/shm keeps it in RAM (owner: "pause and offload").
+        if SLOT_SAVE_PATH:
+            merged.setdefault("slot-save-path", SLOT_SAVE_PATH)
+        if swept and swept.get("flash-attn") in ("on", "off"):
+            merged["flash-attn"] = swept["flash-attn"]
         lines += [f"; {note}", f"[{model}]"] + [f"{k} = {v}" for k, v in merged.items()] + [""]
     if not role:
         for model, options in sections.items():
             lines += [f"[{model}]"] + [f"{k} = {v}" for k, v in options.items()] + [""]
+    if prefix_check:
+        return 0 if pending else 1
+    if prefix_calibrate:
+        return 10 if changed else 0
     text = "\n".join(lines)
     if dry_run:
         print(text)
         print(json.dumps(pools, indent=1))
         return
+    if SLOT_SAVE_PATH:
+        os.makedirs(SLOT_SAVE_PATH, exist_ok=True)
     for target, content in ((OUT, text), (POOLS, json.dumps(pools, indent=1) + "\n")):
         tmp = target + ".tmp"
         with open(tmp, "w") as f:
@@ -849,4 +1884,4 @@ def link_role_models(role_dir, included):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

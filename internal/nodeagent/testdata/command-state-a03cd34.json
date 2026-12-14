@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "checksum": "42c4148b71374884200cf4157c8dd3dd7822aa5a2a4172c8e5eb6e84bccc8668",
+  "state": {
+    "results": {
+      "key:load-key": {
+        "id": "load",
+        "node_id": "ct200",
+        "status": "succeeded",
+        "ok": true,
+        "result": {
+          "fencing_token": 9007199254740993,
+          "observed_after_fence": 9007199254740993,
+          "reconciled": true
+        },
+        "completed_at": "2026-10-21T08:00:00Z"
+      },
+      "key:refresh-key": {
+        "id": "refresh",
+        "node_id": "ct200",
+        "ok": true,
+        "result": {
+          "adapters": [
+            {
+              "accelerator_index": 0,
+              "adapter": "llamacpp",
+              "capabilities": {
+                "version": "",
+                "supports_warm_ram": false,
+                "warm_ram_verified": false,
+                "supports_session_checkpoint": false,
+                "session_checkpoint_verified": false,
+                "supports_yield": false,
+                "yield_verified": false,
+                "supports_model_lifecycle": false,
+                "supports_accelerator_reclaim": false,
+                "max_resident_models": 0,
+                "max_accelerators_per_workload": 0
+              },
+              "capacity": {
+                "vram_total_bytes": 0,
+                "vram_reserve_bytes": 0,
+                "vram_hard_cap_bytes": 0,
+                "ram_total_bytes": 0,
+                "ram_reserve_bytes": 0,
+                "ram_hard_cap_bytes": 0,
+                "disk_available_bytes": 0
+              },
+              "endpoint": "",
+              "id": "ct200-split",
+              "max_accelerators_per_workload": 0
+            }
+          ]
+        },
+        "completed_at": "2026-10-21T08:00:00Z"
+      },
+      "load": {
+        "id": "load",
+        "node_id": "ct200",
+        "status": "succeeded",
+        "ok": true,
+        "result": {
+          "fencing_token": 9007199254740993,
+          "observed_after_fence": 9007199254740993,
+          "reconciled": true
+        },
+        "completed_at": "2026-10-21T08:00:00Z"
+      },
+      "refresh": {
+        "id": "refresh",
+        "node_id": "ct200",
+        "ok": true,
+        "result": {
+          "adapters": [
+            {
+              "accelerator_index": 0,
+              "adapter": "llamacpp",
+              "capabilities": {
+                "version": "",
+                "supports_warm_ram": false,
+                "warm_ram_verified": false,
+                "supports_session_checkpoint": false,
+                "session_checkpoint_verified": false,
+                "supports_yield": false,
+                "yield_verified": false,
+                "supports_model_lifecycle": false,
+                "supports_accelerator_reclaim": false,
+                "max_resident_models": 0,
+                "max_accelerators_per_workload": 0
+              },
+              "capacity": {
+                "vram_total_bytes": 0,
+                "vram_reserve_bytes": 0,
+                "vram_hard_cap_bytes": 0,
+                "ram_total_bytes": 0,
+                "ram_reserve_bytes": 0,
+                "ram_hard_cap_bytes": 0,
+                "disk_available_bytes": 0
+              },
+              "endpoint": "",
+              "id": "ct200-split",
+              "max_accelerators_per_workload": 0
+            }
+          ]
+        },
+        "completed_at": "2026-10-21T08:00:00Z"
+      }
+    },
+    "command_fingerprints": {
+      "id:refresh": "refresh-fingerprint",
+      "refresh-key": "refresh-fingerprint"
+    },
+    "fences": {
+      "11:ct200-split3:27b": 9007199254740993
+    },
+    "pending": {},
+    "journal_sequence": 1
+  }
+}

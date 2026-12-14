@@ -1,8 +1,10 @@
 package artifacts
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -217,4 +219,41 @@ func hmacSHA256(key []byte, value string) []byte {
 	h := hmac.New(sha256.New, key)
 	_, _ = h.Write([]byte(value))
 	return h.Sum(nil)
+}
+
+// SetExpiration installs a bucket lifecycle rule that deletes this store's
+// objects (its prefix) once they are days old. Nothing else ever deleted
+// artifacts: Garage held 14 GB of uploads for jobs whose history was long
+// gone and the LB disk filled (2026-11-24).
+func (s *S3Store) SetExpiration(ctx context.Context, days int) error {
+	if days < 1 {
+		return fmt.Errorf("expiration days must be positive")
+	}
+	prefix := ""
+	if s.prefix != "" {
+		prefix = s.prefix + "/"
+	}
+	body := []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ID>vram-governor-artifact-expiry</ID><Filter><Prefix>%s</Prefix></Filter><Status>Enabled</Status><Expiration><Days>%d</Days></Expiration></Rule></LifecycleConfiguration>`, prefix, days))
+	bucketURL := *s.endpoint
+	bucketURL.Path = path.Join(s.endpoint.Path, s.bucket)
+	bucketURL.RawQuery = "lifecycle="
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, bucketURL.String(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	sum := md5.Sum(body)
+	req.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(sum[:]))
+	req.Header.Set("Content-Type", "application/xml")
+	hash := sha256.Sum256(body)
+	s.sign(req, hex.EncodeToString(hash[:]), time.Now().UTC())
+	response, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		detail, _ := io.ReadAll(io.LimitReader(response.Body, 512))
+		return fmt.Errorf("S3 put lifecycle returned %d: %s", response.StatusCode, strings.TrimSpace(string(detail)))
+	}
+	return nil
 }

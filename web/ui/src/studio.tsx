@@ -1,4 +1,4 @@
-import React, { FormEvent, useEffect, useState } from "react";
+import React, { useMemo, FormEvent, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, Login, Shell, Status, usePoll, Workload } from "./common";
 import "./studio.css";
@@ -33,7 +33,9 @@ type PlacementPreview = {recommended_target?:string;requirements:{model?:string;
 function Studio(){
   const [ready,setReady]=useState(false);
   const {data:rows,error,refresh}=usePoll<Workload[]>(ready?"/api/v1/workloads":null,[],1500);
-  const {data:models}=usePoll<ModelCatalog>(ready?"/v1/models":null,{data:[]},10000);
+  const {data:allModels}=usePoll<ModelCatalog>(ready?"/v1/models":null,{data:[]},10000);
+  // /v1/models also lists ComfyUI workflows and embedding models; only chat models belong here.
+  const models=useMemo(()=>({...allModels,data:allModels.data.filter(row=>!(row as {workflow?:unknown}).workflow&&!/embed|^bge[-_]|rerank/i.test(row.id))}),[allModels]);
   const [adapter,setAdapter]=useState("llamacpp"), [model,setModel]=useState("local-model"), [prompt,setPrompt]=useState("Give a one-sentence health check for this GPU fleet."), [payload,setPayload]=useState('{"prompt":"Describe this task."}');
   const [priority,setPriority]=useState(20), [qos,setQos]=useState("normal"), [disruption,setDisruption]=useState("locked"), [contextTokens,setContextTokens]=useState(256), [maxOutput,setMaxOutput]=useState(128);
   const [frames,setFrames]=useState(0), [width,setWidth]=useState(0), [height,setHeight]=useState(0), [steps,setSteps]=useState(0), [deadline,setDeadline]=useState(""), [placementPolicy,setPlacementPolicy]=useState("best_fit"), [placementKey,setPlacementKey]=useState("");

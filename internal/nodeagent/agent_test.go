@@ -39,3 +39,34 @@ func TestTelemetrySamplingPreservesLastInventoryAfterDriverFailure(t *testing.T)
 		t.Fatal("telemetry loop did not publish after a transient driver failure")
 	}
 }
+
+func TestDiscoverAdaptersAddsStableAcceleratorIDsToLegacyIndexRoutes(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &Config{NodeID: "cmp170-node", RuntimePackTargets: []wsproto.AdapterAdvertisement{{
+		ID: "speech-gpu4", Adapter: "speech", Endpoint: "http://127.0.0.1:9449/gpu4",
+		AcceleratorIndex: 4, CompanionAcceleratorIndexes: []int{2, 5},
+	}}}
+	got := discoverAdaptersForSession(context.Background(), cfg, log, nil, false)
+	if len(got) != 1 || got[0].AcceleratorID != "cmp170-node-gpu4" || len(got[0].CompanionAcceleratorIDs) != 2 || got[0].CompanionAcceleratorIDs[0] != "cmp170-node-gpu2" || got[0].CompanionAcceleratorIDs[1] != "cmp170-node-gpu5" {
+		t.Fatalf("stable accelerator identities = %+v", got)
+	}
+}
+
+func TestLlamaUnitStateAndDisabledAdvertisement(t *testing.T) {
+	state := parseLlamaUnitState("LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n")
+	if state.name() != "disabled" {
+		t.Fatalf("unit state = %q", state.name())
+	}
+	absent := parseLlamaUnitState("LoadState=not-found\nUnitFileState=\nActiveState=inactive\n")
+	if absent.name() != "absent" {
+		t.Fatalf("absent unit state = %q", absent.name())
+	}
+	advertisement := disabledLlamaAdvertisement("node-a", LlamaCPPServerConfig{
+		ID: "router-a", Endpoint: "http://127.0.0.1:8000", AcceleratorIndex: 2,
+		CompanionAcceleratorIndexes: []int{3}, ModelPaths: map[string]string{"model-b": "/models/b", "model-a": "/models/a"},
+	})
+	if !advertisement.Disabled || advertisement.ID != "router-a" || advertisement.Endpoint != "http://127.0.0.1:8000" ||
+		len(advertisement.Models) != 2 || advertisement.Models[0] != "model-a" || advertisement.Models[1] != "model-b" {
+		t.Fatalf("disabled route advertisement = %+v", advertisement)
+	}
+}

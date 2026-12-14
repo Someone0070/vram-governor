@@ -372,6 +372,33 @@ func TestAdminCanIssueIdempotentResidencyTransition(t *testing.T) {
 	}
 }
 
+func TestAdminCanCleanUnallowlistedResidencyButCannotLoadIt(t *testing.T) {
+	srv, manager, cancel := testServer(t)
+	defer cancel()
+	manager.RegisterAdapter(workloads.NewMockAdapter())
+	manager.RegisterTarget(workloads.Target{ID: "empty-router", Adapter: "mock", AcceleratorID: "gpu-0", Enabled: true})
+	if _, err := srv.workloadStore.UpsertModelResidency(context.Background(), &domain.ModelResidency{TargetID: "empty-router", Model: "glm-ocr", AcceleratorID: "gpu-0", ObservedTier: domain.ResidencyColdDisk, DesiredTier: domain.ResidencyColdDisk}); err != nil {
+		t.Fatal(err)
+	}
+	call := func(tier, key string) *httptest.ResponseRecorder {
+		body := bytes.NewBufferString(`{"target_id":"empty-router","model":"glm-ocr","desired_tier":"` + tier + `"}`)
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/residency/transition", body)
+		req.RemoteAddr = "127.0.0.1:5000"
+		req.Header.Set("Authorization", "Bearer admin-token")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", key)
+		response := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(response, req)
+		return response
+	}
+	if cold := call("cold_disk", "cleanup-unserved"); cold.Code != http.StatusOK {
+		t.Fatalf("cold cleanup of unallowlisted model status=%d body=%s", cold.Code, cold.Body.String())
+	}
+	if hot := call("hot_vram", "load-unserved"); hot.Code != http.StatusConflict {
+		t.Fatalf("hot transition of unallowlisted model status=%d body=%s", hot.Code, hot.Body.String())
+	}
+}
+
 func TestAdminNodeCommandIsSignedDurableAndIdempotent(t *testing.T) {
 	srv, _, cancel := testServer(t)
 	defer cancel()
@@ -1245,7 +1272,7 @@ func TestOpenAIStreamingRoutesTwoSameModelProfilesAndHoldsStickySlot(t *testing.
 	}
 }
 
-func TestOpenAIStreamingDisconnectCancelsBackendAndReleasesSlot(t *testing.T) {
+func TestOpenAIStreamingDisconnectHoldsUntilExplicitCancel(t *testing.T) {
 	backendCancelled := make(chan struct{})
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1283,10 +1310,24 @@ func TestOpenAIStreamingDisconnectCancelsBackendAndReleasesSlot(t *testing.T) {
 	disconnect()
 	_, _ = io.ReadAll(response.Body)
 	_ = response.Body.Close()
+	defer manager.Close()
+	phaseEventually(t, func() bool { count, _ := manager.HeldInferenceCount(context.Background()); return count == 1 })
+	select {
+	case <-backendCancelled:
+		t.Fatal("disconnect cancelled retained generation")
+	default:
+	}
+	rows, err := manager.List(context.Background())
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("held workloads: %v %v", rows, err)
+	}
+	if err := manager.Cancel(context.Background(), rows[0].Request.ID, rows[0].Request.OwnerID, false); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-backendCancelled:
 	case <-time.After(2 * time.Second):
-		t.Fatal("client disconnect was not propagated to llama.cpp backend")
+		t.Fatal("explicit cancel was not propagated to llama.cpp backend")
 	}
 
 	deadline := time.Now().Add(2 * time.Second)

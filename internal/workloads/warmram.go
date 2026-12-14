@@ -115,6 +115,7 @@ type ControllerResidencyAdapter struct {
 	transitionTimeout time.Duration
 	pollInterval      time.Duration
 
+	routers   sync.Map // target ID -> active transition call
 	mu        sync.Mutex
 	fences    map[string]uint64
 	pending   map[string]residencyPending
@@ -276,6 +277,18 @@ func (a *ControllerResidencyAdapter) transitionWithFrom(ctx context.Context, tar
 	if a.command == nil {
 		return ResidencyObservation{}, adapterError(ResidencyBlockerNodeNotReady, command, target, model, identity, 0, "signed node command boundary is unavailable", false, errNil)
 	}
+	if _, busy := a.routers.LoadOrStore(target.ID, true); busy {
+		return ResidencyObservation{}, markIndeterminate(adapterError(ResidencyBlockerTransitionBusy, command, target, model, identity, 0, "router transition is already running", true, nil))
+	}
+	defer a.routers.Delete(target.ID)
+	a.mu.Lock()
+	for key, previous := range a.pending {
+		if previous.TargetID == target.ID && key != requestedKey && (previous.Model != model || requestedKey != "" || a.store == nil) {
+			a.mu.Unlock()
+			return ResidencyObservation{}, markIndeterminate(adapterError(ResidencyBlockerTransitionBusy, command, target, model, identity, previous.FencingToken, "router transition awaits authoritative recovery", true, nil))
+		}
+	}
+	a.mu.Unlock()
 	key, generation, durableTransition, durableCreated, durableErr := a.prepareDurableTransition(ctx, target, model, fromTier, tier, identity, requestedKey)
 	if durableErr != nil {
 		return ResidencyObservation{}, durableErr
@@ -338,7 +351,7 @@ func (a *ControllerResidencyAdapter) transitionWithFrom(ctx context.Context, tar
 	if callErr != nil {
 		unresolved := strings.Contains(strings.ToLower(callErr.Error()), "unresolved")
 		keepPending := unresolved || errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) || runCtx.Err() != nil
-		if keepPending && strings.Contains(strings.ToLower(callErr.Error()), "unresolved") {
+		if keepPending && strings.Contains(strings.ToLower(callErr.Error()), "unresolved") && !strings.Contains(callErr.Error(), "is still running") && !strings.Contains(callErr.Error(), "measured recovery bound") {
 			// A signed command may have crossed the controller wait deadline
 			// after mutating the node. Reconcile through a fresh, read-only signed
 			// query before retaining the transition or issuing any inverse.
@@ -351,18 +364,29 @@ func (a *ControllerResidencyAdapter) transitionWithFrom(ctx context.Context, tar
 			queryArgs["expected_fence"] = int64(fence)
 			queryArgs["observed_after_fence"] = int64(fence)
 			queryArgs["original_idempotency_key"] = idempotency
-			queryResult, queryErr := a.invokeNodeCommand(queryCtx, nodeID, "query_model_state", queryArgs, "controller-residency-query:"+idempotency)
+			queryResult, queryErr := a.invokeNodeCommand(queryCtx, nodeID, "query_model_state", queryArgs, "controller-residency-query:"+idempotency+":"+newID("read"))
 			queryCancel()
 			if queryErr == nil {
-				if observed, queryObserveErr := observeResidencyQueryResult(queryResult, target, model, identity, tier, command, fence, idempotency); queryObserveErr == nil {
-					if durableTransition != nil {
-						if persistErr := a.persistTransitionObservation(context.Background(), durableTransition, observed); persistErr == nil {
+				if observed, queryObserveErr := observeResidencyQueryResultAllowInverse(queryResult, target, model, identity, tier, command, fence, idempotency); queryObserveErr == nil {
+					if observed.Tier == fromTier {
+						failure := adapterError(ResidencyBlockerCommandFailed, command, target, model, identity, fence, "authoritative observation confirms the requested residency change did not occur", true, nil)
+						failure.IdempotencyKey = idempotency
+						if durableTransition != nil {
+							a.persistTransitionInverseObservation(context.Background(), durableTransition, observed, failure)
+						}
+						a.clearPending(commandKey)
+						return ResidencyObservation{}, failure
+					}
+					if observed.Tier == tier {
+						if durableTransition != nil {
+							if persistErr := a.persistTransitionObservation(context.Background(), durableTransition, observed); persistErr == nil {
+								a.clearPending(commandKey)
+								return observed, nil
+							}
+						} else {
 							a.clearPending(commandKey)
 							return observed, nil
 						}
-					} else {
-						a.clearPending(commandKey)
-						return observed, nil
 					}
 				}
 			}
@@ -655,7 +679,34 @@ func (a *ControllerResidencyAdapter) prepareDurableTransition(ctx context.Contex
 			return "", 0, nil, false, adapterError(ResidencyBlockerCommandFailed, "prepare", target, model, identity, 0, "could not read idempotent transition", true, lookupErr)
 		}
 	}
-	active, err := a.store.ListActiveResidencyTransitions(ctx, target.ID, model)
+	if a.store != nil && tier == domain.ResidencyHotVRAM {
+		rows, err := a.store.ListNodeCommandRecovery(ctx, mustNodeID(target), "")
+		if err != nil {
+			return "", 0, nil, false, adapterError(ResidencyBlockerCommandFailed, "prepare", target, model, identity, 0, "could not inspect router load owner", true, err)
+		}
+		for _, row := range rows {
+			if row.Command == "load_model" && row.Args["target_id"] == target.ID && row.IdempotencyKey != requestedKey && (row.Uncertain || row.Status == domain.NodeCommandQueued || row.Status == domain.NodeCommandSent) {
+				recoveryCtx, cancel := context.WithTimeout(ctx, a.transitionTimeout)
+				if row.Uncertain || row.Status == domain.NodeCommandSent {
+					_, _ = a.invokeNodeCommand(recoveryCtx, row.NodeID, row.Command, row.Args, row.IdempotencyKey)
+				}
+				cancel()
+				latest, err := a.store.GetNodeCommand(ctx, row.ID)
+				if err != nil {
+					return "", 0, nil, false, adapterError(ResidencyBlockerCommandFailed, "prepare", target, model, identity, 0, "could not re-read router load owner", true, err)
+				}
+				if !latest.Uncertain && (latest.Status == domain.NodeCommandSucceeded || latest.Status == domain.NodeCommandFailed) {
+					if err := ReconcileLoadCommandTransitions(ctx, a.store, latest); err != nil {
+						return "", 0, nil, false, adapterError(ResidencyBlockerCommandFailed, "prepare", target, model, identity, 0, "could not settle router load transition", true, err)
+					}
+					a.clearPending(latest.IdempotencyKey)
+					continue
+				}
+				return "", 0, nil, false, markIndeterminate(adapterError(ResidencyBlockerTransitionBusy, "prepare", target, model, identity, 0, fmt.Sprintf("router load %s awaits authoritative recovery (age=%s status=%s uncertain=%t error=%q)", latest.ID, time.Since(latest.CreatedAt), latest.Status, latest.Uncertain, latest.Error), true, nil))
+			}
+		}
+	}
+	active, err := a.store.ListRecoverableResidencyTransitions(ctx, target.ID)
 	if err != nil {
 		return "", 0, nil, false, adapterError(ResidencyBlockerCommandFailed, "prepare", target, model, identity, generation, "could not read active resource transitions", true, err)
 	}
@@ -669,6 +720,9 @@ func (a *ControllerResidencyAdapter) prepareDurableTransition(ctx context.Contex
 		// is not an in-flight node command and must not fence a new generation.
 		if row.Status == domain.ResidencyTransitionSucceeded {
 			continue
+		}
+		if row.Model != model {
+			return requestedKey, generation, row, false, markIndeterminate(adapterError(ResidencyBlockerTransitionBusy, "prepare", target, model, identity, generation, "router transition awaits authoritative recovery", true, nil))
 		}
 		// A pending controller transition blocks every other tier for the same
 		// target/model.  Allowing load while an unload is pending could issue a
@@ -684,6 +738,7 @@ func (a *ControllerResidencyAdapter) prepareDurableTransition(ctx context.Contex
 		}
 		return requestedKey, uint64(maxInt64(pending.FencingToken)), pending, false, markIndeterminate(adapterError(ResidencyBlockerTransitionBusy, "prepare", target, model, identity, uint64(maxInt64(pending.FencingToken)), "a prior controller transition is pending reconciliation", true, nil))
 	}
+
 	if requestedDurableKey == "" {
 		generation++
 		requestedDurableKey = fmt.Sprintf("%s%d", prefix, generation)
@@ -782,6 +837,24 @@ func (a *ControllerResidencyAdapter) persistTransitionFailure(ctx context.Contex
 			finished := time.Now().UTC()
 			current.FinishedAt = &finished
 		}
+	})
+}
+
+func (a *ControllerResidencyAdapter) persistTransitionInverseObservation(ctx context.Context, transition *domain.ResidencyTransition, observation ResidencyObservation, failure *ResidencyAdapterError) {
+	if a.store == nil || transition == nil || failure == nil {
+		return
+	}
+	_ = a.casTransition(ctx, transition, func(current *domain.ResidencyTransition) {
+		if current.Status == domain.ResidencyTransitionSucceeded {
+			return
+		}
+		current.ObservedTier = observation.Tier
+		current.RuntimeIdentity = observation.RuntimeIdentity
+		current.ObservedFence = int64(observation.FencingToken)
+		current.Status = domain.ResidencyTransitionFailed
+		current.Error = failure.Error()
+		finished := time.Now().UTC()
+		current.FinishedAt = &finished
 	})
 }
 
@@ -1135,6 +1208,14 @@ func validateObservedResidencySchema(result map[string]any, tier domain.Residenc
 }
 
 func observeResidencyQueryResult(result map[string]any, target Target, model, identity string, tier domain.ResidencyTier, expectedAction string, referenceFence uint64, idempotency string) (ResidencyObservation, *ResidencyAdapterError) {
+	return observeResidencyQueryResultMode(result, target, model, identity, tier, expectedAction, referenceFence, idempotency, false)
+}
+
+func observeResidencyQueryResultAllowInverse(result map[string]any, target Target, model, identity string, tier domain.ResidencyTier, expectedAction string, referenceFence uint64, idempotency string) (ResidencyObservation, *ResidencyAdapterError) {
+	return observeResidencyQueryResultMode(result, target, model, identity, tier, expectedAction, referenceFence, idempotency, true)
+}
+
+func observeResidencyQueryResultMode(result map[string]any, target Target, model, identity string, tier domain.ResidencyTier, expectedAction string, referenceFence uint64, idempotency string, allowInverse bool) (ResidencyObservation, *ResidencyAdapterError) {
 	if result == nil {
 		return ResidencyObservation{}, adapterError(ResidencyBlockerCommandFailed, "query", target, model, identity, referenceFence, "node returned no authoritative state", true, nil)
 	}
@@ -1161,7 +1242,7 @@ func observeResidencyQueryResult(result map[string]any, target Target, model, id
 	// mutation then settles as a failed/rolled-back command), but it may never
 	// prove the unrelated third canonical tier.  Keep that distinction explicit
 	// instead of treating every valid state proof as success for the request.
-	if domain.ResidencyTier(observedTier) != tier {
+	if domain.ResidencyTier(observedTier) != tier && !allowInverse {
 		return ResidencyObservation{}, adapterError(ResidencyBlockerCommandFailed, "query", target, model, identity, referenceFence, fmt.Sprintf("authoritative query observed tier %s for requested %s", observedTier, tier), true, nil)
 	}
 	// The durable transition remains fenced at the original mutation. Keep

@@ -1235,6 +1235,52 @@ func TestPassiveLlamaAdvertisementRoundTripsFalseLifecycleThroughController(t *t
 	testPassiveLlamaAdvertisementRoundTripsFalseLifecycleThroughController(t)
 }
 
+func TestNodeIdleUnloadPrecedenceForRegisteredTargets(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		agentSeconds int
+		nodeSeconds  int
+		staticSecs   int
+		wantSeconds  int
+	}{
+		{name: "advertised agent value", agentSeconds: 20, wantSeconds: 20},
+		{name: "controller node override wins", agentSeconds: 20, nodeSeconds: 30, wantSeconds: 30},
+		{name: "static target wins", agentSeconds: 20, nodeSeconds: 30, staticSecs: 40, wantSeconds: 40},
+		{name: "legacy agent keeps global default", wantSeconds: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv, manager, cancel := testServer(t)
+			defer cancel()
+			if test.nodeSeconds > 0 {
+				srv.cfg.Workloads.Residency.NodeIdleUnloadSeconds = map[string]int{"node-idle": test.nodeSeconds}
+			}
+			if test.staticSecs > 0 {
+				srv.cfg.Workloads.Targets = []WorkloadTargetConfig{{ID: "node-idle-router", IdleUnloadSeconds: test.staticSecs}}
+			}
+			if _, err := srv.registerNode(context.Background(), wsproto.RegisterPayload{
+				NodeID: "node-idle", CapabilityVersion: domain.CapabilityContractVersion,
+				Capabilities:               domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion},
+				MaxAcceleratorsPerWorkload: 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			srv.registerAdapterAdvertisements("node-idle", []wsproto.AdapterAdvertisement{{
+				ID: "router", Adapter: "llamacpp", Endpoint: "http://node.invalid",
+				IdleUnloadSeconds: test.agentSeconds,
+			}})
+			for _, target := range manager.Targets() {
+				if target.ID == "node-idle-router" {
+					if target.IdleUnloadAfter != time.Duration(test.wantSeconds)*time.Second {
+						t.Fatalf("idle unload precedence produced %s, want %d seconds", target.IdleUnloadAfter, test.wantSeconds)
+					}
+					return
+				}
+			}
+			t.Fatalf("registered target missing: %+v", manager.Targets())
+		})
+	}
+}
+
 func TestWireCapabilityValidationRejectsAdapterCeilingAboveNode(t *testing.T) {
 	defaults := domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, MaxAcceleratorsPerWorkload: 1}
 	fixture := wsproto.AdapterAdvertisement{ID: "too-wide", Adapter: "llamacpp", Endpoint: "http://node.invalid", MaxAcceleratorsPerWorkload: 2}
@@ -1251,9 +1297,91 @@ func TestAdapterRegistrationRejectsCapacityAboveInheritedHardCaps(t *testing.T) 
 		Capacity: domain.CapacityBudget{VRAMHardCapBytes: 1001},
 	}}, domain.CapabilityContractVersion, domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, MaxAcceleratorsPerWorkload: 1}, domain.CapacityBudget{VRAMTotalBytes: 2000, VRAMHardCapBytes: 1000, RAMTotalBytes: 4000, RAMHardCapBytes: 3000}, 1)
 	for _, target := range manager.Targets() {
-		if target.ID == "node-budget-too-wide" {
-			t.Fatalf("adapter capacity exceeded inherited hard cap: %+v", target)
+		if target.ID == "node-budget-too-wide" && (target.Enabled || !strings.Contains(target.CapabilityError, "exceeds inherited ceiling")) {
+			t.Fatalf("adapter capacity was not fenced at inherited hard cap: %+v", target)
 		}
+	}
+}
+
+func TestRuntimeRegistrationUsesLiveCardCapacityAndFlagsMissingStaticCard(t *testing.T) {
+	srv, manager, cancel := testServer(t)
+	defer cancel()
+	srv.cfg.Workloads.Targets = []WorkloadTargetConfig{
+		{ID: "node-runtime-stale", AcceleratorID: "node-runtime-gpu0"},
+		{ID: "node-runtime-runtime", AcceleratorID: "node-runtime-gpu0"},
+	}
+	manager.RegisterTarget(workloads.Target{ID: "node-runtime-stale", NodeID: "node-runtime", Adapter: "speech", AcceleratorID: "node-runtime-gpu0", Enabled: true})
+	node := &domain.Node{ID: "node-runtime", Accelerators: []domain.Accelerator{{ID: "node-runtime-gpu1", NodeID: "node-runtime", VRAMTotalMB: 32768}}}
+	plan := registrationAdapterPlan{advertised: wsproto.AdapterAdvertisement{
+		ID: "runtime", Adapter: "speech", Endpoint: "http://node.invalid", AcceleratorIndex: 1,
+		AcceleratorID: "node-runtime-gpu1", AcceleratorVRAMMB: 16384,
+	}}
+	disabled := registrationAdapterPlan{advertised: wsproto.AdapterAdvertisement{
+		ID: "speech-gpu0", Adapter: "speech", Endpoint: "http://node.invalid/gpu0",
+		AcceleratorIndex: 0, AcceleratorID: "node-runtime-gpu0", Disabled: true,
+	}}
+	if err := srv.applyAdapterPlans(node.ID, []registrationAdapterPlan{plan, disabled}, node); err != nil {
+		t.Fatal(err)
+	}
+	var registered, stale, disabledTarget *workloads.Target
+	for _, target := range manager.Targets() {
+		copy := target
+		if target.ID == "node-runtime-runtime" {
+			registered = &copy
+		}
+		if target.ID == "node-runtime-stale" {
+			stale = &copy
+		}
+		if target.ID == "node-runtime-speech-gpu0" {
+			disabledTarget = &copy
+		}
+	}
+	if registered == nil || registered.AcceleratorID != "node-runtime-gpu1" || registered.AcceleratorVRAMMB != 32768 {
+		t.Fatalf("runtime registration did not use live accelerator identity/capacity: %+v", registered)
+	}
+	if stale == nil || stale.Enabled || !strings.Contains(stale.CapabilityError, "absent from live node inventory") {
+		t.Fatalf("stale static target was not exposed as an unavailable blocker: %+v", stale)
+	}
+	if disabledTarget == nil || disabledTarget.Enabled || !strings.Contains(disabledTarget.CapabilityError, "runtime target is disabled") {
+		t.Fatalf("persisted disabled runtime target was not retained as a blocker: %+v", disabledTarget)
+	}
+}
+
+func TestStaticTargetAbsenceWaitsForInventoryAndClearsWhenCardAppears(t *testing.T) {
+	// 2026-10-28: CMP registered before its accelerator telemetry arrived; the
+	// empty inventory marked the RTX 5090's speech/Comfy targets absent forever.
+	srv, manager, cancel := testServer(t)
+	defer cancel()
+	srv.cfg.Workloads.Targets = []WorkloadTargetConfig{{ID: "static-speech", AcceleratorID: "node-x-gpu4"}}
+	manager.RegisterTarget(workloads.Target{ID: "static-speech", NodeID: "node-x", Adapter: "speech", AcceleratorID: "node-x-gpu4", Enabled: true})
+	find := func() workloads.Target {
+		for _, target := range manager.Targets() {
+			if target.ID == "static-speech" {
+				return target
+			}
+		}
+		t.Fatal("target missing")
+		return workloads.Target{}
+	}
+	if err := srv.applyAdapterPlans("node-x", nil, &domain.Node{ID: "node-x"}); err != nil {
+		t.Fatal(err)
+	}
+	if target := find(); !target.Enabled || target.CapabilityError != "" {
+		t.Fatalf("empty inventory disabled a static target: %+v", target)
+	}
+	other := &domain.Node{ID: "node-x", Accelerators: []domain.Accelerator{{ID: "node-x-gpu9", NodeID: "node-x"}}}
+	if err := srv.applyAdapterPlans("node-x", nil, other); err != nil {
+		t.Fatal(err)
+	}
+	if target := find(); target.Enabled {
+		t.Fatalf("target on a card missing from a known inventory stayed enabled: %+v", target)
+	}
+	back := &domain.Node{ID: "node-x", Accelerators: []domain.Accelerator{{ID: "node-x-gpu4", NodeID: "node-x"}}}
+	if err := srv.applyAdapterPlans("node-x", nil, back); err != nil {
+		t.Fatal(err)
+	}
+	if target := find(); !target.Enabled || target.CapabilityError != "" {
+		t.Fatalf("target was not restored when its card appeared: %+v", target)
 	}
 }
 
@@ -1278,8 +1406,8 @@ func TestAdapterCapabilityValidationFencesStateBeforeRegistration(t *testing.T) 
 		Capabilities:       domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SessionCheckpointVerified: true},
 	}})
 	for _, target := range manager.Targets() {
-		if target.ID == "node-contract-broken" {
-			t.Fatalf("invalid capability advertisement changed target state: %+v", manager.Targets())
+		if target.ID == "node-contract-broken" && (target.Enabled || !strings.Contains(target.CapabilityError, "session_checkpoint_verified")) {
+			t.Fatalf("invalid capability advertisement was not fenced: %+v", target)
 		}
 	}
 	if _, err := srv.registerNode(context.Background(), wsproto.RegisterPayload{NodeID: "node-contract", CapabilityVersion: domain.CapabilityContractVersion, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion, SupportsWarmRAM: true, WarmRAMVerified: true, WarmRAMVerification: "mincore", SupportsModelLifecycle: true, SupportsAcceleratorReclaim: true, MaxResidentModels: 4}, Capacity: domain.CapacityBudget{VRAMTotalBytes: 1024, VRAMReserveBytes: 128}, MaxAcceleratorsPerWorkload: 2}); err != nil {
@@ -1431,8 +1559,13 @@ func TestMultiRowRuntimeObservationFailsNodeWireControllerWithoutStoreWrites(t *
 	if _, err := srv.registerNode(context.Background(), wsproto.RegisterPayload{NodeID: nodeID, CapabilityVersion: domain.CapabilityContractVersion, Capabilities: domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion}, MaxAcceleratorsPerWorkload: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.registerAdapterAdvertisementsWithDefaults(nodeID, []wsproto.AdapterAdvertisement{decoded}, domain.CapabilityContractVersion, domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion}, domain.CapacityBudget{}, 1); err == nil {
-		t.Fatal("multi-row runtime observation crossed controller validation")
+	if err := srv.registerAdapterAdvertisementsWithDefaults(nodeID, []wsproto.AdapterAdvertisement{decoded}, domain.CapabilityContractVersion, domain.ResidencyCapabilities{Version: domain.CapabilityContractVersion}, domain.CapacityBudget{}, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range manager.Targets() {
+		if target.ID == nodeID+"-runtime" && (target.Enabled || target.CapabilityError == "") {
+			t.Fatalf("multi-row runtime observation was not fenced: %+v", target)
+		}
 	}
 	if _, err := manager.ModelCapacity(context.Background(), nodeID+"-runtime", "model-a", ""); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("rejected multi-row observation left durable store state: err=%v", err)

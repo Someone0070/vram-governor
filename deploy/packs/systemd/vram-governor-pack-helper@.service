@@ -1,0 +1,11 @@
+[Unit]
+Description=VRAM Governor runtime pack helper (one request)
+
+[Service]
+# Runs as root for exactly one JSON request read from the socket; the node
+# agent stays unprivileged (NoNewPrivileges) and never uses sudo.
+ExecStart=/usr/local/libexec/vram-governor-pack-helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=socket
+RuntimeMaxSec=1800

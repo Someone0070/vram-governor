@@ -11,17 +11,33 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"vram-governor/internal/domain"
+	"vram-governor/internal/wsproto"
 )
 
 // Config is the node agent's configuration file shape (configs/node-agent.yaml).
 type Config struct {
-	ControllerURL    string `yaml:"controller_url"`     // ws:// or wss:// URL of /ws/node
-	ControllerCAFile string `yaml:"controller_ca_file"` // Optional private CA for a self-signed controller.
-	Token            string `yaml:"token"`
-	TokenEnv         string `yaml:"token_env"`
-	NodeID           string `yaml:"node_id"`
-	NodeName         string `yaml:"node_name"`
-	LogLevel         string `yaml:"log_level"`
+	RuntimePackTargets []wsproto.AdapterAdvertisement `yaml:"-"`
+	RuntimeTunnel      RuntimeTunnelConfig            `yaml:"runtime_tunnel"`
+	// RuntimeTargets binds speech, managed/native ComfyUI, and other runtime units
+	// to controller target IDs. Router journal_unit mappings are added automatically.
+	RuntimeTargets []RuntimeTargetConfig `yaml:"runtime_targets"`
+
+	ModelDirectories              []string          `yaml:"model_directories"`
+	ModelSources                  []ModelSource     `yaml:"model_sources"`
+	ModelFiles                    map[string]string `yaml:"model_files"`
+	DiskPinnedModels              []string          `yaml:"disk_pinned_models"`
+	DiskReserveBytes              int64             `yaml:"disk_reserve_bytes"`
+	InstanceStatePath             string            `yaml:"instance_state_path"`
+	InstanceLibraryPath           string            `yaml:"instance_library_path"`
+	InstanceGatewayListen         string            `yaml:"instance_gateway_listen"`
+	InstanceGatewayPublicEndpoint string            `yaml:"instance_gateway_public_endpoint"`
+	ControllerURL                 string            `yaml:"controller_url"`     // ws:// or wss:// URL of /ws/node
+	ControllerCAFile              string            `yaml:"controller_ca_file"` // Optional private CA for a self-signed controller.
+	Token                         string            `yaml:"token"`
+	TokenEnv                      string            `yaml:"token_env"`
+	NodeID                        string            `yaml:"node_id"`
+	NodeName                      string            `yaml:"node_name"`
+	LogLevel                      string            `yaml:"log_level"`
 
 	// LocationClass / PowerControlMode are capability flags (§45 #33/#34),
 	// not a hard local/remote architectural split.
@@ -37,17 +53,29 @@ type Config struct {
 	Capabilities               domain.ResidencyCapabilities `yaml:"capabilities"`
 	Capacity                   domain.CapacityBudget        `yaml:"capacity"`
 	MaxAcceleratorsPerWorkload int                          `yaml:"max_accelerators_per_workload"`
+	IdleUnloadSeconds          int                          `yaml:"idle_unload_seconds"`
 	CommandSigningSecret       string                       `yaml:"command_signing_secret"`
 	CommandSigningSecretEnv    string                       `yaml:"command_signing_secret_env"`
 	// CommandRecoveryEpoch is an administrator/controller supplied epoch.  It
 	// is intentionally separate from command fences so a recovery can never
 	// be authorized by a stale command stream.
-	CommandRecoveryEpoch      string           `yaml:"command_recovery_epoch"`
-	CommandRecoveryGeneration uint64           `yaml:"command_recovery_generation"`
-	CommandStatePath          string           `yaml:"command_state_path"`
-	WarmRAM                   WarmRAMConfig    `yaml:"warm_ram"`
-	Checkpoint                CheckpointConfig `yaml:"checkpoint"`
-	GPUPerformance            struct {
+	CommandRecoveryEpoch      string   `yaml:"command_recovery_epoch"`
+	CommandRecoveryGeneration uint64   `yaml:"command_recovery_generation"`
+	CommandStatePath          string   `yaml:"command_state_path"`
+	AIModeCommand             string   `yaml:"ai_mode_command"`
+	AIModeStatePath           string   `yaml:"ai_mode_state_path"`
+	YieldingGPUUnits          []string `yaml:"yielding_gpu_units"`
+	// WarmHintPath receives the controller's list of models with queued work
+	// (vram-warm-keeper pins them in RAM first). Default: next to the
+	// command state, warm-hint.json.
+	WarmStatusPath string `yaml:"warm_status_path"`
+	// HostPIDMapPath is a JSON file written by a host-side exporter mapping host
+	// PIDs (what nvidia-smi reports inside a container) to this namespace's PIDs.
+	HostPIDMapPath string           `yaml:"host_pid_map_path"`
+	WarmHintPath   string           `yaml:"warm_hint_path"`
+	WarmRAM        WarmRAMConfig    `yaml:"warm_ram"`
+	Checkpoint     CheckpointConfig `yaml:"checkpoint"`
+	GPUPerformance struct {
 		Accelerators []GPUPerformanceConfig `yaml:"accelerators"`
 	} `yaml:"gpu_performance"`
 
@@ -67,6 +95,22 @@ type Config struct {
 		PublicEndpoint   string `yaml:"public_endpoint"`
 		AcceleratorIndex int    `yaml:"accelerator_index"`
 	} `yaml:"comfyui"`
+}
+
+type RuntimeTunnelConfig struct {
+	Unit            string `yaml:"unit"`
+	PortRangeStart  int    `yaml:"port_range_start"`
+	PortRangeEnd    int    `yaml:"port_range_end"`
+	IdleWaitSeconds int    `yaml:"idle_wait_seconds"`
+}
+
+// RuntimeTargetConfig uses the full controller target_id and systemd unit name.
+type RuntimeTargetConfig struct {
+	TargetID string `yaml:"target_id"`
+	Unit     string `yaml:"unit"`
+	// AcceleratorID scopes the mapping to one card, for a unit (the speech
+	// server) that serves a different target on each card.
+	AcceleratorID string `yaml:"accelerator_id"`
 }
 
 type CheckpointConfig struct {
@@ -180,10 +224,13 @@ func (c WarmRAMConfig) Validate() error {
 // discovery verifies model, context, and parallel slot capacity; the explicit
 // values are conservative fallbacks for older or locked-down servers.
 type LlamaCPPServerConfig struct {
-	ID               string `yaml:"id"`
-	Endpoint         string `yaml:"endpoint"`
-	PublicEndpoint   string `yaml:"public_endpoint"`
-	AcceleratorIndex int    `yaml:"accelerator_index"`
+	JournalUnit              string         `yaml:"journal_unit"`
+	PresetFile               string         `yaml:"preset_file"`
+	DeviceAcceleratorIndexes map[string]int `yaml:"device_accelerator_indexes"`
+	ID                       string         `yaml:"id"`
+	Endpoint                 string         `yaml:"endpoint"`
+	PublicEndpoint           string         `yaml:"public_endpoint"`
+	AcceleratorIndex         int            `yaml:"accelerator_index"`
 	// CompanionAcceleratorIndexes lists further GPUs this server uses (a
 	// router splitting models across cards).
 	CompanionAcceleratorIndexes []int                  `yaml:"companion_accelerator_indexes"`
@@ -195,6 +242,7 @@ type LlamaCPPServerConfig struct {
 	RuntimeFingerprints         map[string]string      `yaml:"runtime_fingerprints"`
 	RouterManaged               bool                   `yaml:"router_managed"`
 	MaxResidentModels           int                    `yaml:"max_resident_models"`
+	IdleUnloadSeconds           int                    `yaml:"idle_unload_seconds"`
 	RuntimeProfiles             []RuntimeProfileConfig `yaml:"runtime_profiles"`
 	// ModelPoolsFile is the JSON map {model: {pool_tokens, slots,
 	// max_request_tokens}} written by vram-llama-placement; read on every
@@ -232,6 +280,12 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	if c.InstanceGatewayPublicEndpoint != "" {
+		u, err := url.Parse(c.InstanceGatewayPublicEndpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+			return nil, fmt.Errorf("instance_gateway_public_endpoint must be an absolute http:// or https:// URL without credentials, query, or fragment")
+		}
+	}
 	if c.ControllerURL == "" {
 		return nil, fmt.Errorf("controller_url is required")
 	}
@@ -248,12 +302,21 @@ func LoadConfig(path string) (*Config, error) {
 	if c.NodeID == "" {
 		return nil, fmt.Errorf("node_id is required")
 	}
+	if c.IdleUnloadSeconds < 0 {
+		return nil, fmt.Errorf("idle_unload_seconds may not be negative")
+	}
+	if err := c.validateRuntimeTargets(); err != nil {
+		return nil, err
+	}
 	// Server IDs and their advertised node-prefixed aliases share one
 	// namespace.  Reject collisions before any target can be canonicalized
 	// into an ambiguous fence/state key.
 	seenServerIDs := make(map[string]struct{}, len(c.LlamaCPP.Servers))
 	seenTargetAliases := make(map[string]string, len(c.LlamaCPP.Servers)*2)
 	for _, server := range c.LlamaCPP.Servers {
+		if server.IdleUnloadSeconds < 0 {
+			return nil, fmt.Errorf("llamacpp server %q idle_unload_seconds may not be negative", server.ID)
+		}
 		if server.ID == "" {
 			return nil, fmt.Errorf("llamacpp server id is required")
 		}
@@ -261,7 +324,7 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("duplicate llamacpp server id %q", server.ID)
 		}
 		seenServerIDs[server.ID] = struct{}{}
-		canonical := c.NodeID + "-" + server.ID
+		canonical := canonicalTargetID(c.NodeID, server.ID)
 		if previous, exists := seenTargetAliases[server.ID]; exists {
 			return nil, fmt.Errorf("llamacpp server id %q collides with target alias of %s", server.ID, previous)
 		}
@@ -297,6 +360,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if err := c.Capacity.Validate(); err != nil {
 		return nil, fmt.Errorf("capacity: %w", err)
+	}
+	if err := c.validateDisk(); err != nil {
+		return nil, err
 	}
 	if err := c.WarmRAM.Validate(); err != nil {
 		return nil, fmt.Errorf("warm_ram: %w", err)
@@ -365,8 +431,40 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("wss controller connections require a command signing secret of at least 32 bytes via command_signing_secret_env")
 		}
 	}
+	if c.WarmHintPath == "" {
+		dir := filepath.Dir(c.CommandStatePath)
+		if c.CommandStatePath == "" {
+			dir = "data"
+		}
+		c.WarmHintPath = filepath.Join(dir, "warm-hint.json")
+	}
 	if c.CommandStatePath == "" {
 		c.CommandStatePath = "data/node-command-state.json"
+	}
+	if c.AIModeCommand == "" {
+		c.AIModeCommand = "/usr/local/sbin/ai-mode"
+	}
+	if c.AIModeStatePath == "" {
+		c.AIModeStatePath = "/run/ai-mode"
+	}
+	if c.YieldingGPUUnits == nil {
+		c.YieldingGPUUnits = []string{"vram-gpu-filler.service", "vram-gpu-filler@*.service"}
+	}
+	if c.RuntimeTunnel.Unit == "" {
+		c.RuntimeTunnel.Unit = "/etc/systemd/system/vram-governor-runtime-tunnel.service"
+	}
+	if c.RuntimeTunnel.Unit != "/etc/systemd/system/vram-governor-runtime-tunnel.service" {
+		return nil, fmt.Errorf("runtime_tunnel unit must be the node runtime tunnel service")
+	}
+	if c.RuntimeTunnel.IdleWaitSeconds == 0 {
+		c.RuntimeTunnel.IdleWaitSeconds = 300
+	}
+	portRangeConfigured := c.RuntimeTunnel.PortRangeStart != 0 || c.RuntimeTunnel.PortRangeEnd != 0
+	if portRangeConfigured && (c.RuntimeTunnel.PortRangeStart < 1024 || c.RuntimeTunnel.PortRangeEnd < c.RuntimeTunnel.PortRangeStart || c.RuntimeTunnel.PortRangeEnd > 65535 || c.RuntimeTunnel.PortRangeEnd-c.RuntimeTunnel.PortRangeStart > 1024) || c.RuntimeTunnel.IdleWaitSeconds < 1 || c.RuntimeTunnel.IdleWaitSeconds > 1800 {
+		return nil, fmt.Errorf("runtime_tunnel port range or idle wait is invalid")
+	}
+	if err := loadRuntimePackTargets(&c); err != nil {
+		return nil, fmt.Errorf("load runtime pack targets: %w", err)
 	}
 	if c.CommandRecoveryGeneration == 0 && strings.TrimSpace(c.CommandRecoveryEpoch) != "" {
 		return nil, fmt.Errorf("command_recovery_epoch requires a positive command_recovery_generation")
@@ -466,4 +564,53 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	c.AgentVersion = AgentVersion
 	return &c, nil
+}
+
+// validateRuntimeTargets rejects ambiguous unit ownership before it can produce
+// apparently authoritative process observations for the wrong controller target.
+func (c *Config) validateRuntimeTargets() error {
+	units := map[string]string{}
+	for _, server := range c.LlamaCPP.Servers {
+		if server.JournalUnit != "" {
+			target := (&processVRAMCollector{cfg: c}).routerTarget(server)
+			if previous := units[server.JournalUnit]; previous != "" && previous != target {
+				return fmt.Errorf("router journal_unit %q maps to multiple targets", server.JournalUnit)
+			}
+			units[server.JournalUnit] = target
+		}
+	}
+	for _, target := range c.RuntimeTargets {
+		// Controller target IDs need not carry the node prefix (speech/ComfyUI
+		// targets are named by runtime); a card scope must belong to this node.
+		if target.TargetID == "" || strings.TrimSpace(target.TargetID) != target.TargetID {
+			return fmt.Errorf("runtime_targets target_id is required")
+		}
+		if target.AcceleratorID != "" && !strings.HasPrefix(target.AcceleratorID, c.NodeID+"-") {
+			return fmt.Errorf("runtime_targets accelerator_id must be one of this node's accelerators")
+		}
+		if strings.TrimSpace(target.Unit) != target.Unit || strings.ContainsAny(target.Unit, "/\\\r\n\x00") || (!strings.HasSuffix(target.Unit, ".service") && !strings.HasSuffix(target.Unit, ".scope")) {
+			return fmt.Errorf("runtime_targets unit must be a systemd service or scope name")
+		}
+		key := target.Unit
+		if target.AcceleratorID != "" {
+			key += "@" + target.AcceleratorID
+		}
+		if previous := units[key]; previous != "" && previous != target.TargetID {
+			return fmt.Errorf("runtime_targets unit %q maps to multiple targets on the same card", target.Unit)
+		}
+		units[key] = target.TargetID
+	}
+	return nil
+}
+
+// canonicalTargetID names a node-local server the way the controller does
+// (internal/api/ws.go): prefix the node ID unless the server ID already starts
+// with it. Always prefixing turned "usb-worker-70b54c-llm-gpu0" into
+// "usb-worker-70b54c-usb-worker-70b54c-llm-gpu0", so every load command's
+// runtime identity mismatched and no model could load on that node (2026-11-13).
+func canonicalTargetID(nodeID, id string) string {
+	if strings.HasPrefix(id, nodeID+"-") {
+		return id
+	}
+	return nodeID + "-" + id
 }

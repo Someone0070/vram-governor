@@ -1,0 +1,1 @@
+select count(*) from workloads where status in ('waiting','queued') and coalesce(body->'decision'->>'alternatives','') !~ '^\[("[^"]*: (model unavailable|accelerator not present in live inventory)",? ?)*\]$';

@@ -1,0 +1,11 @@
+[Unit]
+Description=Recheck GPU route availability every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=vram-gpu-onboard-recheck.service
+
+[Install]
+WantedBy=timers.target

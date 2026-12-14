@@ -21,19 +21,32 @@ import (
 	"time"
 
 	"vram-governor/internal/artifacts"
+	"vram-governor/internal/cloudproviders"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/jobs"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/safefile"
 	"vram-governor/internal/store"
 	"vram-governor/internal/workloads"
+	"vram-governor/internal/wsproto"
 )
 
 // Server wires together the controller's HTTP API, the node<->controller
 // websocket endpoint, the node registry (store), and the liveness monitor.
 type Server struct {
-	cfg   *Config
-	log   *slog.Logger
-	nodes store.NodeStore
+	reservationCache     reservationInputs
+	cloudProviders       *cloudproviders.Service
+	cloudMutationMu      sync.Mutex
+	controllerHistory    controllerHistoryStatus
+	answers              answerCache
+	adapterRefreshMu     sync.Mutex
+	adapterRefreshErrors map[string]string
+	capabilityMu         sync.Mutex
+	draining             atomic.Bool
+	toolResumeErrors     atomic.Uint64
+	cfg                  *Config
+	log                  *slog.Logger
+	nodes                store.NodeStore
 	// Server keeps narrow interface views even though production injects one
 	// aggregate PostgreSQL authority.
 	engines  store.EngineStore
@@ -45,10 +58,14 @@ type Server struct {
 	workloadStore              store.WorkloadStore
 	incidentStore              store.IncidentStore
 	artifacts                  artifacts.Store
+	comfyUploadMu              sync.RWMutex
+	comfyUploads               map[string]string // owner + input path -> artifact id
+	comfyUploadNames           map[string]bool   // shared Comfy input paths reserved by any owner
 	credentials                []storedCredential
 	adminNets                  []*net.IPNet
 	authSessions               store.BrowserSessionStore
 	enrollments                store.NodeEnrollmentStore
+	joinStore                  store.NodeJoinCodeStore
 	commandSecret              []byte
 	checkpointProofMu          sync.Mutex
 	checkpointProofNonces      map[string]string
@@ -73,6 +90,7 @@ type Server struct {
 	recoveryLifecycleMu   sync.Mutex
 	recoveryClosed        bool
 	recoveryCtx           context.Context
+	warmHintOnce          sync.Once
 	recoveryCancel        context.CancelFunc
 	checkpointRecovery    func() error
 	recoveryWG            sync.WaitGroup
@@ -81,10 +99,84 @@ type Server struct {
 	activeConnections     map[*nodeConnection]struct{}
 	connectionWG          sync.WaitGroup
 	plugMu                sync.Mutex
-	nodeConnections       map[string]*nodeConnection
-	telemetryMu           sync.RWMutex
-	telemetryHistory      map[string][]telemetrySnapshot
-	mux                   *http.ServeMux
+	burstMu               sync.RWMutex
+	powerActionMu         sync.Mutex
+	powerActions          map[string]powerActionRecord
+	burstControllers      map[string]interface {
+		State() workloads.BurstState
+		ManualPower(context.Context, string) error
+		SetMode(context.Context, string) error
+	}
+	hangRecoveryControllers map[string]interface {
+		State() workloads.HangRecoveryState
+	}
+	nodeConnections  map[string]*nodeConnection
+	telemetryMu      sync.RWMutex
+	telemetryHistory map[string][]telemetrySnapshot
+	calibrationRuns  map[string][]CalibrationRun
+	calibrationMu    sync.RWMutex
+	calibrationLast  map[string]string
+	ramReports       map[string]json.RawMessage
+	ramHints         map[string]wsproto.WarmHintPayload
+	diskReports      map[string]wsproto.DiskInventoryPayload
+	diskPlan         planner.Plan
+	diskOnce         sync.Once
+	mux              *http.ServeMux
+
+	modelReconnectDeadlines map[string]time.Time
+	joinCodeMu              sync.Mutex
+	nodeSetupMu             sync.Mutex
+	nodeSetupSubmitMu       sync.Mutex
+	nodeSetupPlans          map[string]*nodeSetupPlan
+}
+
+func (s *Server) SetHangRecovery(nodeID string, controller interface {
+	State() workloads.HangRecoveryState
+}) {
+	s.burstMu.Lock()
+	defer s.burstMu.Unlock()
+	if s.hangRecoveryControllers == nil {
+		s.hangRecoveryControllers = make(map[string]interface {
+			State() workloads.HangRecoveryState
+		})
+	}
+	s.hangRecoveryControllers[nodeID] = controller
+}
+func (s *Server) hangRecovery(nodeID string) interface {
+	State() workloads.HangRecoveryState
+} {
+	s.burstMu.RLock()
+	defer s.burstMu.RUnlock()
+	return s.hangRecoveryControllers[nodeID]
+}
+
+type powerActionRecord struct{ NodeID, Action string }
+
+func (s *Server) SetBurstController(nodeID string, controller interface {
+	State() workloads.BurstState
+	ManualPower(context.Context, string) error
+	SetMode(context.Context, string) error
+}) {
+	s.burstMu.Lock()
+	defer s.burstMu.Unlock()
+	if s.burstControllers == nil {
+		s.burstControllers = make(map[string]interface {
+			State() workloads.BurstState
+			ManualPower(context.Context, string) error
+			SetMode(context.Context, string) error
+		})
+	}
+	s.burstControllers[nodeID] = controller
+}
+
+func (s *Server) burstController(nodeID string) interface {
+	State() workloads.BurstState
+	ManualPower(context.Context, string) error
+	SetMode(context.Context, string) error
+} {
+	s.burstMu.RLock()
+	defer s.burstMu.RUnlock()
+	return s.burstControllers[nodeID]
 }
 
 func (s *Server) SetCheckpointRecovery(recover func() error) { s.checkpointRecovery = recover }
@@ -99,12 +191,25 @@ func NewServer(cfg *Config, log *slog.Logger, backing store.Store, jobsMgr *jobs
 		commandSecret = os.Getenv(cfg.Auth.CommandSigningSecretEnv)
 	}
 	recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, log: log, nodes: backing, engines: backing, profiles: backing, jobs: jobsMgr, workloadStore: backing, incidentStore: backing, authSessions: backing, enrollments: backing, commandSecret: []byte(commandSecret), checkpointProofNonces: make(map[string]string), checkpointProofIssuedAt: make(map[string]time.Time), checkpointProofSessions: make(map[string]string), checkpointProofHighWater: make(map[string]uint64), checkpointProofFences: make(map[string]uint64), checkpointProofGenerations: make(map[string]uint64), nodeConnections: make(map[string]*nodeConnection), nodeRecoveryTimers: make(map[string]*nodeRecoveryTimer), recoveryReadFailures: make(map[string]int), activeConnections: make(map[*nodeConnection]struct{}), recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel, telemetryHistory: make(map[string][]telemetrySnapshot), mux: http.NewServeMux()}
+	s := &Server{cfg: cfg, log: log, nodes: backing, engines: backing, profiles: backing, jobs: jobsMgr, workloadStore: backing, incidentStore: backing, authSessions: backing, enrollments: backing, joinStore: backing, commandSecret: []byte(commandSecret), checkpointProofNonces: make(map[string]string), checkpointProofIssuedAt: make(map[string]time.Time), checkpointProofSessions: make(map[string]string), checkpointProofHighWater: make(map[string]uint64), checkpointProofFences: make(map[string]uint64), checkpointProofGenerations: make(map[string]uint64), nodeConnections: make(map[string]*nodeConnection), nodeRecoveryTimers: make(map[string]*nodeRecoveryTimer), recoveryReadFailures: make(map[string]int), activeConnections: make(map[*nodeConnection]struct{}), recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel, telemetryHistory: make(map[string][]telemetrySnapshot), nodeSetupPlans: make(map[string]*nodeSetupPlan), mux: http.NewServeMux()}
+	s.powerActions = make(map[string]powerActionRecord)
+	s.cloudProviders = cloudproviders.New(backing, nil)
 	if cfg.Workloads.Checkpoint.Enabled && cfg.Workloads.Checkpoint.Root != "" {
 		s.checkpointProofNoncePath = filepath.Join(cfg.Workloads.Checkpoint.Root, ".proof-nonces.json")
 		if err := s.loadCheckpointProofNonces(); err != nil {
 			s.checkpointProofNonceErr = err
 			log.Warn("checkpoint proof replay journal unavailable; proof admission will fail closed", "error", err)
+		}
+	}
+	// Stored nodes may not have advertised their models in this process yet.
+	s.modelReconnectDeadlines = make(map[string]time.Time)
+	if nodes, err := backing.ListNodes(context.Background()); err == nil {
+		for _, node := range nodes {
+			lastSeen := node.Observed.LastHeartbeat
+			if node.Observed.Connectivity != domain.ConnectivityLost {
+				lastSeen = time.Now()
+			}
+			s.modelReconnectDeadlines[node.ID] = lastSeen.Add(time.Duration(cfg.Liveness.LostAfterSeconds) * time.Second)
 		}
 	}
 	s.buildCredentials()
@@ -116,9 +221,12 @@ func NewServer(cfg *Config, log *slog.Logger, backing store.Store, jobsMgr *jobs
 		}
 		s.adminNets = append(s.adminNets, block)
 	}
+	s.mux.HandleFunc("GET /api/admin/inference/held", s.handleHeldInference)
 	s.routes(dashboardFS)
-	s.recoveryWG.Add(1)
+	s.cloudProviderRoutes()
+	s.recoveryWG.Add(2)
 	go s.resumeNodeRecoveries()
+	go s.controllerHistoryLoop()
 	return s
 }
 
@@ -648,14 +756,31 @@ func (s *Server) resumeNodeRecoveries() {
 func (s *Server) SetWorkloadManager(manager *workloads.Manager, backing ...store.WorkloadStore) {
 	s.workloads = manager
 	if manager != nil {
+		manager.ConfigureInferenceRetention(s.heldAnswerTTL(), time.Duration(s.cfg.HoldUnattachedSeconds)*time.Second)
 		manager.SetNodeControl(s.executeNodeCommand)
+		s.configureProgress()
 		manager.SetGPUPerformanceControl(s.executeNodeCommand)
+		s.warmHintOnce.Do(func() { go s.warmHintLoop() })
 	}
 	if len(backing) > 0 && backing[0] != nil {
 		s.workloadStore = backing[0]
 		if incidents, ok := backing[0].(store.IncidentStore); ok {
 			s.incidentStore = incidents
 		}
+	}
+	if manager != nil {
+		if err := manager.ConfigureCloudProviders(s.recoveryCtx, s.cloudProviders); err != nil {
+			s.log.Error("load runtime cloud provider routes failed")
+		}
+		s.cloudProviders.StartCatalogRefresh(s.recoveryCtx, manager.ApplyCloudProviders)
+		manager.ConfigureInstances(s.recoveryCtx, s.cfg.Workloads.ProbesEnabled)
+		if err := manager.ConfigurePlannerObjective(s.cfg.Workloads.Planner.Mode, s.cfg.Workloads.Planner.Objective.Effective(), s.cfg.Workloads.Planner.LiveModels...); err != nil {
+			s.log.Error("configure planner", "error", err)
+		}
+		if err := manager.ConfigureDisk(s.recoveryCtx, s.cfg.Workloads.Planner.DiskMode); err != nil {
+			s.log.Error("configure disk planner", "error", err)
+		}
+		s.diskOnce.Do(func() { go s.diskLoop() })
 	}
 }
 func (s *Server) SetArtifactStore(store artifacts.Store) { s.artifacts = store }
@@ -694,10 +819,14 @@ func (s *Server) serveAppHTML(w http.ResponseWriter, r *http.Request, appFS fs.F
 		http.Error(w, "interface unavailable", http.StatusInternalServerError)
 		return
 	}
+	// The page names hashed asset files; a heuristically cached copy kept
+	// loading the previous build's CSS/JS after a deploy (2026-11-05: the
+	// graphs fix was live but the browser still showed squeezed graphs).
+	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }
 
-func (s *Server) Handler() http.Handler { return s.securityMiddleware(s.mux) }
+func (s *Server) Handler() http.Handler { return s.edgeBoundary(s.securityMiddleware(s.mux), false) }
 
 // RunLivenessMonitor periodically scans the node registry and flips observed
 // connectivity between connected/suspect/lost based on time since last

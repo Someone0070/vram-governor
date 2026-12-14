@@ -1,0 +1,14 @@
+[Unit]
+Description=Persist and restore per-GPU NVML presets
+After=nvidia-persistenced.service
+
+[Service]
+Type=simple
+# logs (applied/clamped/failed sets) must reach the journal as they happen
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/local/sbin/vram-gpu-presets run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

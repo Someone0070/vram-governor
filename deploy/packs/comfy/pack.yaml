@@ -1,0 +1,9 @@
+name: comfy
+version: 1
+required_gpu_vendors: []
+disk_needs_bytes: 0
+models: []
+runtime_target_template: comfy
+health_check: GET /system_stats
+installer: none
+status: not_implemented

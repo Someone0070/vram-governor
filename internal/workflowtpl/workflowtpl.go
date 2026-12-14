@@ -90,6 +90,9 @@ func formatTokenRefs(format string) []string {
 	return refs
 }
 
+// HasParam reports whether the template takes a parameter of that name.
+func (t *Template) HasParam(name string) bool { return t.param(name) != nil }
+
 func (t *Template) param(name string) *Param {
 	for i := range t.Params {
 		if t.Params[i].Name == name {
@@ -111,6 +114,15 @@ func (p *Param) bypasses(node, value string) bool {
 func (p *Param) isMedia() bool {
 	return p.Type == TypeImage || p.Type == TypeVideo || p.Type == TypeAudio
 }
+
+// AbsentValue is the bypass "when" value of an optional media parameter the
+// caller left out.
+const AbsentValue = "absent"
+
+// optionalMedia: a media parameter callers may leave out. Its bound nodes are
+// then removed, every input linked to them is dropped (they must feed only
+// optional inputs), and its bypasses with when ["absent"] apply.
+func (p *Param) optionalMedia() bool { return p.isMedia() && !p.Required }
 
 func containsValue(values []string, value string) bool {
 	for _, v := range values {
@@ -217,8 +229,11 @@ func (t *Template) Validate() error {
 				}
 			}
 		}
-		if (len(p.Tokens) > 0 || len(p.Bypass) > 0) && p.Type != TypeEnum {
-			return fmt.Errorf("template %s: parameter %s tokens/bypass need an enum parameter", t.ID, p.Name)
+		if len(p.Tokens) > 0 && p.Type != TypeEnum {
+			return fmt.Errorf("template %s: parameter %s tokens need an enum parameter", t.ID, p.Name)
+		}
+		if len(p.Bypass) > 0 && p.Type != TypeEnum && !p.optionalMedia() {
+			return fmt.Errorf("template %s: parameter %s bypass needs an enum or optional media parameter", t.ID, p.Name)
 		}
 		for _, bypass := range p.Bypass {
 			n, ok := nodes[bypass.Node]
@@ -226,6 +241,12 @@ func (t *Template) Validate() error {
 				return fmt.Errorf("template %s: parameter %s bypass is incomplete", t.ID, p.Name)
 			}
 			for _, value := range bypass.When {
+				if p.optionalMedia() {
+					if value != AbsentValue {
+						return fmt.Errorf("template %s: parameter %s bypass on media takes only %q", t.ID, p.Name, AbsentValue)
+					}
+					continue
+				}
 				if !containsValue(p.Values, value) {
 					return fmt.Errorf("template %s: parameter %s bypass names unknown value %q", t.ID, p.Name, value)
 				}
@@ -242,7 +263,7 @@ func (t *Template) Validate() error {
 		if p.isMedia() && p.Default != nil {
 			return fmt.Errorf("template %s: media parameter %s may not have a default", t.ID, p.Name)
 		}
-		if !p.Required && p.Default == nil && p.Type != TypeSeed {
+		if !p.Required && p.Default == nil && p.Type != TypeSeed && !p.isMedia() {
 			return fmt.Errorf("template %s: optional parameter %s needs a default", t.ID, p.Name)
 		}
 		if p.Default != nil {
@@ -424,11 +445,15 @@ func (t *Template) Compile(params map[string]any) (*Compiled, error) {
 		return nil, err
 	}
 	out := &Compiled{Graph: graph, Params: map[string]any{}}
+	absent := map[string]bool{}
 	for i := range t.Params {
 		p := &t.Params[i]
 		v, supplied := params[p.Name]
 		if !supplied || v == nil {
 			switch {
+			case p.optionalMedia():
+				absent[p.Name] = true
+				continue
 			case p.Required:
 				problems[p.Name] = "is required"
 				continue
@@ -454,8 +479,18 @@ func (t *Template) Compile(params map[string]any) (*Compiled, error) {
 	// Write values only after every parameter is known: a Format may insert
 	// another enum parameter's tokens.
 	bypassed := map[string]map[string]string{}
+	removed := map[string]bool{}
 	for i := range t.Params {
 		p := &t.Params[i]
+		if absent[p.Name] {
+			for _, bypass := range p.Bypass {
+				bypassed[bypass.Node] = bypass.Outputs
+			}
+			for _, b := range p.Bind {
+				removed[b.Node] = true
+			}
+			continue
+		}
 		value := out.Params[p.Name]
 		if chosen, isEnum := value.(string); isEnum && p.Type == TypeEnum {
 			for _, bypass := range p.Bypass {
@@ -480,6 +515,7 @@ func (t *Template) Compile(params map[string]any) (*Compiled, error) {
 			graph[b.Node].(map[string]any)["inputs"].(map[string]any)[b.Input] = written
 		}
 	}
+	baseline := linkShape(graph)
 	for removedID, outputs := range bypassed {
 		removed := graph[removedID].(map[string]any)["inputs"].(map[string]any)
 		delete(graph, removedID)
@@ -492,7 +528,80 @@ func (t *Template) Compile(params map[string]any) (*Compiled, error) {
 			}
 		}
 	}
+	if len(removed) > 0 || len(bypassed) > 0 {
+		pruneRemoved(graph, removed, baseline)
+	}
 	return out, nil
+}
+
+// pruneRemoved deletes the removed nodes, drops every input linked to them,
+// and repeats for nodes left without any linked input they had (a resize fed
+// only by an absent image) or without any consumer they had (a preprocess
+// that only fed a bypassed node): the managed Comfy harness validates the
+// whole graph, so half-wired leftovers fail a job that omits an image
+// (2026-11-16, ResizeImageMaskNode with no input).
+type nodeShape struct{ hadLinks, hadConsumers bool }
+
+func countLinks(node map[string]any) int {
+	n := 0
+	for _, input := range node["inputs"].(map[string]any) {
+		if link, ok := input.([]any); ok && len(link) == 2 {
+			n++
+		}
+	}
+	return n
+}
+
+func countConsumers(graph map[string]any) map[string]int {
+	count := map[string]int{}
+	for _, other := range graph {
+		for _, input := range other.(map[string]any)["inputs"].(map[string]any) {
+			if link, ok := input.([]any); ok && len(link) == 2 {
+				if id, ok := link[0].(string); ok {
+					count[id]++
+				}
+			}
+		}
+	}
+	return count
+}
+
+// linkShape records, before any bypass or removal, which nodes had linked
+// inputs and which had consumers.
+func linkShape(graph map[string]any) map[string]nodeShape {
+	consumers := countConsumers(graph)
+	shape := map[string]nodeShape{}
+	for id, node := range graph {
+		shape[id] = nodeShape{hadLinks: countLinks(node.(map[string]any)) > 0, hadConsumers: consumers[id] > 0}
+	}
+	return shape
+}
+
+func pruneRemoved(graph map[string]any, removed map[string]bool, baseline map[string]nodeShape) {
+	first := true
+	for first || len(removed) > 0 {
+		first = false
+		for id := range removed {
+			delete(graph, id)
+		}
+		for _, other := range graph {
+			inputs := other.(map[string]any)["inputs"].(map[string]any)
+			for name, input := range inputs {
+				if link, ok := input.([]any); ok && len(link) == 2 {
+					if id, ok := link[0].(string); ok && removed[id] {
+						delete(inputs, name)
+					}
+				}
+			}
+		}
+		removed = map[string]bool{}
+		now := countConsumers(graph)
+		for id, node := range graph {
+			if (baseline[id].hadLinks && countLinks(node.(map[string]any)) == 0) || (baseline[id].hadConsumers && now[id] == 0) {
+				removed[id] = true
+			}
+		}
+	}
 }
 
 func randomSeed() int64 {

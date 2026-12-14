@@ -89,7 +89,8 @@ func adapterOperationRunnable(adapter, operation string) bool {
 	case "llamacpp", "openrouter":
 		return operation == "llm.inference"
 	case "comfy":
-		return strings.HasPrefix(operation, "image.") || strings.HasPrefix(operation, "video.") || strings.HasPrefix(operation, "audio.") || operation == "qa.vision"
+		// 3d.*: image/multi-view to model (TRELLIS.2, Pixal3D), producing GLB.
+		return strings.HasPrefix(operation, "image.") || strings.HasPrefix(operation, "video.") || strings.HasPrefix(operation, "audio.") || strings.HasPrefix(operation, "3d.") || operation == "qa.vision"
 	case "mock":
 		return operation != ""
 	default:
@@ -446,7 +447,7 @@ func (m *Manager) creatorHintAdjustment(ctx context.Context, workload *domain.Wo
 	}
 	adjustment := 0.0
 	if workload.Request.AffinityKey != "" {
-		if rows, err := m.store.ListWorkloads(ctx); err == nil {
+		if rows, err := m.workloadHistory(ctx, store.WorkloadHistoryFilter{OwnerID: workload.Request.OwnerID, AffinityKey: workload.Request.AffinityKey}); err == nil {
 			for _, row := range rows {
 				if row.Request.OwnerID == workload.Request.OwnerID && row.Request.AffinityKey == workload.Request.AffinityKey && row.Plan != nil && row.Plan.TargetID == target.ID && row.Status == domain.WorkloadSucceeded {
 					adjustment -= 12

@@ -3,6 +3,7 @@ package api
 import (
 	"io"
 	"net/http"
+	"strings"
 )
 
 func (s *Server) comfyDiscoveryAccess(w http.ResponseWriter, r *http.Request) (Principal, bool) {
@@ -46,9 +47,11 @@ func (s *Server) handleComfyObjectInfo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "discovery_unavailable"})
 		return
 	}
+	// Classes whose definition differs between Comfy sources are already left
+	// out of ObjectInfo; name them in a header instead of refusing the whole
+	// catalog (one MiniMaxH3Extender mismatch hid every node, 2026-11-29).
 	if len(result.Conflicts) != 0 {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "schema_conflict", "classes": result.Conflicts})
-		return
+		w.Header().Set("X-VG-Schema-Conflicts", strings.Join(result.Conflicts, ","))
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, result.ObjectInfo)

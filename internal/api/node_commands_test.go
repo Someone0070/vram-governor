@@ -42,6 +42,7 @@ type signedBoundaryRuntime struct {
 	loadCalls          atomic.Int32
 	unloadCalls        atomic.Int32
 	holdNextLoad       bool
+	holdLoadResponse   bool
 	mismatchNextUnload bool
 }
 
@@ -57,6 +58,14 @@ func (r *signedBoundaryRuntime) ServeHTTP(w http.ResponseWriter, req *http.Reque
 		_ = json.NewEncoder(w).Encode(map[string]any{"default_generation_settings": map[string]any{"n_ctx": 4096}})
 	case req.Method == http.MethodPost && req.URL.Path == "/models/load":
 		r.loadCalls.Add(1)
+		if r.holdLoadResponse {
+			_, _ = io.Copy(io.Discard, req.Body)
+			r.state = "unloaded"
+			r.mu.Unlock()
+			<-req.Context().Done()
+			r.mu.Lock()
+			return
+		}
 		if r.holdNextLoad {
 			r.holdNextLoad = false
 			r.state = "loading"
@@ -213,8 +222,12 @@ func assertSignedBoundaryCommandResultComparatorControls(t *testing.T, original 
 	reject("extra result key", func(p *wsproto.CommandResultPayload) { p.Result["unexpected"] = true })
 	reject("action", func(p *wsproto.CommandResultPayload) { p.Result["action"] = "unload_model" })
 	reject("fingerprint", func(p *wsproto.CommandResultPayload) { p.Result["fingerprint"] = "changed" })
-	reject("fence value", func(p *wsproto.CommandResultPayload) { p.Result["fencing_token"] = p.Result["fencing_token"].(float64) + 1 })
-	reject("observed fence value", func(p *wsproto.CommandResultPayload) { p.Result["observed_after_fence"] = p.Result["observed_after_fence"].(float64) + 1 })
+	reject("fence value", func(p *wsproto.CommandResultPayload) {
+		p.Result["fencing_token"] = p.Result["fencing_token"].(float64) + 1
+	})
+	reject("observed fence value", func(p *wsproto.CommandResultPayload) {
+		p.Result["observed_after_fence"] = p.Result["observed_after_fence"].(float64) + 1
+	})
 	reject("marshal error", func(p *wsproto.CommandResultPayload) { p.Result["unmarshalable"] = make(chan int) })
 	afterControls, err := json.Marshal(original)
 	if err != nil || !bytes.Equal(originalJSON, afterControls) {
@@ -815,6 +828,38 @@ func TestValidateNodeCommandCheckpointEnvelope(t *testing.T) {
 	}
 }
 
+func TestValidateNodeCommandAIMode(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args map[string]any
+		ok   bool
+	}{
+		{name: "enable", args: map[string]any{"enabled": true, "minutes": float64(60)}, ok: true},
+		{name: "enable minimum", args: map[string]any{"enabled": true, "minutes": 1}, ok: true},
+		{name: "enable maximum", args: map[string]any{"enabled": true, "minutes": 720}, ok: true},
+		{name: "disable", args: map[string]any{"enabled": false}, ok: true},
+		{name: "disable with minutes", args: map[string]any{"enabled": false, "minutes": 30}, ok: true},
+		{name: "missing enabled", args: map[string]any{"minutes": 30}},
+		{name: "enabled wrong type", args: map[string]any{"enabled": "true", "minutes": 30}},
+		{name: "missing minutes", args: map[string]any{"enabled": true}},
+		{name: "minutes zero", args: map[string]any{"enabled": true, "minutes": 0}},
+		{name: "minutes too high", args: map[string]any{"enabled": true, "minutes": 721}},
+		{name: "minutes fractional", args: map[string]any{"enabled": true, "minutes": 1.5}},
+		{name: "minutes wrong type", args: map[string]any{"enabled": true, "minutes": "60"}},
+		{name: "unknown argument", args: map[string]any{"enabled": false, "extra": true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateNodeCommand("set_ai_mode", test.args)
+			if test.ok && err != nil {
+				t.Fatalf("valid arguments rejected: %v", err)
+			}
+			if !test.ok && err == nil {
+				t.Fatal("invalid arguments accepted")
+			}
+		})
+	}
+}
+
 func TestUnresolvedRuntimeProfileCommandGuardBlocksRepeatSwitch(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -1109,7 +1154,7 @@ func TestRuntimeProfileRepeatedSchedulerSwitchesUsePretransitionHistoryBasis(t *
 					t.Fatalf("scheduler did not dispatch all three physical switches; want %v", wantProfiles)
 				}
 			}
-			rows, err := server.workloadStore.ListNodeCommandRecovery(context.Background(), "node-a", "")
+			rows, err := server.workloadStore.ListNodeCommands(context.Background(), "node-a", store.ControllerHistoryLimit)
 			if err != nil {
 				t.Fatal(err)
 			}

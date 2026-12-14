@@ -58,6 +58,32 @@ func TestSmartPlugReadsWebTelemetryWithoutUsingToggle(t *testing.T) {
 	}
 }
 
+func TestTasmotaCommandAPIDisabledIsReportedAndNeverFallsBackForControl(t *testing.T) {
+	commands := 0
+	device := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cm" {
+			commands++
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<html>not found</html>"))
+			return
+		}
+		_, _ = w.Write([]byte(smartPlugFixture))
+	}))
+	defer device.Close()
+	plug := SmartPlugConfig{NodeID: "rig", URL: device.URL, ControlEnabled: true}
+	status := readSmartPlug(context.Background(), plug)
+	if status.Error != "plug command API disabled" || !status.Reachable || status.Power != "ON" {
+		t.Fatalf("disabled command API was not exposed with telemetry: %+v", status)
+	}
+	if err := (TasmotaPower{Plug: plug}).Off(context.Background()); err == nil || err.Error() != "plug command API disabled" {
+		t.Fatalf("control endpoint failure was not identified: %v", err)
+	}
+	if commands < 2 {
+		t.Fatalf("expected command API probe and control request, got %d", commands)
+	}
+}
+
 func TestSmartPlugReadsJSONWithSameOriginReferer(t *testing.T) {
 	device := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/cm" || r.URL.Query().Get("cmnd") != "Status 0" || r.Header.Get("Referer") != "http://"+r.Host+"/" {
@@ -85,6 +111,45 @@ func TestSmartPlugConfigRejectsUntrustedEndpoints(t *testing.T) {
 	if _, err := LoadConfig(writeConfig(t, valid)); err != nil {
 		t.Fatalf("private fixed endpoint rejected: %v", err)
 	}
+}
+
+func TestHangRecoveryConfigDefaultsAndPerPlugDisableReasons(t *testing.T) {
+	base := "auth:\n  credentials: []\nsmart_plugs:\n  - node_id: worker\n    url: http://10.0.0.43\n    control_enabled: true\n    hang_recovery:\n      enabled: true\n      host: worker-host\n"
+	cfg, err := LoadConfig(writeConfig(t, base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := cfg.SmartPlugs[0].HangRecovery
+	if r.DisabledReason != "" || len(r.ProbePorts) != 1 || r.ProbePorts[0] != 22 || r.SuspectAfterSeconds != 300 || r.OffSeconds != 15 || r.BootGraceSeconds != 600 || r.HardwareGraceSeconds != 300 || r.MissingCardsOffSeconds != 60 || r.RecycleOnMissingCards || r.MaxCyclesPerWindow != 2 || r.WindowSeconds != 21600 {
+		t.Fatalf("defaults=%+v", r)
+	}
+	for _, tc := range []struct{ name, field, reason string }{{"controller plug", "powers_controller: true", "hang recovery is forbidden"}, {"control disabled", "control_enabled: false", "requires control_enabled"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := base
+			if tc.name == "controller plug" {
+				body = strings.Replace(base, "    control_enabled: true", "    control_enabled: true\n    "+tc.field, 1)
+			} else {
+				body = strings.Replace(base, "    control_enabled: true", "    "+tc.field, 1)
+			}
+			c, e := LoadConfig(writeConfig(t, body))
+			if e != nil {
+				t.Fatal(e)
+			}
+			if !strings.Contains(c.SmartPlugs[0].HangRecovery.DisabledReason, tc.reason) {
+				t.Fatalf("recovery reason=%q", c.SmartPlugs[0].HangRecovery.DisabledReason)
+			}
+		})
+	}
+	t.Run("invalid host disables only recovery", func(t *testing.T) {
+		body := strings.Replace(base, "host: worker-host", "host: http://worker", 1)
+		c, e := LoadConfig(writeConfig(t, body))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if c.SmartPlugs[0].HangRecovery.DisabledReason != "hang recovery host must be an IP address or hostname" {
+			t.Fatalf("reason=%q", c.SmartPlugs[0].HangRecovery.DisabledReason)
+		}
+	})
 }
 
 func TestAdminSmartPlugRequiresAdminAndSafeExplicitPower(t *testing.T) {
@@ -133,13 +198,13 @@ func TestAdminSmartPlugRequiresAdminAndSafeExplicitPower(t *testing.T) {
 	if got := getTelemetry("admin-token"); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"active_power_w":145`) {
 		t.Fatalf("admin telemetry response %d: %s", got.Code, got.Body.String())
 	}
-	node := &domain.Node{ID: "rig", SchedulingState: domain.SchedulingEnabled, Desired: domain.Desired{SchedulingEnabled: true, PowerControlMode: domain.PowerModeAuto}, Observed: domain.Observed{Connectivity: domain.ConnectivityConnected}, Accelerators: []domain.Accelerator{{ID: "gpu-rig"}}}
+	node := &domain.Node{ID: "rig", Name: "Rig", SchedulingState: domain.SchedulingEnabled, Desired: domain.Desired{SchedulingEnabled: true, PowerControlMode: domain.PowerModeAuto}, Observed: domain.Observed{Connectivity: domain.ConnectivityConnected}, Accelerators: []domain.Accelerator{{ID: "gpu-rig"}}}
 	if _, err := srv.nodes.UpsertNode(context.Background(), node); err != nil {
 		t.Fatal(err)
 	}
 	url := "/admin/api/smart-plugs/rig/power"
 	post := func(token, key, state string, ack bool) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(`{"state":"`+state+`","acknowledge_hard_power_cut":`+map[bool]string{true: "true", false: "false"}[ack]+`}`))
+		req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(`{"state":"`+state+`","confirm":true,"confirm_node_name":"Rig","acknowledge_hard_power_cut":`+map[bool]string{true: "true", false: "false"}[ack]+`}`))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		if key != "" {
@@ -228,10 +293,10 @@ func TestAdminSmartPlugCommandFailureDoesNotUseBlindToggle(t *testing.T) {
 	srv, _, cancel := testServer(t)
 	defer cancel()
 	srv.cfg.SmartPlugs = []SmartPlugConfig{{NodeID: "rig", URL: device.URL, ControlEnabled: true}}
-	if _, err := srv.nodes.UpsertNode(context.Background(), &domain.Node{ID: "rig", SchedulingState: domain.SchedulingDisabled, Desired: domain.Desired{PowerControlMode: domain.PowerModeManual}}); err != nil {
+	if _, err := srv.nodes.UpsertNode(context.Background(), &domain.Node{ID: "rig", Name: "Rig", SchedulingState: domain.SchedulingDisabled, Desired: domain.Desired{PowerControlMode: domain.PowerModeManual}}); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/admin/api/smart-plugs/rig/power", strings.NewReader(`{"state":"OFF","acknowledge_hard_power_cut":true}`))
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/smart-plugs/rig/power", strings.NewReader(`{"state":"OFF","confirm":true,"confirm_node_name":"Rig","acknowledge_hard_power_cut":true}`))
 	req.Header.Set("Authorization", "Bearer admin-token")
 	req.Header.Set("Idempotency-Key", "failed-command")
 	req.Header.Set("Content-Type", "application/json")

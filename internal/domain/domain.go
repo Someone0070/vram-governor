@@ -11,6 +11,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -404,6 +405,13 @@ type Observed struct {
 	AgentVersion  string            `json:"agent_version,omitempty"`
 	System        SystemTelemetry   `json:"system"`
 	AgentLogs     []LogEntry        `json:"agent_logs,omitempty"`
+	AIMode        *AIModeStatus     `json:"ai_mode,omitempty"`
+}
+
+type AIModeStatus struct {
+	Supported bool   `json:"supported"`
+	Enabled   bool   `json:"enabled"`
+	Until     string `json:"until"`
 }
 
 // SystemTelemetry is measured by the node agent from the host operating
@@ -445,6 +453,7 @@ type LogEntry struct {
 type Node struct {
 	ID                         string                `json:"id"`
 	Name                       string                `json:"name"`
+	SetupStatus                string                `json:"setup_status,omitempty"`
 	CapabilityVersion          string                `json:"capability_version,omitempty"`
 	Capabilities               ResidencyCapabilities `json:"capabilities"`
 	Capacity                   CapacityBudget        `json:"capacity"`
@@ -460,6 +469,18 @@ type Node struct {
 
 	RegisteredAt time.Time `json:"registered_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// MarshalJSON always writes accelerators as a list: a node that never
+// reported GPUs went out as null and the admin UI crashed on it (a fresh USB
+// worker whose only telemetry row failed to parse, 2026-11-09).
+func (n Node) MarshalJSON() ([]byte, error) {
+	type plain Node
+	out := plain(n)
+	if out.Accelerators == nil {
+		out.Accelerators = []Accelerator{}
+	}
+	return json.Marshal(out)
 }
 
 // RuntimeCapabilities per §6 — reported explicitly by a runtime driver.

@@ -72,6 +72,9 @@ func (m *Manager) clearModelLoadFailure(targetID, model string) {
 // with a blocker text and the consecutive failure count. A runtime or model
 // fingerprint change forgets the history.
 func (m *Manager) modelLoadFenced(target Target, model string) (string, int, bool) {
+	if m.progressSafe(target.Adapter, model) {
+		return "", 0, false
+	}
 	key := modelLoadFailureKey(target.ID, model)
 	m.mu.Lock()
 	defer m.mu.Unlock()

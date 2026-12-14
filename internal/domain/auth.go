@@ -19,6 +19,7 @@ type BrowserSession struct {
 	ConcurrencyLimit    int       `json:"concurrency_limit,omitempty"`
 	BudgetCents         int64     `json:"budget_cents,omitempty"`
 	PreemptionBudget    int       `json:"preemption_budget,omitempty"`
+	OpenLAN             bool      `json:"open_lan,omitempty"`
 	Kind                string    `json:"kind"`
 	CSRFHash            string    `json:"csrf_hash"`
 	ExpiresAt           time.Time `json:"expires_at"`

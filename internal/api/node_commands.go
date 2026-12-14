@@ -142,7 +142,7 @@ func (s *Server) handleCreateNodeCommand(w http.ResponseWriter, r *http.Request)
 			writeJSON(w, http.StatusConflict, map[string]string{"error": guardErr.Error()})
 			return
 		}
-		stored, created, err = s.workloadStore.CreateNodeCommand(r.Context(), command)
+		stored, created, err = s.createRouterCommand(r.Context(), command)
 		releaseTicket()
 		runtimeProfileCommandGuard.Unlock()
 	} else {
@@ -190,6 +190,42 @@ func (s *Server) handleListNodeCommands(w http.ResponseWriter, r *http.Request) 
 
 func validateNodeCommand(command string, args map[string]any) error {
 	switch command {
+	case "install_pack", "remove_pack":
+		pack, _ := args["pack"].(string)
+		if pack != "speech" && pack != "llm" && pack != "comfy" {
+			return fmt.Errorf("pack is not allowlisted")
+		}
+		models, ok := args["models"].([]any)
+		if !ok {
+			if typed, yes := args["models"].([]string); !yes || len(typed) > 256 {
+				return fmt.Errorf("models must be a bounded list")
+			} else {
+				models = make([]any, len(typed))
+				for i, v := range typed {
+					models[i] = v
+				}
+			}
+		}
+		if len(models) > 256 {
+			return fmt.Errorf("models must be a bounded list")
+		}
+		for _, item := range models {
+			model, ok := item.(string)
+			if !ok || strings.TrimSpace(model) == "" || len(model) > 256 {
+				return fmt.Errorf("model identifier is invalid")
+			}
+		}
+		return nil
+	case wsproto.CommandStatus:
+		if id, _ := args["original_command_id"].(string); id == "" {
+			return fmt.Errorf("original_command_id is required")
+		}
+		if key, _ := args["original_idempotency_key"].(string); key == "" {
+			return fmt.Errorf("original_idempotency_key is required")
+		}
+		return nil
+	case "resolve_instance", "start_instance", "stop_instance", "query_instances":
+		return wsproto.ValidateInstanceCommand(command, args)
 	case "checkpoint_slot_query", "checkpoint_slot_assign", "checkpoint_start", "checkpoint_pause", "checkpoint_save", "checkpoint_stop_confirm", "checkpoint_release", "checkpoint_reload", "checkpoint_restore", "checkpoint_reuse_verify", "checkpoint_resume", "checkpoint_rollback_resume", "checkpoint_cancel", "checkpoint_continue", "checkpoint_state_query":
 		return wsproto.ValidateCheckpointCommandArgs(command, args)
 	case "refresh_capabilities", "drain_runtimes":
@@ -229,6 +265,28 @@ func validateNodeCommand(command string, args map[string]any) error {
 			return fmt.Errorf("target_id is required")
 		}
 		return nil
+	case "set_ai_mode":
+		for key := range args {
+			if key != "enabled" && key != "minutes" {
+				return fmt.Errorf("unknown set_ai_mode argument %q", key)
+			}
+		}
+		enabled, ok := args["enabled"].(bool)
+		if !ok {
+			return fmt.Errorf("enabled must be a boolean")
+		}
+		minutes, hasMinutes := args["minutes"]
+		if !hasMinutes {
+			if enabled {
+				return fmt.Errorf("minutes is required when enabled is true")
+			}
+			return nil
+		}
+		value, err := observationFence(minutes)
+		if err != nil || value < 1 || value > 720 {
+			return fmt.Errorf("minutes must be an integer from 1 to 720")
+		}
+		return nil
 	case "set_gpu_performance_profile":
 		if accelerator, _ := args["accelerator_id"].(string); accelerator == "" {
 			return fmt.Errorf("accelerator_id is required")
@@ -260,16 +318,13 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 		originalKey, _ := args["original_idempotency_key"].(string)
 		originalID, _ := args["original_command_id"].(string)
 		if originalID == "" && originalKey != "" {
-			rows, listErr := s.workloadStore.ListNodeCommandRecovery(ctx, nodeID, "")
-			if listErr != nil {
-				return nil, listErr
+			candidate, getErr := s.workloadStore.GetNodeCommandByIdempotency(ctx, nodeID, originalKey)
+			if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
+				return nil, getErr
 			}
-			for _, candidate := range rows {
-				if candidate != nil && candidate.NodeID == nodeID && candidate.IdempotencyKey == originalKey {
-					originalID = candidate.ID
-					args["original_command_id"] = originalID
-					break
-				}
+			if candidate != nil {
+				originalID = candidate.ID
+				args["original_command_id"] = originalID
 			}
 		}
 		if originalID == "" || originalKey == "" {
@@ -288,6 +343,9 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 	}
 	if _, err := s.nodes.GetNode(ctx, nodeID); err != nil {
 		return nil, err
+	}
+	if command == "refresh_capabilities" || command == wsproto.CommandStatus || command == "query_model_state" {
+		idempotencyKey = canonicalReadKey(idempotencyKey, nodeID, command, args)
 	}
 	now := time.Now().UTC()
 	// The controller's wait deadline is deliberately separate from the signed
@@ -316,7 +374,7 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 			runtimeProfileCommandGuard.Unlock()
 			return nil, err
 		}
-		stored, created, err := s.workloadStore.CreateNodeCommand(ctx, row)
+		stored, created, err := s.createRouterCommand(ctx, row)
 		releaseTicket()
 		runtimeProfileCommandGuard.Unlock()
 		if err != nil {
@@ -330,7 +388,7 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 		}
 		return s.waitForNodeCommand(ctx, stored)
 	}
-	stored, created, err := s.workloadStore.CreateNodeCommand(ctx, row)
+	stored, created, err := s.createRouterCommand(ctx, row)
 	if err != nil {
 		return nil, err
 	}
@@ -344,11 +402,29 @@ func (s *Server) executeNodeCommand(ctx context.Context, nodeID, command string,
 }
 
 func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeCommand) (map[string]any, error) {
+	if residencyMutation(stored.Command) && stored.Status == domain.NodeCommandSent && !stored.Uncertain {
+		promoted, err := s.promoteResidencyCommand(ctx, stored)
+		if err != nil {
+			return nil, err
+		}
+		stored = promoted
+	}
 	if stored.Uncertain {
 		// Durable uncertainty is query-first even for a fresh controller
 		// waiter/recovery pass. Never send the original mutation again after
 		// restart or reconnect.
 		return s.reconcileUncertainNodeCommand(ctx, stored)
+	}
+	if stored.Status == domain.NodeCommandSucceeded || stored.Status == domain.NodeCommandFailed {
+		var result map[string]any
+		_ = json.Unmarshal(stored.Result, &result)
+		if stored.Status == domain.NodeCommandFailed {
+			return result, nodeCommandFailure{message: stored.Error}
+		}
+		if err := s.projectRuntimeProfileResult(stored, result); err != nil {
+			return nil, err
+		}
+		return result, nil
 	}
 	// Delivery is bounded by the command expiry, not by the caller's shorter
 	// observation deadline. The wait below remains cancellable independently.
@@ -356,7 +432,15 @@ func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeComm
 		// The durable row remains queued/sent and the caller receives the
 		// delivery error; reconnect recovery owns the eventual retry.
 		s.log.Warn("node command delivery failed", "command_id", stored.ID, "node_id", stored.NodeID, "command", stored.Command, "err", err)
+		if residencyMutation(stored.Command) {
+			_, _ = s.promoteResidencyCommand(context.WithoutCancel(ctx), stored)
+			return nil, fmt.Errorf("unresolved: node command delivery failed: %w", err)
+		}
 		return nil, err
+	}
+	var recoveryAfter time.Duration
+	if residencyMutation(stored.Command) {
+		recoveryAfter = s.measuredNodeCommandDuration(ctx, stored)
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -384,6 +468,12 @@ func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeComm
 			}
 			return nil, fmt.Errorf("node command %s: %s", current.Status, current.Error)
 		}
+		if !current.Uncertain && current.SentAt != nil && recoveryAfter > 0 && time.Since(*current.SentAt) >= recoveryAfter && residencyMutation(current.Command) {
+			current, getErr = s.promoteResidencyCommand(ctx, current)
+			if getErr != nil {
+				return nil, getErr
+			}
+		}
 		if current.Uncertain {
 			return s.reconcileUncertainNodeCommand(ctx, current)
 		}
@@ -405,6 +495,12 @@ func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeComm
 		}
 		select {
 		case <-ctx.Done():
+			if residencyMutation(current.Command) {
+				recoveryCtx := context.WithoutCancel(ctx)
+				if promoted, err := s.promoteResidencyCommand(recoveryCtx, current); err == nil && promoted.Uncertain {
+					s.scheduleNodeRecovery(promoted.ID)
+				}
+			}
 			return nil, fmt.Errorf("node command did not complete: %w", ctx.Err())
 		case <-ticker.C:
 		}
@@ -419,7 +515,7 @@ func (s *Server) waitForNodeCommand(ctx context.Context, stored *domain.NodeComm
 // both pass an empty-history check.
 func (s *Server) rejectUnresolvedRuntimeProfileCommand(ctx context.Context, nodeID string, args map[string]any, idempotencyKey string) error {
 	targetID, _ := args["target_id"].(string)
-	rows, err := s.workloadStore.ListNodeCommandRecovery(ctx, nodeID, "")
+	rows, err := s.workloadStore.ListRuntimeProfileCommandHistory(ctx, nodeID)
 	if err != nil {
 		return err
 	}
@@ -511,7 +607,15 @@ func (s *Server) reconcileUncertainNodeCommand(ctx context.Context, original *do
 	if original == nil {
 		return nil, fmt.Errorf("uncertain node command is missing")
 	}
-	if !original.ExpiresAt.IsZero() && !time.Now().UTC().Before(original.ExpiresAt) {
+	if residencyMutation(original.Command) {
+		result, settled, statusErr := s.recoverCommandLedger(ctx, original)
+		if settled {
+			return result, statusErr
+		}
+		if statusErr != nil {
+			return nil, fmt.Errorf("unresolved: node command status query: %w", statusErr)
+		}
+	} else if !original.ExpiresAt.IsZero() && !time.Now().UTC().Before(original.ExpiresAt) {
 		s.scheduleNodeRecovery(original.ID)
 		return nil, fmt.Errorf("uncertain node command %s is outside its signed window; recovery is pending", original.ID)
 	}
@@ -536,7 +640,7 @@ func (s *Server) reconcileUncertainNodeCommand(ctx context.Context, original *do
 		if getErr != nil {
 			return nil, getErr
 		}
-		if !original.ExpiresAt.IsZero() && !time.Now().UTC().Before(original.ExpiresAt) {
+		if !residencyMutation(original.Command) && !original.ExpiresAt.IsZero() && !time.Now().UTC().Before(original.ExpiresAt) {
 			s.scheduleNodeRecovery(original.ID)
 			return nil, fmt.Errorf("authoritative query exceeded command expiry; recovery is pending for %s", original.ID)
 		}
@@ -1127,21 +1231,30 @@ func (s *Server) recoveryReadFailure(commandID string, reset bool) int {
 // callback may only remove the timer it installed, so a replacement cannot be
 // accidentally deleted by a late callback.
 func (s *Server) scheduleNodeRecovery(commandID string) {
-	s.scheduleNodeRecoveryWithDelay(commandID, 25*time.Millisecond)
+	s.scheduleNodeRecoveryWithDelay(commandID, 0)
 }
 
 func (s *Server) scheduleNodeRecoveryWithDelay(commandID string, fallback time.Duration) {
 	if commandID == "" || s.recoveryCtx == nil || s.recoveryCtx.Err() != nil {
 		return
 	}
+	// Coalesce repeated recovery notifications before touching the store.
+	s.nodeRecoveryMu.Lock()
+	_, scheduled := s.nodeRecoveryTimers[commandID]
+	s.nodeRecoveryMu.Unlock()
+	if scheduled {
+		return
+	}
 	delay := fallback
 	if row, err := s.workloadStore.GetNodeCommand(s.recoveryCtx, commandID); err == nil {
 		s.recoveryReadFailure(commandID, true)
-		if row != nil && row.RecoveryNextAt != nil {
-			delay = time.Until(*row.RecoveryNextAt)
-			if delay < 0 {
-				delay = 0
-			}
+		if row == nil || !row.Uncertain {
+			return
+		}
+		// An overdue durable timestamp must not erase a caller's backoff.
+		delay = max(delay, s.nodeRecoveryDelay(s.recoveryCtx, row))
+		if row.RecoveryNextAt != nil {
+			delay = max(delay, time.Until(*row.RecoveryNextAt))
 		}
 	} else {
 		delay = recoveryBackoff(s.recoveryReadFailure(commandID, false))
@@ -1164,14 +1277,19 @@ func (s *Server) scheduleNodeRecoveryWithDelay(commandID string, fallback time.D
 	s.recoveryWG.Add(1)
 	entry.timer = time.AfterFunc(delay, func() {
 		defer s.recoveryWG.Done()
-		// Only this exact callback may release its slot. A replacement timer
-		// installed by another path remains owned by that path.
-		if !s.releaseNodeRecoveryTimer(commandID, entry) {
-			return
-		}
+		// Keep the slot while reconciling. Nested expiry/error paths cannot
+		// create a second timer while this attempt still owns recovery.
+		var retry time.Duration
+		reschedule := func(_ string, delay time.Duration) { retry = max(retry, delay) }
+		defer func() {
+			if s.releaseNodeRecoveryTimer(commandID, entry) && retry > 0 {
+				s.scheduleNodeRecoveryWithDelay(commandID, retry)
+			}
+		}()
+
 		row, err := s.workloadStore.GetNodeCommand(s.recoveryCtx, commandID)
 		if err != nil {
-			s.scheduleNodeRecoveryWithDelay(commandID, recoveryBackoff(s.recoveryReadFailure(commandID, false)))
+			reschedule(commandID, recoveryBackoff(s.recoveryReadFailure(commandID, false)))
 			return
 		}
 		s.recoveryReadFailure(commandID, true)
@@ -1179,12 +1297,12 @@ func (s *Server) scheduleNodeRecoveryWithDelay(commandID string, fallback time.D
 			return
 		}
 		if row.RecoveryNextAt != nil && row.RecoveryNextAt.After(time.Now().UTC()) {
-			s.scheduleNodeRecoveryWithDelay(row.ID, time.Until(*row.RecoveryNextAt))
+			reschedule(row.ID, time.Until(*row.RecoveryNextAt))
 			return
 		}
 		updated, casErr := s.advanceNodeRecovery(s.recoveryCtx, row.ID)
 		if casErr != nil {
-			s.scheduleNodeRecoveryWithDelay(commandID, recoveryBackoff(row.RecoveryAttempts+1))
+			reschedule(commandID, recoveryBackoff(row.RecoveryAttempts+1))
 			return
 		}
 		// A concurrent authoritative result may have settled the row while the
@@ -1203,23 +1321,40 @@ func (s *Server) scheduleNodeRecoveryWithDelay(commandID string, fallback time.D
 		}
 		latest, latestErr := s.workloadStore.GetNodeCommand(s.recoveryCtx, commandID)
 		if latestErr != nil {
-			s.scheduleNodeRecoveryWithDelay(commandID, recoveryBackoff(row.RecoveryAttempts))
+			reschedule(commandID, recoveryBackoff(row.RecoveryAttempts))
 			return
 		}
 		if latest == nil || !latest.Uncertain {
 			return
 		}
-		next := time.Now().UTC().Add(recoveryBackoff(latest.RecoveryAttempts))
+		next := time.Now().UTC().Add(s.nodeRecoveryDelay(s.recoveryCtx, latest))
 		latest.RecoveryNextAt = &next
 		if _, retryErr := s.workloadStore.CompareAndSwapNodeCommandRevision(s.recoveryCtx, latest, latest.Revision, latest.Attempts, true, domain.NodeCommandSent); retryErr != nil {
-			s.scheduleNodeRecoveryWithDelay(commandID, recoveryBackoff(latest.RecoveryAttempts))
+			reschedule(commandID, recoveryBackoff(latest.RecoveryAttempts))
 			return
 		}
-		s.scheduleNodeRecoveryWithDelay(commandID, time.Until(next))
+		reschedule(commandID, time.Until(next))
 	})
 	s.nodeRecoveryTimers[commandID] = entry
 	s.nodeRecoveryMu.Unlock()
 	s.recoveryLifecycleMu.Unlock()
+}
+
+// Successful read-only command round trips measure how quickly this node can
+// answer recovery. Repeated unchanged observations space retries by that RTT;
+// the existing durable retry backoff remains the floor when samples are absent.
+func (s *Server) nodeRecoveryDelay(ctx context.Context, row *domain.NodeCommand) time.Duration {
+	probe := *row
+	probe.Command = wsproto.CommandStatus
+	rtt := s.measuredNodeCommandDuration(ctx, &probe)
+	if rtt <= 0 {
+		probe.Command = "query_model_state"
+		if strings.HasPrefix(row.Command, "checkpoint_") {
+			probe.Command = "checkpoint_state_query"
+		}
+		rtt = s.measuredNodeCommandDuration(ctx, &probe)
+	}
+	return max(recoveryBackoff(row.RecoveryAttempts), rtt*time.Duration(max(1, row.RecoveryAttempts)))
 }
 
 // advanceNodeRecovery records retry progression before scheduling another
@@ -1302,6 +1437,8 @@ func (s *Server) issueAuthoritativeQuery(ctx context.Context, original *domain.N
 	if checkpoint {
 		queryKey = original.IdempotencyKey + ":checkpoint-state-query"
 	}
+	// Include the full canonical read envelope, including linkage and fence.
+	queryKey = canonicalReadKey(queryKey, original.NodeID, queryCommand, queryArgs)
 	maxAttempt := 0
 	for _, row := range rows {
 		if row == nil || !nodeCommandReplayMatches(row, original.NodeID, queryCommand, queryArgs) || row.ReconcilesCommandID != original.ID {
@@ -1338,7 +1475,7 @@ func (s *Server) issueAuthoritativeQuery(ctx context.Context, original *domain.N
 	}
 	now := time.Now().UTC()
 	queryExpires := now.Add(10 * time.Minute)
-	if !original.ExpiresAt.IsZero() && original.ExpiresAt.Before(queryExpires) {
+	if !residencyMutation(original.Command) && !original.ExpiresAt.IsZero() && original.ExpiresAt.Before(queryExpires) {
 		// The read-only recovery query cannot extend the signed mutation's
 		// reconciliation window. Otherwise a connected silent node could keep
 		// this loop alive for a fresh ten-minute query after the original command
@@ -1451,7 +1588,7 @@ func (s *Server) settleUncertainOriginal(ctx context.Context, originalID string,
 		original.Error = ""
 	} else {
 		original.Status = domain.NodeCommandFailed
-		original.Error = fmt.Sprintf("authoritative query observed tier=%s runtime_identity=%v observed_fence=%v; expected tier=%s", observedTier, observed["runtime_identity"], observed["observed_after_fence"], expectedTier)
+		original.Error = fmt.Sprintf("%s; authoritative query observed tier=%s runtime_identity=%v observed_fence=%v; expected tier=%s", original.Error, observedTier, observed["runtime_identity"], observed["observed_after_fence"], expectedTier)
 	}
 	now := time.Now().UTC()
 	original.CompletedAt = &now
@@ -1476,6 +1613,14 @@ func (s *Server) settleUncertainOriginal(ctx context.Context, originalID string,
 			return result, nil
 		}
 		return nil, casErr
+	}
+	if original.Command == "load_model" {
+		if err := workloads.ReconcileLoadCommandTransitions(ctx, s.workloadStore, original); err != nil {
+			return nil, err
+		}
+		if s.workloads != nil {
+			s.workloads.NotifyResidencyRecovery()
+		}
 	}
 	if original.Status == domain.NodeCommandFailed {
 		return observed, fmt.Errorf("uncertain node command settled as failed: %s", original.Error)
@@ -1512,15 +1657,28 @@ func (s *Server) dispatchNodeCommands(ctx context.Context, nodeID string) {
 	if err != nil {
 		return
 	}
+	// One snapshot and one shared deadline: a silent node cannot multiply the
+	// registration recovery budget by the number of unsettled commands.
+	var window time.Duration
 	for _, command := range rows {
-		if command.Status != domain.NodeCommandQueued && command.Status != domain.NodeCommandSent {
+		window = max(window, s.nodeRecoveryWindow(ctx, command))
+	}
+	ctx, cancel := context.WithTimeout(ctx, window)
+	defer cancel()
+	for _, command := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		if !command.Uncertain && command.Status != domain.NodeCommandQueued && command.Status != domain.NodeCommandSent {
 			continue
 		}
-		if command.Uncertain {
-			// An uncertain mutation crossed an external side-effect boundary.
-			// Reconnect recovery is query-first and must never redispatch it.
-			if _, queryErr := s.issueAuthoritativeQuery(ctx, command); queryErr != nil {
-				s.scheduleNodeRecovery(command.ID)
+		if command.Uncertain || command.Status == domain.NodeCommandSent || (residencyMutation(command.Command) && time.Now().UTC().After(command.ExpiresAt)) {
+			_ = s.recoverUnsettledNodeCommand(ctx, command)
+			// Fresh mutations retain normal autonomous recovery after this pass.
+			if residencyMutation(command.Command) {
+				if promoted, err := s.promoteResidencyCommand(ctx, command); err == nil && promoted != nil && promoted.Uncertain {
+					s.scheduleNodeRecovery(promoted.ID)
+				}
 			}
 			continue
 		}
@@ -1541,6 +1699,13 @@ func (s *Server) dispatchNodeCommands(ctx context.Context, nodeID string) {
 }
 
 func (s *Server) sendNodeCommand(ctx context.Context, command *domain.NodeCommand) error {
+	if command.Command == "load_model" && s.workloads != nil {
+		targetID, _ := command.Args["target_id"].(string)
+		model, _ := command.Args["model"].(string)
+		if err := s.workloads.ValidateModelLoadCommandCards(ctx, targetID, model, command.IdempotencyKey); err != nil {
+			return err
+		}
+	}
 	if command.Status != domain.NodeCommandQueued && command.Status != domain.NodeCommandSent {
 		return fmt.Errorf("node command is not dispatchable: %s", command.Status)
 	}
@@ -1625,6 +1790,9 @@ func (s *Server) sendNodeCommand(ctx context.Context, command *domain.NodeComman
 func (s *Server) handleNodeCommandResult(ctx context.Context, result wsproto.CommandResultPayload) {
 	command, err := s.workloadStore.GetNodeCommand(ctx, result.ID)
 	if err != nil || command.NodeID != result.NodeID {
+		return
+	}
+	if s.acceptReconciledLifecycleResult(ctx, command, result) {
 		return
 	}
 	if result.Uncertain && command.Command != "query_model_state" {

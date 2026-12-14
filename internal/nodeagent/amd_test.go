@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -62,5 +63,64 @@ func TestNvidiaTelemetryRetainsVendorAndDedicatedMemory(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].Vendor != "nvidia" || rows[0].MemoryKind != "dedicated" || rows[0].VRAMFreeMB != 9216 {
 		t.Fatalf("unexpected NVIDIA telemetry: %+v", rows)
+	}
+}
+
+func TestAMDVulkanSummaryMatchesPCIAndKeepsDriverDetail(t *testing.T) {
+	fixture := `GPU0:
+	deviceName = AMD Radeon RX 7900 XT (RADV NAVI31)
+	pciDomain = 0
+	pciBus = 3
+	pciDevice = 0
+	pciFunction = 0
+GPU1:
+	deviceName = AMD Radeon RX 6900 XT (RADV NAVI21)
+	pciDomain = 0
+	pciBus = 4
+	pciDevice = 0
+	pciFunction = 0`
+	names := parseAMDVulkanSummary(fixture)
+	name, ok := names["0000:03:00.0"]
+	if !ok || name.display != "AMD Radeon RX 7900 XT" || name.detail != "AMD Radeon RX 7900 XT (RADV NAVI31)" {
+		t.Fatalf("unexpected Vulkan match/detail: %+v, found=%v", name, ok)
+	}
+	if _, ok := names["0000:03:00.0"]; !ok || names["0000:04:00.0"].display != "AMD Radeon RX 6900 XT" {
+		t.Fatalf("Vulkan devices not independently matched by PCI: %+v", names)
+	}
+}
+
+func TestAMDLspciAndPCIIDsFixtures(t *testing.T) {
+	lspci := `03:00.0 "VGA compatible controller" "Advanced Micro Devices, Inc. [AMD/ATI]" "Navi 31 [Radeon RX 7900 XT/7900 XTX]" "ASRock" "Device 1234"`
+	if got := parseAMDLspciMM(lspci); got != "AMD Radeon RX 7900 XT/7900 XTX" {
+		t.Fatalf("unexpected lspci name: %q", got)
+	}
+	path := filepath.Join(t.TempDir(), "pci.ids")
+	writeAMDFixture(t, path, "1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t744c  Navi 31 [Radeon RX 7900 XT/7900 XTX]\n\t73bf  Navi 21 [Radeon RX 6900 XT/6800 XT]\n")
+	for id, want := range map[string]string{"0x744c": "AMD Radeon RX 7900 XT/7900 XTX", "0x73bf": "AMD Radeon RX 6900 XT/6800 XT"} {
+		if got := amdPCIIDsName(id, path); got != want {
+			t.Errorf("amdPCIIDsName(%q) = %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestAMDNameSourcesHaveNoStaticTable(t *testing.T) {
+	// Reference boards list AMD as subsystem vendor; "[AMD/ATI]" is not a model.
+	lspci := `05:00.0 "VGA compatible controller" "Advanced Micro Devices, Inc. [AMD/ATI]" "Navi 31 [Radeon RX 7900 XT/7900 XTX/7900M]" -rcc -p00 "Advanced Micro Devices, Inc. [AMD/ATI]" "Navi 31 [Radeon RX 7900 XT/7900 XTX]"`
+	if got := parseAMDLspciMM(lspci); got != "AMD Radeon RX 7900 XT/7900 XTX" {
+		t.Fatalf("unexpected lspci name: %q", got)
+	}
+	if got := amdNameFromPCIDescription("Advanced Micro Devices, Inc. [AMD/ATI]"); got != "" {
+		t.Fatalf("vendor bracket taken as a model: %q", got)
+	}
+	// No source answers: the raw PCI id, never a guessed model.
+	if got := amdCardMarketingName(context.Background(), t.TempDir(), "0x744c"); got != "AMD GPU (0x744c)" && !strings.Contains(got, "7900") {
+		t.Fatalf("unexpected fallback: %q", got)
+	}
+	src, err := os.ReadFile("amd.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(src), "0x73bf") || strings.Contains(string(src), "--summary") {
+		t.Fatal("amd.go must not hardcode card names or use vulkaninfo --summary (it has no PCI fields)")
 	}
 }

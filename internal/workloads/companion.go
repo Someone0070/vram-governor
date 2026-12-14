@@ -47,18 +47,19 @@ func targetsShareAccelerator(a, b Target) bool {
 type companionHold struct {
 	leases     []*domain.AcceleratorLease
 	lastNeeded time.Time
+	releasing  bool
 }
 
 type companionLeases struct {
 	mu      sync.Mutex
+	claims  map[string]int
 	holds   map[string]*companionHold
 	started sync.Once
 }
 
-// companionGrace keeps companion leases briefly after a target goes idle, so
-// back-to-back requests do not hand the second GPU to another target between
-// them, and so an admission between acquiring the companions and publishing
-// its reservation is not released underneath it.
+// companionGrace bounds cleanup of abandoned companion claims. Normal release
+// drops idle companions immediately; claims protect admission until its
+// reservation is published.
 var companionGrace = 5 * time.Second
 
 func companionOwner(targetID string) string { return "companion:" + targetID }
@@ -76,6 +77,9 @@ func (m *Manager) holdCompanionLeases(ctx context.Context, target Target) (strin
 		m.companions.holds = make(map[string]*companionHold)
 	}
 	if hold := m.companions.holds[target.ID]; hold != nil {
+		if hold.releasing {
+			return "companion accelerator release requires reconciliation", nil
+		}
 		hold.lastNeeded = time.Now()
 		return "", nil
 	}
@@ -105,10 +109,9 @@ func (m *Manager) holdCompanionLeases(ctx context.Context, target Target) (strin
 	return "", nil
 }
 
-// keepCompanionLeases renews companion leases while their target has work and
-// releases them once it has been idle for companionGrace. It is the only
-// release path, so no admission or completion path has to remember it; a
-// controller crash leaves leases that simply expire.
+// keepCompanionLeases renews companion leases while their target has work.
+// The grace period covers abandoned claims; normal completion releases them
+// directly. A controller crash leaves leases that simply expire.
 func (m *Manager) keepCompanionLeases() {
 	interval := m.leaseTTL / 3
 	if interval <= 0 || interval > 5*time.Second {
@@ -125,14 +128,11 @@ func (m *Manager) keepCompanionLeases() {
 		}
 		m.companions.mu.Lock()
 		for targetID, hold := range m.companions.holds {
-			if m.targetActiveCount(targetID) > 0 {
+			if m.targetActiveCount(targetID) > 0 || m.companions.claims[targetID] > 0 {
 				hold.lastNeeded = time.Now()
 			}
-			if time.Since(hold.lastNeeded) > companionGrace {
-				for _, lease := range hold.leases {
-					_ = m.store.ReleaseAcceleratorLease(ctx, lease.AcceleratorID, lease.WorkloadID, lease.FencingToken)
-				}
-				delete(m.companions.holds, targetID)
+			if hold.releasing || time.Since(hold.lastNeeded) > companionGrace {
+				m.releaseCompanionHoldLocked(ctx, targetID, hold)
 				continue
 			}
 			for _, lease := range hold.leases {
@@ -142,5 +142,59 @@ func (m *Manager) keepCompanionLeases() {
 			}
 		}
 		m.companions.mu.Unlock()
+	}
+}
+
+// dropIdleCompanionHold releases target's companion leases at once when it
+// has no work. A failed admission attempt (reclaim refused, own lease busy)
+// must not keep them: renewing the hold on every retry deadlocked the
+// per-card targets on those GPUs - the 27B's 4070 + 6900 XT route held the
+// 6900 XT while the Qwen2.5 14B resident there, protected by its own queued
+// jobs, could neither be evicted nor run them, and nothing ran at all.
+func (m *Manager) dropIdleCompanionHold(ctx context.Context, targetID string) {
+	if ctx == nil {
+		ctx = m.lifecycleContext()
+	}
+	m.companions.mu.Lock()
+	hold := m.companions.holds[targetID]
+	if hold == nil || m.targetActiveCount(targetID) > 0 || m.companions.claims[targetID] > 0 {
+		m.companions.mu.Unlock()
+		return
+	}
+	defer m.companions.mu.Unlock()
+	m.releaseCompanionHoldLocked(ctx, targetID, hold)
+}
+
+func (m *Manager) releaseCompanionHoldLocked(ctx context.Context, targetID string, hold *companionHold) {
+	hold.releasing = true
+	remaining := hold.leases[:0]
+	for _, lease := range hold.leases {
+		if err := m.store.ReleaseAcceleratorLease(context.WithoutCancel(ctx), lease.AcceleratorID, lease.WorkloadID, lease.FencingToken); err != nil {
+			remaining = append(remaining, lease)
+		}
+	}
+	hold.leases = remaining
+	if len(remaining) == 0 {
+		delete(m.companions.holds, targetID)
+	}
+}
+
+// beginCompanionClaim protects the interval before a reservation is published.
+// A finalizer may release idle companions only after every claim has finished.
+func (m *Manager) beginCompanionClaim(ctx context.Context, targetID string) func() {
+	m.companions.mu.Lock()
+	if m.companions.claims == nil {
+		m.companions.claims = make(map[string]int)
+	}
+	m.companions.claims[targetID]++
+	m.companions.mu.Unlock()
+	return func() {
+		m.companions.mu.Lock()
+		m.companions.claims[targetID]--
+		if m.companions.claims[targetID] == 0 {
+			delete(m.companions.claims, targetID)
+		}
+		m.companions.mu.Unlock()
+		m.dropIdleCompanionHold(ctx, targetID)
 	}
 }

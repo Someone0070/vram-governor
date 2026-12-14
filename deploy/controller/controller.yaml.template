@@ -6,6 +6,12 @@ log_level: "info"
 production: true
 tls_cert_file: "/etc/vram-governor/tls/controller.crt"
 tls_key_file: "/etc/vram-governor/tls/controller.key"
+node_assets_dir: "/var/lib/vram-governor/node-assets/current"
+runtime_tunnel_authorized_keys_file: "/var/lib/vram-governor/runtime-tunnel-authorized_keys"
+runtime_tunnel_ssh_user: "vram-governor"
+runtime_tunnel_ssh_host: "__RUNTIME_TUNNEL_SSH_HOST__"
+runtime_tunnel_ssh_port: 22
+runtime_tunnel_ssh_host_key: "__RUNTIME_TUNNEL_SSH_HOST_KEY__"
 # Local PostgreSQL on the dedicated controller host, authenticated as the
 # vram-governor service account through peer auth.
 database_url: "postgresql:///vram_governor?host=/var/run/postgresql"

@@ -19,25 +19,29 @@ import (
 )
 
 type fakeComfy struct {
-	mu             sync.Mutex
-	next           int
-	running        map[string]bool
-	pending        map[string]bool
-	completed      map[string]bool
-	started        chan string
-	interrupts     int
-	acceptGate     chan struct{}
-	acceptSeen     chan struct{}
-	ignoreDelete   bool
-	queueRaw       string
-	historyRaw     string
-	promptRaw      string
-	promptStatus   int
-	historyPadding int
+	mu               sync.Mutex
+	next             int
+	running          map[string]bool
+	pending          map[string]bool
+	completed        map[string]bool
+	cancelled        map[string]bool
+	started          chan string
+	historySeen      chan string
+	interrupts       int
+	jobCancels       []string
+	acceptGate       chan struct{}
+	acceptSeen       chan struct{}
+	ignoreDelete     bool
+	completeOnDelete bool
+	queueRaw         string
+	historyRaw       string
+	promptRaw        string
+	promptStatus     int
+	historyPadding   int
 }
 
 func newFakeComfy() *fakeComfy {
-	return &fakeComfy{running: make(map[string]bool), pending: make(map[string]bool), completed: make(map[string]bool), started: make(chan string, 10)}
+	return &fakeComfy{running: make(map[string]bool), pending: make(map[string]bool), completed: make(map[string]bool), cancelled: make(map[string]bool), started: make(chan string, 10), historySeen: make(chan string, 10)}
 }
 
 func (f *fakeComfy) handler(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +72,10 @@ func (f *fakeComfy) handler(w http.ResponseWriter, r *http.Request) {
 		f.started <- id
 	case r.Method == http.MethodGet && len(r.URL.Path) > len("/history/") && r.URL.Path[:len("/history/")] == "/history/":
 		id := r.URL.Path[len("/history/"):]
+		select {
+		case f.historySeen <- id:
+		default:
+		}
 		if f.historyRaw != "" {
 			_, _ = w.Write([]byte(f.historyRaw))
 			return
@@ -77,13 +85,34 @@ func (f *fakeComfy) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		delete(f.running, id)
+		if f.cancelled[id] {
+			_ = json.NewEncoder(w).Encode(map[string]any{id: map[string]any{"status": map[string]any{"status_str": "error", "completed": false, "messages": [][]any{{"execution_interrupted", map[string]string{"prompt_id": id}}}}}})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{id: map[string]any{"status": map[string]any{"status_str": "success", "completed": true}, "outputs": map[string]any{"1": map[string]any{"images": []map[string]string{{"filename": id + ".png", "type": "output"}}}}, "padding": strings.Repeat("z", f.historyPadding)}})
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/jobs/") && strings.HasSuffix(r.URL.Path, "/cancel"):
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/jobs/"), "/cancel")
+		f.jobCancels = append(f.jobCancels, id)
+		wasRunning, wasPending := f.running[id], f.pending[id]
+		delete(f.running, id)
+		delete(f.pending, id)
+		if wasRunning {
+			f.completed[id] = true
+			f.cancelled[id] = true
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"cancelled": wasRunning || wasPending})
 	case r.Method == http.MethodPost && r.URL.Path == "/queue":
 		var request struct {
 			Delete []string `json:"delete"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&request)
 		for _, id := range request.Delete {
+			if f.completeOnDelete {
+				delete(f.running, id)
+				delete(f.pending, id)
+				f.completed[id] = true
+				continue
+			}
 			if !f.ignoreDelete {
 				delete(f.pending, id)
 			}
@@ -465,26 +494,93 @@ func TestManagedComfyCancelDoesNotInterruptExactRunningPrompt(t *testing.T) {
 	comfy.running["native-workflow"] = true
 	comfy.mu.Unlock()
 	response, state := harnessRequest(t, server.Client(), http.MethodPost, server.URL+"/v1/executions/"+started.ExecutionID+"/cancel", map[string]any{})
-	if response.StatusCode != http.StatusConflict || state.State != "uncertain" {
-		t.Fatalf("running prompt cancellation was overstated: status=%d state=%+v", response.StatusCode, state)
+	if response.StatusCode != http.StatusOK || state.State != "cancelled" {
+		t.Fatalf("running prompt cancellation was not confirmed: status=%d state=%+v", response.StatusCode, state)
 	}
 	comfy.mu.Lock()
-	if comfy.interrupts != 0 || !comfy.running[prompt] || !comfy.running["native-workflow"] {
+	if comfy.interrupts != 0 || comfy.running[prompt] || !comfy.running["native-workflow"] || len(comfy.jobCancels) != 1 || comfy.jobCancels[0] != prompt {
 		comfy.mu.Unlock()
-		t.Fatalf("cancel affected native/running work: interrupts=%d running=%v", comfy.interrupts, comfy.running)
+		t.Fatalf("cancel was not selective: interrupts=%d jobCancels=%v running=%v", comfy.interrupts, comfy.jobCancels, comfy.running)
 	}
 	comfy.mu.Unlock()
-	comfy.complete(prompt)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		_, state = harnessRequest(t, server.Client(), http.MethodGet, server.URL+"/v1/executions/"+started.ExecutionID, nil)
-		if state.State == "uncertain" {
-			break
-		}
-		time.Sleep(time.Millisecond)
+}
+
+func TestManagedComfyCancelRaceToCompletionIsConfirmed(t *testing.T) {
+	comfy := newFakeComfy()
+	comfyServer := httptest.NewServer(http.HandlerFunc(comfy.handler))
+	defer comfyServer.Close()
+	harness, server := newHarnessTestServer(t, comfyServer.URL, privateStateDirectory(t))
+	_, started := harnessRequest(t, server.Client(), http.MethodPost, server.URL+"/v1/executions", managedStartBody())
+	prompt := <-comfy.started
+	waitForPrompt(t, harness, started.ExecutionID)
+	comfy.queue(prompt)
+	comfy.mu.Lock()
+	comfy.completeOnDelete = true
+	comfy.mu.Unlock()
+	response, state := harnessRequest(t, server.Client(), http.MethodPost, server.URL+"/v1/executions/"+started.ExecutionID+"/cancel", map[string]any{})
+	if response.StatusCode != http.StatusOK || state.State != "cancelled" {
+		t.Fatalf("completion racing queued deletion was not confirmed: status=%d state=%+v", response.StatusCode, state)
 	}
-	if state.State != "uncertain" || state.ProgressCurrent != 0 {
-		t.Fatalf("late completion overwrote cancellation custody: %+v", state)
+	comfy.mu.Lock()
+	defer comfy.mu.Unlock()
+	if !comfy.completed[prompt] || comfy.pending[prompt] || comfy.running[prompt] || comfy.interrupts != 0 {
+		t.Fatalf("race fixture did not finish without a global interrupt: completed=%v pending=%v running=%v interrupts=%d", comfy.completed, comfy.pending, comfy.running, comfy.interrupts)
+	}
+}
+
+func TestManagedComfyCancelAlreadyCompletedPromptIsConfirmed(t *testing.T) {
+	comfy := newFakeComfy()
+	comfyServer := httptest.NewServer(http.HandlerFunc(comfy.handler))
+	defer comfyServer.Close()
+	harness, err := New(Options{ComfyURL: comfyServer.URL, Authorization: "Bearer harness-test", StateDirectory: privateStateDirectory(t), PollInterval: time.Hour, StopTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = harness.Close() })
+	server := httptest.NewServer(harness.Handler())
+	t.Cleanup(server.Close)
+	_, started := harnessRequest(t, server.Client(), http.MethodPost, server.URL+"/v1/executions", managedStartBody())
+	prompt := <-comfy.started
+	waitForPrompt(t, harness, started.ExecutionID)
+	historyDeadline := time.After(time.Second)
+	historyObserved := false
+	for !historyObserved {
+		select {
+		case seen := <-comfy.historySeen:
+			historyObserved = seen == prompt
+		case <-historyDeadline:
+			t.Fatal("managed run did not make its initial history observation")
+		}
+	}
+	comfy.mu.Lock()
+	delete(comfy.running, prompt)
+	comfy.completed[prompt] = true
+	comfy.mu.Unlock()
+	response, state := harnessRequest(t, server.Client(), http.MethodPost, server.URL+"/v1/executions/"+started.ExecutionID+"/cancel", map[string]any{})
+	if response.StatusCode != http.StatusOK || state.State != "cancelled" {
+		t.Fatalf("already completed prompt was not confirmed stopped: status=%d state=%+v", response.StatusCode, state)
+	}
+	comfy.mu.Lock()
+	defer comfy.mu.Unlock()
+	if len(comfy.jobCancels) != 0 || comfy.interrupts != 0 {
+		t.Fatalf("already completed prompt caused a stop request: jobCancels=%v interrupts=%d", comfy.jobCancels, comfy.interrupts)
+	}
+}
+
+func TestManagedComfyCancelPromptAbsentEverywhereStaysUncertain(t *testing.T) {
+	comfy := newFakeComfy()
+	comfyServer := httptest.NewServer(http.HandlerFunc(comfy.handler))
+	defer comfyServer.Close()
+	harness, server := newHarnessTestServer(t, comfyServer.URL, privateStateDirectory(t))
+	_, started := harnessRequest(t, server.Client(), http.MethodPost, server.URL+"/v1/executions", managedStartBody())
+	prompt := <-comfy.started
+	waitForPrompt(t, harness, started.ExecutionID)
+	comfy.mu.Lock()
+	delete(comfy.running, prompt)
+	comfy.mu.Unlock()
+	response, state := harnessRequest(t, server.Client(), http.MethodPost, server.URL+"/v1/executions/"+started.ExecutionID+"/cancel", map[string]any{})
+	if response.StatusCode != http.StatusConflict || state.State != "uncertain" || !strings.Contains(state.Error, "absent from the queue") {
+		t.Fatalf("prompt absent from queue and history was overstated: status=%d state=%+v", response.StatusCode, state)
 	}
 }
 

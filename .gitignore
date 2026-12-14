@@ -24,3 +24,5 @@ web/comfy/build-artifacts-v2/
 web/comfy/upstream/
 web/comfy/vendor/
 web/comfy/dist/
+__pycache__/
+*.pyc

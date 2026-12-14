@@ -1,0 +1,10 @@
+[Unit]
+Description=Update SRBMiner-Multi to the latest release (canary on a reserved card, rollback on failure)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/srbminer/current
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/srbminer-update
+TimeoutStartSec=20min

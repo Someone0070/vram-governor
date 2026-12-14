@@ -50,6 +50,37 @@
       ]
     },
     {
+      "name": "aspect_ratio",
+      "type": "enum",
+      "default": "16:9",
+      "values": [
+        "16:9",
+        "9:16",
+        "1:1"
+      ],
+      "description": "Frame shape: 16:9 is 768x448 (default), 9:16 vertical 448x768 (TikTok/Reels), 1:1 576x576.",
+      "bind": [
+        {
+          "node": "s104",
+          "input": "width",
+          "map": {
+            "16:9": 768,
+            "9:16": 448,
+            "1:1": 576
+          }
+        },
+        {
+          "node": "s104",
+          "input": "height",
+          "map": {
+            "16:9": 448,
+            "9:16": 768,
+            "1:1": 576
+          }
+        }
+      ]
+    },
+    {
       "name": "seed",
       "type": "seed",
       "description": "Same seed and params give the same result. Random when omitted.",

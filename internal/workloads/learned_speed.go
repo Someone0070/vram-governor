@@ -38,8 +38,15 @@ func (m *Manager) observeSpeed(workload *domain.Workload, target Target) {
 		return
 	}
 	performance := workload.Execution.Performance
+	m.persistCapabilitySpeed(workload, target)
 	if performance.DecodeTPS <= 0 || performance.PromptTPS <= 0 || performance.CompletionTokens < 16 {
 		return // too short to say anything about speed
+	}
+	if m.ranShared(workload.Request.ID) {
+		// Under load each job writes a share of the route's speed (12 jobs on
+		// the 27B's 3-card route: ~6 tok/s each, 72 together); learning that
+		// as the route's speed sent work to a slower, idle route instead.
+		return
 	}
 	model := workload.Plan.Model
 	m.speeds.mu.Lock()

@@ -920,7 +920,9 @@ func (d *Driver) ContinueCheckpointConversation(ctx context.Context, slotID int,
 			{"role": "assistant", "content": assistantPrefix},
 		},
 		"stream": true, "max_tokens": 8, "id_slot": slotID, "cache_prompt": true,
-		"continue_final_message": true,
+		// llama.cpp defaults add_generation_prompt to true and rejects it
+		// beside a continuation.
+		"continue_final_message": true, "add_generation_prompt": false,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

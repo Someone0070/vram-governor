@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/nodetransport"
 	checkpointRuntime "vram-governor/internal/runtime"
@@ -184,6 +186,7 @@ type nodeConnection struct {
 	conn       *websocket.Conn
 	nodeID     string
 	generation uint64
+	registered atomic.Bool // the register ack was sent; advisory messages may follow
 	writeInit  sync.Once
 	writeGate  chan struct{}
 	done       chan struct{}
@@ -204,7 +207,7 @@ func (connection *nodeConnection) write(ctx context.Context, envelope wsproto.En
 			connection.done = make(chan struct{})
 		}
 	})
-	if connection.conn == nil {
+	if connection.conn == nil && connection.writeHook == nil {
 		return fmt.Errorf("node websocket is unavailable")
 	}
 	select {
@@ -377,9 +380,9 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close(websocket.StatusPolicyViolation, "expected register message")
 		return
 	}
-	var reg wsproto.RegisterPayload
-	if err := json.Unmarshal(env.Payload, &reg); err != nil {
-		s.log.Warn("ws: bad register payload", "err", err)
+	reg, unavailableTargets, unavailableAccelerators, registrationErr := decodeNodeCommandRegistration(env.Payload)
+	if registrationErr != nil {
+		s.log.Warn("ws: bad register payload", "err", registrationErr)
 		_ = conn.Close(websocket.StatusUnsupportedData, "bad register payload")
 		return
 	}
@@ -470,6 +473,9 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	var targetErr error
 	if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
+		if s.workloads != nil {
+			s.workloads.SetNodeCommandAvailability(reg.NodeID, unavailableTargets, unavailableAccelerators)
+		}
 		targetErr = s.applyRegistrationTargets(registrationPlan, node)
 	}) {
 		return
@@ -503,10 +509,25 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}()
 	s.log.Info("node registered", "node_id", node.ID, "name", node.Name, "location_class", node.LocationClass)
 
-	if err := s.sendAck(ctx, connection, true, "registered"); err != nil {
+	err = s.sendAck(ctx, connection, true, "registered")
+	if err == nil {
+		connection.registered.Store(true)
+	}
+	if err != nil {
 		return
 	}
-	s.dispatchNodeCommands(ctx, reg.NodeID)
+	go s.watchCardReservations(ctx, reg.NodeID, connection)
+	// Recovery may wait for command-status replies. Keep the websocket reader
+	// available and track the single registration pass through shutdown.
+	s.recoveryLifecycleMu.Lock()
+	if !s.recoveryClosed {
+		s.recoveryWG.Add(1)
+		go func() {
+			defer s.recoveryWG.Done()
+			s.dispatchNodeCommands(ctx, reg.NodeID)
+		}()
+	}
+	s.recoveryLifecycleMu.Unlock()
 
 	for {
 		var env wsproto.Envelope
@@ -520,15 +541,61 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch env.Type {
+		case wsproto.MsgLoadObservation:
+			var observation capability.LoadObservation
+			if err := json.Unmarshal(env.Payload, &observation); err != nil {
+				s.log.Warn("invalid load observation", "node_id", reg.NodeID)
+				continue
+			}
+			if err := s.recordCapability(ctx, reg.NodeID, observation); err != nil {
+				s.log.Warn("load observation unavailable", "node_id", reg.NodeID, "error", err)
+			}
 		case wsproto.MsgHeartbeat:
-			var hb wsproto.HeartbeatPayload
-			if err := json.Unmarshal(env.Payload, &hb); err != nil {
+			var heartbeat struct {
+				wsproto.HeartbeatPayload
+				UnavailableTargets      []string        `json:"unavailable_targets"`
+				UnavailableAccelerators []string        `json:"unavailable_accelerators"`
+				CalibrationToken        *string         `json:"calibration_token"`
+				CalibrationIdleSeconds  int             `json:"calibration_idle_seconds"`
+				CalibrationGranted      bool            `json:"calibration_granted"`
+				Calibration             json.RawMessage `json:"calibration"`
+			}
+			hb := &heartbeat.HeartbeatPayload
+			if err := json.Unmarshal(env.Payload, &heartbeat); err != nil {
 				s.log.Warn("ws: bad heartbeat payload", "node_id", reg.NodeID, "err", err)
 				continue
 			}
+			if len(heartbeat.Calibration) > 0 {
+				s.recordCalibration(ctx, reg.NodeID, heartbeat.Calibration)
+			}
 			var heartbeatErr error
+			calibrationAck := ""
 			if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
-				heartbeatErr = s.handleHeartbeat(ctx, reg.NodeID, hb)
+				heartbeatErr = s.handleHeartbeat(ctx, reg.NodeID, *hb)
+				if heartbeatErr == nil && s.workloads != nil {
+					s.workloads.SetNodeCommandAvailability(reg.NodeID, heartbeat.UnavailableTargets, heartbeat.UnavailableAccelerators)
+				}
+				if heartbeatErr == nil && heartbeat.CalibrationToken != nil && s.workloads != nil {
+					token := *heartbeat.CalibrationToken
+					alreadyHeld := s.workloads.CalibrationHeld(reg.NodeID, token)
+					s.workloads.SetCalibrationHold(reg.NodeID, token)
+					seconds := heartbeat.CalibrationIdleSeconds
+					if seconds <= 0 {
+						seconds = 3600
+					}
+					reservedCards, totalCards, reservationsKnown := s.reservedCardsForNode(ctx, reg.NodeID)
+					if token != "" && !reservationsKnown {
+						s.log.Warn("calibration fence refused: accelerator reservations unavailable", "node_id", reg.NodeID)
+						s.workloads.SetCalibrationHold(reg.NodeID, "")
+					} else if token != "" && len(reservedCards) == totalCards && len(reservedCards) > 0 {
+						calibrationAck = ""
+						s.workloads.SetCalibrationHold(reg.NodeID, "")
+					} else if token != "" && (alreadyHeld || heartbeat.CalibrationGranted || s.workloads.NodeIdleForCalibration(ctx, reg.NodeID, time.Now().Add(-time.Duration(seconds)*time.Second))) {
+						calibrationAck = "calibration:" + token
+					} else if token != "" {
+						s.workloads.SetCalibrationHold(reg.NodeID, "")
+					}
+				}
 			}) {
 				return
 			}
@@ -537,10 +604,40 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				_ = conn.Close(websocket.StatusInternalError, "heartbeat persistence unavailable")
 				return
 			}
-			if err := s.sendAck(ctx, connection, true, ""); err != nil {
+			reservedCards, _, _ := s.reservedCardsForNode(ctx, reg.NodeID)
+			if err := s.sendAck(ctx, connection, true, calibrationAck, reservedCards); err != nil {
 				return
 			}
 
+		case wsproto.MsgInstances:
+			var payload wsproto.InstancesPayload
+			if json.Unmarshal(env.Payload, &payload) != nil || payload.NodeID != reg.NodeID {
+				continue
+			}
+			if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
+				if s.workloads != nil {
+					if err := s.workloads.ObserveInstances(ctx, reg.NodeID, payload.Instances); err != nil {
+						s.log.Warn("instance reconciliation failed", "node", reg.NodeID, "error", err)
+					}
+				}
+				for _, o := range payload.Observations {
+					if err := s.recordCapability(ctx, reg.NodeID, o); err != nil {
+						s.log.Warn("instance observation rejected", "node", reg.NodeID, "error", err)
+					} else {
+						_ = s.sendAck(ctx, connection, true, "instances-observed:"+strings.TrimPrefix(o.TargetID, reg.NodeID+"-inst-"))
+					}
+				}
+			}) {
+				return
+			}
+		case wsproto.MsgDiskInventory:
+			var payload wsproto.DiskInventoryPayload
+			if json.Unmarshal(env.Payload, &payload) != nil || payload.NodeID != reg.NodeID {
+				continue
+			}
+			if !s.withCurrentNodeSession(reg.NodeID, connection, func() { s.observeDisk(payload) }) {
+				return
+			}
 		case wsproto.MsgTelemetry:
 			var tel wsproto.TelemetryPayload
 			if err := json.Unmarshal(env.Payload, &tel); err != nil {
@@ -549,6 +646,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			}
 			if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
 				s.handleTelemetry(ctx, reg.NodeID, tel)
+				s.observeProgressRuntimeVRAM(reg.NodeID, env.Payload)
 			}) {
 				return
 			}
@@ -580,9 +678,6 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				var refreshCapacity domain.CapacityBudget
 				var normalizedMax int
 				refreshVersion, refreshCapabilities, refreshCapacity, normalizedMax, refreshErr = mergeNodeCapabilityRefresh(storedNode, capabilities)
-				if refreshErr == nil {
-					_, refreshErr = buildAdapterPlans(reg.NodeID, capabilities.Adapters, refreshVersion, refreshCapabilities, refreshCapacity, normalizedMax)
-				}
 				if refreshErr == nil && storedNode != nil {
 					storedNode.CapabilityVersion = refreshVersion
 					storedNode.Capabilities = refreshCapabilities
@@ -609,6 +704,14 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = s.sendAck(ctx, connection, true, "")
 
+		case wsproto.MsgCommandProgress:
+			var progress wsproto.CommandProgressPayload
+			if json.Unmarshal(env.Payload, &progress) != nil || progress.NodeID != reg.NodeID || progress.ID == "" || strings.TrimSpace(progress.Phase) == "" || progress.Percent < 0 || progress.Percent > 100 {
+				continue
+			}
+			if !s.withCurrentNodeSession(reg.NodeID, connection, func() { s.handleNodeCommandProgress(ctx, progress) }) {
+				return
+			}
 		case wsproto.MsgCommandResult:
 			var result wsproto.CommandResultPayload
 			if err := json.Unmarshal(env.Payload, &result); err != nil || result.NodeID != reg.NodeID {
@@ -616,9 +719,25 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if !s.withCurrentNodeSession(reg.NodeID, connection, func() {
-				s.handleNodeCommandResult(ctx, result)
+				if !strings.HasPrefix(result.ID, "disk-sync:") {
+					s.handleNodeCommandResult(ctx, result)
+				}
 			}) {
 				return
+			}
+
+			if result.Result["reconciled"] == true {
+				if command, err := s.workloadStore.GetNodeCommand(ctx, result.ID); err == nil && command.NodeID == reg.NodeID && (command.Command == "load_model" || command.Command == "unload_model") && !command.Uncertain && (command.Status == domain.NodeCommandSucceeded || command.Status == domain.NodeCommandFailed) {
+					if s.workloads != nil {
+						if err := s.workloads.ReconcileReplacedRuntimeCommand(ctx, command); err != nil {
+							s.log.Warn("replaced runtime transition remains pending", "command_id", command.ID, "target", command.Args["target_id"], "error", err)
+							continue
+						}
+					}
+					if err := s.sendAck(ctx, connection, true, "reconciled-command:"+result.ID); err != nil {
+						return
+					}
+				}
 			}
 
 		default:
@@ -664,9 +783,36 @@ func (s *Server) registerAdapterAdvertisementsWithDefaults(nodeID string, advert
 	if s.workloads == nil {
 		return nil
 	}
-	plans, err := buildAdapterPlans(nodeID, advertisements, defaultVersion, defaultCapabilities, defaultCapacity, defaultMaxAccelerators)
-	if err != nil {
-		return err
+	var plans []registrationAdapterPlan
+	for _, advertised := range advertisements {
+		one, validationErr := buildAdapterPlans(nodeID, []wsproto.AdapterAdvertisement{advertised}, defaultVersion, defaultCapabilities, defaultCapacity, defaultMaxAccelerators)
+		targetID := advertised.ID
+		if !strings.HasPrefix(targetID, nodeID+"-") {
+			targetID = nodeID + "-" + targetID
+		}
+		reason := ""
+		if validationErr != nil {
+			reason = validationErr.Error()
+		}
+		s.adapterRefreshMu.Lock()
+		if s.adapterRefreshErrors == nil {
+			s.adapterRefreshErrors = map[string]string{}
+		}
+		changed := s.adapterRefreshErrors[targetID] != reason
+		if reason == "" {
+			delete(s.adapterRefreshErrors, targetID)
+		} else {
+			s.adapterRefreshErrors[targetID] = reason
+		}
+		s.adapterRefreshMu.Unlock()
+		if validationErr != nil {
+			if changed {
+				s.log.Warn("ws: adapter capability unavailable", "node_id", nodeID, "target_id", targetID, "err", validationErr)
+			}
+			plans = append(plans, registrationAdapterPlan{advertised: wsproto.AdapterAdvertisement{ID: advertised.ID}, validationError: reason})
+			continue
+		}
+		plans = append(plans, one...)
 	}
 	node, err := s.nodes.GetNode(context.Background(), nodeID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -676,6 +822,7 @@ func (s *Server) registerAdapterAdvertisementsWithDefaults(nodeID string, advert
 }
 
 type registrationAdapterPlan struct {
+	validationError    string
 	advertised         wsproto.AdapterAdvertisement
 	capabilityRevision string
 	capabilities       domain.ResidencyCapabilities
@@ -766,6 +913,7 @@ func cloneAdapterAdvertisement(advertised wsproto.AdapterAdvertisement) wsproto.
 	advertised.ResidentModels = append([]string(nil), advertised.ResidentModels...)
 	advertised.CustomNodes = append([]string(nil), advertised.CustomNodes...)
 	advertised.RuntimeArgs = append([]string(nil), advertised.RuntimeArgs...)
+	advertised.CompanionAcceleratorIDs = append([]string(nil), advertised.CompanionAcceleratorIDs...)
 	advertised.RuntimeProfiles = append([]wsproto.RuntimeProfileAdvertisement(nil), advertised.RuntimeProfiles...)
 	advertised.ModelCapacityObservations = append([]wsproto.ModelCapacityObservationAdvertisement(nil), advertised.ModelCapacityObservations...)
 	return advertised
@@ -782,7 +930,10 @@ func validateModelCapacityObservations(nodeID string, advertised wsproto.Adapter
 	if !strings.HasPrefix(targetID, nodeID+"-") {
 		targetID = nodeID + "-" + targetID
 	}
-	acceleratorID := fmt.Sprintf("%s-gpu%d", nodeID, advertised.AcceleratorIndex)
+	acceleratorID := advertised.AcceleratorID
+	if acceleratorID == "" {
+		acceleratorID = fmt.Sprintf("%s-gpu%d", nodeID, advertised.AcceleratorIndex)
+	}
 	expectedRuntime := strings.Join([]string{targetID, advertised.Adapter, "", runtimeIdentity, advertised.ModelFingerprint}, "|")
 	now := time.Now().UTC()
 	seen := make(map[string]struct{}, len(advertised.ModelCapacityObservations))
@@ -824,11 +975,20 @@ func (s *Server) applyRegistrationTargets(plan *registrationPlan, node *domain.N
 	return s.applyAdapterPlans(plan.reg.NodeID, plan.adapters, node)
 }
 
+const absentAcceleratorPrefix = "configured accelerator "
+
 func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPlan, node *domain.Node) error {
 	if s.workloads == nil {
 		return nil
 	}
 	registered := make(map[string]struct{}, len(plans))
+	liveAccelerators := map[string]struct{}{}
+	if node != nil {
+		liveAccelerators = make(map[string]struct{}, len(node.Accelerators))
+		for _, accelerator := range node.Accelerators {
+			liveAccelerators[accelerator.ID] = struct{}{}
+		}
+	}
 	for _, plan := range plans {
 		advertised := plan.advertised
 		targetID := advertised.ID
@@ -836,11 +996,50 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 			targetID = nodeID + "-" + targetID
 		}
 		registered[targetID] = struct{}{}
-		acceleratorID := fmt.Sprintf("%s-gpu%d", nodeID, advertised.AcceleratorIndex)
+		if plan.validationError != "" {
+			s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, plan.validationError)
+			continue
+		}
+		if advertised.Disabled {
+			s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, "runtime target is disabled because its configured accelerator is absent")
+			continue
+		}
+		acceleratorID := advertised.AcceleratorID
+		if acceleratorID == "" {
+			acceleratorID = fmt.Sprintf("%s-gpu%d", nodeID, advertised.AcceleratorIndex)
+		} else if !strings.HasPrefix(acceleratorID, nodeID+"-") {
+			s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, "advertised accelerator_id is outside this node's namespace")
+			continue
+		} else if _, exists := liveAccelerators[acceleratorID]; !exists {
+			s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, fmt.Sprintf("advertised accelerator %s is absent from live node inventory", acceleratorID))
+			continue
+		}
 		var companions []string
-		for _, index := range advertised.CompanionAcceleratorIndexes {
-			if index != advertised.AcceleratorIndex {
-				companions = append(companions, fmt.Sprintf("%s-gpu%d", nodeID, index))
+		if len(advertised.CompanionAcceleratorIDs) > 0 {
+			invalidCompanion := false
+			for _, id := range advertised.CompanionAcceleratorIDs {
+				if !strings.HasPrefix(id, nodeID+"-") {
+					s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, "advertised companion accelerator_id is outside this node's namespace")
+					invalidCompanion = true
+					break
+				}
+				if _, exists := liveAccelerators[id]; !exists {
+					s.workloads.MarkTargetCapabilityUnavailable(targetID, nodeID, fmt.Sprintf("advertised companion accelerator %s is absent from live node inventory", id))
+					invalidCompanion = true
+					break
+				}
+				if id != acceleratorID {
+					companions = append(companions, id)
+				}
+			}
+			if invalidCompanion {
+				continue
+			}
+		} else {
+			for _, index := range advertised.CompanionAcceleratorIndexes {
+				if index != advertised.AcceleratorIndex {
+					companions = append(companions, fmt.Sprintf("%s-gpu%d", nodeID, index))
+				}
 			}
 		}
 		var acceleratorVRAMMB int64
@@ -852,6 +1051,24 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 				}
 			}
 		}
+		// The node inventory is authoritative for physical card capacity. Runtime
+		// values are only a compatibility fallback when inventory has no reading.
+		if acceleratorVRAMMB <= 0 && advertised.AcceleratorVRAMMB > 0 {
+			acceleratorVRAMMB = advertised.AcceleratorVRAMMB
+		}
+		var idleUnloadAfter time.Duration
+		if advertised.IdleUnloadSeconds > 0 {
+			idleUnloadAfter = time.Duration(advertised.IdleUnloadSeconds) * time.Second
+		}
+		if seconds := s.cfg.Workloads.Residency.NodeIdleUnloadSeconds[nodeID]; seconds > 0 {
+			idleUnloadAfter = time.Duration(seconds) * time.Second
+		}
+		for _, staticTarget := range s.cfg.Workloads.Targets {
+			if staticTarget.ID == targetID && staticTarget.IdleUnloadSeconds > 0 {
+				idleUnloadAfter = time.Duration(staticTarget.IdleUnloadSeconds) * time.Second
+				break
+			}
+		}
 		target := workloads.Target{
 			ID: targetID, NodeID: nodeID, Adapter: advertised.Adapter, Endpoint: advertised.Endpoint,
 			AcceleratorID: acceleratorID, CompanionAcceleratorIDs: companions, AcceleratorVRAMMB: acceleratorVRAMMB,
@@ -860,11 +1077,12 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 			ContextLimit: advertised.ContextLimit, Slots: advertised.Slots, CapabilityGeneration: advertised.CapabilityGeneration,
 			CapabilityVersion: plan.runtimeIdentity, RuntimeIdentity: plan.runtimeIdentity, CapabilityRevision: plan.capabilityRevision, Capabilities: plan.capabilities, Capacity: advertised.Capacity, MaxAcceleratorsPerWorkload: plan.maxAccelerators, ModelFingerprint: advertised.ModelFingerprint,
 			CapacitySource: advertised.CapacitySource, CapacityVerified: advertised.CapabilitiesVerified,
+			WorkloadClass: advertised.WorkloadClass, VRAMReserveMB: advertised.VRAMReserveMB,
 			RuntimeArgs: advertised.RuntimeArgs, SupportsModelLifecycle: plan.capabilities.SupportsModelLifecycle, SupportsAcceleratorReclaim: plan.capabilities.SupportsAcceleratorReclaim,
 			MaxResidentModels: plan.capabilities.MaxResidentModels, WarmRAMSupported: plan.capabilities.SupportsWarmRAM,
 			QueueRunning: advertised.QueueRunning, QueuePending: advertised.QueuePending,
 			StandaloneVRAMMB: advertised.StandaloneVRAMMB, StandaloneVRAMSource: advertised.StandaloneVRAMSource, StandaloneVRAMVerified: advertised.StandaloneVRAMVerified,
-			ResidencyPolicy: domain.ResidencyAuto, Enabled: true,
+			ResidencyPolicy: domain.ResidencyAuto, Enabled: true, IdleUnloadAfter: idleUnloadAfter,
 			RuntimeProfiles: runtimeCapacityProfiles(advertised.RuntimeProfiles), ActiveRuntimeProfile: advertised.ActiveRuntimeProfile, SupportsRuntimeProfileSwitch: advertised.SupportsRuntimeProfileSwitch,
 			CheckpointProof: advertised.CheckpointProof,
 		}
@@ -900,6 +1118,31 @@ func (s *Server) applyAdapterPlans(nodeID string, plans []registrationAdapterPla
 		}
 	}
 	s.workloads.ReconcileNodeTargets(nodeID, registered)
+	// Keep stale static routes visible as explicit health blockers. Runtime
+	// advertisements with a new ID remain schedulable on their present card.
+	// A node registers before its accelerator telemetry arrives: with no
+	// inventory yet nothing is known to be absent. Judging an empty list
+	// disabled every static CMP target on 2026-10-28 (the RTX 5090 "absent").
+	if len(liveAccelerators) > 0 {
+		for _, configured := range s.cfg.Workloads.Targets {
+			if configured.AcceleratorID == "" || !strings.HasPrefix(configured.AcceleratorID, nodeID+"-") {
+				continue
+			}
+			if _, isAdvertised := registered[configured.ID]; isAdvertised {
+				continue
+			}
+			if _, present := liveAccelerators[configured.AcceleratorID]; present {
+				// the card is (back) in inventory: lift only our own absent mark
+				s.workloads.ClearTargetCapabilityError(configured.ID, absentAcceleratorPrefix, configured.Enabled == nil || *configured.Enabled)
+				continue
+			}
+			s.workloads.MarkTargetCapabilityUnavailable(configured.ID, nodeID,
+				fmt.Sprintf("%s%s is absent from live node inventory", absentAcceleratorPrefix, configured.AcceleratorID))
+		}
+	}
+	s.nodeConnMu.Lock()
+	delete(s.modelReconnectDeadlines, nodeID)
+	s.nodeConnMu.Unlock()
 	return nil
 }
 
@@ -1221,16 +1464,35 @@ func runtimeCapacityProfiles(values []wsproto.RuntimeProfileAdvertisement) []wor
 }
 
 func (s *Server) checkAuth(r *http.Request) bool {
-	_, ok := s.authenticate(r)
-	return ok
+	p, ok := s.authenticateConfigured(r)
+	return ok && !p.openLAN
 }
 
-func (s *Server) sendAck(ctx context.Context, conn *nodeConnection, ok bool, msg string) error {
+func (s *Server) sendAck(ctx context.Context, conn *nodeConnection, ok bool, msg string, reservedCards ...[]string) error {
+	var cards map[string]string
+	var uses map[string][]string
+	var reserved []string
+	if snapshot, err := s.cardReservationsSnapshot(ctx, conn.nodeID); err == nil {
+		cards = snapshot.Cards
+		uses = snapshot.Uses
+		reserved = reservedCardsFromUses(uses)
+	}
+	if len(reservedCards) > 0 {
+		reserved = reservedCards[0]
+	}
+	return s.sendAckWithCardReservations(ctx, conn, ok, msg, cards, uses, reserved)
+}
+
+func (s *Server) sendAckWithCardReservations(ctx context.Context, conn *nodeConnection, ok bool, msg string, cards map[string]string, uses map[string][]string, reserved []string) error {
 	ack := wsproto.Envelope{
 		Type: wsproto.MsgAck,
 		Time: time.Now().UTC(),
 	}
-	payload, _ := json.Marshal(wsproto.AckPayload{OK: ok, Message: msg, ServerTime: time.Now().UTC()})
+	payloadAck := wsproto.AckPayload{OK: ok, Message: msg, ServerTime: time.Now().UTC()}
+	payloadAck.CardReservations = cards
+	payloadAck.Uses = uses
+	payloadAck.ReservedCards = reserved
+	payload, _ := json.Marshal(payloadAck)
 	ack.Payload = payload
 	return s.writeCurrentNodeConnection(ctx, conn.nodeID, conn, ack)
 }
@@ -1297,6 +1559,9 @@ func (s *Server) registerNodeWithPlan(ctx context.Context, plan *registrationPla
 		n.SchedulingState = existing.SchedulingState
 		n.Desired = existing.Desired
 		n.PriorityTier = existing.PriorityTier
+		n.SetupStatus = existing.SetupStatus
+	} else if enrollment, enrollmentErr := s.enrollments.GetNodeEnrollment(ctx, reg.NodeID); enrollmentErr == nil && enrollment.Status == "active" {
+		n.SetupStatus = "needs_setup"
 	}
 	stored, err := s.nodes.UpsertNode(ctx, n)
 	if err != nil {
@@ -1338,6 +1603,14 @@ func (s *Server) handleHeartbeat(ctx context.Context, nodeID string, hb wsproto.
 }
 
 func (s *Server) handleTelemetry(ctx context.Context, nodeID string, tel wsproto.TelemetryPayload) {
+	if len(tel.RAM) > 0 && len(tel.RAM) <= 1<<20 && json.Valid(tel.RAM) {
+		s.telemetryMu.Lock()
+		if s.ramReports == nil {
+			s.ramReports = map[string]json.RawMessage{}
+		}
+		s.ramReports[nodeID] = append(json.RawMessage(nil), tel.RAM...)
+		s.telemetryMu.Unlock()
+	}
 	accels := make([]domain.Accelerator, 0, len(tel.Accelerators))
 	for _, a := range tel.Accelerators {
 		vendor := a.Vendor
@@ -1362,6 +1635,11 @@ func (s *Server) handleTelemetry(ctx context.Context, nodeID string, tel wsproto
 	err := s.nodes.UpdateObserved(ctx, nodeID, func(o *domain.Observed, out *[]domain.Accelerator) {
 		*out = accels
 		o.System = systemTelemetryFromWire(tel.System)
+		if tel.AIMode == nil {
+			o.AIMode = nil
+		} else {
+			o.AIMode = &domain.AIModeStatus{Supported: tel.AIMode.Supported, Enabled: tel.AIMode.Enabled, Until: tel.AIMode.Until}
+		}
 		o.AgentLogs = make([]domain.LogEntry, 0, len(tel.AgentLogs))
 		for _, entry := range tel.AgentLogs {
 			o.AgentLogs = append(o.AgentLogs, domain.LogEntry{Timestamp: entry.Timestamp, Level: entry.Level, Message: entry.Message, Attributes: entry.Attributes})
@@ -1374,7 +1652,7 @@ func (s *Server) handleTelemetry(ctx context.Context, nodeID string, tel wsproto
 	}
 	if s.workloads != nil {
 		for _, accelerator := range accels {
-			s.workloads.UpdateAcceleratorCapacity(accelerator.ID, accelerator.VRAMTotalMB)
+			s.workloads.UpdateAcceleratorCapacityAsync(accelerator.ID, accelerator.VRAMTotalMB)
 		}
 		s.workloads.ReconcileGPUIdleAfterTelemetry(nodeID)
 	}
@@ -1413,7 +1691,7 @@ func advertisedModelPools(advertised map[string]wsproto.ModelPool) map[string]wo
 	pools := make(map[string]workloads.ModelPool, len(advertised))
 	for model, pool := range advertised {
 		if pool.PoolTokens > 0 && pool.Slots > 0 && pool.MaxRequestTokens > 0 {
-			pools[model] = workloads.ModelPool{PoolTokens: pool.PoolTokens, Slots: pool.Slots, MaxRequestTokens: pool.MaxRequestTokens, DecodeTPS: pool.DecodeTPS, PromptTPS: pool.PromptTPS}
+			pools[model] = workloads.ModelPool{PoolTokens: pool.PoolTokens, Slots: pool.Slots, MaxRequestTokens: pool.MaxRequestTokens, DecodeTPS: pool.DecodeTPS, PromptTPS: pool.PromptTPS, Vision: pool.Vision}
 		}
 	}
 	return pools

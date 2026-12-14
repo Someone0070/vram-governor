@@ -13,6 +13,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -30,6 +31,7 @@ import (
 )
 
 type HTTPAdapter struct {
+	promptCache      *promptCacheState
 	name             string
 	version          string
 	kind             string
@@ -43,6 +45,9 @@ type HTTPAdapter struct {
 	checkpoint       *CheckpointCoordinator
 	checkpointProofs map[string]checkpointRuntime.CheckpointCapabilityProof
 	checkpointRuns   map[string]checkpointExecution
+	// simpleRuns are executions started by the simple LLM scheduler: they never
+	// own a node slot, so terminal cleanup has nothing to release.
+	simpleRuns map[string]struct{}
 	// checkpointEmitters binds a stream operation to the original client sink.
 	// Resumed suffixes are delivered through this exact binding.
 	checkpointEmitters map[string]func([]byte) error
@@ -77,9 +82,11 @@ type httpRun struct {
 	backendID      string
 	performance    *domain.ExecutionPerformance
 	cancel         context.CancelFunc
+	progress       *streamProgress
 	stitchBase     *PartialOutput
 	stitchSuffix   []byte
 	unsafeToolCall bool
+	parked         bool // paused by the LB to free context; ends as a parkedError
 }
 
 // streamSSEState owns the protocol boundary for a live OpenAI-compatible
@@ -209,6 +216,39 @@ func sseBlockHasDone(block []byte) bool {
 		}
 	}
 	return false
+}
+
+func sseBlockBackendError(block []byte, targetID string) *BackendError {
+	for _, line := range bytes.Split(block, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		data, ok := bytes.CutPrefix(trimmed, []byte("data:"))
+		if !ok {
+			continue
+		}
+		data = bytes.TrimSpace(data)
+		var event struct {
+			Error struct {
+				Code    json.RawMessage `json:"code"`
+				Message string          `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(data, &event) != nil || event.Error.Message == "" {
+			continue
+		}
+		status := 0
+		if len(event.Error.Code) > 0 {
+			_ = json.Unmarshal(event.Error.Code, &status)
+			if status == 0 {
+				var code string
+				if json.Unmarshal(event.Error.Code, &code) == nil {
+					status, _ = strconv.Atoi(code)
+				}
+			}
+		}
+		message := event.Error.Message
+		return &BackendError{TargetID: targetID, Status: status, Message: message, Retryable: status >= 500 || strings.Contains(message, "Context size has been exceeded")}
+	}
+	return nil
 }
 
 func (s *streamSSEState) stripAssistantPrefix(block []byte) []byte {
@@ -358,7 +398,8 @@ func inspectSSEBlock(block []byte) streamEventInfo {
 					FunctionCall json.RawMessage   `json:"function_call"`
 				} `json:"delta"`
 			} `json:"choices"`
-			Usage json.RawMessage `json:"usage"`
+			Usage   json.RawMessage `json:"usage"`
+			Timings json.RawMessage `json:"timings"`
 		}
 		if json.Unmarshal(data, &event) != nil {
 			continue
@@ -373,7 +414,7 @@ func inspectSSEBlock(block []byte) streamEventInfo {
 			}
 		}
 		if len(event.Usage) > 0 && string(event.Usage) != "null" {
-			info.usage, _ = json.Marshal(map[string]json.RawMessage{"usage": event.Usage})
+			info.usage, _ = json.Marshal(map[string]json.RawMessage{"usage": event.Usage, "timings": event.Timings})
 		}
 	}
 	return info
@@ -387,6 +428,10 @@ func consumeSSEStream(reader *bufio.Reader, state *streamSSEState, emit func([]b
 	flush := func() (bool, error) {
 		if len(block) == 0 {
 			return false, nil
+		}
+		if backendErr := sseBlockBackendError(block, ""); backendErr != nil {
+			block = nil
+			return false, backendErr
 		}
 		out, terminal := state.process(block)
 		block = nil
@@ -426,7 +471,7 @@ func consumeSSEStream(reader *bufio.Reader, state *streamSSEState, emit func([]b
 			if state.done {
 				return true, nil
 			}
-			return false, fmt.Errorf("stream ended before terminal data: [DONE]")
+			return false, &BackendError{Retryable: true, Message: fmt.Sprintf("stream ended before terminal data: [DONE]: %v", io.ErrUnexpectedEOF), Cause: io.ErrUnexpectedEOF}
 		}
 	}
 }
@@ -469,12 +514,9 @@ func (a *HTTPAdapter) measuredPerformance(startedAt, finishedAt, firstToken cloc
 		}
 	}
 	performance := executionPerformanceWithElapsed(duration, firstTokenElapsed, response, source)
-	// Prompt throughput is part of the gateway timing contract. Keep the
-	// legacy executionPerformance helper's historical shape unchanged while
-	// publishing the complete metric for LocalLLM's clock-sampled paths.
-	if performance.PromptTokens > 0 && performance.DurationMS > 0 {
-		performance.PromptTPS = float64(performance.PromptTokens) / (performance.DurationMS / 1000)
-	}
+	// Wall-clock phase rates include gateway latency in prefill/TTFT, then
+	// measure decode only after the first token. Unknown phase timing stays zero.
+	normalizeWallClockPerformance(performance)
 	return performance
 }
 
@@ -592,6 +634,7 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		}
 	}
 	contextTokens := req.Bounds.ContextTokens
+	imageCount := 0
 	if contextTokens <= 0 && a.kind == "openrouter" {
 		// Without tokenizer access, one token per payload byte is a safe upper
 		// bound for cloud budget reservation.
@@ -604,7 +647,14 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		// that know better send governor.context_tokens and max_tokens.
 		// A declared budget below what the prompt itself needs would
 		// overbook the pool ("Context size has been exceeded").
-		if estimated := len(req.Payload)/4 + 1; contextTokens < estimated {
+		// Inline images are base64 bytes, not prompt tokens: a 120 KB
+		// qwen3-vl request with one image was estimated at 31k tokens while
+		// llama.cpp saw ~800, so every card looked full with one job
+		// (2026-11-24). Each image counts as imagePromptTokens here, a prior
+		// the scheduler replaces with the model's learned per-image cost.
+		text, images := payloadTextBytes(req.Payload)
+		imageCount = images
+		if estimated := text/4 + images*imagePromptTokens + 1; contextTokens < estimated {
 			contextTokens = estimated
 		}
 		if maxOutput <= 0 {
@@ -616,9 +666,97 @@ func (a *HTTPAdapter) Requirements(ctx context.Context, req domain.WorkloadReque
 		RequiredModels:      requiredModels,
 		CustomNodes:         requiredNodes,
 		ContextTokens:       contextTokens + maxOutput,
+		OutputTokens:        maxOutput,
 		RuntimeProtocol:     runtimeProtocol,
 		AcceleratorRequired: a.kind != "openrouter",
+		ImageInput:          payloadHasImageInput(req.Payload),
+		ImageCount:          imageCount,
 	}, nil
+}
+
+// imagePromptTokens is the prior for one image's prompt tokens, used only
+// until the scheduler has learned the model's real per-image cost from
+// finished jobs (simpleLLMState.imageTokensLocked).
+const imagePromptTokens = 1024
+
+// payloadTextBytes is the payload size without inline base64 image data, and
+// the number of images (inline data URIs and image URLs) it carries.
+func payloadTextBytes(payload []byte) (int, int) {
+	text, images := len(payload), 0
+	rest := payload
+	for {
+		at := bytes.Index(rest, []byte("data:image/"))
+		if at < 0 {
+			break
+		}
+		rest = rest[at:]
+		end := bytes.IndexByte(rest, '"')
+		if end < 0 {
+			end = len(rest)
+		}
+		text -= end
+		images++
+		rest = rest[end:]
+	}
+	if images == 0 && payloadHasImageInput(payload) {
+		images = 1 // image by URL: no bytes inline, still costs prompt tokens
+	}
+	return max(text, 0), images
+}
+
+// payloadHasImageInput reports image parts in an OpenAI-style chat or
+// responses payload (image_url / input_image / image content parts).
+func payloadHasImageInput(payload []byte) bool {
+	if !bytes.Contains(payload, []byte("image")) {
+		return false
+	}
+	var body struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+		Input json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(payload, &body) != nil {
+		return false
+	}
+	parts := func(raw json.RawMessage) bool {
+		var list []struct {
+			Type     string          `json:"type"`
+			ImageURL json.RawMessage `json:"image_url"`
+			Content  json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(raw, &list) != nil {
+			return false
+		}
+		for _, part := range list {
+			switch part.Type {
+			case "image_url", "input_image", "image":
+				return true
+			}
+			if len(part.ImageURL) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, message := range body.Messages {
+		if parts(message.Content) {
+			return true
+		}
+	}
+	if len(body.Input) > 0 {
+		var items []struct {
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(body.Input, &items) == nil {
+			for _, item := range items {
+				if parts(item.Content) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 var comfyWorkflowModelInputs = map[string]struct{}{
@@ -718,12 +856,13 @@ func llmPath(req domain.WorkloadRequest) string {
 	return "/v1/chat/completions"
 }
 
-func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target) (*domain.ExecutionHandle, error) {
+func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target) (retHandle *domain.ExecutionHandle, retErr error) {
+	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind == "comfy" && target.RuntimeProtocol == managedComfyProtocol {
 		return a.startManagedComfy(ctx, req, plan, target, "")
 	}
 	startedAt := a.clockNow()
-	path := llmPath(req)
+	path := targetLLMPath(target, req)
 	if a.kind == "comfy" {
 		path = "/prompt"
 		if err := a.stageComfyInputs(ctx, req, target); err != nil {
@@ -752,6 +891,18 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 			}
 		}
 	}
+	var cacheFinish = func([]byte, bool) {}
+	defer func() { cacheFinish(nil, false) }()
+	if a.kind == "llama" {
+		var body map[string]any
+		if json.Unmarshal(payload, &body) == nil {
+			cacheFinish = a.preparePromptCache(req, target, body)
+			if err := rewriteCloudBody(target, req, body); err != nil {
+				return nil, err
+			}
+			payload, _ = json.Marshal(body)
+		}
+	}
 	if a.kind == "comfy" {
 		var body map[string]any
 		if json.Unmarshal(payload, &body) == nil {
@@ -765,7 +916,23 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 			}
 		}
 	}
-	result, status, headers, err := a.request(ctx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
+	var (
+		result  []byte
+		status  int
+		headers http.Header
+		err     error
+		stream  *streamProgress
+	)
+	if streamedLLMPath(a.kind, req.WorkloadType) {
+		var body map[string]any
+		if err = json.Unmarshal(payload, &body); err != nil {
+			return nil, err
+		}
+		stream = &streamProgress{maxTokens: requestMaxTokens(body)}
+		result, status, headers, err = a.requestAggregated(ctx, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, body, req.WorkloadType == WorkloadTypeCompletion, stream, target.CloudProviderID != "")
+	} else {
+		result, status, headers, err = a.request(ctx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
+	}
 	if err != nil {
 		return nil, &BackendError{TargetID: target.ID, Retryable: true, RetryAfter: 5 * time.Second, Message: a.kind + " transport failed: " + err.Error(), Cause: err}
 	}
@@ -776,8 +943,9 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 			limit = 64 << 10
 		}
 		message := fmt.Sprintf("%s backend returned %d: %s", a.kind, status, truncate(result, limit))
-		return nil, &BackendError{TargetID: target.ID, Status: status, Retryable: status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500, RetryAfter: parseRetryAfter(headers.Get("Retry-After")), Message: message}
+		return nil, &BackendError{TargetID: target.ID, Status: status, Retryable: status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500 || llamaSamplerInitBackendMessage(status, message), RetryAfter: parseRetryAfter(headers.Get("Retry-After")), Message: message}
 	}
+	cacheFinish(result, true)
 	h := &domain.ExecutionHandle{StartedAt: startedAt.wall.UTC()}
 	if a.kind == "comfy" {
 		var accepted struct {
@@ -795,7 +963,7 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 		}
 	} else {
 		h.Opaque = append(json.RawMessage(nil), result...)
-		h.Performance = a.measuredPerformance(startedAt, a.clockNow(), clockSample{}, result, "gateway_wall_clock")
+		h.Performance = a.measuredPerformance(startedAt, a.clockNow(), stream.firstTokenSample(), result, "gateway_wall_clock")
 		var accepted struct {
 			ID string `json:"id"`
 		}
@@ -811,6 +979,18 @@ func (a *HTTPAdapter) Start(ctx context.Context, req domain.WorkloadRequest, pla
 // an immediate, bounded fallback decision. Streaming requests use
 // StartStream and preserve client backpressure directly.
 func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target) (*domain.ExecutionHandle, error) {
+	return a.startAsync(ctx, req, plan, target, true)
+}
+
+// StartSimpleAsync uses the ordinary llama.cpp request path without attaching
+// checkpoint or slot ownership. The simple scheduler deliberately delegates
+// model loading and eviction to the router.
+func (a *HTTPAdapter) StartSimpleAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, slotID int) (*domain.ExecutionHandle, error) {
+	return a.startAsync(ctx, req, plan, target, false, slotID)
+}
+
+func (a *HTTPAdapter) startAsync(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, checkpoint bool, simpleSlot ...int) (retHandle *domain.ExecutionHandle, retErr error) {
+	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind != "llama" {
 		return nil, ErrUnsupported
 	}
@@ -827,20 +1007,42 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 	} else {
 		body["stream"] = false
 	}
+	if !checkpoint && len(simpleSlot) > 0 && simpleSlot[0] >= 0 {
+		body["id_slot"] = simpleSlot[0]
+	}
 	delete(body, "governor")
+	cacheFinish := a.preparePromptCache(req, target, body)
+	if err := rewriteCloudBody(target, req, body); err != nil {
+		return nil, err
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
+		cacheFinish(nil, false)
 		return nil, err
 	}
 	startedAt := a.clockNow()
 	id := newID("http-run")
-	path := llmPath(req)
+	path := targetLLMPath(target, req)
 	runCtx, cancel := context.WithCancel(ctx)
+	var stream *streamProgress
+	if streamedLLMPath(a.kind, req.WorkloadType) {
+		stream = &streamProgress{maxTokens: requestMaxTokens(body)}
+	}
 	a.runMu.Lock()
-	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel}
+	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel, progress: stream}
 	a.runMu.Unlock()
 	go func() {
-		result, status, _, requestErr := a.request(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
+		var (
+			result     []byte
+			status     int
+			requestErr error
+		)
+		if stream != nil {
+			result, status, _, requestErr = a.requestAggregated(runCtx, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, body, req.WorkloadType == WorkloadTypeCompletion, stream, target.CloudProviderID != "")
+		} else {
+			result, status, _, requestErr = a.request(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+path, target.Authorization, payload)
+		}
+		cacheFinish(result, requestErr == nil && status >= 200 && status < 300)
 		finishedAt := a.clockNow()
 		backendID := ""
 		if requestErr == nil && status >= 200 && status < 300 {
@@ -851,18 +1053,21 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 			backendID = accepted.ID
 		} else if requestErr == nil {
 			message := fmt.Sprintf("llama backend returned %d: %s", status, truncate(result, 512))
-			requestErr = &BackendError{TargetID: target.ID, Status: status, Retryable: status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500, RetryAfter: 5 * time.Second, Message: message}
+			requestErr = &BackendError{TargetID: target.ID, Status: status, Retryable: status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500 || llamaSamplerInitBackendMessage(status, message), RetryAfter: 5 * time.Second, Message: message}
 		} else {
 			requestErr = &BackendError{TargetID: target.ID, Retryable: true, RetryAfter: 5 * time.Second, Message: "llama transport failed: " + requestErr.Error(), Cause: requestErr}
 		}
 		a.runMu.Lock()
 		if run := a.runs[id]; run != nil {
-			run.performance = a.measuredPerformance(startedAt, finishedAt, clockSample{}, result, "gateway_wall_clock_async")
+			if run.parked && requestErr != nil {
+				requestErr = &BackendError{TargetID: target.ID, Retryable: true, Message: parkedMessage}
+			}
+			run.performance = a.measuredPerformance(startedAt, finishedAt, stream.firstTokenSample(), result, "gateway_wall_clock_async")
 			// Publish completion only after the measured performance is attached;
 			// observers must never observe a successful run without its metrics.
 			run.done = true
 			run.output = append(json.RawMessage(nil), result...)
-			run.err = requestErr
+			run.err = cloudBackendError(target, requestErr, status)
 			run.status = status
 			run.finishedAt = finishedAt.wall
 			run.backendID = backendID
@@ -870,7 +1075,12 @@ func (a *HTTPAdapter) StartAsync(ctx context.Context, req domain.WorkloadRequest
 		a.runMu.Unlock()
 	}()
 	h := &domain.ExecutionHandle{ExternalID: id, StartedAt: startedAt.wall.UTC()}
-	a.recordCheckpointExecution(h, req, plan, target)
+	if !checkpoint {
+		a.markSimpleRun(id)
+	}
+	if checkpoint {
+		a.recordCheckpointExecution(h, req, plan, target)
+	}
 	return h, nil
 }
 
@@ -949,7 +1159,8 @@ func (a *HTTPAdapter) observeComfyWebSocket(ctx context.Context, target Target, 
 	}
 }
 
-func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error) (*domain.ExecutionHandle, error) {
+func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error) (retHandle *domain.ExecutionHandle, retErr error) {
+	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind != "llama" && a.kind != "openrouter" {
 		return nil, ErrUnsupported
 	}
@@ -966,15 +1177,24 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	if a.kind == "llama" {
+		// llama.cpp then reports how far it has read a long prompt.
+		body["return_progress"] = true
+	}
 	delete(body, "governor")
 	if a.kind == "openrouter" && target.Provider != "" {
 		body["provider"] = map[string]any{"order": []string{target.Provider}, "allow_fallbacks": false}
+	}
+	cacheFinish := a.preparePromptCache(req, target, body)
+	defer func() { cacheFinish(nil, false) }()
+	if err := rewriteCloudBody(target, req, body); err != nil {
+		return nil, err
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	backendRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+llmPath(req), bytes.NewReader(payload))
+	backendRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+targetLLMPath(target, req), bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -984,15 +1204,16 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 		backendRequest.Header.Set("Authorization", target.Authorization)
 	}
 	startedAt := a.clockNow()
-	response, err := a.client.Do(backendRequest)
+	response, err := cloudHTTPClient(a.streamClient(), target).Do(backendRequest)
 	if err != nil {
 		return nil, &BackendError{TargetID: target.ID, Retryable: true, RetryAfter: 5 * time.Second, Message: a.kind + " transport failed: " + err.Error(), Cause: err}
 	}
+	response.Body = withIdleTimeout(response.Body, upstreamIdleTimeout)
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		detail := fmt.Sprintf("%s backend returned %d: %s", a.kind, response.StatusCode, truncate(message, 512))
-		return nil, &BackendError{TargetID: target.ID, Status: response.StatusCode, Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500, RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")), Message: detail}
+		return nil, &BackendError{TargetID: target.ID, Status: response.StatusCode, Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500 || llamaSamplerInitBackendMessage(response.StatusCode, detail), RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")), Message: detail}
 	}
 	handle := &domain.ExecutionHandle{StartedAt: startedAt.wall.UTC()}
 	a.recordCheckpointExecution(handle, req, plan, target)
@@ -1010,11 +1231,16 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 		}
 	})
 	if streamErr != nil {
+		var backendErr *BackendError
+		if errors.As(streamErr, &backendErr) && backendErr.TargetID == "" {
+			backendErr.TargetID = target.ID
+		}
 		return handle, streamErr
 	}
 	if !done {
-		return handle, fmt.Errorf("stream ended before terminal data: [DONE]")
+		return handle, fmt.Errorf("stream ended before terminal data: [DONE]: %w", io.ErrUnexpectedEOF)
 	}
+	cacheFinish(usageBody, true)
 	handle.Performance = a.measuredPerformance(startedAt, a.clockNow(), firstToken, usageBody, "gateway_wall_clock_stream")
 	return handle, nil
 }
@@ -1025,6 +1251,17 @@ func (a *HTTPAdapter) StartStream(ctx context.Context, req domain.WorkloadReques
 // StartStream method intentionally keeps its blocking contract for callers
 // that consume a stream directly.
 func (a *HTTPAdapter) StartStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error) (*domain.ExecutionHandle, error) {
+	return a.startStreamLive(ctx, req, plan, target, emit, true)
+}
+
+// StartSimpleStreamLive preserves the legacy OpenAI streaming transport while
+// omitting every checkpoint/slot binding in simple scheduler mode.
+func (a *HTTPAdapter) StartSimpleStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, slotID int, emit func([]byte) error) (*domain.ExecutionHandle, error) {
+	return a.startStreamLive(ctx, req, plan, target, emit, false, slotID)
+}
+
+func (a *HTTPAdapter) startStreamLive(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, emit func([]byte) error, checkpoint bool, simpleSlot ...int) (retHandle *domain.ExecutionHandle, retErr error) {
+	defer func() { retErr = cloudBackendError(target, retErr, 0) }()
 	if a.kind != "llama" && a.kind != "openrouter" {
 		return nil, ErrUnsupported
 	}
@@ -1041,6 +1278,13 @@ func (a *HTTPAdapter) StartStreamLive(ctx context.Context, req domain.WorkloadRe
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	if !checkpoint && len(simpleSlot) > 0 && simpleSlot[0] >= 0 {
+		body["id_slot"] = simpleSlot[0]
+	}
+	if a.kind == "llama" {
+		// llama.cpp then reports how far it has read a long prompt.
+		body["return_progress"] = true
+	}
 	delete(body, "governor")
 	if a.kind == "openrouter" && target.Provider != "" {
 		body["provider"] = map[string]any{"order": []string{target.Provider}, "allow_fallbacks": false}
@@ -1049,7 +1293,7 @@ func (a *HTTPAdapter) StartStreamLive(ctx context.Context, req domain.WorkloadRe
 	if err != nil {
 		return nil, err
 	}
-	return a.startLiveStream(ctx, req, plan, target, payload, emit, nil, -1, "", nil)
+	return a.startLiveStreamMode(ctx, req, plan, target, payload, emit, nil, -1, "", nil, checkpoint)
 }
 
 // StartStreamWithLease reserves the exact router slot before opening the
@@ -1187,6 +1431,10 @@ func (a *HTTPAdapter) StartStreamWithLease(ctx context.Context, req domain.Workl
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	if a.kind == "llama" {
+		// llama.cpp then reports how far it has read a long prompt.
+		body["return_progress"] = true
+	}
 	body["id_slot"] = slotID
 	body["cache_prompt"] = true
 	delete(body, "governor")
@@ -1194,7 +1442,7 @@ func (a *HTTPAdapter) StartStreamWithLease(ctx context.Context, req domain.Workl
 	if err != nil {
 		return nil, rollbackSlot(err)
 	}
-	h, err := a.startLiveStream(ctx, req, plan, target, payload, emit, nil, slotID, command.ConversationID, nil)
+	h, err := a.startLiveStreamMode(ctx, req, plan, target, payload, emit, nil, slotID, command.ConversationID, nil, true)
 	if err != nil {
 		return nil, rollbackSlot(err)
 	}
@@ -1222,6 +1470,17 @@ func (a *HTTPAdapter) StartStreamWithLease(ctx context.Context, req domain.Workl
 }
 
 func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, payload []byte, emit func([]byte) error, prefix []byte, slotID int, conversationID string, stitchBase *PartialOutput) (*domain.ExecutionHandle, error) {
+	return a.startLiveStreamMode(ctx, req, plan, target, payload, emit, prefix, slotID, conversationID, stitchBase, true)
+}
+
+func (a *HTTPAdapter) startLiveStreamMode(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, target Target, payload []byte, emit func([]byte) error, prefix []byte, slotID int, conversationID string, stitchBase *PartialOutput, checkpoint bool) (*domain.ExecutionHandle, error) {
+	var body map[string]any
+	_ = json.Unmarshal(payload, &body)
+	cacheFinish := a.preparePromptCache(req, target, body)
+	if err := rewriteCloudBody(target, req, body); err != nil {
+		return nil, err
+	}
+	payload, _ = json.Marshal(body)
 	startedAt := a.clockNow()
 	id := newID("http-run-stream")
 	runCtx, cancel := context.WithCancel(ctx)
@@ -1237,13 +1496,22 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 		}
 	}
 	a.runMu.Lock()
-	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel, output: append(json.RawMessage(nil), prefix...), assistant: initialAssistant, stitchBase: stitchBase}
+	// Live streams carry progress like async runs: without it RunProgress said
+	// "not running", the park watchdog never saw a stream, and admission by
+	// actual use overflowed the pool (2026-11-22).
+	liveProgress := &streamProgress{maxTokens: requestMaxTokens(body)}
+	a.runs[id] = &httpRun{startedAt: startedAt.wall, cancel: cancel, output: append(json.RawMessage(nil), prefix...), assistant: initialAssistant, stitchBase: stitchBase, progress: liveProgress}
 	a.runMu.Unlock()
 	h := &domain.ExecutionHandle{ExternalID: id, StartedAt: startedAt.wall.UTC()}
-	a.recordCheckpointExecution(h, req, plan, target)
+	if !checkpoint {
+		a.markSimpleRun(id)
+	}
+	if checkpoint {
+		a.recordCheckpointExecution(h, req, plan, target)
+	}
 	startup := make(chan error, 1)
 	go func() {
-		backendRequest, requestErr := http.NewRequestWithContext(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+llmPath(req), bytes.NewReader(payload))
+		backendRequest, requestErr := http.NewRequestWithContext(runCtx, http.MethodPost, strings.TrimRight(target.Endpoint, "/")+targetLLMPath(target, req), bytes.NewReader(payload))
 		if requestErr == nil {
 			backendRequest.Header.Set("Content-Type", "application/json")
 			backendRequest.Header.Set("Accept", "text/event-stream")
@@ -1256,7 +1524,10 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 		}
 		var response *http.Response
 		if requestErr == nil {
-			response, requestErr = a.client.Do(backendRequest)
+			response, requestErr = cloudHTTPClient(a.streamClient(), target).Do(backendRequest)
+			if requestErr == nil {
+				response.Body = withIdleTimeout(response.Body, upstreamIdleTimeout)
+			}
 		}
 		finishedAt := a.clockNow()
 		var performance *domain.ExecutionPerformance
@@ -1264,12 +1535,13 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 		if requestErr == nil && (response.StatusCode < 200 || response.StatusCode >= 300) {
 			message, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 			response.Body.Close()
-			requestErr = &BackendError{TargetID: target.ID, Status: response.StatusCode, Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500, RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")), Message: fmt.Sprintf("%s backend returned %d: %s", a.kind, response.StatusCode, truncate(message, 512))}
+			detail := fmt.Sprintf("%s backend returned %d: %s", a.kind, response.StatusCode, truncate(message, 512))
+			requestErr = &BackendError{TargetID: target.ID, Status: response.StatusCode, Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500 || llamaSamplerInitBackendMessage(response.StatusCode, detail), RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")), Message: detail}
 		}
 		// A live handle is publishable only after the backend request has been
 		// accepted. This keeps transport/status failures on the synchronous
 		// start seam, where a resumed slot can be compensated before return.
-		startup <- requestErr
+		startup <- cloudBackendError(target, requestErr, 0)
 		if requestErr == nil {
 			defer response.Body.Close()
 			reader := bufio.NewReaderSize(response.Body, 32<<10)
@@ -1291,6 +1563,15 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 				return nil
 			}, func(block []byte) {
 				info := inspectSSEBlock(block)
+				if data, ok := bytes.CutPrefix(bytes.TrimSpace(block), []byte("data:")); ok {
+					liveProgress.notePromptProgress(bytes.TrimSpace(data))
+				}
+				if info.content != "" {
+					if liveProgress.tokens.Add(1) == 1 {
+						first := a.clockNow()
+						liveProgress.firstToken.Store(&first)
+					}
+				}
 				if backendID == "" {
 					backendID = info.backendID
 				}
@@ -1313,16 +1594,21 @@ func (a *HTTPAdapter) startLiveStream(ctx context.Context, req domain.WorkloadRe
 			})
 			finishedAt = a.clockNow()
 			if requestErr == nil {
+				cacheFinish(usageBody, true)
 				performance = a.measuredPerformance(startedAt, finishedAt, firstToken, usageBody, "gateway_wall_clock_live_stream")
 			}
 		}
+		cacheFinish(nil, false)
 		if requestErr != nil && ctx.Err() != nil && errors.Is(requestErr, context.Canceled) {
 			requestErr = ctx.Err()
 		}
 		a.runMu.Lock()
 		if run := a.runs[id]; run != nil {
+			if run.parked && requestErr != nil {
+				requestErr = &BackendError{TargetID: target.ID, Retryable: true, Message: parkedMessage}
+			}
 			run.done = true
-			run.err = requestErr
+			run.err = cloudBackendError(target, requestErr, 0)
 			run.performance = performance
 			run.finishedAt = finishedAt.wall
 			run.backendID = backendID
@@ -1375,13 +1661,19 @@ func executionPerformanceWithElapsed(duration, firstTokenElapsed time.Duration, 
 	seconds := duration.Seconds()
 	var body struct {
 		Usage struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
+			PromptTokens        int64 `json:"prompt_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int64 `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
 			CompletionTokens int64 `json:"completion_tokens"`
 			TotalTokens      int64 `json:"total_tokens"`
 		} `json:"usage"`
 	}
 	_ = json.Unmarshal(response, &body)
 	performance := &domain.ExecutionPerformance{DurationMS: seconds * 1000, PromptTokens: body.Usage.PromptTokens, CompletionTokens: body.Usage.CompletionTokens, TotalTokens: body.Usage.TotalTokens, Source: source}
+	var cachedUsage promptUsage
+	_ = json.Unmarshal(response, &cachedUsage)
+	performance.CachedTokens = min(max(0, body.Usage.PromptTokensDetails.CachedTokens, cachedUsage.Usage.InputDetails.Cached, cachedUsage.Timings.Cached), max(0, body.Usage.PromptTokens))
 	if firstTokenElapsed > 0 {
 		if firstTokenElapsed > duration {
 			firstTokenElapsed = duration
@@ -1744,9 +2036,31 @@ func (a *HTTPAdapter) Observe(ctx context.Context, req domain.WorkloadRequest, p
 		done, runErr := run.done, run.err
 		output := append(json.RawMessage(nil), run.output...)
 		performance := run.performance
+		progress := run.progress
 		a.runMu.Unlock()
 		if !done {
-			return Observation{Status: domain.WorkloadRunning}, nil
+			observation := Observation{Status: domain.WorkloadRunning}
+			if progress != nil {
+				// Tokens written so far against the request's output limit: an
+				// upper bound, so the bar fills early when the answer is short.
+				tokens := progress.tokens.Load()
+				observation.ProgressStage = "generating"
+				observation.ProgressCurrent = int(tokens)
+				observation.ProgressTotal = int(progress.maxTokens)
+				if progress.maxTokens > 0 {
+					observation.Progress = min(0.99, float64(tokens)/float64(progress.maxTokens))
+				}
+				if tokens == 0 {
+					// Reading the prompt: current/total are prompt tokens.
+					observation.ProgressStage = "reading prompt"
+					if total := progress.promptTotal.Load(); total > 0 {
+						observation.ProgressCurrent = int(progress.promptProcessed.Load())
+						observation.ProgressTotal = int(total)
+						observation.Progress = 0
+					}
+				}
+			}
+			return observation, nil
 		}
 		if runErr != nil {
 			// A cancelled live segment is resolved by the manager: a preemption
@@ -1754,7 +2068,7 @@ func (a *HTTPAdapter) Observe(ctx context.Context, req domain.WorkloadRequest, p
 			// client disconnect invokes Adapter.Cancel before releasing the
 			// lease.  Cleaning up here races that decision and can erase the
 			// original emitter before a queued victim is re-admitted.
-			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+			if backendParked(runErr) || errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 				return Observation{}, runErr
 			}
 			if releaseErr := a.releaseCheckpointBinding(ctx, h, target); releaseErr != nil {
@@ -1890,7 +2204,12 @@ func (a *HTTPAdapter) releaseCheckpointBindingMode(ctx context.Context, h *domai
 	a.checkpointMu.Lock()
 	resolver := a.checkpointResolver
 	execution, tracked := a.checkpointRuns[h.ExternalID]
+	_, simple := a.simpleRuns[h.ExternalID]
+	delete(a.simpleRuns, h.ExternalID)
 	a.checkpointMu.Unlock()
+	if simple && !tracked {
+		return nil
+	}
 	if resolver == nil {
 		// Ordinary live streams do not own a signed node slot.  A resumed or
 		// lease-aware stream does; silently treating a missing control channel as
@@ -2194,6 +2513,17 @@ func (a *HTTPAdapter) Resume(ctx context.Context, req domain.WorkloadRequest, pl
 	return nil, ErrUnsupported
 }
 
+// checkpointResumeFailure carries the physical cleanup result back to the
+// manager. A cancelled reuse proof is not itself evidence that the resumed
+// generation stopped; only the signed cleanup can establish that boundary.
+type checkpointResumeFailure struct {
+	err        error
+	cleanupErr error
+}
+
+func (e *checkpointResumeFailure) Error() string { return e.err.Error() }
+func (e *checkpointResumeFailure) Unwrap() error { return e.err }
+
 func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, checkpoint string, target Target, lease SlotLease, command CheckpointCommand) (*domain.ExecutionHandle, error) {
 	if a.kind != "llama" {
 		return nil, ErrUnsupported
@@ -2289,12 +2619,16 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 		}
 		return errors.Join(cleanupErrs...)
 	}
+	failResume := func(handle *domain.ExecutionHandle, assigned SlotLease, cause error) (*domain.ExecutionHandle, error) {
+		cleanupErr := cleanupResumed(handle, assigned)
+		return handle, &checkpointResumeFailure{err: errors.Join(cause, cleanupErr), cleanupErr: cleanupErr}
+	}
 	assignedLease := lease
 	if err := coordinator.RestoreWithRuntimeProof(ctx, command, lease, checkpoint, nodeRuntime, proof); err != nil {
 		if nodeRuntime.AssignedSlotID >= 0 {
 			assignedLease.SlotID = nodeRuntime.AssignedSlotID
 		}
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	if nodeRuntime.AssignedSlotID >= 0 {
 		assignedLease.SlotID = nodeRuntime.AssignedSlotID
@@ -2303,7 +2637,7 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	// Bind the signed continuation conversation first, then open the one client
 	// stream that owns delivery to the original emitter.
 	if err := nodeRuntime.Resume(ctx, assignedLease, partial); err != nil {
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	// PartialOutput.Prefix is the runtime's assistant-token prefix, while the
 	// live handle's output is the raw SSE already sent to the client.  Resume
@@ -2319,24 +2653,31 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	}
 	var body map[string]any
 	if err := json.Unmarshal(payloadSource, &body); err != nil {
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	body["stream"] = true
 	body["stream_options"] = map[string]any{"include_usage": true}
+	if a.kind == "llama" {
+		// llama.cpp then reports how far it has read a long prompt.
+		body["return_progress"] = true
+	}
 	body["id_slot"] = assignedLease.SlotID
 	body["cache_prompt"] = true
 	if len(partial.AssistantContent) > 0 {
 		// Tool-call continuations cannot safely be reconstructed from a raw
 		// assistant byte prefix; fail closed instead of duplicating a call.
 		if partial.UnsafeToolCall || bytes.Contains(partial.AssistantContent, []byte(`"tool_calls"`)) || bytes.Contains(partial.AssistantContent, []byte(`"function_call"`)) {
-			return nil, errors.Join(fmt.Errorf("checkpoint continuation contains unsupported tool-call content"), cleanupResumed(nil, assignedLease))
+			return failResume(nil, assignedLease, fmt.Errorf("checkpoint continuation contains unsupported tool-call content"))
 		}
 		messages, ok := body["messages"].([]any)
 		if !ok {
-			return nil, errors.Join(fmt.Errorf("checkpoint continuation requires a messages array"), cleanupResumed(nil, assignedLease))
+			return failResume(nil, assignedLease, fmt.Errorf("checkpoint continuation requires a messages array"))
 		}
 		body["messages"] = append(messages, map[string]any{"role": "assistant", "content": string(partial.AssistantContent)})
 		body["continue_final_message"] = true
+		// llama.cpp rejects a continuation beside its default
+		// add_generation_prompt=true.
+		body["add_generation_prompt"] = false
 	}
 	delete(body, "governor")
 	if a.kind == "openrouter" && target.Provider != "" {
@@ -2344,7 +2685,7 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	// Restore has completed through the signed node channel. The returned
 	// handle now belongs to a real continuation goroutine and is observable /
@@ -2360,9 +2701,9 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	if slotID < 0 {
 		slotID = lease.SlotID
 	}
-	h, err := a.startLiveStream(ctx, req, plan, target, payload, resumeEmit, stitchedPrefix, slotID, conversationID, &partial)
+	h, err := a.startLiveStreamMode(ctx, req, plan, target, payload, resumeEmit, stitchedPrefix, slotID, conversationID, &partial, true)
 	if err != nil {
-		return nil, errors.Join(err, cleanupResumed(nil, assignedLease))
+		return failResume(nil, assignedLease, err)
 	}
 	// Publish the immutable lease binding before the continuation command. The
 	// backend goroutine can emit immediately; publishing first closes the
@@ -2391,7 +2732,7 @@ func (a *HTTPAdapter) ResumeWithLease(ctx context.Context, req domain.WorkloadRe
 	// result so a later cancel cannot remain queued behind an unresolved
 	// `checkpoint_continue` command.
 	if err := nodeRuntime.ContinueControllerStream(context.WithoutCancel(ctx), assignedLease, conversationID, partial.AssistantContent); err != nil {
-		return nil, errors.Join(err, cleanupResumed(h, assignedLease))
+		return failResume(h, assignedLease, err)
 	}
 	// Wait briefly for usage from this exact resumed conversation. A missing
 	// or unrelated slot counter is a hard failure; cancel and release before
@@ -2415,15 +2756,18 @@ verifyReuse:
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	// Keep the live handle on failure even when cleanup succeeds. The manager
+	// still owns the workload transition and controller lease; dropping the
+	// handle makes an interrupted reuse proof look like an unconfirmed stop.
 	if reuseErr != nil || reused <= 0 {
 		if reuseErr == nil {
 			reuseErr = fmt.Errorf("resumed conversation did not report attributable KV reuse")
 		}
-		return nil, errors.Join(reuseErr, cleanupResumed(h, assignedLease))
+		return failResume(h, assignedLease, reuseErr)
 	}
 	if coordinator.Operations != nil {
 		if err := coordinator.FinalizeRestoreContinuation(ctx, command, assignedLease, checkpoint, partial, reused); err != nil {
-			return nil, errors.Join(err, cleanupResumed(h, assignedLease))
+			return failResume(h, assignedLease, err)
 		}
 	}
 	return h, nil
@@ -2604,13 +2948,27 @@ func (a *HTTPAdapter) stageComfyInputs(ctx context.Context, req domain.WorkloadR
 		}
 		var body bytes.Buffer
 		writer := multipart.NewWriter(&body)
-		part, err := writer.CreateFormFile("image", artifactID)
+		name, subfolder := comfyStagingLocation(req.Payload, artifact.ID, artifact.Name)
+		if inputPath := req.ComfyInputPaths[artifact.ID]; inputPath != "" {
+			inputPath = strings.ReplaceAll(inputPath, "\\", "/")
+			name, subfolder = path.Base(inputPath), path.Dir(inputPath)
+			if subfolder == "." {
+				subfolder = ""
+			}
+		}
+		part, err := writer.CreateFormFile("image", name)
 		if err == nil {
 			_, err = io.Copy(part, reader)
 		}
 		reader.Close()
 		if err == nil {
 			err = writer.WriteField("type", "input")
+		}
+		if err == nil {
+			err = writer.WriteField("subfolder", subfolder)
+		}
+		if err == nil {
+			err = writer.WriteField("overwrite", "true")
 		}
 		closeErr := writer.Close()
 		if err != nil {
@@ -2638,6 +2996,57 @@ func (a *HTTPAdapter) stageComfyInputs(ctx context.Context, req domain.WorkloadR
 		}
 	}
 	return nil
+}
+
+func comfyStagingLocation(payload json.RawMessage, artifactID, artifactName string) (string, string) {
+	name := artifactName
+	var envelope struct {
+		Prompt map[string]struct {
+			Class  string                     `json:"class_type"`
+			Inputs map[string]json.RawMessage `json:"inputs"`
+		} `json:"prompt"`
+		ManagedChunks []struct {
+			Prompt map[string]struct {
+				Class  string                     `json:"class_type"`
+				Inputs map[string]json.RawMessage `json:"inputs"`
+			} `json:"prompt"`
+		} `json:"managed_chunks"`
+	}
+	_ = json.Unmarshal(payload, &envelope)
+	graphs := []map[string]struct {
+		Class  string                     `json:"class_type"`
+		Inputs map[string]json.RawMessage `json:"inputs"`
+	}{envelope.Prompt}
+	for _, chunk := range envelope.ManagedChunks {
+		graphs = append(graphs, chunk.Prompt)
+	}
+	for _, graph := range graphs {
+		for _, node := range graph {
+			if !strings.HasPrefix(node.Class, "Load") {
+				continue
+			}
+			for _, key := range []string{"image", "video", "audio", "file"} {
+				var ref string
+				if json.Unmarshal(node.Inputs[key], &ref) != nil || (ref != artifactID && ref != artifactName && path.Base(ref) != artifactName) {
+					continue
+				}
+				if ref == artifactID {
+					name = artifactID
+				} else {
+					name = path.Base(ref)
+				}
+				subfolder := path.Dir(ref)
+				if subfolder == "." || ref == artifactID || ref == artifactName {
+					subfolder = ""
+				}
+				if subfolder == "" {
+					_ = json.Unmarshal(node.Inputs["subfolder"], &subfolder)
+				}
+				return name, strings.Trim(subfolder, "/")
+			}
+		}
+	}
+	return artifactID, ""
 }
 
 func (a *HTTPAdapter) collectComfyOutputs(ctx context.Context, req domain.WorkloadRequest, plan *domain.ExecutionPlan, raw json.RawMessage, target Target) (json.RawMessage, []string, error) {
@@ -2843,4 +3252,13 @@ func (a *MockAdapter) CollectOutputs(ctx context.Context, req domain.WorkloadReq
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append(json.RawMessage(nil), a.runs[h.ExternalID]...), nil, nil
+}
+
+func (a *HTTPAdapter) markSimpleRun(id string) {
+	a.checkpointMu.Lock()
+	if a.simpleRuns == nil {
+		a.simpleRuns = make(map[string]struct{})
+	}
+	a.simpleRuns[id] = struct{}{}
+	a.checkpointMu.Unlock()
 }

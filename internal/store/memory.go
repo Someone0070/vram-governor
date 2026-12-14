@@ -15,49 +15,71 @@ import (
 	"sync"
 	"time"
 
+	"vram-governor/internal/capability"
 	"vram-governor/internal/domain"
 )
 
 // MemoryStore is the concurrency-safe development implementation of the full
 // controller store. Production uses PostgresWorkloadStore.
 type MemoryStore struct {
-	mu       sync.RWMutex
-	nodes    map[string]*domain.Node
-	engines  map[string]*domain.EngineInstance       // by engine ID
-	profiles map[string][]*domain.PerformanceProfile // by node ID
+	cloudProviders     map[string]domain.CloudProvider
+	cloudSpend         map[string]domain.CloudSpend
+	plannerDecisions   map[string]PlannerDecision
+	plannerRuntime     *PlannerRuntime
+	plannerActions     map[string]PlannerAction
+	reporting          memoryReporting
+	traceFacts         map[string][]TraceReservation
+	instances          map[string]*domain.ModelInstance
+	instanceGeneration uint64
+	capabilityRecords  []capability.Record
+	mu                 sync.RWMutex
+	nodes              map[string]*domain.Node
+	engines            map[string]*domain.EngineInstance       // by engine ID
+	profiles           map[string][]*domain.PerformanceProfile // by node ID
 
-	jobs                  map[string]*domain.Job                            // by job ID
-	workItems             map[string]map[string]map[string]*domain.WorkItem // job -> item -> operation version
-	workloads             map[string]*domain.Workload
-	idempotency           map[string]string
-	leases                map[string]*domain.AcceleratorLease
-	leaseFences           map[string]int64
-	leaseCleanupIntents   map[string]*domain.AcceleratorLeaseCleanupIntent
-	promptMappings        map[string]*domain.PromptMapping
-	auditEvents           []*domain.AuditEvent
-	incidents             map[string]*domain.Incident
-	residencies           map[string]*domain.ModelResidency
-	transitions           map[string]*domain.ResidencyTransition
-	transitionKeys        map[string]string
-	notifications         map[string]*domain.NotificationDelivery
-	notificationKeys      map[string]string
-	nodeCommands          map[string]*domain.NodeCommand
-	nodeCommandKeys       map[string]string
-	budgets               map[string]*domain.BudgetReservation
-	transformApprovals    map[string]*domain.TransformationApproval
-	learningSamples       []*domain.SchedulerLearningSample
-	interferenceProfiles  map[string]*domain.InterferenceProfile
-	transitionPlans       map[string]*domain.TransitionPlan
-	targetPolicyOverrides map[string]*domain.TargetPolicyOverride
-	browserSessions       map[string]*domain.BrowserSession
-	nodeEnrollments       map[string]*domain.NodeEnrollment
-	runtimeProfiles       map[string]*domain.RuntimeProfile
-	workingSets           map[string]*domain.WorkingSet
-	modelCapacities       map[string]*ModelCapacity
-	llmCheckpointOps      map[string]*LLMCheckpointOperation
-	llmCheckpointKeys     map[string]string
-	llmDisplacementOps    map[string]*LLMDisplacementOperation
-	llmDisplacementKeys   map[string]string
+	jobs                       map[string]*domain.Job                            // by job ID
+	workItems                  map[string]map[string]map[string]*domain.WorkItem // job -> item -> operation version
+	workloads                  map[string]*domain.Workload
+	idempotency                map[string]string
+	leases                     map[string]*domain.AcceleratorLease
+	leaseFences                map[string]int64
+	leaseCleanupIntents        map[string]*domain.AcceleratorLeaseCleanupIntent
+	promptMappings             map[string]*domain.PromptMapping
+	auditEvents                []*domain.AuditEvent
+	incidents                  map[string]*domain.Incident
+	residencies                map[string]*domain.ModelResidency
+	transitions                map[string]*domain.ResidencyTransition
+	transitionKeys             map[string]string
+	notifications              map[string]*domain.NotificationDelivery
+	notificationKeys           map[string]string
+	nodeCommands               map[string]*domain.NodeCommand
+	nodeCommandKeys            map[string]string
+	budgets                    map[string]*domain.BudgetReservation
+	transformApprovals         map[string]*domain.TransformationApproval
+	learningSamples            []*domain.SchedulerLearningSample
+	interferenceProfiles       map[string]*domain.InterferenceProfile
+	transitionPlans            map[string]*domain.TransitionPlan
+	targetPolicyOverrides      map[string]*domain.TargetPolicyOverride
+	browserSessions            map[string]*domain.BrowserSession
+	nodeEnrollments            map[string]*domain.NodeEnrollment
+	nodeJoinCodes              map[string]*NodeJoinCode
+	nodeJoinFailures           map[string]int
+	nodeJoinLocks              map[string]time.Time
+	nodeTunnelRanges           map[string]NodeRuntimeTunnelRange
+	nodeSetupPlans             map[string]*NodeSetupPlan
+	runtimeProfiles            map[string]*domain.RuntimeProfile
+	workingSets                map[string]*domain.WorkingSet
+	modelCapacities            map[string]*ModelCapacity
+	llmCheckpointOps           map[string]*LLMCheckpointOperation
+	llmCheckpointKeys          map[string]string
+	llmDisplacementOps         map[string]*LLMDisplacementOperation
+	llmDisplacementKeys        map[string]string
+	acceleratorReservations    map[string]*AcceleratorReservation
+	acceleratorReservationKeys map[string]*AcceleratorReservation
+	clientPauses               map[string]ClientPause
+	clientPauseKeys            map[string]string
+	acceleratorModels          map[string]*AcceleratorModels
+	acceleratorModelKeys       map[string]*AcceleratorModels
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -79,20 +101,31 @@ func NewMemoryStore() *MemoryStore {
 		transitionKeys:      make(map[string]string),
 		notifications:       make(map[string]*domain.NotificationDelivery), notificationKeys: make(map[string]string),
 		nodeCommands: make(map[string]*domain.NodeCommand), nodeCommandKeys: make(map[string]string),
-		budgets:               make(map[string]*domain.BudgetReservation),
-		transformApprovals:    make(map[string]*domain.TransformationApproval),
-		interferenceProfiles:  make(map[string]*domain.InterferenceProfile),
-		transitionPlans:       make(map[string]*domain.TransitionPlan),
-		targetPolicyOverrides: make(map[string]*domain.TargetPolicyOverride),
-		browserSessions:       make(map[string]*domain.BrowserSession),
-		nodeEnrollments:       make(map[string]*domain.NodeEnrollment),
-		runtimeProfiles:       make(map[string]*domain.RuntimeProfile),
-		workingSets:           make(map[string]*domain.WorkingSet),
-		modelCapacities:       make(map[string]*ModelCapacity),
-		llmCheckpointOps:      make(map[string]*LLMCheckpointOperation),
-		llmCheckpointKeys:     make(map[string]string),
-		llmDisplacementOps:    make(map[string]*LLMDisplacementOperation),
-		llmDisplacementKeys:   make(map[string]string),
+		budgets:                    make(map[string]*domain.BudgetReservation),
+		transformApprovals:         make(map[string]*domain.TransformationApproval),
+		interferenceProfiles:       make(map[string]*domain.InterferenceProfile),
+		transitionPlans:            make(map[string]*domain.TransitionPlan),
+		targetPolicyOverrides:      make(map[string]*domain.TargetPolicyOverride),
+		browserSessions:            make(map[string]*domain.BrowserSession),
+		nodeEnrollments:            make(map[string]*domain.NodeEnrollment),
+		nodeJoinCodes:              make(map[string]*NodeJoinCode),
+		nodeJoinFailures:           make(map[string]int),
+		nodeJoinLocks:              make(map[string]time.Time),
+		nodeTunnelRanges:           make(map[string]NodeRuntimeTunnelRange),
+		nodeSetupPlans:             make(map[string]*NodeSetupPlan),
+		runtimeProfiles:            make(map[string]*domain.RuntimeProfile),
+		workingSets:                make(map[string]*domain.WorkingSet),
+		modelCapacities:            make(map[string]*ModelCapacity),
+		llmCheckpointOps:           make(map[string]*LLMCheckpointOperation),
+		llmCheckpointKeys:          make(map[string]string),
+		llmDisplacementOps:         make(map[string]*LLMDisplacementOperation),
+		llmDisplacementKeys:        make(map[string]string),
+		acceleratorReservations:    make(map[string]*AcceleratorReservation),
+		acceleratorReservationKeys: make(map[string]*AcceleratorReservation),
+		clientPauses:               make(map[string]ClientPause),
+		clientPauseKeys:            make(map[string]string),
+		acceleratorModels:          make(map[string]*AcceleratorModels),
+		acceleratorModelKeys:       make(map[string]*AcceleratorModels),
 	}
 }
 
@@ -513,6 +546,10 @@ func (m *MemoryStore) DeleteBrowserSession(_ context.Context, idHash string) err
 
 func cloneNode(n *domain.Node) *domain.Node {
 	cp := *n
+	if n.Observed.AIMode != nil {
+		aiMode := *n.Observed.AIMode
+		cp.Observed.AIMode = &aiMode
+	}
 	cp.Observed.System.NetworkAddresses = append([]string(nil), n.Observed.System.NetworkAddresses...)
 	cp.Observed.AgentLogs = append([]domain.LogEntry(nil), n.Observed.AgentLogs...)
 	for index := range cp.Observed.AgentLogs {
@@ -773,10 +810,22 @@ func (m *MemoryStore) ListWorkItemsForJob(ctx context.Context, jobID string) ([]
 
 func cloneWorkload(w *domain.Workload) *domain.Workload {
 	cp := *w
+	cp.StreamOutput = append([]byte(nil), w.StreamOutput...)
+	if w.HeldUntil != nil {
+		t := *w.HeldUntil
+		cp.HeldUntil = &t
+	}
+	if w.ResumeDelivered != nil {
+		cp.ResumeDelivered = &domain.EdgeDelivered{}
+		for _, event := range w.ResumeDelivered.Events {
+			cp.ResumeDelivered.Events = append(cp.ResumeDelivered.Events, append(json.RawMessage(nil), event...))
+		}
+	}
 	if w.StartedAt != nil {
 		startedAt := *w.StartedAt
 		cp.StartedAt = &startedAt
 	}
+	cp.Request.EdgeRequestIDs = append([]string(nil), w.Request.EdgeRequestIDs...)
 	cp.Request.Payload = append(json.RawMessage(nil), w.Request.Payload...)
 	cp.Request.ArtifactRefs = append([]string(nil), w.Request.ArtifactRefs...)
 	cp.Request.CapabilityRequirements.Features = append([]string(nil), w.Request.CapabilityRequirements.Features...)
@@ -828,6 +877,7 @@ func (m *MemoryStore) CreateWorkload(ctx context.Context, w *domain.Workload) (*
 	if existing, ok := m.workloads[w.Request.ID]; ok {
 		return cloneWorkload(existing), false, nil
 	}
+	m.indexTraceWorkloadLocked(m.workloads[w.Request.ID], cloneWorkload(w))
 	m.workloads[w.Request.ID] = cloneWorkload(w)
 	return cloneWorkload(w), true, nil
 }
@@ -850,6 +900,7 @@ func (m *MemoryStore) UpdateWorkload(ctx context.Context, w *domain.Workload) (*
 	}
 	updated := cloneWorkload(w)
 	updated.Revision = current.Revision + 1
+	m.indexTraceWorkloadLocked(m.workloads[w.Request.ID], updated)
 	m.workloads[w.Request.ID] = updated
 	return cloneWorkload(updated), nil
 }
@@ -869,6 +920,7 @@ func (m *MemoryStore) CompareAndSwapWorkload(ctx context.Context, w *domain.Work
 	}
 	updated := cloneWorkload(w)
 	updated.Revision = current.Revision + 1
+	m.indexTraceWorkloadLocked(m.workloads[w.Request.ID], updated)
 	m.workloads[w.Request.ID] = updated
 	return cloneWorkload(updated), nil
 }
@@ -1306,7 +1358,9 @@ func (m *MemoryStore) ListModelResidencies(ctx context.Context) ([]*domain.Model
 
 func (m *MemoryStore) CreateResidencyTransition(ctx context.Context, transition *domain.ResidencyTransition) (*domain.ResidencyTransition, bool, error) {
 	if err := validateResidencyTransitionStoredOrigin(transition); err != nil || residencyTransitionHasLeaseOrigin(transition) {
-		if err != nil { return nil, false, err }
+		if err != nil {
+			return nil, false, err
+		}
 		return nil, false, fmt.Errorf("%w: CreateResidencyTransition cannot issue or accept lease-origin provenance", ErrResidencyTransitionConflict)
 	}
 	m.mu.Lock()
@@ -1325,6 +1379,7 @@ func (m *MemoryStore) CreateResidencyTransition(ctx context.Context, transition 
 		return cloneTransition(existing), false, nil
 	}
 	stored := cloneTransition(transition)
+	m.indexTraceLoadLocked(m.transitions[transition.ID], stored)
 	m.transitions[transition.ID] = stored
 	m.transitionKeys[transition.IdempotencyKey] = transition.ID
 	return cloneTransition(stored), true, nil
@@ -1332,7 +1387,9 @@ func (m *MemoryStore) CreateResidencyTransition(ctx context.Context, transition 
 
 func (m *MemoryStore) AllocateResidencyTransition(ctx context.Context, transition *domain.ResidencyTransition) (*domain.ResidencyTransition, bool, error) {
 	if err := validateResidencyTransitionStoredOrigin(transition); err != nil || residencyTransitionHasLeaseOrigin(transition) {
-		if err != nil { return nil, false, err }
+		if err != nil {
+			return nil, false, err
+		}
 		return nil, false, fmt.Errorf("%w: unleased allocation cannot issue or accept lease-origin provenance", ErrResidencyTransitionConflict)
 	}
 	m.mu.Lock()
@@ -1366,6 +1423,7 @@ func (m *MemoryStore) AllocateResidencyTransition(ctx context.Context, transitio
 	if allocated.FencingToken <= highwater {
 		allocated.FencingToken = highwater + 1
 	}
+	m.indexTraceLoadLocked(m.transitions[allocated.ID], allocated)
 	m.transitions[allocated.ID] = allocated
 	m.transitionKeys[allocated.IdempotencyKey] = allocated.ID
 	return cloneTransition(allocated), true, nil
@@ -1373,12 +1431,16 @@ func (m *MemoryStore) AllocateResidencyTransition(ctx context.Context, transitio
 
 func (m *MemoryStore) AllocateResidencyTransitionWithLease(ctx context.Context, transition *domain.ResidencyTransition, lease *domain.AcceleratorLease) (*domain.ResidencyTransition, bool, error) {
 	resource, err := validateResidencyTransitionLeaseOriginRequest(transition, lease)
-	if err != nil { return nil, false, err }
+	if err != nil {
+		return nil, false, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
 	currentLease := m.leases[resource]
-	if err := validateCurrentResidencyLeaseOrigin(currentLease, lease, now); err != nil { return nil, false, err }
+	if err := validateCurrentResidencyLeaseOrigin(currentLease, lease, now); err != nil {
+		return nil, false, err
+	}
 	byKeyID := m.transitionKeys[transition.IdempotencyKey]
 	byID := m.transitions[transition.ID]
 	if byKeyID != "" {
@@ -1386,39 +1448,60 @@ func (m *MemoryStore) AllocateResidencyTransitionWithLease(ctx context.Context, 
 		if byKey == nil || (byID != nil && byID.ID != byKey.ID) {
 			return nil, false, fmt.Errorf("%w: transition id and idempotency key identify different rows", ErrResidencyTransitionConflict)
 		}
-		if err := verifyResidencyTransitionLeaseReplay(byKey, transition, lease); err != nil { return nil, false, err }
+		if err := verifyResidencyTransitionLeaseReplay(byKey, transition, lease); err != nil {
+			return nil, false, err
+		}
 		return cloneTransition(byKey), false, nil
 	}
 	if byID != nil {
-		if err := verifyResidencyTransitionLeaseReplay(byID, transition, lease); err != nil { return nil, false, err }
+		if err := verifyResidencyTransitionLeaseReplay(byID, transition, lease); err != nil {
+			return nil, false, err
+		}
 		return cloneTransition(byID), false, nil
 	}
 	allocated := cloneTransition(transition)
-	if allocated.Revision == 0 { allocated.Revision = 1 }
+	if allocated.Revision == 0 {
+		allocated.Revision = 1
+	}
 	var highwater int64
 	for _, row := range m.transitions {
-		if row.TargetID == allocated.TargetID && row.Model == allocated.Model && row.FencingToken > highwater { highwater = row.FencingToken }
+		if row.TargetID == allocated.TargetID && row.Model == allocated.Model && row.FencingToken > highwater {
+			highwater = row.FencingToken
+		}
 	}
-	if highwater == math.MaxInt64 { return nil, false, fmt.Errorf("%w: residency transition model fence exhausted", ErrResidencyTransitionConflict) }
-	if allocated.FencingToken <= highwater { allocated.FencingToken = highwater + 1 }
+	if highwater == math.MaxInt64 {
+		return nil, false, fmt.Errorf("%w: residency transition model fence exhausted", ErrResidencyTransitionConflict)
+	}
+	if allocated.FencingToken <= highwater {
+		allocated.FencingToken = highwater + 1
+	}
 	allocated.LeaseOriginAcceleratorID = resource
 	allocated.LeaseOriginWorkloadID = lease.WorkloadID
 	allocated.LeaseOriginFencingToken = lease.FencingToken
 	allocated.LeaseOriginAllocated = true
+	m.indexTraceLoadLocked(m.transitions[allocated.ID], allocated)
 	m.transitions[allocated.ID] = allocated
 	m.transitionKeys[allocated.IdempotencyKey] = allocated.ID
 	return cloneTransition(allocated), true, nil
 }
 
 func (m *MemoryStore) GetResidencyTransitionByIdempotencyForLease(ctx context.Context, idempotencyKey string, lease *domain.AcceleratorLease) (*domain.ResidencyTransition, error) {
-	if idempotencyKey == "" || lease == nil || lease.AcceleratorID == "" { return nil, ErrNotFound }
+	if idempotencyKey == "" || lease == nil || lease.AcceleratorID == "" {
+		return nil, ErrNotFound
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := validateCurrentResidencyLeaseOrigin(m.leases[lease.AcceleratorID], lease, time.Now().UTC()); err != nil { return nil, err }
+	if err := validateCurrentResidencyLeaseOrigin(m.leases[lease.AcceleratorID], lease, time.Now().UTC()); err != nil {
+		return nil, err
+	}
 	id := m.transitionKeys[idempotencyKey]
-	if id == "" { return nil, ErrNotFound }
+	if id == "" {
+		return nil, ErrNotFound
+	}
 	transition := m.transitions[id]
-	if transition == nil { return nil, ErrNotFound }
+	if transition == nil {
+		return nil, ErrNotFound
+	}
 	if transition.LeaseOriginAcceleratorID != lease.AcceleratorID || transition.LeaseOriginWorkloadID != lease.WorkloadID ||
 		transition.LeaseOriginFencingToken != lease.FencingToken || !transition.LeaseOriginAllocated || transition.FencingToken < lease.FencingToken {
 		return nil, fmt.Errorf("%w: transition replay has no exact allocated lease origin", ErrResidencyTransitionConflict)
@@ -1433,8 +1516,12 @@ func (m *MemoryStore) CompareAndSwapResidencyTransition(ctx context.Context, tra
 	if current == nil {
 		return nil, ErrNotFound
 	}
-	if err := validateResidencyTransitionStoredOrigin(current); err != nil { return nil, err }
-	if err := validateResidencyTransitionStoredOrigin(transition); err != nil { return nil, err }
+	if err := validateResidencyTransitionStoredOrigin(current); err != nil {
+		return nil, err
+	}
+	if err := validateResidencyTransitionStoredOrigin(transition); err != nil {
+		return nil, err
+	}
 	if current.Revision != expectedRevision || current.Status != expectedStatus || current.FencingToken != expectedFence {
 		return nil, ErrResidencyTransitionConflict
 	}
@@ -1443,6 +1530,7 @@ func (m *MemoryStore) CompareAndSwapResidencyTransition(ctx context.Context, tra
 	}
 	updated := cloneTransition(transition)
 	updated.Revision = expectedRevision + 1
+	m.indexTraceLoadLocked(m.transitions[updated.ID], updated)
 	m.transitions[updated.ID] = updated
 	return cloneTransition(updated), nil
 }
@@ -1454,8 +1542,12 @@ func (m *MemoryStore) UpdateResidencyTransition(ctx context.Context, transition 
 	if current == nil {
 		return nil, ErrNotFound
 	}
-	if err := validateResidencyTransitionStoredOrigin(current); err != nil { return nil, err }
-	if err := validateResidencyTransitionStoredOrigin(transition); err != nil { return nil, err }
+	if err := validateResidencyTransitionStoredOrigin(current); err != nil {
+		return nil, err
+	}
+	if err := validateResidencyTransitionStoredOrigin(transition); err != nil {
+		return nil, err
+	}
 	if !sameResidencyTransitionLeaseOrigin(current, transition) {
 		return nil, fmt.Errorf("%w: UpdateResidencyTransition cannot change lease-origin provenance", ErrResidencyTransitionConflict)
 	}
@@ -1465,6 +1557,7 @@ func (m *MemoryStore) UpdateResidencyTransition(ctx context.Context, transition 
 		}
 	}
 	stored := cloneTransition(transition)
+	m.indexTraceLoadLocked(m.transitions[transition.ID], stored)
 	m.transitions[transition.ID] = stored
 	return cloneTransition(stored), nil
 }
@@ -1521,16 +1614,20 @@ func (m *MemoryStore) ListActiveResidencyTransitions(ctx context.Context, target
 func (m *MemoryStore) ListResidencyTransitions(ctx context.Context, limit int) ([]*domain.ResidencyTransition, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	all := limit < 0
-	if limit <= 0 || limit > 1000 {
+	if limit <= 0 || limit > ControllerHistoryLimit {
 		limit = 100
 	}
 	out := make([]*domain.ResidencyTransition, 0, len(m.transitions))
 	for _, transition := range m.transitions {
 		out = append(out, cloneTransition(transition))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
-	if !all && len(out) > limit {
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil
@@ -1757,6 +1854,12 @@ func (m *MemoryStore) ListNodeCommandRecovery(ctx context.Context, nodeID, recon
 		if reconcilesCommandID != "" && command.ReconcilesCommandID != reconcilesCommandID {
 			continue
 		}
+		if reconcilesCommandID == "" && !unsettledCommand(command) {
+			parent := m.nodeCommands[command.ReconcilesCommandID]
+			if parent == nil || !unsettledCommand(parent) {
+				continue
+			}
+		}
 		out = append(out, cloneNodeCommand(command))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
@@ -1776,7 +1879,7 @@ func (m *MemoryStore) GetNodeCommand(ctx context.Context, id string) (*domain.No
 func (m *MemoryStore) ListNodeCommands(ctx context.Context, nodeID string, limit int) ([]*domain.NodeCommand, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if limit <= 0 || limit > 1000 {
+	if limit <= 0 || limit > ControllerHistoryLimit {
 		limit = 100
 	}
 	var out []*domain.NodeCommand
@@ -1785,7 +1888,12 @@ func (m *MemoryStore) ListNodeCommands(ctx context.Context, nodeID string, limit
 			out = append(out, cloneNodeCommand(command))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
 	if len(out) > limit {
 		out = out[:limit]
 	}
@@ -1887,6 +1995,7 @@ func (m *MemoryStore) ReserveAndLinkBudgetClaim(ctx context.Context, principalID
 		updated.BudgetReservationCurrency = existing.Currency
 		updated.Revision++
 		updated.UpdatedAt = time.Now().UTC()
+		m.indexTraceWorkloadLocked(m.workloads[workloadID], updated)
 		m.workloads[workloadID] = updated
 		return cloneBudget(existing), cloneWorkload(updated), true, false, nil
 	}
@@ -1922,6 +2031,7 @@ func (m *MemoryStore) ReserveAndLinkBudgetClaim(ctx context.Context, principalID
 	updated.Revision++
 	updated.UpdatedAt = now
 	m.budgets[workloadID] = reservation
+	m.indexTraceWorkloadLocked(m.workloads[workloadID], updated)
 	m.workloads[workloadID] = updated
 	return cloneBudget(reservation), cloneWorkload(updated), true, true, nil
 }
@@ -2206,4 +2316,129 @@ func (m *MemoryStore) ListIncidents(ctx context.Context, ownerID string) ([]*dom
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out, nil
+}
+
+func budgetIntentWorkload(w *domain.Workload) bool {
+	return w.BudgetCleanupToken != "" || w.BudgetSettlementPending
+}
+
+func controllerWorkload(w *domain.Workload) bool {
+	return w.Status == domain.WorkloadQueued || w.Status == domain.WorkloadWaiting || w.Status == domain.WorkloadPendingApproval || w.Status == domain.WorkloadRunning || budgetIntentWorkload(w)
+}
+
+func (m *MemoryStore) ListControllerWorkloads(ctx context.Context) ([]*domain.Workload, error) {
+	return m.listFilteredWorkloads(ctx, controllerWorkload)
+}
+
+func (m *MemoryStore) ListBudgetIntentWorkloads(ctx context.Context) ([]*domain.Workload, error) {
+	return m.listFilteredWorkloads(ctx, budgetIntentWorkload)
+}
+
+func (m *MemoryStore) listFilteredWorkloads(ctx context.Context, include func(*domain.Workload) bool) ([]*domain.Workload, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []*domain.Workload
+	for _, row := range m.workloads {
+		if include(row) {
+			out = append(out, cloneWorkload(row))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) ListRecoverableResidencyTransitions(ctx context.Context, targetID string) ([]*domain.ResidencyTransition, error) {
+	return m.listFilteredTransitions(ctx, func(row *domain.ResidencyTransition) bool {
+		return (targetID == "" || row.TargetID == targetID) && (row.Status == domain.ResidencyTransitionPlanned || row.Status == domain.ResidencyTransitionRunning || (row.Status == domain.ResidencyTransitionSucceeded && row.ProjectionRepairPending))
+	})
+}
+
+func (m *MemoryStore) ListTargetResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var rows []*domain.ResidencyTransition
+	for _, t := range m.transitions {
+		if t.TargetID == targetID && (model == "" || t.Model == model) {
+			rows = append(rows, t)
+		}
+	}
+	keep := targetTransitionWindow(rows)
+	var out []*domain.ResidencyTransition
+	for _, t := range rows {
+		if keep[t.ID] {
+			out = append(out, cloneTransition(t))
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) listFilteredTransitions(ctx context.Context, include func(*domain.ResidencyTransition) bool) ([]*domain.ResidencyTransition, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []*domain.ResidencyTransition
+	for _, row := range m.transitions {
+		if include(row) {
+			out = append(out, cloneTransition(row))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) ListRecentWorkloads(ctx context.Context, since time.Time) ([]*domain.Workload, error) {
+	return m.listFilteredWorkloads(ctx, func(row *domain.Workload) bool { return !row.UpdatedAt.Before(since) })
+}
+
+func (m *MemoryStore) ListWorkloadHistory(ctx context.Context, filter WorkloadHistoryFilter) ([]*domain.Workload, error) {
+	rows, err := m.listFilteredWorkloads(ctx, func(row *domain.Workload) bool {
+		if row.Plan == nil {
+			return false
+		}
+		if filter.PlacementKey != "" {
+			return row.Request.OwnerID == filter.OwnerID && row.Request.Adapter == filter.Adapter && row.Request.PlacementKey == filter.PlacementKey
+		}
+		if filter.AffinityKey != "" {
+			return row.Request.OwnerID == filter.OwnerID && row.Request.AffinityKey == filter.AffinityKey && row.Status == domain.WorkloadSucceeded
+		}
+		return row.Status == domain.WorkloadSucceeded && row.Request.WorkloadType == filter.WorkloadType && row.FinishedAt != nil && (row.StartedAt != nil || row.Execution != nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if filter.PlacementKey != "" {
+		if len(rows) > 2 {
+			rows = rows[len(rows)-2:]
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].CreatedAt.After(rows[j].CreatedAt) })
+	}
+	if filter.AffinityKey != "" {
+		latest := make(map[string]*domain.Workload)
+		for _, row := range rows {
+			latest[row.Plan.TargetID] = row
+		}
+		rows = nil
+		for _, row := range latest {
+			rows = append(rows, row)
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].Plan.TargetID < rows[j].Plan.TargetID })
+	}
+	if filter.PlacementKey == "" && filter.AffinityKey == "" {
+		for i, row := range rows {
+			execution := &domain.ExecutionHandle{}
+			if row.Execution != nil {
+				execution.StartedAt = row.Execution.StartedAt
+			}
+			rows[i] = &domain.Workload{Request: domain.WorkloadRequest{ID: row.Request.ID, WorkloadType: row.Request.WorkloadType}, Status: row.Status, Plan: &domain.ExecutionPlan{TargetID: row.Plan.TargetID}, Execution: execution, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt}
+		}
+	}
+	return rows, nil
 }

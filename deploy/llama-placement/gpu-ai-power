@@ -1,0 +1,15 @@
+#!/usr/bin/python3
+"""gpu-ai-power <uuid>: full power for AI work on one card, run after its miner
+stops (filler FILLER_ON_STOP). Sets the power limit to the card's maximum and
+leaves clocks at driver defaults (the filler already reset locks). Owner,
+2026-11-19: no power limit for AI work, cards run full bore."""
+import sys
+import pynvml as n
+n.nvmlInit()
+try:
+    h = n.nvmlDeviceGetHandleByUUID(sys.argv[1])
+    lo, hi = n.nvmlDeviceGetPowerManagementLimitConstraints(h)
+    n.nvmlDeviceSetPowerManagementLimit(h, hi)
+    print(f"{sys.argv[1]}: AI power limit {hi // 1000} W")
+finally:
+    n.nvmlShutdown()

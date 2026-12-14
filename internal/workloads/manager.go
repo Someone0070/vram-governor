@@ -19,27 +19,84 @@ import (
 	"time"
 
 	"vram-governor/internal/artifacts"
+	"vram-governor/internal/capability"
+	"vram-governor/internal/cloudproviders"
 	"vram-governor/internal/domain"
 	"vram-governor/internal/store"
 )
 
 type Manager struct {
-	log      *slog.Logger
-	store    store.WorkloadStore
-	nodes    store.NodeStore
-	leaseTTL time.Duration
+	cloudProviders              *cloudproviders.Service
+	cloudApplyMu                sync.Mutex
+	cloudLimits                 cloudConcurrencyState
+	llmScheduler                string
+	simpleLLM                   simpleLLMState
+	dispatchActorConfig         DispatchActorConfig
+	dispatchActorRoutes         map[string]struct{}
+	dispatchActors              map[string]*acceleratorDispatcher
+	dispatchSwitchCommitted     map[string]uint64
+	dispatchJobRoutes           map[string]string
+	dispatchSwitchLoadCosts     map[string]float64
+	dispatchRouteQuarantines    map[string]dispatchRouteQuarantine
+	dispatchNow                 func() time.Time
+	progress                    progressWatch
+	promptCache                 promptCacheState
+	planner                     plannerControl
+	ramHistory                  ramHistoryCache
+	instances                   instanceControlState
+	probes                      probeControlState
+	inference                   inferenceState
+	draining                    atomic.Bool
+	drainMu                     sync.RWMutex // serializes drain with terminal and retention writes
+	liveProgress                liveProgressTable
+	slowWatch                   slowWatchdog
+	routeStallWatch             routeStallWatchdog
+	asyncRuns                   sync.Map // workload id -> asyncRunRef of its backend run
+	commandBlocks               sync.Map // node id -> immutable command availability
+	runtimeRecoveries           sync.Map // target id -> runtimeRecovery; measured successful probe history
+	runtimeFailures             sync.Map // target id -> *runtimeFailure; cleared by a successful probe
+	calibrationHolds            sync.Map // node id -> calibration token
+	streamClients               sync.Map // workload id -> *streamClient waiting for attachment
+	parkWatch                   parkWatch
+	parkHolds                   map[string]parkHold // target id -> last pause; guarded by placementMu
+	log                         *slog.Logger
+	store                       store.WorkloadStore
+	acceleratorReservations     map[string]store.AcceleratorReservation
+	acceleratorModels           map[string]map[string]bool // accelerator -> models it may serve; absent = any
+	inferenceSweeping           atomic.Bool
+	reservationStateUnavailable bool
+	nodes                       store.NodeStore
+	leaseTTL                    time.Duration
+	startedAt                   time.Time
 
-	mu       sync.RWMutex
-	adapters map[string]Adapter
-	targets  map[string]Target
+	mu               sync.RWMutex
+	adapters         map[string]Adapter
+	targets          map[string]Target
+	simpleLLMReqs    simpleLLMRequirementsCache
+	stillQueued      atomic.Pointer[queuedSet]
+	simpleLLMOrder   atomic.Pointer[map[string]int]
+	pausedPrincipals atomic.Pointer[map[string]bool]
+	clientSeenMu     sync.Mutex
+	clientSeen       map[string]clientSeen
+	clientSeenAt     time.Time
+	clientJobs       []clientJob
+	clientJobsAt     time.Time
+	clientFinished   map[string][]clientFinishedJob
+	clientPauses     atomic.Pointer[map[string]store.ClientPause]
+	clientPauseMu    sync.RWMutex // serializes pause changes with the final admission CAS
 	// retiredTargets retains immutable cleanup metadata after an authoritative
 	// node refresh removes a route. Retired targets are never returned by
 	// selection or targetByID, even while their old reservation is unwinding.
-	retiredTargets    map[string]Target
-	targetGenerations map[string]uint64
-	cancels           map[string]context.CancelFunc
-	cancelling        map[string]struct{}
-	pendingStreams    map[string]*pendingStream
+	retiredTargets map[string]Target
+	// nodeTargetAdvertisements records nodes whose authoritative target list
+	// has arrived since this manager started. It prevents startup from treating
+	// an unregistered target as retired before its node has reconnected.
+	nodeTargetAdvertisements map[string]struct{}
+	runtimeRouteMaintenance  map[string]map[string]bool
+	targetGenerations        map[string]uint64
+	cancels                  map[string]context.CancelFunc
+	cancelling               map[string]struct{}
+	pendingStreams           map[string]*pendingStream
 	// streamSessions outlive one backend segment.  An interactive HTTP/SSE
 	// request owns the session until the client disconnects or the workload
 	// reaches a terminal state; checkpoint preemption only replaces the
@@ -55,6 +112,12 @@ type Manager struct {
 	targetActive                   map[string]int
 	targetLeases                   map[string]*domain.AcceleratorLease
 	activePlacements               map[string]activePlacement
+	leaseReleaseInFlight           map[string]int
+	admissionEFT                   atomic.Pointer[admissionEFTSnapshot]
+	poolRuntime                    map[string]poolRuntimeUsage
+	poolProgress                   map[string]placementProgressSample
+	residencyRecoveryTargets       map[string]Target
+	targetCapacityReleasedAt       map[string]time.Time
 	targetReleasedAt               map[string]time.Time
 	targetAdvertisedAt             map[string]time.Time
 	reservations                   map[string]*targetReservation
@@ -131,7 +194,36 @@ type Manager struct {
 	passWaiters     map[string]int
 	companions      companionLeases
 	speeds          learnedSpeeds
+	traceLog        traceWriter
+	capabilityLog   capabilityWriter
 	acceleratorVRAM map[string]int64 // last telemetry VRAM per GPU (guarded by mu)
+	// Telemetry capacity updates waiting for the background worker.
+	capacityMu      sync.Mutex
+	capacityPending map[string]int64
+	capacityWorker  bool
+}
+
+// SetDispatchActorV1 sets the route allowlist for the opt-in dispatcher. Actor
+// instances are created only for matching targets after target registration.
+func (m *Manager) SetDispatchActorV1(config DispatchActorConfig) {
+	config = config.normalized()
+	routes := make(map[string]struct{}, len(config.Routes))
+	for _, route := range config.Routes {
+		if route != "" {
+			routes[route] = struct{}{}
+		}
+	}
+	m.mu.Lock()
+	m.dispatchActorConfig = config
+	m.dispatchActorRoutes = routes
+	targets := make([]Target, 0, len(m.targets))
+	for _, target := range m.targets {
+		targets = append(targets, target)
+	}
+	m.mu.Unlock()
+	for _, target := range targets {
+		m.ensureDispatchActor(target)
+	}
 }
 
 // pendingResidencyObservation is versioned by target registration. A slower
@@ -249,11 +341,12 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 	if leaseTTL <= 0 {
 		leaseTTL = 30 * time.Second
 	}
-	return &Manager{
-		log: log, store: backing, leaseTTL: leaseTTL,
-		adapters: make(map[string]Adapter), targets: make(map[string]Target), retiredTargets: make(map[string]Target), targetGenerations: make(map[string]uint64),
+	m := &Manager{
+		planner: plannerControl{kick: make(chan struct{}, 1)},
+		log:     log, store: backing, leaseTTL: leaseTTL, startedAt: time.Now().UTC(),
+		adapters: make(map[string]Adapter), targets: make(map[string]Target), retiredTargets: make(map[string]Target), nodeTargetAdvertisements: make(map[string]struct{}), runtimeRouteMaintenance: make(map[string]map[string]bool), targetGenerations: make(map[string]uint64),
 		cancels: make(map[string]context.CancelFunc), cancelling: make(map[string]struct{}), pendingStreams: make(map[string]*pendingStream), streamSessions: make(map[string]*streamSession), subscribers: make(map[chan domain.AuditEvent]struct{}),
-		kick: make(chan struct{}, 1), targetActive: make(map[string]int), targetLeases: make(map[string]*domain.AcceleratorLease), activePlacements: make(map[string]activePlacement), targetReleasedAt: make(map[string]time.Time), targetAdvertisedAt: make(map[string]time.Time), reservations: make(map[string]*targetReservation),
+		kick: make(chan struct{}, 1), targetActive: make(map[string]int), targetLeases: make(map[string]*domain.AcceleratorLease), activePlacements: make(map[string]activePlacement), leaseReleaseInFlight: make(map[string]int), targetReleasedAt: make(map[string]time.Time), targetAdvertisedAt: make(map[string]time.Time), reservations: make(map[string]*targetReservation),
 		powerProfileInFlight:     make(map[string]chan struct{}),
 		managedGPUPerformance:    make(map[string]struct{}),
 		pendingGPUIdleReconcile:  make(map[string]bool),
@@ -262,6 +355,7 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 		gpuPowerGeneration:       make(map[string]uint64),
 		gpuCommandFences:         make(map[string]uint64),
 		gpuAppliedProfile:        make(map[string]string),
+		dispatchJobRoutes:        make(map[string]string),
 		modelLoadFailures:        make(map[string]modelLoadFailure),
 		residency:                DefaultResidencyOptions(), residencyObservationLocks: make(map[string]*sync.Mutex), residencyAdmissionLocks: make(map[string]*sync.RWMutex), residencyTransitions: make(map[string]struct{}), recoveryTransitions: make(map[string]struct{}), pendingResidencyObservations: make(map[string]pendingResidencyObservation),
 		pendingLeaseFinalizations: make(map[string]pendingLeaseFinalization),
@@ -274,11 +368,169 @@ func NewManager(log *slog.Logger, backing store.WorkloadStore, leaseTTL time.Dur
 		runtimeProfileNodeEpochs: make(map[string]uint64), runtimeProfileCardEpochs: make(map[string]uint64),
 		defaultMaxAcceleratorsPerModel: 1,
 		modelCapacityPolicies:          make(map[string]int),
+		llmScheduler:                   LLMSchedulerLegacy,
+		simpleLLM:                      newSimpleLLMState(),
+		acceleratorReservations:        make(map[string]store.AcceleratorReservation),
 		recoveryWake:                   make(chan struct{}, 1),
+	}
+	m.loadCapabilitySpeeds()
+	m.loadPlannerState(context.Background())
+	if allowlists, ok := backing.(store.AcceleratorModelsStore); ok {
+		if rows, err := allowlists.ListAcceleratorModels(context.Background()); err == nil {
+			m.SetAcceleratorModels(rows)
+		} else {
+			m.log.Warn("accelerator model lists unavailable; every card may serve any model until they load", "error", err)
+		}
+	}
+	if reservations, ok := backing.(store.AcceleratorReservationStore); ok {
+		if rows, err := reservations.ListAcceleratorReservations(context.Background()); err == nil {
+			m.SetAcceleratorReservations(rows)
+		} else {
+			m.mu.Lock()
+			m.reservationStateUnavailable = true
+			m.mu.Unlock()
+			m.log.Warn("accelerator reservation state unavailable; reservations are ignored until it loads", "error", err)
+		}
+	}
+	return m
+}
+
+// SetAcceleratorReservations refreshes the scheduler's reservation snapshot.
+// SetAcceleratorModels replaces the per-GPU model lists ("Serves"): a card with a
+// non-empty list serves only those models.
+func (m *Manager) SetAcceleratorModels(rows []*store.AcceleratorModels) {
+	lists := make(map[string]map[string]bool, len(rows))
+	for _, row := range rows {
+		if row == nil || len(row.Models) == 0 {
+			continue
+		}
+		allowed := make(map[string]bool, len(row.Models))
+		for _, model := range row.Models {
+			allowed[model] = true
+		}
+		lists[row.AcceleratorID] = allowed
+	}
+	m.mu.Lock()
+	m.acceleratorModels = lists
+	m.mu.Unlock()
+	m.signal()
+}
+
+// targetServesModel reports whether every accelerator of the target may serve
+// the model, and else the first one that may not.
+func (m *Manager) targetServesModel(target Target, model string) (bool, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, id := range append([]string{target.AcceleratorID}, target.CompanionAcceleratorIDs...) {
+		if allowed, listed := m.acceleratorModels[id]; id != "" && listed && !allowed[model] {
+			return false, id
+		}
+	}
+	return true, ""
+}
+
+func (m *Manager) SetAcceleratorReservations(rows []*store.AcceleratorReservation) {
+	m.mu.Lock()
+	m.acceleratorReservations = make(map[string]store.AcceleratorReservation, len(rows))
+	m.reservationStateUnavailable = false
+	for _, row := range rows {
+		if row != nil {
+			copy := *row
+			copy.Uses = reservationUses(copy)
+			if len(copy.Uses) > 0 {
+				m.acceleratorReservations[row.AcceleratorID] = copy
+			}
+		}
+	}
+	m.mu.Unlock()
+	select {
+	case m.kick <- struct{}{}:
+	default:
+	}
+	if m.simpleLLMEnabled() && m.trackAsync() {
+		ctx := m.simpleLLMControllerContext()
+		go func() {
+			defer m.untrackAsync()
+			m.ReconcileAcceleratorReservations(ctx)
+		}()
 	}
 }
 
+// MarkAcceleratorReservationsUnavailable records a durable refresh error (reservations
+// are then ignored, fail open)
+// until a complete snapshot is loaded again.
+func (m *Manager) MarkAcceleratorReservationsUnavailable() {
+	m.mu.Lock()
+	m.reservationStateUnavailable = true
+	m.mu.Unlock()
+	select {
+	case m.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) reservationBlocker(target Target, class string) string {
+	if class == "" {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	// Unreadable reservation state fails open: blocking every GPU route
+	// because a table could not be read would be a full outage, while
+	// ignoring a reservation only lets LLM work onto a card for a while.
+	for _, id := range targetAccelerators(target) {
+		if reservation, ok := m.acceleratorReservations[id]; ok {
+			uses := reservationUses(reservation)
+			if len(uses) > 0 && !containsString(uses, class) {
+				return fmt.Sprintf("card %s is reserved for %s (no %s)", id, strings.Join(uses, " + "), class)
+			}
+		}
+	}
+	return ""
+}
+
+func reservationUses(reservation store.AcceleratorReservation) []string {
+	if reservation.Uses != nil {
+		return reservation.Uses
+	}
+	switch strings.ToLower(strings.TrimSpace(reservation.ReservedFor)) {
+	case "comfy", "llm", "mining":
+		return []string{strings.ToLower(strings.TrimSpace(reservation.ReservedFor))}
+	default:
+		return nil
+	}
+}
+
+func reservationClass(adapter string) string {
+	switch strings.ToLower(strings.TrimSpace(adapter)) {
+	case "comfy", "comfyui":
+		return "comfy"
+	case "llama", "llamacpp", "llm":
+		return "llm"
+	case "speech":
+		return "speech"
+	default:
+		return ""
+	}
+}
+
+func (m *Manager) filterReservedTargets(targets []Target, class string) ([]Target, []string) {
+	eligible := make([]Target, 0, len(targets))
+	var blockers []string
+	for _, target := range targets {
+		if reason := m.reservationBlocker(target, class); reason != "" {
+			blockers = append(blockers, target.ID+": "+reason)
+			continue
+		}
+		eligible = append(eligible, target)
+	}
+	return eligible, blockers
+}
+
 func (m *Manager) RegisterAdapter(adapter Adapter) {
+	if a, ok := adapter.(*HTTPAdapter); ok {
+		a.promptCache = &m.promptCache
+	}
 	m.mu.Lock()
 	m.adapters[adapter.Name()] = adapter
 	controlConfigured := m.nodeControl != nil
@@ -384,8 +636,6 @@ func (m *Manager) CurrentlyAvailableSlotsForModel(ctx context.Context, target Ta
 		return 0
 	}
 	modelLimit := m.MaxAcceleratorsForModel(model)
-	m.placementMu.Lock()
-	defer m.placementMu.Unlock()
 	slots := target.Slots
 	if pool, pooled := modelPool(target, model); pooled {
 		slots = pool.Slots
@@ -393,6 +643,9 @@ func (m *Manager) CurrentlyAvailableSlotsForModel(ctx context.Context, target Ta
 	if slots <= 0 {
 		slots = 1
 	}
+	slots = m.dispatchLeaseLimit(ctx, target.ID, slots)
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
 	free := slots - m.targetActive[target.ID]
 	if free <= 0 || model == "" || target.AcceleratorID == "" || target.Cloud {
 		if free < 0 {
@@ -418,13 +671,19 @@ func (m *Manager) CurrentlyAvailableSlotsForModel(ctx context.Context, target Ta
 }
 
 func (m *Manager) modelLimitLocked(model string) int {
-	if limit := m.modelCapacityPolicies[model]; limit > 0 {
-		return limit
+	limit := 1
+	if configured := m.modelCapacityPolicies[model]; configured > 0 {
+		limit = configured
+	} else if m.defaultMaxAcceleratorsPerModel > 0 {
+		limit = m.defaultMaxAcceleratorsPerModel
 	}
-	if m.defaultMaxAcceleratorsPerModel > 0 {
-		return m.defaultMaxAcceleratorsPerModel
+	// Dispatch-managed router routes are calibrated replicas. The legacy
+	// one-accelerator default must not serialize a queued model across those
+	// independent cards; overlapping split routes remain one alternative shape.
+	if replicas := m.dispatchModelRouteLimitLocked(model); replicas > limit {
+		limit = replicas
 	}
-	return 1
+	return limit
 }
 
 func (m *Manager) modelAcceleratorAllowed(target Target, model string) (bool, int) {
@@ -647,11 +906,21 @@ func (m *Manager) cancelReservationBackend(ctx context.Context, reservation *tar
 // the manager waits for that return, the node may terminalize the consumed
 // snapshot before the cancel boundary runs; cancellation then becomes an
 // uncertain cleanup rather than the one authoritative stop.  The watcher
-// below cancels the resume context first and sends the signed cancel while the
-// restore operation still owns its resumable reference.
+// below cancels the resume context so the adapter can send the signed cancel
+// while the restore operation still owns its resumable reference.
 type resumeProtocolCleanupResult struct {
 	confirmed bool
 	err       error
+}
+
+// checkpointResumeCleanup transfers the adapter's signed stop result without
+// issuing a second Cancel against a binding it may already have released.
+func checkpointResumeCleanup(err error) resumeProtocolCleanupResult {
+	var failure *checkpointResumeFailure
+	if errors.As(err, &failure) {
+		return resumeProtocolCleanupResult{confirmed: failure.cleanupErr == nil, err: failure.cleanupErr}
+	}
+	return resumeProtocolCleanupResult{}
 }
 
 type resumedProtocolFailure struct {
@@ -667,7 +936,7 @@ func resumeWithLeaseWatchingProtocol(ctx context.Context, adapter LeaseAwareChec
 	httpAdapter, watchable := adapter.(*HTTPAdapter)
 	if !watchable {
 		handle, err := adapter.ResumeWithLease(ctx, req, plan, checkpoint, target, lease, command)
-		return handle, err, resumeProtocolCleanupResult{}
+		return handle, err, checkpointResumeCleanup(err)
 	}
 	resumeCtx, stopResume := context.WithCancel(ctx)
 	defer stopResume()
@@ -683,19 +952,19 @@ func resumeWithLeaseWatchingProtocol(ctx context.Context, adapter LeaseAwareChec
 	defer deadline.Stop()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
-	var cleanup resumeProtocolCleanupResult
+	protocolFailed := false
 	for {
 		select {
 		case result := <-resultCh:
-			return result.handle, result.err, cleanup
+			return result.handle, result.err, checkpointResumeCleanup(result.err)
 		case <-deadline.C:
 			stopResume()
-			return nil, fmt.Errorf("checkpoint ResumeWithLease did not terminate after bounded protocol cleanup"), cleanup
+			return nil, fmt.Errorf("checkpoint ResumeWithLease did not terminate after bounded protocol cleanup"), resumeProtocolCleanupResult{}
 		case <-ticker.C:
-			if cleanup.err != nil || cleanup.confirmed {
+			if protocolFailed {
 				continue
 			}
-			handle, failed := httpAdapter.resumedProtocolFailure(req.ID, target, lease, command, checkpoint)
+			_, failed := httpAdapter.resumedProtocolFailure(req.ID, target, lease, command, checkpoint)
 			if !failed {
 				continue
 			}
@@ -703,10 +972,9 @@ func resumeWithLeaseWatchingProtocol(ctx context.Context, adapter LeaseAwareChec
 			// this prevents a concurrent VerifyKVReuse from winning the node
 			// phase race and consuming the snapshot before cancellation.
 			stopResume()
-			cleanup.err = httpAdapter.Cancel(context.WithoutCancel(ctx), handle, target)
-			if cleanup.err == nil {
-				cleanup.confirmed = true
-			}
+			// ResumeWithLease owns physical cleanup. Cancelling here as well
+			// races its release and snapshot deletion, even with the same fence.
+			protocolFailed = true
 		}
 	}
 }
@@ -807,6 +1075,11 @@ func (a *HTTPAdapter) resumedProtocolFailure(workloadID string, target Target, l
 // capacity.
 func (m *Manager) retainReservationForBackendCleanup(ctx context.Context, id string, reservation *targetReservation, adapter Adapter, target Target, handle *domain.ExecutionHandle, disposition, message string) error {
 	var journalErr error
+	if m.draining.Load() {
+		if w, err := m.store.GetWorkload(context.WithoutCancel(ctx), id); err == nil && w.Request.EdgeRequestID != "" && w.CancellationOwner == "" {
+			disposition = "" // retain physical cleanup, never a shutdown cancellation
+		}
+	}
 	if reservation != nil {
 		if reservation.checkpointOperationID == "" {
 			reservation.checkpointOperationID = checkpointOperationIDFromHandle(handle)
@@ -840,7 +1113,9 @@ func (m *Manager) retainReservationForBackendCleanup(ctx context.Context, id str
 	}
 	if current, err := m.store.GetWorkload(context.WithoutCancel(ctx), id); err == nil && !isTerminalWorkloadStatus(current.Status) {
 		if _, updateErr := m.mutateWorkloadCAS(context.WithoutCancel(ctx), id, workloadStatuses(current.Status), current.CancellationOwner, func(candidate *domain.Workload) error {
-			candidate.Error = message
+			if candidate.CancellationOwner == "" {
+				candidate.Error = message
+			}
 			candidate.UpdatedAt = time.Now().UTC()
 			return nil
 		}); updateErr != nil {
@@ -915,6 +1190,10 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 	if !intent.ReleaseConfirmed {
 		return errors.New("terminal continuation release is not confirmed")
 	}
+	if m.draining.Load() && workload.Request.EdgeRequestID != "" && workload.CancellationOwner == "" && !isTerminalWorkloadStatus(workload.Status) && intent.TerminalDisposition != "success" {
+		// Release is confirmed. Do not carry a shutdown error into startup recovery.
+		return m.deleteLeaseCleanupIntent(ctx, intent)
+	}
 	terminalStatus := map[string]domain.WorkloadStatus{"success": domain.WorkloadSucceeded, "failure": domain.WorkloadFailed, "cancel": domain.WorkloadCancelled}[intent.TerminalDisposition]
 	if terminalStatus == "" {
 		return fmt.Errorf("unknown terminal lease disposition %q", intent.TerminalDisposition)
@@ -925,7 +1204,8 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 				return fmt.Errorf("%w: terminal continuation disposition mismatch", store.ErrWorkloadConflict)
 			}
 		} else {
-			if intent.ExpectedWorkloadRevision == 0 || workload.Revision != intent.ExpectedWorkloadRevision {
+			retentionOnly := workload.TerminalRetentionRevision == intent.ExpectedWorkloadRevision && workload.Revision >= intent.ExpectedWorkloadRevision && workload.InferenceRevision >= workload.TerminalRetentionInference && workload.Revision-intent.ExpectedWorkloadRevision == workload.InferenceRevision-workload.TerminalRetentionInference
+			if intent.ExpectedWorkloadRevision == 0 || workload.Revision != intent.ExpectedWorkloadRevision && !retentionOnly {
 				return fmt.Errorf("%w: terminal continuation revision drift expected=%d actual=%d", store.ErrWorkloadConflict, intent.ExpectedWorkloadRevision, workload.Revision)
 			}
 			now := time.Now().UTC()
@@ -933,10 +1213,13 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 			workload.Status = terminalStatus
 			workload.UpdatedAt = now
 			workload.FinishedAt = &now
-			if intent.TerminalDisposition == "cancel" {
-				workload.CancellationOwner = ""
+			if intent.TerminalDisposition == "cancel" && strings.TrimSpace(workload.Error) == "" {
+				workload.Error = "cancelled by controller: backend cancellation completed"
 			}
 			if _, err := m.replaceWorkloadCAS(ctx, workload, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), expectedOwner); err != nil {
+				if errors.Is(err, ErrDraining) {
+					return m.deleteLeaseCleanupIntent(ctx, intent)
+				}
 				return err
 			}
 		}
@@ -957,7 +1240,11 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 		eventType, severity = "workload.cancelled", "warn"
 	}
 	if !intent.AuditPublished {
-		payload, _ := json.Marshal(map[string]string{"error_code": intent.TerminalErrorCode})
+		actor := workload.CancellationOwner
+		if actor == "" {
+			actor = "controller/lease-cleanup"
+		}
+		payload, _ := json.Marshal(map[string]string{"error_code": intent.TerminalErrorCode, "actor": actor, "reason": workload.Error})
 		event := &domain.AuditEvent{ID: "lease-terminal-audit-" + intent.WorkloadID + "-" + fmt.Sprint(intent.FencingToken), Timestamp: time.Now().UTC(), OwnerID: workload.Request.OwnerID, WorkloadID: workload.Request.ID, Type: eventType, Severity: severity, Payload: payload}
 		if err := m.store.AppendAuditEvent(ctx, event); err != nil {
 			return err
@@ -1001,6 +1288,10 @@ func (m *Manager) finalizeTerminalLeaseIntent(ctx context.Context, intent *domai
 }
 
 func (m *Manager) releaseBeforeTerminal(ctx context.Context, workload *domain.Workload, reservation *targetReservation, disposition, message string) error {
+	// Shutdown releases physical custody while leaving edge jobs recoverable.
+	if reservation != nil && workload != nil && m.draining.Load() && workload.Request.EdgeRequestID != "" && workload.CancellationOwner == "" && disposition != "success" {
+		return m.releaseTarget(ctx, reservation)
+	}
 	if reservation == nil {
 		return nil
 	}
@@ -1076,9 +1367,12 @@ func (m *Manager) prepareTerminalWorkload(ctx context.Context, workload *domain.
 	snapshot.CancellationOwner = current.CancellationOwner
 	if disposition == "failure" || disposition == "cancel" {
 		snapshot.Error = message
+		if current.CancellationOwner != "" && strings.TrimSpace(current.Error) != "" {
+			snapshot.Error = current.Error
+		}
 	}
 	snapshot.UpdatedAt = time.Now().UTC()
-	return m.replaceWorkloadCAS(ctx, &snapshot, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), current.CancellationOwner)
+	return m.replaceWorkloadCAS(ctx, &snapshot, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), current.CancellationOwner, true)
 }
 
 func (m *Manager) retryAcceleratorLeaseCleanupIntents(ctx context.Context) {
@@ -1093,6 +1387,15 @@ func (m *Manager) retryAcceleratorLeaseCleanupIntents(ctx context.Context) {
 		if intent == nil {
 			continue
 		}
+		if !m.beginLeaseCleanupRetry(intent.AcceleratorID) {
+			// The intent may predate a placement that adopted this shared lease.
+			// Keep it pending until that placement releases the accelerator.
+			scheduleLeaseCleanupRetry(intent, fmt.Errorf("accelerator lease is still used by another active placement or release"))
+			recordCtx, recordCancel := leaseCleanupContext(ctx)
+			_, _ = m.store.RecordAcceleratorLeaseCleanupIntent(recordCtx, intent)
+			recordCancel()
+			continue
+		}
 		lease := &domain.AcceleratorLease{AcceleratorID: intent.AcceleratorID, WorkloadID: intent.Owner, FencingToken: intent.FencingToken}
 		var releaseErr error
 		if intent.TerminalDisposition != "" {
@@ -1105,6 +1408,7 @@ func (m *Manager) retryAcceleratorLeaseCleanupIntents(ctx context.Context) {
 			scheduleLeaseCleanupRetry(&retryIntent, nil)
 			releaseErr = m.rollbackAcceleratorLeaseWithPreparedIntent(ctx, lease, intent.Owner, false, &retryIntent)
 		}
+		m.endLeaseRelease(intent.AcceleratorID)
 		if releaseErr != nil {
 			// A durable intent means the exact release is still outstanding;
 			// terminal continuation must wait for a later successful/confirmed
@@ -1205,6 +1509,10 @@ func (m *Manager) nodeControlForTarget(ctx context.Context, target Target) (Node
 }
 
 func (m *Manager) RegisterTarget(target Target) {
+	if target.ComfyInventoryPolicy != "" && target.ComfyInventoryPolicy != "allow" && target.ComfyInventoryPolicy != "deny" {
+		m.log.Warn("rejecting target with invalid Comfy inventory policy", "target", target.ID)
+		return
+	}
 	if err := validateCapacityByteFields(target); err != nil {
 		m.log.Warn("rejecting target with invalid byte envelope", "target", target.ID, "error", err)
 		return
@@ -1282,18 +1590,9 @@ func (m *Manager) RegisterTarget(target Target) {
 			}
 		}
 	}
-	if rows, err := m.store.ListResidencyTransitions(context.Background(), -1); err == nil {
-		for _, row := range rows {
-			if row == nil || row.TargetID != target.ID {
-				continue
-			}
-			if row.TargetGeneration > durableGenerationAny {
-				durableGenerationAny = row.TargetGeneration
-			}
-			if row.ExecutionFingerprint == registrationFingerprint && row.TargetGeneration > durableGeneration {
-				durableGeneration = row.TargetGeneration
-			}
-		}
+	if generation, anyGeneration, err := m.store.ResidencyTargetGenerations(context.Background(), target.ID, registrationFingerprint); err == nil {
+		durableGeneration = max(durableGeneration, generation)
+		durableGenerationAny = max(durableGenerationAny, anyGeneration)
 	}
 	// Capability advertisements intentionally contain runtime facts, not the
 	// controller's learned envelopes. Preserve the latter across the periodic
@@ -1393,7 +1692,7 @@ func (m *Manager) RegisterTarget(target Target) {
 		// the in-flight projection until that fenced command publishes its own
 		// authoritative result; an unrelated refresh must not invalidate the
 		// runnable snapshot or erase a model mid-transition.
-		if sameCapability && len(target.ResidentModels) == 0 && (m.residencyTransitionInFlight(existing.AcceleratorID) || activeReservation) {
+		if sameCapability && len(target.ResidentModels) == 0 && (m.targetResidencyTransitionInFlight(existing) || activeReservation) {
 			target.ResidentModels = append([]string(nil), existing.ResidentModels...)
 		}
 		if target.AcceleratorVRAMMB <= 0 {
@@ -1466,6 +1765,12 @@ func (m *Manager) RegisterTarget(target Target) {
 	// backend command is in flight; otherwise an ordinary node heartbeat would
 	// make a valid reservation fail at the final execution fence. Changes to
 	// those facts advance the generation and fence the in-flight operation.
+	if desired, draining := m.runtimeRouteMaintenance[target.NodeID]; draining {
+		if _, recorded := desired[target.ID]; !recorded {
+			desired[target.ID] = target.Enabled
+		}
+		target.Enabled = false
+	}
 	if err := m.replaceTargetLocked(target); err != nil {
 		m.mu.Unlock()
 		observationLock.Unlock()
@@ -1498,6 +1803,7 @@ func (m *Manager) RegisterTarget(target Target) {
 	if proofAdapter, ok := m.adapters[target.Adapter].(*HTTPAdapter); ok {
 		proofAdapter.SetTargetCheckpointProof(target.ID, target.CheckpointProof)
 	}
+	// Discovery does not prove that a failed runtime can serve again; its probe owns the gate.
 	m.pendingObservationGeneration++
 	observationGeneration := m.pendingObservationGeneration
 	m.mu.Unlock()
@@ -1546,7 +1852,10 @@ func (m *Manager) RegisterTarget(target Target) {
 		// recovery work uses the manager-owned lifecycle context.
 		registrationCtx = context.TODO()
 	}
-	if registrationCtx != nil {
+	if target.QueueRunning > 0 {
+		m.noteRuntimeCacheWork(target)
+	}
+	if registrationCtx != nil && !(target.Adapter == "llamacpp" && m.simpleLLMEnabled()) {
 		// Establish the durable resource row synchronously for a newly
 		// discovered target; transition recovery itself remains owned by the
 		// retrying recovery loop below.
@@ -1563,6 +1872,15 @@ func (m *Manager) RegisterTarget(target Target) {
 				delete(m.pendingResidencyObservations, target.ID)
 			}
 			m.mu.Unlock()
+		}
+		if rows, listErr := m.store.ListModelResidencies(registrationCtx); listErr == nil {
+			for _, row := range rows {
+				if row.TargetID == target.ID && !hasExact(target.Models, row.Model) {
+					if reconcileErr := m.reconcileUnservedResidency(registrationCtx, target, row); reconcileErr != nil {
+						m.log.Warn("reconcile unserved model after target refresh", "target", target.ID, "model", row.Model, "err", reconcileErr)
+					}
+				}
+			}
 		}
 		if policies, err := m.store.ListTargetPolicyOverrides(registrationCtx); err == nil {
 			for _, policy := range policies {
@@ -1584,6 +1902,8 @@ func (m *Manager) RegisterTarget(target Target) {
 		default:
 		}
 	}
+	m.ensureDispatchActor(target)
+	m.observeSimpleLLMTarget(target)
 	m.signal()
 }
 
@@ -1658,16 +1978,20 @@ func targetExecutionFingerprint(target Target) string {
 	sort.Slice(snapshot.RuntimeProfiles, func(i, j int) bool {
 		return snapshot.RuntimeProfiles[i].ID < snapshot.RuntimeProfiles[j].ID
 	})
+	// The node's busy counters (requests running/queued on the runtime) are
+	// telemetry like Active: they change with every request, and fencing on
+	// them made every stream starting beside others see "target facts
+	// changed" and requeue, over and over.
+	snapshot.QueueRunning = 0
+	snapshot.QueuePending = 0
 	material, _ := json.Marshal(struct {
 		Target                 Target `json:"target"`
 		Authorization          string `json:"authorization"`
 		StandaloneVRAMSource   string `json:"standalone_vram_source"`
 		StandaloneVRAMVerified bool   `json:"standalone_vram_verified"`
-		QueueRunning           int    `json:"queue_running"`
-		QueuePending           int    `json:"queue_pending"`
 		IdleUnloadAfter        int64  `json:"idle_unload_after_ns"`
 		MinResidency           int64  `json:"min_residency_ns"`
-	}{snapshot, target.Authorization, target.StandaloneVRAMSource, target.StandaloneVRAMVerified, target.QueueRunning, target.QueuePending, int64(target.IdleUnloadAfter), int64(target.MinResidency)})
+	}{snapshot, target.Authorization, target.StandaloneVRAMSource, target.StandaloneVRAMVerified, int64(target.IdleUnloadAfter), int64(target.MinResidency)})
 	digest := sha256.Sum256(material)
 	return hex.EncodeToString(digest[:])
 }
@@ -1818,7 +2142,8 @@ func (m *Manager) handoffAdmissionOwnedPlacementGeneration(
 			if hasExact(cursor.ResidentModels, model) {
 				return fmt.Errorf("requested model is already resident before its owned load")
 			}
-			if transition.IdempotencyKey != demandLoadKey(reservation.workloadID, cursor.ID, model, idempotencyKey, lease) {
+			expectedLoadKey := demandLoadKey(reservation.workloadID, cursor.ID, model, idempotencyKey, lease)
+			if transition.IdempotencyKey != expectedLoadKey && !strings.HasPrefix(transition.IdempotencyKey, expectedLoadKey+":actor-") {
 				return fmt.Errorf("requested model transition has an unexpected idempotency key")
 			}
 			if err := validateAuthoritativeTransitionEvidence(transition, cursor, model, domain.ResidencyHotVRAM); err != nil {
@@ -2027,6 +2352,40 @@ func (m *Manager) targetVRAMLocked(target Target, acceleratorID string, vramTota
 		total += vram
 	}
 	return total
+}
+
+// UpdateAcceleratorCapacityAsync applies the latest reported capacity per
+// accelerator on a background worker. The node socket reader must never wait
+// for residencyAdmissionMu: a residency command holds it while waiting for its
+// node result, which arrives through that same reader.
+func (m *Manager) UpdateAcceleratorCapacityAsync(acceleratorID string, vramTotalMB int64) {
+	m.capacityMu.Lock()
+	if m.capacityPending == nil {
+		m.capacityPending = make(map[string]int64)
+	}
+	m.capacityPending[acceleratorID] = vramTotalMB
+	if m.capacityWorker {
+		m.capacityMu.Unlock()
+		return
+	}
+	m.capacityWorker = true
+	m.capacityMu.Unlock()
+	go func() {
+		for {
+			m.capacityMu.Lock()
+			if len(m.capacityPending) == 0 {
+				m.capacityWorker = false
+				m.capacityMu.Unlock()
+				return
+			}
+			pending := m.capacityPending
+			m.capacityPending = nil
+			m.capacityMu.Unlock()
+			for id, vram := range pending {
+				m.UpdateAcceleratorCapacity(id, vram)
+			}
+		}
+	}()
 }
 
 func (m *Manager) UpdateAcceleratorCapacity(acceleratorID string, vramTotalMB int64) {
@@ -2299,7 +2658,7 @@ func (m *Manager) runtimeProfileQuarantineReason(ctx context.Context, nodeID str
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	rows, err := m.store.ListNodeCommandRecovery(queryCtx, nodeID, "")
+	rows, err := m.store.ListRuntimeProfileCommandHistory(queryCtx, nodeID)
 	if err != nil {
 		return "durable node command history is unavailable"
 	}
@@ -2405,6 +2764,9 @@ func RuntimeProfileCommandHasAcceptedResult(row *domain.NodeCommand) bool {
 }
 
 func (m *Manager) runtimeProfileTargetBlockerLocked(target Target) string {
+	if reason := m.instanceTargetBlockerLocked(target); reason != "" {
+		return reason
+	}
 	if reason := m.runtimeProfileBlockedTargets[target.ID]; reason != "" {
 		return reason
 	}
@@ -2677,6 +3039,14 @@ func (m *Manager) runtimeProfileHasPendingLocked(nodeID, acceleratorID string) b
 }
 
 func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]struct{}) {
+	m.lifecycleMu.Lock()
+	started := m.recoveryStarted
+	m.lifecycleMu.Unlock()
+	if started && nodeID != "" {
+		m.mu.Lock()
+		m.nodeTargetAdvertisements[nodeID] = struct{}{}
+		m.mu.Unlock()
+	}
 	prefix := nodeID + "-"
 	// Snapshot candidate advertisements without nesting the manager and
 	// placement locks. Cleanup of active lease metadata is a separate short
@@ -2734,6 +3104,8 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 			}
 		}
 		removed := make([]string, 0, len(candidates))
+		retiredSnapshots := make(map[string]Target, len(candidates))
+		retiredActors := make([]*acceleratorDispatcher, 0, len(candidates))
 		exhaustedRetirements := make([]string, 0)
 		if !retry {
 			for _, snapshot := range candidates {
@@ -2743,7 +3115,13 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 				}
 				retired.Enabled = false
 				m.retiredTargets[snapshot.id] = retired
+				retiredSnapshots[snapshot.id] = retired
 				delete(m.targets, snapshot.id)
+				if actor := m.dispatchActors[snapshot.id]; actor != nil {
+					retiredActors = append(retiredActors, actor)
+					delete(m.dispatchActors, snapshot.id)
+				}
+				delete(m.dispatchSwitchCommitted, snapshot.id)
 				if m.targetGenerations[snapshot.id] == ^uint64(0) {
 					exhaustedRetirements = append(exhaustedRetirements, snapshot.id)
 				} else {
@@ -2767,6 +3145,9 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 		if retry {
 			continue
 		}
+		for _, actor := range retiredActors {
+			actor.close()
+		}
 		if len(removed) > 0 {
 			m.placementMu.Lock()
 			for _, id := range removed {
@@ -2776,6 +3157,9 @@ func (m *Manager) ReconcileNodeTargets(nodeID string, advertised map[string]stru
 				}
 			}
 			m.placementMu.Unlock()
+			for _, id := range removed {
+				m.retireTargetResidencies(context.TODO(), retiredSnapshots[id])
+			}
 			m.signal()
 		}
 		return
@@ -2808,10 +3192,126 @@ func (m *Manager) Targets() []Target {
 			}
 		}
 		m.providerMu.Unlock()
+		if quarantines := m.routeStallQuarantines(target.ID, time.Now()); len(quarantines) > 0 {
+			target.ModelQuarantines = quarantines
+		}
+		m.mu.RLock()
+		for key, state := range m.dispatchRouteQuarantines {
+			if strings.HasPrefix(key, target.ID+"\x00") && state.blocker != "" {
+				if target.ModelQuarantines == nil {
+					target.ModelQuarantines = make(map[string]string)
+				}
+				target.ModelQuarantines[state.model] = state.blocker
+			}
+		}
+		m.mu.RUnlock()
 		out = append(out, target)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// NodeRuntimeRoutesIdle is the controller's authoritative gate for a node
+// tunnel restart. It includes active reservations and runtime queue counters.
+func (m *Manager) NodeRuntimeRoutesIdle(nodeID string) bool {
+	if strings.TrimSpace(nodeID) == "" {
+		return false
+	}
+	for _, target := range m.Targets() {
+		if target.NodeID == nodeID && (target.Active > 0 || target.QueueRunning > 0 || target.QueuePending > 0) {
+			return false
+		}
+	}
+	prefix := nodeID + "-"
+	m.placementMu.Lock()
+	for targetID, active := range m.targetActive {
+		if active > 0 && strings.HasPrefix(targetID, prefix) {
+			m.placementMu.Unlock()
+			return false
+		}
+	}
+	m.placementMu.Unlock()
+	return true
+}
+
+// BeginNodeRuntimeRouteMaintenance disables admission on every registered
+// route before checking whether existing work has drained.
+func (m *Manager) BeginNodeRuntimeRouteMaintenance(nodeID string) bool {
+	if strings.TrimSpace(nodeID) == "" {
+		return false
+	}
+	m.mu.Lock()
+	desired, exists := m.runtimeRouteMaintenance[nodeID]
+	if !exists {
+		desired = make(map[string]bool)
+		m.runtimeRouteMaintenance[nodeID] = desired
+	}
+	for id, target := range m.targets {
+		if target.NodeID != nodeID {
+			continue
+		}
+		if _, recorded := desired[id]; !recorded {
+			desired[id] = target.Enabled
+		}
+		target.Enabled = false
+		m.targets[id] = target
+	}
+	m.mu.Unlock()
+	m.signal()
+	return m.NodeRuntimeRoutesIdle(nodeID)
+}
+
+// EndNodeRuntimeRouteMaintenance reopens routes only after the node's new
+// speech advertisements match the endpoints installed in its tunnel unit.
+func (m *Manager) EndNodeRuntimeRouteMaintenance(nodeID string, expected map[string]string) bool {
+	m.mu.Lock()
+	desired, exists := m.runtimeRouteMaintenance[nodeID]
+	if !exists {
+		m.mu.Unlock()
+		return len(expected) == 0
+	}
+	remaining := make(map[string]string, len(expected))
+	for id, endpoint := range expected {
+		remaining[id] = endpoint
+	}
+	for id, target := range m.targets {
+		if target.NodeID == nodeID && strings.HasPrefix(id, nodeID+"-speech-") {
+			if endpoint, ok := remaining[id]; !ok || endpoint != target.Endpoint {
+				m.mu.Unlock()
+				return false
+			}
+			delete(remaining, id)
+		}
+	}
+	if len(remaining) != 0 {
+		m.mu.Unlock()
+		return false
+	}
+	for id, enabled := range desired {
+		if target, ok := m.targets[id]; ok {
+			target.Enabled = enabled
+			m.targets[id] = target
+		}
+	}
+	delete(m.runtimeRouteMaintenance, nodeID)
+	m.mu.Unlock()
+	m.signal()
+	return true
+}
+
+// AbortNodeRuntimeRouteMaintenance restores the routes' admission states when
+// the pack action fails before its advertisements can be confirmed.
+func (m *Manager) AbortNodeRuntimeRouteMaintenance(nodeID string) {
+	m.mu.Lock()
+	for id, enabled := range m.runtimeRouteMaintenance[nodeID] {
+		if target, ok := m.targets[id]; ok {
+			target.Enabled = enabled
+			m.targets[id] = target
+		}
+	}
+	delete(m.runtimeRouteMaintenance, nodeID)
+	m.mu.Unlock()
+	m.signal()
 }
 
 // UpdateTargetPolicy changes only the scheduler safety controls that operators
@@ -2904,13 +3404,23 @@ func (m *Manager) Start(ctx context.Context) {
 			releaseOperation, operationErr := m.beginResidencyOperation(recoveryCtx)
 			if operationErr == nil {
 				m.initializeResidencyRecovery(recoveryCtx)
-				m.recoverRegisteredResidencyTransitions(recoveryCtx)
 				releaseOperation()
+				m.recoverRegisteredResidencyTransitions(recoveryCtx)
 			}
 		}
 		return
 	}
-	recoveryCtx, recoveryCancel := context.WithCancel(ctx)
+	// Mark drain before parent cancellation reaches executions. The controller's
+	// signal context ends before its HTTP shutdown calls BeginDrain.
+	recoveryCtx, cancelRecovery := context.WithCancel(context.WithoutCancel(ctx))
+	stopParent := context.AfterFunc(ctx, func() {
+		m.BeginDrain()
+		cancelRecovery()
+	})
+	recoveryCancel := func() {
+		stopParent()
+		cancelRecovery()
+	}
 	m.recoveryCtx, m.recoveryCancel, m.recoveryStarted = recoveryCtx, recoveryCancel, true
 	m.managerCtx, m.managerCancel = recoveryCtx, recoveryCancel
 	m.lifecycleStarting = true
@@ -2993,7 +3503,7 @@ func (m *Manager) Start(ctx context.Context) {
 	// reached a backend can be re-admitted immediately. A persisted external
 	// execution is reconciled against its original backend after that target is
 	// registered; only a confirmed completion or stop can leave this state.
-	if rows, err := m.store.ListWorkloads(recoveryCtx); err == nil {
+	if rows, err := m.startupWorkloads(recoveryCtx); err == nil {
 		cleanupFenced := make(map[string]struct{})
 		if operations, operationsOK := m.store.(store.LLMCheckpointOperationStore); operationsOK {
 			if cleanupRows, listErr := operations.ListLLMCheckpointOperations(recoveryCtx, ""); listErr == nil {
@@ -3014,6 +3524,13 @@ func (m *Manager) Start(ctx context.Context) {
 				}
 			}
 			if w.CancellationOwner != "" {
+				m.redriveCancellation(recoveryCtx, w)
+				continue
+			}
+			// Simple llama.cpp scheduling adopts legacy queued/waiting rows across
+			// controller restarts; the router request has not started yet and can be
+			// safely issued by this process.
+			if !m.simpleLLMWorkload(w) && m.cancelOrphanedOpenAI(recoveryCtx, w) {
 				continue
 			}
 			if w.Status != domain.WorkloadRunning {
@@ -3026,7 +3543,17 @@ func (m *Manager) Start(ctx context.Context) {
 				continue
 			}
 			releaseBudget := false
-			if w.Request.Recoverable && w.Execution == nil {
+			if w.Request.EdgeRequestID != "" || !w.Request.Recoverable && m.runEndsWithController(w) {
+				// The run was an HTTP request from the old controller process
+				// (llama.cpp, speech): it ended with it and delivered nothing
+				// to a client that does not stream, so it simply runs again.
+				releaseBudget = true
+				w.Status = domain.WorkloadQueued
+				w.StartedAt = nil
+				w.Execution = nil
+				w.Plan = nil
+				w.Error = "controller restarted; running the job again"
+			} else if w.Request.Recoverable && w.Execution == nil {
 				releaseBudget = true
 				w.Status = domain.WorkloadQueued
 				w.StartedAt = nil
@@ -3061,8 +3588,13 @@ func (m *Manager) Start(ctx context.Context) {
 		}
 	}
 	for _, target := range m.Targets() {
+		m.ensureDispatchActor(target)
 		m.reconcileRecoveredExecutionsForTarget(recoveryCtx, target.ID)
 	}
+	// Recovery may load runtimes for minutes before the socket can open.
+	m.inference.mu.Lock()
+	m.inference.recoveryReadyAt = time.Now()
+	m.inference.mu.Unlock()
 	m.lifecycleMu.Lock()
 	if m.lifecycleClosed {
 		m.lifecycleStarting = false
@@ -3073,12 +3605,17 @@ func (m *Manager) Start(ctx context.Context) {
 	// Reserve the loop wait-group slots before publishing that startup is
 	// complete. Close may race this boundary, but it will either wait for the
 	// reserved goroutines or observe the closed state and skip their launch.
-	m.loopWG.Add(2)
+	m.loopWG.Add(4)
+	m.startDispatchActorPoller(recoveryCtx)
 	m.lifecycleStarting = false
 	m.lifecycleMu.Unlock()
 	go func() { defer m.loopWG.Done(); m.loop(recoveryCtx) }()
 	go func() { defer m.loopWG.Done(); m.notificationLoop(recoveryCtx) }()
+	go func() { defer m.loopWG.Done(); m.plannerLoop(recoveryCtx) }()
+	go func() { defer m.loopWG.Done(); m.progressLoop(recoveryCtx) }()
 	go m.residencyRecoveryLoop(recoveryCtx)
+	go m.slowWatchdogLoop(recoveryCtx)
+	go m.parkWatchdogLoop(recoveryCtx)
 }
 
 // recoverCheckpointRecoveryIntents resolves an outer-CAS compensation that
@@ -3298,6 +3835,22 @@ func (m *Manager) recoverCheckpointCleanupIntents(ctx context.Context) {
 		if op == nil || (op.CleanupState != "armed" && op.CleanupState != "pending" && op.CleanupState != "failed" && op.CleanupState != "stopped" && op.CleanupState != "owned") {
 			continue
 		}
+		// A live execution owns its pending resume cleanup until it hands the
+		// reservation to recovery. The handle may still be inside reuse
+		// verification; a missing published handle is not a controller crash.
+		// mu and placementMu are taken one after the other, never nested.
+		m.mu.RLock()
+		reservation := m.reservations[op.WorkloadID]
+		m.mu.RUnlock()
+		owned := false
+		if reservation != nil {
+			m.placementMu.Lock()
+			owned = !reservation.released && !reservation.releaseRequested && reservation.checkpointOperationID == op.ID && reservation.lease != nil && reservation.lease.AcceleratorID == op.CleanupAcceleratorID && uint64(reservation.lease.FencingToken) == op.CleanupFence
+			m.placementMu.Unlock()
+		}
+		if owned {
+			continue
+		}
 		// Outer-CAS recovery rows are reconciled by
 		// recoverCheckpointRecoveryIntents. Their cleanup operation points at a
 		// distinct physical :compensate row; letting this generic pass process
@@ -3424,24 +3977,29 @@ func (m *Manager) cleanupCheckpointOperation(ctx context.Context, op *store.LLMC
 		}
 		op = stopped
 	}
-	if releaseErr := m.rollbackAcceleratorLease(ctx, lease, lease.WorkloadID); releaseErr != nil {
-		// The physical backend stop was already durably recorded above.  A
-		// transient lease-store failure cannot roll that boundary back to
-		// failed: doing so would make a restart issue a second backend cancel
-		// or lose the fact that admission may safely wait only on the lease
-		// release.  Keep the stopped row authoritative and let the generic
-		// exact-fence cleanup intent/periodic pass retry the idempotent release.
-		pendingMessage := fmt.Sprintf("lease release pending after confirmed stop: %v", releaseErr)
-		if len(pendingMessage) > 2048 {
-			pendingMessage = pendingMessage[:2048]
+	if m.beginLeaseRelease(lease.AcceleratorID, op.WorkloadID, lease.WorkloadID) {
+		releaseErr := m.rollbackAcceleratorLease(ctx, lease, lease.WorkloadID)
+		m.endLeaseRelease(lease.AcceleratorID)
+		if releaseErr != nil {
+			// The physical backend stop was already durably recorded above.  A
+			// transient lease-store failure cannot roll that boundary back to
+			// failed: doing so would make a restart issue a second backend cancel
+			// or lose the fact that admission may safely wait only on the lease
+			// release.  Keep the stopped row authoritative and let the generic
+			// exact-fence cleanup intent/periodic pass retry the idempotent release.
+			pendingMessage := fmt.Sprintf("lease release pending after confirmed stop: %v", releaseErr)
+			if len(pendingMessage) > 2048 {
+				pendingMessage = pendingMessage[:2048]
+			}
+			if stopped, markErr := m.recordCheckpointCleanupState(ctx, op.ID, "stopped", handle, target, lease, op.CleanupTerminalDisposition, pendingMessage); markErr == nil && stopped != nil {
+				op = stopped
+			} else if markErr != nil {
+				m.log.Warn("checkpoint cleanup stopped marker could not retain release diagnostic", "operation_id", op.ID, "error", markErr)
+			}
+			return fmt.Errorf("checkpoint cleanup lease release remains pending after confirmed stop: %w", releaseErr)
 		}
-		if stopped, markErr := m.recordCheckpointCleanupState(ctx, op.ID, "stopped", handle, target, lease, op.CleanupTerminalDisposition, pendingMessage); markErr == nil && stopped != nil {
-			op = stopped
-		} else if markErr != nil {
-			m.log.Warn("checkpoint cleanup stopped marker could not retain release diagnostic", "operation_id", op.ID, "error", markErr)
-		}
-		return fmt.Errorf("checkpoint cleanup lease release remains pending after confirmed stop: %w", releaseErr)
 	}
+
 	if _, markErr := m.recordCheckpointCleanupState(ctx, op.ID, "confirmed", handle, target, lease, op.CleanupTerminalDisposition, op.CleanupMessage); markErr != nil {
 		return markErr
 	}
@@ -3755,7 +4313,13 @@ func (m *Manager) recordCheckpointCleanupState(ctx context.Context, operationID,
 		if err != nil {
 			return nil, err
 		}
-		if op.CleanupState == state && (handle == nil || checkpointRecoveryHandleMatches(op.CleanupHandle, handle)) && (message == "" || op.CleanupMessage == message) {
+		preserve := false
+		if m.draining.Load() {
+			if w, err := m.store.GetWorkload(cleanupCtx, op.WorkloadID); err == nil {
+				preserve = w.Request.EdgeRequestID != "" && w.CancellationOwner == "" && !isTerminalWorkloadStatus(w.Status)
+			}
+		}
+		if !preserve && op.CleanupState == state && (handle == nil || checkpointRecoveryHandleMatches(op.CleanupHandle, handle)) && (message == "" || op.CleanupMessage == message) {
 			return op, nil
 		}
 		generation := op.CleanupGeneration
@@ -3812,7 +4376,9 @@ func (m *Manager) recordCheckpointCleanupState(ctx context.Context, operationID,
 		// disposition. Preserve the durable intent in that case: clearing a
 		// previously recorded failure/cancel here would make a later retry lose
 		// the requested projection finalization after a restart.
-		if disposition != "" {
+		if preserve {
+			op.CleanupTerminalDisposition = ""
+		} else if disposition != "" {
 			op.CleanupTerminalDisposition = disposition
 		}
 		if message != "" {
@@ -3886,28 +4452,35 @@ func (m *Manager) cancelCheckpointRecoveryHandle(ctx context.Context, op *store.
 			op = stopped
 		}
 	}
-	if err := m.rollbackAcceleratorLease(cleanupCtx, lease, lease.WorkloadID); err != nil {
-		cleanupErr := fmt.Errorf("release restored fence after confirmed stop: %w", err)
-		// The stopped marker is authoritative.  Keep RecoveryState retryable as
-		// well: changing it to failed here sends restart recovery back through
-		// the physical-cancel branch and can duplicate the node operation.
-		if operations, ok := m.store.(store.LLMCheckpointOperationStore); ok {
-			if current, getErr := operations.GetLLMCheckpointOperation(cleanupCtx, op.ID); getErr == nil && current.CleanupState == "stopped" {
-				if _, markErr := m.recordCheckpointCleanupState(cleanupCtx, op.ID, "stopped", handle, target, lease, current.CleanupTerminalDisposition, "lease release pending after confirmed stop: "+err.Error()); markErr != nil {
-					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record stopped checkpoint cleanup: %w", markErr))
+	releaseLease := m.beginLeaseRelease(lease.AcceleratorID, op.WorkloadID, lease.WorkloadID)
+	if releaseLease {
+		err := m.rollbackAcceleratorLease(cleanupCtx, lease, lease.WorkloadID)
+		m.endLeaseRelease(lease.AcceleratorID)
+		if err != nil {
+			cleanupErr := fmt.Errorf("release restored fence after confirmed stop: %w", err)
+			// The stopped marker is authoritative.  Keep RecoveryState retryable as
+			// well: changing it to failed here sends restart recovery back through
+			// the physical-cancel branch and can duplicate the node operation.
+			if operations, ok := m.store.(store.LLMCheckpointOperationStore); ok {
+				if current, getErr := operations.GetLLMCheckpointOperation(cleanupCtx, op.ID); getErr == nil && current.CleanupState == "stopped" {
+					if _, markErr := m.recordCheckpointCleanupState(cleanupCtx, op.ID, "stopped", handle, target, lease, current.CleanupTerminalDisposition, "lease release pending after confirmed stop: "+err.Error()); markErr != nil {
+						cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record stopped checkpoint cleanup: %w", markErr))
+					}
+				} else if markErr := m.markCheckpointRecoveryIntentFailed(cleanupCtx, op.ID, cleanupErr); markErr != nil {
+					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record failed checkpoint lease cleanup: %w", markErr))
 				}
 			} else if markErr := m.markCheckpointRecoveryIntentFailed(cleanupCtx, op.ID, cleanupErr); markErr != nil {
 				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record failed checkpoint lease cleanup: %w", markErr))
 			}
-		} else if markErr := m.markCheckpointRecoveryIntentFailed(cleanupCtx, op.ID, cleanupErr); markErr != nil {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("record failed checkpoint lease cleanup: %w", markErr))
+			return cleanupErr
 		}
-		return cleanupErr
 	}
 	if _, markErr := m.recordCheckpointCleanupState(cleanupCtx, op.ID, "confirmed", handle, target, lease, op.CleanupTerminalDisposition, op.CleanupMessage); markErr != nil {
 		return markErr
 	}
-	m.clearCheckpointCompensationLease(lease, lease.WorkloadID, target.ID)
+	if releaseLease {
+		m.clearCheckpointCompensationLease(lease, lease.WorkloadID, target.ID)
+	}
 	return nil
 }
 
@@ -3915,6 +4488,7 @@ func (m *Manager) cancelCheckpointRecoveryHandle(ctx context.Context, op *store.
 // shutdown after cancelling its signal context, making registration and
 // recovery lifetimes explicit and preventing post-close store writes.
 func (m *Manager) Close() {
+	m.BeginDrain()
 	m.lifecycleMu.Lock()
 	if m.lifecycleClosed {
 		m.lifecycleMu.Unlock()
@@ -3944,7 +4518,9 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 	m.recoveryWG.Wait()
 	m.loopWG.Wait()
+	m.stopDispatchActors()
 	m.asyncWG.Wait()
+	m.streamClients.Clear()
 }
 
 // trackAsync reserves a manager-owned goroutine/timer slot before Close can
@@ -3972,8 +4548,8 @@ func (m *Manager) residencyRecoveryLoop(ctx context.Context) {
 		if operationErr != nil {
 			return
 		}
-		defer releaseOperation()
 		m.initializeResidencyRecovery(ctx)
+		releaseOperation()
 		m.recoverRegisteredResidencyTransitions(ctx)
 	}
 	// Run once immediately without making Manager.Start block on an external
@@ -3992,13 +4568,24 @@ func (m *Manager) residencyRecoveryLoop(ctx context.Context) {
 }
 
 func (m *Manager) loop(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(runtimeFailureProbeCadence)
 	defer ticker.Stop()
+	simpleTicker := time.NewTicker(250 * time.Millisecond)
+	defer simpleTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			m.logCacheSummary(time.Now())
+			// Off the loop: a slow sweep (a 45 s retention query, 2026-11-20)
+			// held up every admission pass, so freed slots waited ~42 s.
+			if m.inferenceSweeping.CompareAndSwap(false, true) {
+				go func() {
+					defer m.inferenceSweeping.Store(false)
+					m.sweepInference(ctx, time.Now())
+				}()
+			}
 			m.retryBudgetIntents(ctx)
 			m.retryAcceleratorLeaseCleanupIntents(ctx)
 			m.retryInMemoryLeaseReleases(ctx)
@@ -4006,6 +4593,11 @@ func (m *Manager) loop(ctx context.Context) {
 			m.recoverCheckpointCleanupIntents(ctx)
 			m.reconcile(ctx)
 			m.reconcileResidency(ctx)
+			m.startRouteStallCheck(ctx, time.Now())
+		case <-simpleTicker.C:
+			if m.simpleLLMEnabled() {
+				m.reconcile(ctx)
+			}
 		case <-m.kick:
 			m.reconcile(ctx)
 		}
@@ -4101,7 +4693,7 @@ func (m *Manager) retryInMemoryLeaseReleases(ctx context.Context) {
 }
 
 func (m *Manager) retryBudgetIntents(ctx context.Context) {
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.store.ListBudgetIntentWorkloads(ctx)
 	if err != nil {
 		m.log.Warn("budget intent scan failed; durable intents remain for next retry", "error", err)
 		return
@@ -4125,6 +4717,10 @@ func (m *Manager) retryBudgetIntents(ctx context.Context) {
 
 func (m *Manager) signal() {
 	select {
+	case m.planner.kick <- struct{}{}:
+	default:
+	}
+	select {
 	case m.kick <- struct{}{}:
 	default:
 	}
@@ -4133,6 +4729,7 @@ func (m *Manager) signal() {
 // NotifyResidencyRecovery wakes the durable residency worker after an
 // externally observed node reconnect/readiness event.
 func (m *Manager) NotifyResidencyRecovery() {
+	m.signal()
 	m.lifecycleMu.Lock()
 	started := m.recoveryStarted
 	m.lifecycleMu.Unlock()
@@ -4153,7 +4750,7 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b[:])
 }
 
-func (m *Manager) Submit(ctx context.Context, req domain.WorkloadRequest) (*domain.Workload, bool, error) {
+func (m *Manager) submit(ctx context.Context, req domain.WorkloadRequest) (*domain.Workload, bool, error) {
 	if req.ID == "" {
 		req.ID = newID("wl")
 	}
@@ -4256,7 +4853,18 @@ func (m *Manager) Submit(ctx context.Context, req domain.WorkloadRequest) (*doma
 		return nil, false, err
 	}
 	w := &domain.Workload{Request: req, Revision: 1, Status: domain.WorkloadQueued, CreatedAt: now, UpdatedAt: now}
+	// Publish the client before the queued row can be picked up by reconciliation.
+	var client *streamClient
+	if req.InteractiveStream {
+		client = &streamClient{ctx: ctx}
+		if _, loaded := m.streamClients.LoadOrStore(req.ID, client); !loaded {
+			context.AfterFunc(ctx, func() { m.streamClients.CompareAndDelete(req.ID, client) })
+		}
+	}
 	stored, created, err := m.store.CreateWorkload(ctx, w)
+	if client != nil && (err != nil || !created) {
+		m.streamClients.CompareAndDelete(req.ID, client)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -4299,7 +4907,9 @@ func (m *Manager) Submit(ctx context.Context, req domain.WorkloadRequest) (*doma
 		// though, so never wait behind it indefinitely: fail-fast callers receive
 		// an immediate decision and durable asynchronous callers remain queued.
 		if !m.tryReconcileWithin(ctx, 250*time.Millisecond) {
-			if req.QueuePolicy == domain.QueueFailFast {
+			if m.holdPausedWorkload(ctx, stored) {
+				m.signal()
+			} else if req.QueuePolicy == domain.QueueFailFast {
 				now := time.Now().UTC()
 				start := now.Add(m.leaseTTL)
 				end := start.Add(m.leaseTTL)
@@ -4331,11 +4941,65 @@ func (m *Manager) Submit(ctx context.Context, req domain.WorkloadRequest) (*doma
 	return stored, created, nil
 }
 
+// stillQueued is the set of queued/waiting ids from the latest admission
+// pass (4 per second). HTTP clients waiting for admission check it before
+// reading their row: ~190 waiters polling full rows at 2/s were 11% of
+// controller CPU (2026-11-22).
+type queuedSet struct {
+	at  time.Time
+	ids map[string]struct{}
+}
+
+func (m *Manager) publishStillQueued(rows []*domain.Workload) {
+	ids := make(map[string]struct{}, len(rows))
+	for _, w := range rows {
+		if w != nil && (w.Status == domain.WorkloadQueued || w.Status == domain.WorkloadWaiting) {
+			ids[w.Request.ID] = struct{}{}
+		}
+	}
+	m.stillQueued.Store(&queuedSet{at: time.Now(), ids: ids})
+}
+
+// StillQueued reports whether the latest admission pass (at most maxAge old)
+// listed id as queued or waiting. False means "read the row".
+func (m *Manager) StillQueued(id string, maxAge time.Duration) bool {
+	set := m.stillQueued.Load()
+	if set == nil || time.Since(set.at) > maxAge {
+		return false
+	}
+	_, ok := set.ids[id]
+	return ok
+}
+
 func (m *Manager) Get(ctx context.Context, id string) (*domain.Workload, error) {
 	return m.store.GetWorkload(ctx, id)
 }
 func (m *Manager) List(ctx context.Context) ([]*domain.Workload, error) {
 	return m.store.ListWorkloads(ctx)
+}
+
+// ListRecent returns selected active and finished rows, hydrating only selected IDs.
+func (m *Manager) ListRecent(ctx context.Context, finished int) ([]*domain.Workload, error) {
+	rows, err := m.ListRecentSummaries(ctx, finished)
+	if err != nil {
+		return nil, err
+	}
+	for i, row := range rows {
+		rows[i], err = m.store.GetWorkload(ctx, row.Request.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
+}
+
+// ListRecentSummaries applies filtering and projection in storage.
+func (m *Manager) ListRecentSummaries(ctx context.Context, finished int) ([]*domain.Workload, error) {
+	f := store.WorkloadSummaryFilter{FinishedLimit: finished}
+	if finished <= 0 {
+		f.Statuses = []domain.WorkloadStatus{domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval}
+	}
+	return m.store.QueryWorkloadSummaries(ctx, f)
 }
 
 // mutateWorkloadCAS is the single controller-side workload mutation boundary.
@@ -4371,8 +5035,9 @@ func (m *Manager) mutateWorkloadCAS(ctx context.Context, id string, allowed map[
 			return nil, store.ErrWorkloadConflict
 		}
 		completeAdmissionDecision(current)
-		updated, err := m.store.CompareAndSwapWorkload(ctx, current, expectedRevision, expectedStatus, expectedCancellationOwner)
+		updated, err := m.compareAndSwapWorkload(ctx, current, expectedRevision, expectedStatus, expectedCancellationOwner)
 		if err == nil {
+			m.updateWorkloadSnapshot(ctx, updated)
 			return updated, nil
 		}
 		if !errors.Is(err, store.ErrWorkloadConflict) {
@@ -4395,7 +5060,22 @@ func workloadStatuses(statuses ...domain.WorkloadStatus) map[domain.WorkloadStat
 // mutation helper it is deliberately one-shot: the projection must carry the
 // exact revision that was read by the caller, so a conflict can never cause a
 // stale full snapshot to be retried over newer same-status fields.
-func (m *Manager) replaceWorkloadCAS(ctx context.Context, desired *domain.Workload, allowed map[domain.WorkloadStatus]bool, expectedCancellationOwner string) (*domain.Workload, error) {
+func (m *Manager) replaceWorkloadCAS(ctx context.Context, desired *domain.Workload, allowed map[domain.WorkloadStatus]bool, expectedCancellationOwner string, preparingTerminal ...bool) (*domain.Workload, error) {
+	preparing := len(preparingTerminal) > 0 && preparingTerminal[0]
+	for attempt := 0; attempt < 8; attempt++ {
+		row, err := m.replaceWorkloadCASAttempt(ctx, desired, allowed, expectedCancellationOwner, preparing)
+		if !errors.Is(err, store.ErrWorkloadConflict) {
+			return row, err
+		}
+		current, getErr := m.store.GetWorkload(ctx, desired.Request.ID)
+		if getErr != nil || current.Revision <= desired.Revision || current.InferenceRevision < desired.InferenceRevision || current.Revision-desired.Revision != current.InferenceRevision-desired.InferenceRevision {
+			return row, err
+		}
+	}
+	return nil, store.ErrWorkloadConflict
+}
+
+func (m *Manager) replaceWorkloadCASAttempt(ctx context.Context, desired *domain.Workload, allowed map[domain.WorkloadStatus]bool, expectedCancellationOwner string, preparingTerminal bool) (*domain.Workload, error) {
 	if desired == nil {
 		return nil, fmt.Errorf("nil workload projection")
 	}
@@ -4406,23 +5086,44 @@ func (m *Manager) replaceWorkloadCAS(ctx context.Context, desired *domain.Worklo
 	if err != nil {
 		return nil, err
 	}
+	// Retention-only writes do not invalidate backend execution authority.
+	if current.Revision > desired.Revision && current.InferenceRevision >= desired.InferenceRevision && current.Revision-desired.Revision == current.InferenceRevision-desired.InferenceRevision {
+		copy := *desired
+		copy.Revision, copy.InferenceRevision = current.Revision, current.InferenceRevision
+		copy.HeldUntil, copy.HeldConsumed, copy.ResumeDelivered = current.HeldUntil, current.HeldConsumed, current.ResumeDelivered
+		copy.Request.EdgeRequestID = current.Request.EdgeRequestID
+		copy.Request.EdgeRequestIDs = append([]string(nil), current.Request.EdgeRequestIDs...)
+		desired = &copy
+	}
 	if desired.Revision != current.Revision || !allowed[current.Status] || current.CancellationOwner != expectedCancellationOwner {
 		return nil, store.ErrWorkloadConflict
 	}
 	snapshot := *desired
+	mergeInferenceProjection(&snapshot, current)
+	if preparingTerminal && durableInference(snapshot.Request) {
+		snapshot.TerminalRetentionRevision = current.Revision + 1
+		snapshot.TerminalRetentionInference = current.InferenceRevision
+	}
 	if isTerminalWorkloadStatus(current.Status) && snapshot.Status != current.Status {
 		return nil, store.ErrWorkloadConflict
 	}
 	// Preserve the exact ownership token checked above. Full projections must
 	// never smuggle a cancellation owner into an observer mutation.
 	snapshot.CancellationOwner = expectedCancellationOwner
+	if snapshot.Status == domain.WorkloadCancelled {
+		snapshot.CancellationOwner = ""
+	}
 	if !(current.BudgetSettlementPending && !snapshot.BudgetSettlementPending) {
 		if err := ensureBudgetSettlementIntent(&snapshot); err != nil {
 			return nil, err
 		}
 	}
 	completeAdmissionDecision(&snapshot)
-	return m.store.CompareAndSwapWorkload(ctx, &snapshot, current.Revision, current.Status, expectedCancellationOwner)
+	updated, err := m.compareAndSwapWorkload(ctx, &snapshot, current.Revision, current.Status, expectedCancellationOwner)
+	if err == nil {
+		m.updateWorkloadSnapshot(ctx, updated)
+	}
+	return updated, err
 }
 
 func isTerminalWorkloadStatus(status domain.WorkloadStatus) bool {
@@ -4513,6 +5214,7 @@ func (m *Manager) reconcile(ctx context.Context) {
 }
 
 func (m *Manager) tryReconcileWithin(ctx context.Context, wait time.Duration) bool {
+	started := time.Now()
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	ticker := time.NewTicker(5 * time.Millisecond)
@@ -4520,8 +5222,15 @@ func (m *Manager) tryReconcileWithin(ctx context.Context, wait time.Duration) bo
 	for {
 		if m.reconcileMu.TryLock() {
 			m.reconcileMu.Unlock()
-			releaseOperation, operationErr := m.beginResidencyOperation(ctx)
+			// The budget covers waiting for the residency operation too:
+			// without it every Submit in a burst queued behind every earlier
+			// Submit's full pass (124 handlers stuck here, 24 admitted streams
+			// never attached). The background loop reconciles what is skipped.
+			opCtx, cancelOp := context.WithTimeout(ctx, max(0, wait-time.Since(started)))
+			releaseOperation, operationErr := m.beginResidencyOperation(opCtx)
+			cancelOp()
 			if operationErr != nil {
+				m.signal()
 				return false
 			}
 			defer releaseOperation()
@@ -4552,17 +5261,60 @@ func (m *Manager) reconcileLocked(ctx context.Context) {
 // reconcilePass admits queued work in priority order. It reports whether it
 // stopped early because capacity was released during the pass.
 func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool {
+	passStarted := time.Now()
+	listDuration, placementDuration, recoveryDuration, rankingDuration, admissionDuration := time.Duration(0), time.Duration(0), time.Duration(0), time.Duration(0), time.Duration(0)
+	waiting, attempted, admitted := 0, 0, 0
+	defer func() {
+		m.log.Debug("workload admission pass timing", "duration", time.Since(passStarted), "list", listDuration, "placement_reconcile", placementDuration, "recovery", recoveryDuration, "ranking", rankingDuration, "candidate_admission", admissionDuration, "waiting", waiting, "attempted", attempted, "admitted", admitted, "restart_on_release", restartOnRelease)
+	}()
+	if m.draining.Load() {
+		return false
+	}
+	// Evaluate completed probe evidence before starting the next round.
+	defer m.probeFailedRuntimes(ctx)
 	releases := m.capacityReleases.Load()
 	m.passWaitersMu.Lock()
 	m.passWaiters = make(map[string]int)
 	m.passWaitersMu.Unlock()
-	rows, err := m.store.ListWorkloads(ctx)
+	phaseStarted := time.Now()
+	rows, err := m.store.ListControllerWorkloads(ctx)
+	listDuration = time.Since(phaseStarted)
 	if err != nil {
 		m.log.Error("list workloads", "err", err)
 		return false
 	}
+	m.publishStillQueued(rows)
+	phaseStarted = time.Now()
+	m.reconcileActivePlacements(ctx, rows, "admission_cadence", "")
+	placementDuration = time.Since(phaseStarted)
+	ctx = context.WithValue(ctx, workloadSnapshotKey{}, newWorkloadSnapshot(rows, nil))
+	inputs := m.admissionEFTInputs(ctx)
+	m.admissionEFT.Store(inputs)
+	defer m.admissionEFT.Store(nil)
+	phaseStarted = time.Now()
+	for _, w := range rows {
+		if !m.simpleLLMWorkload(w) {
+			m.syncDispatchArrival(ctx, w)
+		}
+		m.redriveCancellation(ctx, w)
+	}
+	m.noteClientsSeen(rows, false)
 	m.reconcileRunningNodeLoss(ctx, rows)
+	m.reconcileRunningGhosts(ctx, rows, time.Now())
+	m.reconcileSimpleLLM(ctx, rows)
+	recoveryDuration = time.Since(phaseStarted)
+	phaseStarted = time.Now()
+	agedForFairShare := make(map[string]bool)
+	for _, row := range rows {
+		if row.Status == domain.WorkloadWaiting || row.Status == domain.WorkloadQueued {
+			agedForFairShare[row.Request.ID] = m.workloadAgedForFairShare(row)
+		}
+	}
 	sort.SliceStable(rows, func(i, j int) bool {
+		iAged, jAged := agedForFairShare[rows[i].Request.ID], agedForFairShare[rows[j].Request.ID]
+		if iAged != jAged {
+			return iAged
+		}
 		iPriority, jPriority := effectiveWorkloadPriority(rows[i]), effectiveWorkloadPriority(rows[j])
 		if iPriority != jPriority {
 			return iPriority > jPriority
@@ -4575,7 +5327,10 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		}
 		return rows[i].CreatedAt.Before(rows[j].CreatedAt)
 	})
+	rows = groupByModelAffinity(rows, m.residentModelSet(), modelAffinityWindow)
+	rankingDuration = time.Since(phaseStarted)
 	evaluated := false
+	phaseStarted = time.Now()
 	for _, w := range rows {
 		if w.CancellationOwner != "" {
 			continue
@@ -4583,23 +5338,99 @@ func (m *Manager) reconcilePass(ctx context.Context, restartOnRelease bool) bool
 		if w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting {
 			continue
 		}
+		if m.simpleLLMWorkload(w) {
+			continue
+		}
+		waiting++
 		if w.Status == domain.WorkloadWaiting && w.Decision.Blocker == restartReconciliationBlocker {
 			continue
 		}
+		if m.holdPausedWorkload(ctx, w) {
+			continue
+		}
 		if restartOnRelease && evaluated && m.capacityReleases.Load() != releases {
+			admissionDuration = time.Since(phaseStarted)
 			return true
 		}
+		if m.cancelOrphanedOpenAI(ctx, w) {
+			continue
+		}
+		if m.edgeAwaitingAttachment(w) {
+			continue
+		}
+		if w.Request.InteractiveStream {
+			exhausted, checkErr := m.streamRuntimeWaitExhausted(ctx, w)
+			if checkErr != nil {
+				m.log.Error("check stream runtime recovery", "workload_id", w.Request.ID, "err", checkErr)
+				continue
+			}
+			if exhausted != nil {
+				m.fail(ctx, w, exhausted.Error())
+				continue
+			}
+		}
+		attempted++
 		m.tryAdmit(ctx, w)
+		if w.Decision.Admitted {
+			admitted++
+			targetID := w.Decision.TargetID
+			m.placementMu.Lock()
+			releasedAt := m.targetReleasedAt[targetID]
+			m.placementMu.Unlock()
+			if !releasedAt.IsZero() {
+				m.log.Debug("target capacity release to admission", "target_id", targetID, "workload_id", w.Request.ID, "latency", time.Since(releasedAt))
+				m.placementMu.Lock()
+				if m.targetReleasedAt[targetID] == releasedAt {
+					delete(m.targetReleasedAt, targetID)
+				}
+				m.placementMu.Unlock()
+			}
+		}
 		evaluated = true
 	}
+	admissionDuration = time.Since(phaseStarted)
 	return false
+}
+
+// cancelOrphanedOpenAI drops HTTP requests whose client belonged to the old process.
+func (m *Manager) cancelOrphanedOpenAI(ctx context.Context, w *domain.Workload) bool {
+	if w.Request.EdgeRequestID != "" {
+		return false
+	}
+	if w.Request.Plane != domain.PlaneOpenAI || !w.CreatedAt.Before(m.startedAt) ||
+		(w.Status != domain.WorkloadQueued && w.Status != domain.WorkloadWaiting) {
+		return false
+	}
+	// Release the exact claim while the queued row can still carry its retry intent.
+	if releaseErr := m.releaseBudgetClaimAfterWorkloadCAS(ctx, w.Request.ID, w.BudgetReservationToken, w.BudgetReservationAttempt); releaseErr != nil {
+		m.log.Warn("startup budget cleanup remains pending", "workload_id", w.Request.ID, "error", releaseErr)
+		return true
+	}
+	current, err := m.store.GetWorkload(ctx, w.Request.ID)
+	if err != nil {
+		return true
+	}
+	now := time.Now().UTC()
+	current.Status = domain.WorkloadCancelled
+	current.Error = "controller restarted; the client's connection is gone"
+	current.Decision = domain.AdmissionDecision{Admitted: false, Blocker: current.Error, Confidence: 1}
+	current.UpdatedAt, current.FinishedAt = now, &now
+	if cancelled, cancelErr := m.replaceWorkloadCAS(ctx, current, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting), ""); cancelErr == nil {
+		m.audit(ctx, cancelled.Request.OwnerID, cancelled.Request.ID, "workload.cancelled", "warn", map[string]string{"reason": cancelled.Error})
+		if cancelled.Request.Notifications.OnFinish {
+			m.enqueueNotification(ctx, cancelled, "workload.cancelled")
+		}
+	} else {
+		m.log.Warn("orphaned HTTP workload cancellation will retry", "workload_id", w.Request.ID, "error", cancelErr)
+	}
+	return true
 }
 
 func (m *Manager) reconcileRecoveredExecutionsForTarget(ctx context.Context, targetID string) {
 	if targetID == "" {
 		return
 	}
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return
 	}
@@ -4714,6 +5545,131 @@ func (m *Manager) failRecoveredExecution(workload *domain.Workload, reason strin
 	m.audit(context.Background(), workload.Request.OwnerID, workload.Request.ID, "workload.restart_recovery_failed", "error", map[string]string{"error": reason})
 }
 
+// executionActivityWindow allows the same silence as the adapter's normal I/O.
+func (m *Manager) executionActivityWindow(adapter Adapter, streaming bool) time.Duration {
+	window := m.leaseTTL
+	switch a := adapter.(type) {
+	case *HTTPAdapter:
+		if streaming || a.kind == "llama" {
+			window = max(window, upstreamIdleTimeout)
+		} else if a.client != nil {
+			window = max(window, a.client.Timeout)
+		}
+	case *SpeechAdapter:
+		if a.client != nil {
+			window = max(window, a.client.Timeout)
+		}
+	}
+	return max(window, leaseCleanupTimeout)
+}
+
+func (m *Manager) reconcileRunningGhosts(ctx context.Context, rows []*domain.Workload, now time.Time) {
+	for _, w := range rows {
+		if w.Status != domain.WorkloadRunning || w.CancellationOwner != "" || w.Plan == nil {
+			continue
+		}
+		id := w.Request.ID
+		m.mu.RLock()
+		adapter, session, pending, reservation := m.adapters[w.Request.Adapter], m.streamSessions[id], m.pendingStreams[id], m.reservations[id]
+		m.mu.RUnlock()
+		last := w.UpdatedAt
+		if w.StartedAt != nil && w.StartedAt.After(last) {
+			last = *w.StartedAt
+		}
+		if session != nil {
+			session.mu.Lock()
+			if session.lastActivity.After(last) {
+				last = session.lastActivity
+			}
+			session.mu.Unlock()
+		}
+		if pending != nil || now.Sub(last) <= m.executionActivityWindow(adapter, w.Request.InteractiveStream) {
+			continue
+		}
+		// A local async run can legitimately be silent while reading a prompt.
+		active := false
+		handle := w.Execution
+		if reservation != nil {
+			m.placementMu.Lock()
+			if handle == nil {
+				handle = reservation.backendHandle
+			}
+			cleanupOwned := reservation.releaseRequested || reservation.backendStopInFlight
+			m.placementMu.Unlock()
+			if cleanupOwned {
+				continue
+			}
+		}
+		if handle != nil {
+			switch a := adapter.(type) {
+			case *HTTPAdapter:
+				a.runMu.Lock()
+				run := a.runs[handle.ExternalID]
+				active = run != nil && !run.done
+				a.runMu.Unlock()
+			case *SpeechAdapter:
+				a.mu.Lock()
+				run := a.runs[handle.ExternalID]
+				active = run != nil && !run.done
+				a.mu.Unlock()
+			}
+		}
+		if active {
+			continue
+		}
+		if _, alive := m.asyncProgress(id); alive {
+			continue
+		}
+		message := "execution watchdog: running workload has no execution activity"
+		m.log.Warn(message, "workload_id", id, "target_id", w.Plan.TargetID, "idle_for", now.Sub(last))
+		m.audit(ctx, w.Request.OwnerID, id, "workload.execution_watchdog", "warn", map[string]string{"reason": message})
+		if a, ok := adapter.(*HTTPAdapter); ok && a.kind == "llama" && handle != nil && strings.HasPrefix(handle.ExternalID, "http-run-") && checkpointOperationIDFromHandle(handle) == "" {
+			// No local run owns this HTTP connection, and no signed slot remains.
+			signed := false
+			if reservation != nil {
+				m.placementMu.Lock()
+				signed = reservation.checkpointOperationID != ""
+				m.placementMu.Unlock()
+			}
+			a.checkpointMu.Lock()
+			signed = signed || a.checkpointRuns[handle.ExternalID].OperationID != ""
+			a.checkpointMu.Unlock()
+			if !signed {
+				m.confirmReservationBackendStopped(reservation)
+				handle = nil
+			}
+		}
+		if w.Request.InteractiveStream {
+			if session == nil {
+				session = newStreamSession(nil)
+				session.disconnect()
+			}
+			_, _ = m.endStreamFailure(ctx, w, m.targetByID(w.Plan.TargetID), reservation, session, adapter, handle, errors.New(message), nil)
+			continue
+		}
+		if stopErr := m.cancelReservationBackend(ctx, reservation, adapter, handle, m.targetByID(w.Plan.TargetID)); stopErr != nil {
+			m.retainReservationForBackendCleanup(ctx, id, reservation, adapter, m.targetByID(w.Plan.TargetID), handle, "failure", message)
+			continue
+		}
+		m.confirmReservationBackendStopped(reservation)
+		m.failAfterReservation(context.WithoutCancel(ctx), w, reservation, message)
+	}
+}
+
+// observeOutlivesConnection: the backend keeps running while the LB cannot
+// reach it (a ComfyUI queue or the managed harness), so a lost observation is
+// worth retrying. A llama.cpp or speech run dies with its connection: retrying
+// only delays the fallback to another route.
+func observeOutlivesConnection(target Target) bool {
+	return strings.EqualFold(target.Adapter, "comfy")
+}
+
+// observeFailureGrace is how long a running job keeps being observed through
+// consecutive observe failures before the backend is stopped and the job fails.
+var observeFailureGrace = 3 * time.Minute
+
+var observeRetryDelay = 5 * time.Second
+
 func (m *Manager) reconcileRunningNodeLoss(ctx context.Context, rows []*domain.Workload) {
 	if m.nodes == nil {
 		return
@@ -4726,13 +5682,34 @@ func (m *Manager) reconcileRunningNodeLoss(ctx context.Context, rows []*domain.W
 			continue
 		}
 		target := m.targetByID(workload.Plan.TargetID)
-		if target.ID == "" || target.Cloud || m.targetNodeConnected(ctx, target) {
+		if target.ID == "" || target.Cloud || !m.targetNodeLost(ctx, target) || probeRuntimeHealth(ctx, target) {
 			continue
 		}
+		// Probing can overlap reconnects and completed executions. Refresh both
+		// authorities before touching the backend or the durable workload.
+		if ctx.Err() != nil || !m.targetNodeLost(ctx, target) {
+			continue
+		}
+		current, err := m.store.GetWorkload(ctx, workload.Request.ID)
+		if err != nil || current.Status != domain.WorkloadRunning || current.CancellationOwner != "" || current.Plan == nil || current.Plan.ID != workload.Plan.ID {
+			continue
+		}
+		workload = current
 		m.mu.RLock()
 		cancel := m.cancels[workload.Request.ID]
 		adapter := m.adapters[workload.Request.Adapter]
+		session := m.streamSessions[workload.Request.ID]
+		reservation := m.reservations[workload.Request.ID]
 		m.mu.RUnlock()
+		if session != nil {
+			// The stream finalizer owns delivery state, prefix continuation, and
+			// reservation cleanup. Keep its client attached across re-admission.
+			updated, _ := m.endStreamFailure(ctx, workload, target, reservation, session, adapter, workload.Execution, errRunningNodeLost, nil)
+			if updated != nil && updated.Status != domain.WorkloadRunning && cancel != nil {
+				cancel()
+			}
+			continue
+		}
 		backendStopped := workload.Execution == nil
 		var stopErr error
 		if workload.Execution != nil {
@@ -4752,10 +5729,11 @@ func (m *Manager) reconcileRunningNodeLoss(ctx context.Context, rows []*domain.W
 		expectedStatus := workload.Status
 		expectedCancellationOwner := workload.CancellationOwner
 		releaseBudget := false
-		if workload.Request.Recoverable && backendStopped {
+		if (workload.Request.Recoverable || nodeLossReplayable(adapter) && (!workload.Request.InteractiveStream || workload.Execution == nil)) && backendStopped {
 			releaseBudget = true
 			workload.Status = domain.WorkloadQueued
-			workload.Decision = domain.AdmissionDecision{Admitted: false, Blocker: "assigned node was lost; re-admitting recoverable workload", Confidence: .95}
+			workload.Request.QueuePolicy = domain.QueueWait
+			workload.Decision = domain.AdmissionDecision{Admitted: false, Blocker: "assigned node was lost; re-admitting replayable workload", Confidence: .95}
 			workload.Plan = nil
 			workload.Execution = nil
 			workload.Error = "assigned node lost"
@@ -4800,19 +5778,35 @@ func (m *Manager) reconcileRunningNodeLoss(ctx context.Context, rows []*domain.W
 	}
 }
 
-// targetNodeConnected reports whether the node owning target's accelerator is
-// still connected. Unlike targetNodeAvailable it ignores the agent's Ready
-// flag, which only means "idle for new commands" and is false while the
-// agent executes one (for example the load that preceded this execution).
-func (m *Manager) targetNodeConnected(ctx context.Context, target Target) bool {
+var errRunningNodeLost = errors.New("assigned node lost")
+
+// Only inference adapters can replay implicitly. Other adapters retain their
+// explicit Recoverable contract, even when used through the OpenAI plane.
+func nodeLossReplayable(adapter Adapter) bool {
+	a, ok := adapter.(*HTTPAdapter)
+	return ok && a.kind == "llama"
+}
+
+// targetNodeLost uses the liveness monitor's decision, never transport presence,
+// Ready (which can mean busy), or a temporarily missing accelerator listing.
+func (m *Manager) targetNodeLost(ctx context.Context, target Target) bool {
+	if m.nodes == nil {
+		return false
+	}
 	nodes, err := m.nodes.ListNodes(ctx)
 	if err != nil {
-		return true // a store read failure is not evidence of node loss
+		return false
 	}
 	for _, node := range nodes {
+		if target.NodeID != "" {
+			if node.ID == target.NodeID {
+				return node.Observed.Connectivity == domain.ConnectivityLost
+			}
+			continue
+		}
 		for _, accelerator := range node.Accelerators {
 			if accelerator.ID == target.AcceleratorID {
-				return node.Observed.Connectivity != domain.ConnectivityLost
+				return node.Observed.Connectivity == domain.ConnectivityLost
 			}
 		}
 	}
@@ -4835,6 +5829,19 @@ func (m *Manager) targetNodeAvailable(ctx context.Context, target Target) bool {
 }
 
 func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
+	if m.holdPausedWorkload(ctx, w) {
+		return
+	}
+	if w != nil {
+		if err := m.preemptProbes(ctx, w); err != nil {
+			m.log.Warn("probe preemption pending", "error", err)
+			return
+		}
+	}
+	if m.draining.Load() {
+		return
+	}
+	ctx = m.withWorkloadSnapshot(ctx)
 	// Reconcile token-bound budget sagas before dependency, deadline, or
 	// terminal admission decisions. A pending side effect owns the workload;
 	// no new reservation or terminal rejection may race it.
@@ -4934,11 +5941,26 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			return
 		}
 	}
+	var reservationBlockers []string
+	forced, _ := ctx.Value(dispatchTargetContextKey{}).(string)
+	forcedTargetRegistered := forced == ""
+	if forced != "" {
+		for _, target := range targets {
+			if target.ID == forced {
+				forcedTargetRegistered = true
+				break
+			}
+		}
+	}
+	if class := reservationClass(w.Request.Adapter); class != "" {
+		targets, reservationBlockers = m.filterReservedTargets(targets, class)
+	}
 	req, err := adapter.Requirements(ctx, w.Request)
 	if err != nil {
 		m.fail(ctx, w, err.Error())
 		return
 	}
+	targets = m.dispatchAdmissionTargets(targets, req.Model, forced)
 	concurrencyBlocked := w.Request.ConcurrencyLimit > 0 && m.principalActiveCount(ctx, w.Request.PrincipalID, w.Request.ID) >= w.Request.ConcurrencyLimit
 	boundTarget := ""
 	if w.Request.PlacementPolicy == domain.PlacementSticky {
@@ -4952,6 +5974,12 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	for _, target := range targets {
 		speedViews[target.ID] = m.withLearnedSpeeds(target, req.Model)
 	}
+	plannedModel := req.Model
+	if class := runtimeClass(w.Request.Adapter); class != "" {
+		plannedModel = runtimeModel(class)
+	}
+	plannedTarget := m.plannerAssignedTarget(ctx, w.Request.ID, plannedModel)
+	occupied := m.gpuOccupiedByOthers(targets)
 	sort.SliceStable(targets, func(i, j int) bool {
 		if boundTarget != "" && (targets[i].ID == boundTarget) != (targets[j].ID == boundTarget) {
 			return targets[i].ID == boundTarget
@@ -4972,6 +6000,19 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		// context as the primary best-fit dimension; residency and transition
 		// cost remain tie-breakers. If that route is busy or otherwise
 		// incompatible, admission naturally spills to the next candidate.
+		if ranker, ok := adapter.(SpeedRanker); ok {
+			// A route whose GPU nothing else is using beats one that would
+			// first evict another runtime's model; then learned speed decides.
+			if occupied[targets[i].ID] != occupied[targets[j].ID] {
+				return !occupied[targets[i].ID]
+			}
+			if preference := speechSpeedPreference(ranker, targets[i], targets[j], req.Model); preference != 0 {
+				return preference < 0
+			}
+		}
+		if plannedTarget != "" && (targets[i].ID == plannedTarget) != (targets[j].ID == plannedTarget) {
+			return targets[i].ID == plannedTarget
+		}
 		if preference := poolSpeedPreference(speedViews[targets[i].ID], speedViews[targets[j].ID], w.Request, req); preference != 0 {
 			return preference < 0
 		}
@@ -4983,8 +6024,126 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		}
 		return targets[i].ID < targets[j].ID
 	})
+	// Compare live per-job finish times for model routes. Existing filters still
+	// run in the admission loop below; this only changes their evaluation order.
+	eftCandidates := map[string]routeEFT{}
+	if req.Model != "" && boundTarget == "" && w.Request.Plane != domain.PlaneCreatorStudio {
+		outputTokens := req.OutputTokens
+		if w.Request.Bounds.MaxOutput > 0 {
+			outputTokens = min(outputTokens, w.Request.Bounds.MaxOutput)
+		}
+		promptTokens := max(0, req.ContextTokens-outputTokens)
+		eftCandidates = m.routeEFTs(ctx, targets, req.Model, float64(promptTokens), float64(outputTokens), req.ImageInput)
+		if len(eftCandidates) > 0 {
+			sortRoutesByEFT(targets, eftCandidates)
+		}
+	}
+	var eftWait *routeEFT
+	var eftNow routeEFT
+	var eftEpisodeDeadline *time.Time
+	if isEFTWaitBlocker(w.Decision.Blocker) && w.Decision.RetryAfter != nil {
+		deadline := *w.Decision.RetryAfter
+		eftEpisodeDeadline = &deadline
+	}
+	if len(eftCandidates) > 1 {
+		var earliestBusy *routeEFT
+		var bestNow *routeEFT
+		for _, estimate := range eftCandidates {
+			target := estimate.target
+			if !target.Enabled || target.Quarantined || target.Adapter != w.Request.Adapter ||
+				(target.Cloud && w.Request.Egress == domain.EgressLocalOnly) ||
+				m.runtimeUnavailable(target, req.Model) || m.routeUnavailableSoon(w, target, req.Model) ||
+				m.targetRetryCoolingDown(w, target) ||
+				(req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol) ||
+				(w.Request.PinnedTargetID != "" && target.ID != w.Request.PinnedTargetID) {
+				continue
+			}
+			slots := estimate.target.Slots
+			if pool, ok := modelPool(estimate.target, req.Model); ok {
+				slots = pool.Slots
+			}
+			active := 0
+			if snapshot := snapshotFromContext(ctx); snapshot != nil {
+				snapshot.eftMu.Lock()
+				if snapshot.eft != nil {
+					snapshot.eft.mu.Lock()
+					active = snapshot.eft.counts[admissionRouteModelKey{estimate.target.ID, req.Model}]
+					snapshot.eft.mu.Unlock()
+				}
+				snapshot.eftMu.Unlock()
+			}
+			if slots <= 0 {
+				slots = 1
+			}
+			candidate := estimate
+			if active >= slots {
+				if earliestBusy == nil || candidate.finish < earliestBusy.finish {
+					copy := candidate
+					earliestBusy = &copy
+				}
+			} else if bestNow == nil || candidate.finish < bestNow.finish {
+				copy := candidate
+				bestNow = &copy
+			}
+		}
+		if earliestBusy != nil && bestNow != nil {
+			spread := math.Hypot(earliestBusy.spread, bestNow.spread)
+			if bestNow.finish-earliestBusy.finish > spread {
+				waitCap := earliestBusy.wait + spread
+				now := time.Now()
+				withinEpisode := true
+				if isEFTWaitBlocker(w.Decision.Blocker) && w.Decision.RetryAfter != nil && now.After(*w.Decision.RetryAfter) {
+					withinEpisode = false
+				}
+				if !eftWaitFitsDeadline(now, earliestBusy.wait, eftEpisodeDeadline) {
+					withinEpisode = false
+				}
+				if withinEpisode && waitCap > 0 && eftWaitBeatsStartNow(*earliestBusy, *bestNow) {
+					copy := *earliestBusy
+					eftWait = &copy
+					eftNow = *bestNow
+				}
+			}
+		}
+	}
 
+	affinityTarget, affinityWait := "", false
+	if boundTarget == "" && !m.progressWorkloadSafe(w) {
+		eligible := make([]Target, 0, len(targets))
+		for _, target := range targets {
+			_, circuitOpen := m.providerCircuitOpen(target.ID)
+			if target.Adapter != w.Request.Adapter || target.Cloud && w.Request.Egress == domain.EgressLocalOnly || m.runtimeUnavailable(target, req.Model) || circuitOpen || m.targetRetryCoolingDown(w, target) || (!m.progressWorkloadSafe(w) && m.plannerAdmissionBlocked(target, req.Model)) {
+				continue
+			}
+			if req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
+				continue
+			}
+			if pool, pooled := modelPool(target, req.Model); pooled {
+				if req.ContextTokens > pool.MaxRequestTokens {
+					continue
+				}
+			} else if _, fits := contextSlack(target, req.ContextTokens); !fits {
+				continue
+			}
+			if m.inventoryBlocker(ctx, target, req) != "" {
+				continue
+			}
+			eligible = append(eligible, target)
+		}
+		affinityTarget, affinityWait = m.prefixAffinity(w.Request, eligible, targetEstimates, time.Now(), w.CreatedAt)
+	}
+	if affinityTarget != "" {
+		sort.SliceStable(targets, func(i, j int) bool { return targets[i].ID == affinityTarget && targets[j].ID != affinityTarget })
+	}
+	if eftWait != nil && affinityWait && eftWait.target.ID != affinityTarget {
+		eftWait = nil
+	}
+	modelDemand := m.modelAdmissionDemand(ctx, w, req.Model)
+	fastest := m.fastestPooledRouteForDemand(ctx, targets, w, req, speedViews, modelDemand)
 	var blockers []string
+	comfyGraphFailure := ""
+	comfyPolicyFailure := ""
+	blockers = append(blockers, reservationBlockers...)
 	loadFailures := 0
 	loadFailureBlocker := ""
 	contextTooLarge := 0
@@ -4995,16 +6154,29 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		blockerCodes[text] = code
 		return text
 	}
+	if !forcedTargetRegistered {
+		blockers = append(blockers, coded(domain.BlockerNodeOffline, forced+": dispatch target is no longer registered"))
+	}
 	var protectedUntil *time.Time
 	var waitingEstimate *targetEstimate
 	stickyTargetRegistered := boundTarget == ""
 	creatorProfileMatched := false
 	for _, target := range targets {
+		if eftWait != nil && target.ID != eftWait.target.ID {
+			continue
+		}
+		if affinityWait && target.ID != affinityTarget {
+			continue
+		}
 		comfyProof := comfySchemaProof{}
 		if target.ID == boundTarget {
 			stickyTargetRegistered = true
 		}
 		if target.Adapter != w.Request.Adapter {
+			continue
+		}
+		if target.CloudProviderID != "" {
+			blockers = append(blockers, target.ID+": runtime cloud providers require the simple llama.cpp scheduler")
 			continue
 		}
 		if w.Request.PinnedTargetID != "" && target.ID != w.Request.PinnedTargetID || target.ComfyUI && w.Request.PinnedTargetID != target.ID {
@@ -5027,11 +6199,15 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			blockers = append(blockers, coded(domain.BlockerNodeOffline, target.ID+": provider/model route is quarantined"))
 			continue
 		}
-		if retryAt := w.TargetRetryAfter[target.ID]; retryAt.After(time.Now()) {
+		if quarantine := target.ModelQuarantines[req.Model]; quarantine != "" {
+			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": "+quarantine))
+			continue
+		}
+		if retryAt := w.TargetRetryAfter[target.ID]; m.targetRetryCoolingDown(w, target) {
 			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": provider retry cooldown until "+retryAt.UTC().Format(time.RFC3339)))
 			continue
 		}
-		if retryAt, open := m.providerCircuitOpen(target.ID); open {
+		if retryAt, open := m.providerCircuitOpen(target.ID); open && !m.progressWorkloadSafe(w) {
 			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": provider circuit open until "+retryAt.UTC().Format(time.RFC3339)))
 			continue
 		}
@@ -5044,6 +6220,12 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				blockers = append(blockers, target.ID+": sticky target is disabled")
 			}
 			continue
+		}
+		if boundTarget == "" && target.ID != affinityTarget {
+			if blocked, comparison := m.slowerRouteOnFastestGPUs(ctx, fastest, target, speedViews, w, req, modelDemand); blocked {
+				blockers = append(blockers, coded(domain.BlockerCapacity, fmt.Sprintf("%s: waiting for %s; %s", target.ID, fastest.ID, comparison)))
+				continue
+			}
 		}
 		if req.RuntimeProtocol != "" && target.RuntimeProtocol != req.RuntimeProtocol {
 			blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, target.ID+": required runtime protocol unavailable"))
@@ -5073,7 +6255,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		for _, model := range req.RequiredModels {
 			// The web UI's ComfyUI checks its own models and nodes and reports
 			// failures to the browser (node_errors) more precisely than the LB.
-			if target.ComfyUI {
+			if target.ComfyUI || target.Adapter == "comfy" && builtInComfyHTTPAdapter(adapter) {
 				break
 			}
 			if !containsString(target.Models, model) {
@@ -5094,7 +6276,18 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			var schemaErr error
 			comfyProof, schemaErr = m.ComfySchema(ctx, target, comfySchemaGeneration, w.Request)
 			if schemaErr != nil {
+				var graphErr *comfyGraphValidationError
+				if errors.As(schemaErr, &graphErr) {
+					comfyGraphFailure = comfyGraphFailureResponse(graphErr)
+					blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, target.ID+": "+schemaErr.Error()))
+					continue
+				}
 				blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, target.ID+": workflow schema unavailable or incompatible"))
+				continue
+			}
+			if policyBlocker := comfyInventoryPolicyBlocker(target, req); policyBlocker != "" {
+				comfyPolicyFailure = policyBlocker
+				blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, target.ID+": "+policyBlocker))
 				continue
 			}
 		}
@@ -5142,6 +6335,20 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			m.residencyAdmissionMu.Unlock()
 		}
 		target = m.targetByID(target.ID)
+		if !m.progressWorkloadSafe(w) && m.plannerAdmissionBlocked(target, req.Model) {
+			unlockAdmission()
+			blockers = append(blockers, target.ID+": planner is draining placement")
+			continue
+		}
+		if m.runtimeUnavailable(target, req.Model) {
+			unlockAdmission()
+			reason := "runtime unavailable"
+			if m.CalibrationActive(target.NodeID) {
+				reason = "active calibration on node " + target.NodeID
+			}
+			blockers = append(blockers, coded(domain.BlockerNodeOffline, target.ID+": "+reason))
+			continue
+		}
 		if target.ID == "" {
 			unlockAdmission()
 			blockers = append(blockers, "target disappeared during admission refresh")
@@ -5162,7 +6369,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": "+reason))
 			continue
 		}
-		if m.residencyTransitionInFlight(target.AcceleratorID) {
+		if m.targetResidencyTransitionInFlight(target) {
 			unlockAdmission()
 			waitingEstimate = preferEstimate(waitingEstimate, targetEstimates[target.ID])
 			blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": accelerator residency transition in progress"))
@@ -5236,6 +6443,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				continue
 			}
 		}
+		if pool, pooled := modelPool(target, req.Model); pooled && req.ImageInput && pool.Vision != nil && !*pool.Vision {
+			unlockAdmission()
+			blockers = append(blockers, coded(domain.BlockerRuntimeUnsupported, fmt.Sprintf("%s: serves %s text-only (no vision projector); the request has image input", target.ID, req.Model)))
+			continue
+		}
 		if pool, pooled := modelPool(target, req.Model); pooled {
 			if req.ContextTokens > pool.MaxRequestTokens {
 				unlockAdmission()
@@ -5253,7 +6465,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			// An empty list means a statically configured backend with unknown
 			// inventory. Discovered Comfy backends advertise the complete class
 			// set, so absence there is authoritative.
-			if len(target.CustomNodes) > 0 && !containsString(target.CustomNodes, node) {
+			if !(target.Adapter == "comfy" && builtInComfyHTTPAdapter(adapter)) && len(target.CustomNodes) > 0 && !containsString(target.CustomNodes, node) {
 				missingNode = true
 				break
 			}
@@ -5389,7 +6601,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				blockers = append(blockers, target.ID+": accelerator is busy; higher-priority work is waiting for it")
 				return admitCandidateNext
 			}
-			if !m.beginResidencyTransition(target.AcceleratorID) {
+			if !m.beginTargetResidencyTransition(target) {
 				unlockAdmission()
 				blockers = append(blockers, coded(domain.BlockerTransitionBusy, target.ID+": accelerator residency transition in progress"))
 				return admitCandidateNext
@@ -5397,12 +6609,12 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			unlockAdmission()
 			reservation, acquired, reason, err := m.reserveTarget(ctx, target, w, req)
 			if err != nil {
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				blockers = append(blockers, target.ID+": lease error")
 				return admitCandidateNext
 			}
 			if !acquired {
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if strings.HasPrefix(reason, "accelerator is busy") || strings.HasPrefix(reason, acceleratorReservedBy) {
 					m.notePassWaiter(target.AcceleratorID, effectiveWorkloadPriority(w))
 				}
@@ -5434,7 +6646,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if !targetExecutionFactsEqual(target, currentTarget) {
 				targetLock.RUnlock()
 				m.residencyAdmissionMu.Unlock()
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
@@ -5447,7 +6659,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				if reservation.targetGeneration != comfyProof.targetGeneration {
 					targetLock.RUnlock()
 					m.residencyAdmissionMu.Unlock()
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -5461,10 +6673,11 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			unlockAdmission()
 			residencyTransitionIDs, reclaimErr := m.reclaimForeignTargets(ctx, target, w, reservation.lease)
 			if reclaimErr != nil {
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
+				m.dropIdleCompanionHold(ctx, target.ID)
 				blockers = append(blockers, target.ID+": accelerator reclaim failed: "+reclaimErr.Error())
 				return admitCandidateNext
 			}
@@ -5477,7 +6690,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if !targetExecutionFactsEqual(target, currentTarget) {
 				targetLock.RUnlock()
 				m.residencyAdmissionMu.Unlock()
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
@@ -5491,7 +6704,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if m.targetGeneration(target.ID) != reservation.targetGeneration {
 				targetLock.RUnlock()
 				m.residencyAdmissionMu.Unlock()
-				m.endResidencyTransition(target.AcceleratorID)
+				m.endTargetResidencyTransition(target)
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
 				}
@@ -5505,7 +6718,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				m.residencyAdmissionMu.Unlock()
 				beforeLoadPlacement, placementFound := m.snapshotAdmissionPlacement(reservation.workloadID)
 				if !placementFound {
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -5514,7 +6727,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				}
 				transitionIDs, loadErr := m.ensureModelResidentLocked(ctx, target, req.Model, w, reservation.lease)
 				if loadErr != nil {
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -5537,7 +6750,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				if !targetExecutionFactsEqual(beforeLoadTarget, currentTarget) {
 					targetLock.RUnlock()
 					m.residencyAdmissionMu.Unlock()
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -5550,7 +6763,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				m.residencyAdmissionMu.Unlock()
 				handoffErr := m.handoffAdmissionOwnedPlacementGeneration(reservation, beforeLoadTarget, target, beforeLoadGeneration, afterLoadGeneration, req.Model, w.Request.OwnerID, w.Request.IdempotencyKey, transitionIDs, beforeLoadPlacement)
 				if handoffErr != nil {
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -5567,7 +6780,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				if !targetIdentityMatches(target, currentTarget) || m.targetGeneration(target.ID) != afterLoadGeneration || !reservationFenceMatches {
 					targetLock.RUnlock()
 					m.residencyAdmissionMu.Unlock()
-					m.endResidencyTransition(target.AcceleratorID)
+					m.endTargetResidencyTransition(target)
 					if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 						return cleanupResult
 					}
@@ -5576,7 +6789,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				}
 				target = currentTarget
 			}
-			m.endResidencyTransition(target.AcceleratorID)
+			m.endTargetResidencyTransition(target)
 			// Final live validation is deliberately after all transitions and before
 			// the workload becomes runnable. This catches a missing/failed projection
 			// and rechecks the measured aggregate using the exact in-flight workload
@@ -5654,6 +6867,15 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				plan.ExecutionLocality = selectedProfile.ExecutionLocality
 			}
 			plan.ResidencyTransitionIDs = residencyTransitionIDs
+			m.clientPauseMu.RLock()
+			if m.queuedClientPaused(w) {
+				m.clientPauseMu.RUnlock()
+				targetLock.RUnlock()
+				m.residencyAdmissionMu.Unlock()
+				m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers)
+				m.holdPausedWorkload(ctx, w)
+				return admitCandidateStopped
+			}
 			now := time.Now().UTC()
 			w.Status = domain.WorkloadRunning
 			w.StartedAt = &now
@@ -5663,7 +6885,18 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			if target.CapacityVerified {
 				confidence = .9
 			}
-			w.Decision = domain.AdmissionDecision{Admitted: true, Confidence: confidence, TargetID: target.ID, AcceleratorID: target.AcceleratorID, ContextLimit: target.ContextLimit, TargetSlots: target.Slots, CapacitySource: target.CapacitySource, CapacityVerified: target.CapacityVerified}
+			w.Decision = domain.AdmissionDecision{Admitted: true, Confidence: confidence, TargetID: target.ID, AcceleratorID: target.AcceleratorID, ContextLimit: target.ContextLimit, TargetSlots: target.Slots, CapacitySource: target.CapacitySource, CapacityVerified: target.CapacityVerified, Alternatives: eftAlternatives(targets, eftCandidates)}
+			if snapshot := snapshotFromContext(ctx); snapshot != nil {
+				snapshot.eftMu.Lock()
+				if snapshot.eft != nil {
+					snapshot.eft.mu.Lock()
+					key := admissionRouteModelKey{target.ID, req.Model}
+					snapshot.eft.counts[key]++
+					snapshot.eft.active[key] = append(snapshot.eft.active[key], activePlacement{targetID: target.ID, model: req.Model, workloadID: w.Request.ID, contextTokens: req.ContextTokens, outputTokens: req.OutputTokens})
+					snapshot.eft.mu.Unlock()
+				}
+				snapshot.eftMu.Unlock()
+			}
 			if w.Request.Plane == domain.PlaneCreatorStudio {
 				w.Decision.ProfileID = selectedProfile.ProfileID
 				w.Decision.ProfileVersion = selectedProfile.Version
@@ -5690,6 +6923,7 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			targetLock.RUnlock()
 			m.residencyAdmissionMu.Unlock()
 			updatedWorkload, err := m.replaceWorkloadCAS(ctx, w, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting), "")
+			m.clientPauseMu.RUnlock()
 			if err != nil {
 				if cleanupResult := m.releaseAdmissionReservation(context.Background(), reservation, target.ID, &blockers); cleanupResult != admitCandidateNext {
 					return cleanupResult
@@ -5697,6 +6931,14 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 				return admitCandidateNext
 			}
 			w = updatedWorkload
+			if m.dispatchActorOwnsTarget(target, req.Model) {
+				m.sendDispatchEvent(target.ID, JobStarted{ID: w.Request.ID})
+			}
+			m.progressStarted(ctx, w)
+			m.placementMu.Lock()
+			reservation.admitted = true
+			m.placementMu.Unlock()
+			m.recordTraceAdmission(ctx, w, target)
 			// The linked claim is now owned by the durable running workload. Mark
 			// the transfer before any subsequent audit/stream/lifecycle branch so
 			// those branches cannot release it a second time or leak it on close.
@@ -5711,7 +6953,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			execParent := m.managerCtx
 			m.lifecycleMu.Unlock()
 			if execParent == nil {
-				execParent = ctx
+				// Execution outlives admission and must not retain or mutate the
+				// pass snapshot when the manager has no lifecycle context yet.
+				execParent = context.WithValue(ctx, workloadSnapshotKey{}, (*workloadSnapshot)(nil))
 			}
 			execCtx, cancel := context.WithCancel(execParent)
 			m.lifecycleMu.Lock()
@@ -5749,11 +6993,17 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 					m.lifecycleMu.Unlock()
 					return admitCandidateAdmitted
 				}
-				pending := &pendingStream{ctx: execCtx, cancel: cancel, target: target, reservation: reservation}
+				pending := &pendingStream{ctx: execCtx, cancel: cancel, target: target, reservation: reservation, attached: make(chan struct{})}
+				if client, ok := m.streamClients.Load(w.Request.ID); ok {
+					pending.clientCtx = client.(*streamClient).ctx
+				}
 				m.pendingStreams[w.Request.ID] = pending
 				m.asyncWG.Add(1)
-				pending.timer = time.AfterFunc(5*time.Second, func() {
+				pending.timer = time.AfterFunc(0, func() {
 					defer pending.timerDone.Do(m.untrackAsync)
+					if !pending.waitForAbandonedClient() {
+						return
+					}
 					m.expirePendingStream(w.Request.ID, pending)
 				})
 				m.mu.Unlock()
@@ -5783,6 +7033,9 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	if !stickyTargetRegistered {
 		blockers = append(blockers, coded(domain.BlockerNodeOffline, boundTarget+": sticky target is no longer registered"))
 	}
+	if m.holdPausedWorkload(ctx, w) {
+		return
+	}
 	if w.Request.Plane == domain.PlaneCreatorStudio && !creatorProfileMatched {
 		blockers = append([]string{coded(domain.BlockerRuntimeUnsupported, "CAPABILITY_UNAVAILABLE")}, blockers...)
 	}
@@ -5808,9 +7061,12 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 	blockerCode := dominantBlockerCode(codes)
 	// A model's per-request maximum is fixed: a request beyond it on every
 	// route would only wait until its deadline.
-	permanentlyBlocked := loadFailures > 0 || contextTooLarge > 0
+	permanentlyBlocked := loadFailures > 0 || contextTooLarge > 0 || comfyGraphFailure != "" || comfyPolicyFailure != ""
 	for _, code := range codes {
 		permanentlyBlocked = permanentlyBlocked && code == domain.BlockerRuntimeUnsupported
+	}
+	if comfyGraphFailure != "" || comfyPolicyFailure != "" {
+		permanentlyBlocked = true
 	}
 	if w.Request.Plane == domain.PlaneCreatorStudio && !creatorProfileMatched {
 		// No profile serves this operation anywhere; other targets' transient
@@ -5836,7 +7092,47 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			}
 		}
 	}
+	if comfyGraphFailure != "" {
+		for _, blocker := range blockers {
+			if strings.Contains(blocker, "Comfy graph validation failed:") {
+				primaryBlocker = blocker
+				break
+			}
+		}
+	}
+	if comfyPolicyFailure != "" {
+		primaryBlocker = comfyPolicyFailure
+	}
+	if strings.EqualFold(w.Request.Adapter, "comfy") && !permanentlyBlocked {
+		reason := "waiting for an execution slot"
+		for _, blocker := range blockers {
+			if strings.Contains(blocker, "accelerator is busy") || strings.Contains(blocker, "running or queued work") {
+				reason = "waiting for shared-card work to drain"
+				break
+			}
+		}
+		if !estimatedStart.IsZero() {
+			primaryBlocker = fmt.Sprintf("%s; estimated start %s", reason, estimatedStart.UTC().Format(time.RFC3339))
+		} else {
+			primaryBlocker = reason + "; ETA unavailable until a route duration is measured"
+		}
+	}
 	w.Decision = domain.AdmissionDecision{Admitted: false, Blocker: primaryBlocker, BlockerCode: blockerCode, EstimatedStart: &estimatedStart, EstimatedEnd: &estimatedEnd, Confidence: estimateConfidence, Alternatives: blockers}
+	if eftWait != nil {
+		wait := eftWait.wait
+		spread := math.Hypot(eftWait.spread, eftNow.spread)
+		now := time.Now()
+		deadline := eftWaitDeadline(now, wait, spread, eftEpisodeDeadline)
+		start := now.Add(time.Duration(wait * float64(time.Second)))
+		w.Decision.Blocker = fmt.Sprintf("waiting %.0fs for %s (finish %.0fs) instead of %s now (finish %.0fs)", wait, eftWait.target.ID, eftWait.finish, eftNow.target.ID, eftNow.finish)
+		w.Decision.BlockerCode = domain.BlockerCapacity
+		w.Decision.TargetID = eftWait.target.ID
+		w.Decision.RetryAfter = &deadline
+		w.Decision.ETA = &deadline
+		w.Decision.EstimatedStart = &start
+		end := start.Add(time.Duration((eftWait.finish - wait) * float64(time.Second)))
+		w.Decision.EstimatedEnd = &end
+	}
 	if protectedUntil != nil {
 		// A min_residency window is a known instant, not a statistical guess:
 		// publish it even when the queue estimate is only a placeholder.
@@ -5845,7 +7141,23 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 		w.Decision.RetryAfter = &retry
 	}
 	w.UpdatedAt = time.Now().UTC()
-	if w.Request.QueuePolicy == domain.QueueFailFast {
+	if comfyGraphFailure != "" {
+		for _, blocker := range blockers {
+			if strings.Contains(blocker, "Comfy graph validation failed:") {
+				w.Decision.Blocker = blocker
+				break
+			}
+		}
+		w.Status = domain.WorkloadRejected
+		w.Error = "comfy backend returned 400: " + comfyGraphFailure
+		now := time.Now().UTC()
+		w.FinishedAt = &now
+	} else if comfyPolicyFailure != "" {
+		w.Status = domain.WorkloadRejected
+		w.Error = comfyPolicyFailure
+		now := time.Now().UTC()
+		w.FinishedAt = &now
+	} else if w.Request.QueuePolicy == domain.QueueFailFast {
 		// Keep the generic first line for older clients; the real per-target
 		// causes stay in Alternatives and drive BlockerCode.
 		w.Decision.Blocker = "no eligible capacity (fail_fast)"
@@ -5875,6 +7187,387 @@ func (m *Manager) tryAdmit(ctx context.Context, w *domain.Workload) {
 			m.enqueueNotification(ctx, w, "workload.rejected")
 		}
 	}
+}
+
+// fastestPooledRoute is the first route, in speed order, that holds the
+// model in a pool large enough for the request and is not cooling down or fenced.
+func (m *Manager) fastestPooledRoute(sorted []Target, w *domain.Workload, req Requirements) *Target {
+	if req.Model == "" {
+		return nil
+	}
+	for i := range sorted {
+		candidate := sorted[i]
+		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.runtimeUnavailable(candidate, req.Model) || m.routeUnavailableSoon(w, candidate, req.Model) {
+			continue
+		}
+		pool, pooled := modelPool(candidate, req.Model)
+		if !pooled || req.ContextTokens > pool.MaxRequestTokens || m.targetRetryCoolingDown(w, candidate) {
+			continue
+		}
+		// A failed load must not hold back routes that can serve the model.
+		if _, _, fenced := m.modelLoadFenced(candidate, req.Model); fenced {
+			continue
+		}
+		return &sorted[i]
+	}
+	return nil
+}
+
+func (m *Manager) fastestPooledRouteForDemand(ctx context.Context, sorted []Target, w *domain.Workload, req Requirements, speedViews map[string]Target, demand int) *Target {
+	if req.Model == "" || demand <= 0 || !m.throughputObjectiveForAdmission(ctx) {
+		return m.fastestPooledRoute(sorted, w, req)
+	}
+	var selected *Target
+	var selectedDrain float64
+	var selectedSpread float64
+	for i := range sorted {
+		candidate := &sorted[i]
+		if candidate.Adapter != w.Request.Adapter || !candidate.Enabled || candidate.Quarantined || m.routeUnavailableSoon(w, *candidate, req.Model) {
+			continue
+		}
+		// A route whose cards are held by another route's running work
+		// cannot start, so it must not be the route that other routes on
+		// those cards wait for (2026-10-24: 64 glm-ocr jobs waited for
+		// 4070+2080 Ti while gemma held the 4070; the free 2080 Ti route
+		// was deferred behind it).
+		if m.routeCardsHeldElsewhere(*candidate) {
+			continue
+		}
+		pool, pooled := modelPool(*candidate, req.Model)
+		if !pooled || req.ContextTokens > pool.MaxRequestTokens || m.targetRetryCoolingDown(w, *candidate) {
+			continue
+		}
+		// In a deep queue a route whose last loads failed, even past its
+		// backoff window, must not hold working routes back (production
+		// 22:10: a 3-card load kept OOMing and nothing ran). Shallow queues
+		// still retry it through fastestPooledRoute once its fence expires.
+		if _, failures, fenced := m.modelLoadFenced(*candidate, req.Model); fenced || failures > 0 {
+			continue
+		}
+		if demand <= pool.Slots {
+			return m.fastestPooledRoute(sorted, w, req)
+		}
+		drain, spread, ok := m.routeAdmissionDrain(ctx, candidate.ID, req.Model, modelPoolOr(speedViews[candidate.ID], req.Model, pool), w, req, demand)
+		if ok && (selected == nil || m.preferAdmissionRoute(drain, selectedDrain, spread, selectedSpread, candidate, selected)) {
+			selected, selectedDrain, selectedSpread = candidate, drain, spread
+		}
+	}
+	return selected
+}
+
+// routeCardsHeldElsewhere reports whether running work on a different route
+// holds one of this route's cards.
+func (m *Manager) routeCardsHeldElsewhere(candidate Target) bool {
+	cards := map[string]bool{}
+	for _, id := range targetAccelerators(candidate) {
+		cards[id] = true
+	}
+	if len(cards) == 0 {
+		return false
+	}
+	others := map[string]bool{}
+	m.placementMu.Lock()
+	for _, placement := range m.activePlacements {
+		if placement.targetID == candidate.ID {
+			continue
+		}
+		if cards[placement.acceleratorID] {
+			m.placementMu.Unlock()
+			return true
+		}
+		others[placement.targetID] = true
+	}
+	m.placementMu.Unlock()
+	for id := range others {
+		for _, card := range targetAccelerators(m.targetByID(id)) {
+			if cards[card] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func modelPoolOr(target Target, model string, fallback ModelPool) ModelPool {
+	if pool, ok := modelPool(target, model); ok {
+		return pool
+	}
+	return fallback
+}
+
+// slowerRouteOnFastestGPUs defers a shared-GPU route when the best eligible
+// route has the lower estimated drain time. Shallow demand keeps the
+// per-request comparison; deeper demand compares aggregate route rates.
+func (m *Manager) slowerRouteOnFastestGPUs(ctx context.Context, fastest *Target, target Target, speedViews map[string]Target, workload *domain.Workload, req Requirements, demand int) (bool, string) {
+	if fastest == nil || target.ID == fastest.ID || !targetsShareAccelerator(*fastest, target) {
+		return false, ""
+	}
+	if m.routeUnavailableSoon(workload, *fastest, req.Model) {
+		return false, ""
+	}
+	fastPool, fastOK := modelPool(speedViews[fastest.ID], req.Model)
+	slowPool, slowOK := modelPool(speedViews[target.ID], req.Model)
+	if !fastOK || !slowOK {
+		return false, ""
+	}
+	if demand <= fastPool.Slots || !m.throughputObjectiveForAdmission(ctx) {
+		return poolSpeedPreference(speedViews[fastest.ID], speedViews[target.ID], workload.Request, req) < 0, ""
+	}
+	if _, failures, _ := m.modelLoadFenced(*fastest, req.Model); failures > 0 {
+		return false, ""
+	}
+	fastDrain, fastSpread, fastOK := m.routeAdmissionDrain(ctx, fastest.ID, req.Model, fastPool, workload, req, demand)
+	slowDrain, slowSpread, slowOK := m.routeAdmissionDrain(ctx, target.ID, req.Model, slowPool, workload, req, demand)
+	if !fastOK || !slowOK {
+		return false, ""
+	}
+	if m.admissionDrainTie(fastDrain, slowDrain, fastSpread, slowSpread) {
+		if acceleratorCount(target) < acceleratorCount(*fastest) {
+			return false, ""
+		}
+		return true, fmt.Sprintf("equal within noise; fewer cards: %s drains %d jobs in %.0f s vs %s %.0f s", fastest.ID, demand, fastDrain, target.ID, slowDrain)
+	}
+	if fastDrain > slowDrain {
+		return false, ""
+	}
+	return true, fmt.Sprintf("%s drains %d jobs in %.0f s vs %s %.0f s", fastest.ID, demand, fastDrain, target.ID, slowDrain)
+}
+
+func (m *Manager) preferAdmissionRoute(drain, selectedDrain, spread, selectedSpread float64, candidate, selected *Target) bool {
+	if m.admissionDrainTie(drain, selectedDrain, spread, selectedSpread) {
+		if acceleratorCount(*candidate) != acceleratorCount(*selected) {
+			return acceleratorCount(*candidate) < acceleratorCount(*selected)
+		}
+		return candidate.ID < selected.ID
+	}
+	return drain < selectedDrain
+}
+
+func acceleratorCount(t Target) int { return 1 + len(t.CompanionAcceleratorIDs) }
+
+func (m *Manager) admissionDrainTie(a, b, spreadA, spreadB float64) bool {
+	if a <= 0 || b <= 0 {
+		return false
+	}
+	spread := math.Max(spreadA, spreadB)
+	if spread <= 0 {
+		spread = .1 * math.Max(a, b)
+	}
+	return math.Abs(a-b) <= spread
+}
+
+// routeAdmissionDrain mirrors planner.JobDuration: separate prompt and decode
+// phases use per-stream rates at the route's slot concurrency. It estimates
+// queued plus running model work from request bounds, including this arrival.
+func (m *Manager) routeAdmissionDrain(ctx context.Context, targetID, model string, pool ModelPool, current *domain.Workload, req Requirements, demand int) (float64, float64, bool) {
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		key := admissionRouteKey{target: targetID, model: model, slots: pool.Slots}
+		if estimate, ok := snapshot.admissionRouteDrain(key); ok {
+			return estimate.drain, estimate.spread, estimate.ok
+		}
+		drain, spread, ok := m.computeRouteAdmissionDrain(ctx, targetID, model, pool, current, req, demand)
+		snapshot.cacheAdmissionRouteDrain(key, admissionDrainEstimate{drain: drain, spread: spread, ok: ok})
+		return drain, spread, ok
+	}
+	return m.computeRouteAdmissionDrain(ctx, targetID, model, pool, current, req, demand)
+}
+
+// computeRouteAdmissionDrain evaluates a route/model cohort once per admission
+// pass. The estimate is intentionally cohort-wide: queued work sharing a route
+// competes for the same pool, so per-waiter request substitutions only add
+// repeated store copies and capability-history scans without improving the
+// ordering decision.
+func (m *Manager) computeRouteAdmissionDrain(ctx context.Context, targetID, model string, pool ModelPool, current *domain.Workload, req Requirements, demand int) (float64, float64, bool) {
+	if pool.Slots <= 0 {
+		return 0, 0, false
+	}
+	promptRate, decodeRate := pool.PromptTPS, pool.DecodeTPS
+	var measuredDurations []float64
+	if backing, ok := m.store.(store.CapabilityStore); ok {
+		var records []capability.Record
+		if err := store.WalkCapability(ctx, backing, store.CapabilityQuery{Kind: "speed"}, func(record capability.Record) { records = append(records, record) }); err == nil {
+			var observations []capability.SpeedObservation
+			for _, record := range records {
+				if record.Speed != nil && record.Speed.TargetID == targetID && record.Speed.Model == model {
+					observations = append(observations, *record.Speed)
+					if record.Speed.Concurrency == pool.Slots && record.Speed.ActualSeconds > 0 {
+						measuredDurations = append(measuredDurations, record.Speed.ActualSeconds)
+					}
+				}
+			}
+			for _, point := range capability.SpeedCurve(observations) {
+				if point.Concurrency == pool.Slots {
+					if point.PromptTPS > 0 {
+						promptRate = point.PromptTPS
+					}
+					if point.DecodeTPS > 0 {
+						decodeRate = point.DecodeTPS
+					}
+					break
+				}
+			}
+		}
+	}
+	m.parkWatch.mu.Lock()
+	if stat := m.parkWatch.curves[targetID][pool.Slots]; stat != nil && stat.model == model && stat.mean > 0 {
+		decodeRate = stat.mean / float64(pool.Slots)
+	}
+	m.parkWatch.mu.Unlock()
+	rows, _ := m.listWorkloads(ctx)
+	jobs := make([]*domain.Workload, 0, demand)
+	for _, row := range rows {
+		if row != nil && row.Request.Adapter == current.Request.Adapter && workloadModel(row) == model && (queuedWorkload(row) || row.Status == domain.WorkloadRunning && row.CancellationOwner == "") {
+			jobs = append(jobs, row)
+		}
+	}
+	if current != nil && !containsWorkload(jobs, current.Request.ID) {
+		jobs = append(jobs, current)
+	}
+	if len(jobs) == 0 {
+		jobs = append(jobs, current)
+	}
+	outputTypical := m.typicalOutputTokens(ctx, model)
+	total := 0.0
+	for _, job := range jobs {
+		output := float64(job.Request.Bounds.MaxOutput)
+		if output <= 0 {
+			output = outputTypical
+		}
+		if outputTypical > 0 && output > outputTypical {
+			output = outputTypical
+		}
+		prompt := float64(job.Request.Bounds.ContextTokens)
+		if job.Request.ID == current.Request.ID && prompt <= 0 {
+			prompt = math.Max(0, float64(req.ContextTokens)-output)
+		}
+		if job.Status == domain.WorkloadRunning && job.Request.ID != "" {
+			if live, ok := m.LiveProgress(job.Request.ID); ok {
+				if live.PromptTotal > 0 {
+					prompt = math.Max(0, float64(live.PromptTotal-live.PromptProcessed))
+				}
+				output = math.Max(0, output-float64(live.Tokens))
+			}
+		}
+		if promptRate > 0 && decodeRate > 0 {
+			total += prompt/promptRate + output/decodeRate
+		}
+	}
+	if len(jobs) == 0 {
+		return 0, 0, false
+	}
+	if len(measuredDurations) > 0 {
+		mean := 0.0
+		for _, seconds := range measuredDurations {
+			mean += seconds
+		}
+		mean /= float64(len(measuredDurations))
+		variance := 0.0
+		for _, seconds := range measuredDurations {
+			variance += (seconds - mean) * (seconds - mean)
+		}
+		spread := math.Sqrt(variance/float64(len(measuredDurations))) * float64(max(1, demand)) / float64(pool.Slots)
+		return mean * float64(max(1, demand)) / float64(pool.Slots), spread, true
+	}
+	if promptRate <= 0 || decodeRate <= 0 {
+		return 0, 0, false
+	}
+	return total * float64(max(1, demand)) / float64(len(jobs)*pool.Slots), 0, true
+}
+
+func containsWorkload(rows []*domain.Workload, id string) bool {
+	for _, row := range rows {
+		if row.Request.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) typicalOutputTokens(ctx context.Context, model string) float64 {
+	_ = ctx
+	m.parkWatch.mu.Lock()
+	defer m.parkWatch.mu.Unlock()
+	var total float64
+	var count int
+	for _, answer := range m.parkWatch.answers[model] {
+		total += float64(answer.tokens)
+		count++
+	}
+	if count == 0 {
+		return 0
+	}
+	return total / float64(count)
+}
+
+func (m *Manager) modelAdmissionDemand(ctx context.Context, w *domain.Workload, model string) int {
+	if model == "" {
+		return 1
+	}
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		if demand, ok := snapshot.admissionModelDemand(w.Request.Adapter, model); ok {
+			return max(1, demand)
+		}
+	}
+	rows, err := m.listWorkloads(ctx)
+	if err != nil {
+		return 1
+	}
+	demand := 0
+	for _, row := range rows {
+		active := row != nil && (queuedWorkload(row) || row.Status == domain.WorkloadRunning && row.CancellationOwner == "")
+		if active && row.Request.ID != w.Request.ID && row.Request.Adapter == w.Request.Adapter && workloadModel(row) == model {
+			demand++
+		}
+	}
+	return demand + 1
+}
+
+func (m *Manager) aggregateRouteRate(targetID, model string, pool ModelPool) float64 {
+	if pool.Slots <= 0 || pool.DecodeTPS <= 0 {
+		return 0
+	}
+	concurrency := pool.Slots
+	m.parkWatch.mu.Lock()
+	// A stale measurement still beats slots x single-stream speed, which
+	// overstates batched decode; using it keeps a route from looking faster
+	// only because its own curve aged while it was not serving.
+	if stat := m.parkWatch.curves[targetID][concurrency]; stat != nil && stat.model == model && stat.count > 0 {
+		rate := stat.mean
+		m.parkWatch.mu.Unlock()
+		return rate
+	}
+	m.parkWatch.mu.Unlock()
+	return float64(pool.Slots) * pool.DecodeTPS
+}
+
+// BurstAggregateRouteRate exposes the planner's measured aggregate route rate
+// to the power controller so startup decisions share the scheduling speed model.
+func (m *Manager) BurstAggregateRouteRate(targetID, model string, pool ModelPool) float64 {
+	return m.aggregateRouteRate(targetID, model, pool)
+}
+
+func (m *Manager) routeUnavailableSoon(w *domain.Workload, target Target, model string) bool {
+	if !target.Enabled || target.Quarantined || m.runtimeUnavailable(target, model) || m.targetRetryCoolingDown(w, target) {
+		return true
+	}
+	if _, open := m.providerCircuitOpen(target.ID); open {
+		return true
+	}
+	if _, _, fenced := m.modelLoadFenced(target, model); fenced {
+		return true
+	}
+	if !containsString(target.ResidentModels, model) && (target.ResidencyPolicy == domain.ResidencyManual || target.ResidencyPolicy == domain.ResidencyOff) {
+		return true
+	}
+	// A text-only runtime cannot take image input, so it never holds an
+	// image request back from a route that can serve it.
+	if pool, ok := modelPool(target, model); ok && pool.Vision != nil && !*pool.Vision && w != nil && payloadHasImageInput(w.Request.Payload) {
+		return true
+	}
+	if m.nodes != nil && !m.targetNodeAvailable(context.Background(), target) {
+		return true
+	}
+	return false
 }
 
 // poolSpeedPreference orders two targets that both hold the requested model
@@ -6463,19 +8156,28 @@ func preferEstimate(current, candidate *targetEstimate) *targetEstimate {
 // the lease TTL as a conservative fallback instead of manufacturing precision.
 func (m *Manager) estimateTargets(ctx context.Context, targets []Target, workload *domain.Workload, requirements Requirements) map[string]*targetEstimate {
 	now := time.Now().UTC()
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		rows = nil
+	}
+	history, historyErr := m.workloadHistory(ctx, store.WorkloadHistoryFilter{WorkloadType: workload.Request.WorkloadType})
+	if historyErr == nil {
+		rows = append(rows, history...)
 	}
 	targetByID := make(map[string]Target, len(targets))
 	durations := make(map[string][]time.Duration, len(targets))
 	for _, target := range targets {
 		targetByID[target.ID] = target
 	}
+	seenHistory := make(map[string]bool)
 	for _, row := range rows {
 		if row.Plan == nil || row.FinishedAt == nil || (row.StartedAt == nil && row.Execution == nil) || row.Status != domain.WorkloadSucceeded || row.Request.WorkloadType != workload.Request.WorkloadType {
 			continue
 		}
+		if seenHistory[row.Request.ID] {
+			continue
+		}
+		seenHistory[row.Request.ID] = true
 		var startedAt time.Time
 		if row.Execution != nil {
 			startedAt = row.Execution.StartedAt
@@ -6612,6 +8314,12 @@ const (
 )
 
 func (m *Manager) inventoryBlocker(ctx context.Context, target Target, requirements Requirements) string {
+	if m.runtimeUnavailable(target, requirements.Model) {
+		if m.CalibrationActive(target.NodeID) {
+			return "active calibration on node " + target.NodeID
+		}
+		return "runtime unavailable"
+	}
 	if m.nodes == nil || target.Cloud || target.AcceleratorID == "" {
 		return ""
 	}
@@ -6619,6 +8327,7 @@ func (m *Manager) inventoryBlocker(ctx context.Context, target Target, requireme
 	if err != nil {
 		return "inventory unavailable"
 	}
+	yielding := m.plannerProcessMemory().Yielding
 	for _, node := range nodes {
 		for _, accelerator := range node.Accelerators {
 			if accelerator.ID != target.AcceleratorID {
@@ -6630,7 +8339,8 @@ func (m *Manager) inventoryBlocker(ctx context.Context, target Target, requireme
 			if node.SchedulingState != domain.SchedulingEnabled || !node.Desired.SchedulingEnabled {
 				return "node scheduling disabled"
 			}
-			if requirements.EstimatedVRAMMB > 0 && accelerator.VRAMFreeMB < requirements.EstimatedVRAMMB {
+			available := availableVRAMMiB(float64(accelerator.VRAMTotalMB), float64(accelerator.VRAMFreeMB), yielding[accelerator.ID])
+			if requirements.EstimatedVRAMMB > 0 && available < float64(requirements.EstimatedVRAMMB) {
 				return inventoryInsufficientVRAM
 			}
 			return ""
@@ -6694,27 +8404,14 @@ func modelPool(target Target, model string) (ModelPool, bool) {
 	return pool, ok && model != "" && pool.PoolTokens > 0 && pool.Slots > 0 && pool.MaxRequestTokens > 0
 }
 
-// poolFullLocked explains why tokens more context would overfill the pool
-// (the context reserved by requests already placed on the target), or "".
-// Callers hold placementMu.
-func (m *Manager) poolFullLocked(targetID string, pool ModelPool, tokens int) string {
-	reserved := 0
-	for _, active := range m.activePlacements {
-		if active.targetID == targetID {
-			reserved += active.contextTokens
-		}
-	}
-	if reserved > 0 && reserved+tokens > pool.PoolTokens {
-		return fmt.Sprintf("context pool is full: %d of %d tokens reserved, %d more needed", reserved, pool.PoolTokens, tokens)
-	}
-	return ""
-}
-
 func (m *Manager) principalActiveCount(ctx context.Context, principalID, excludeWorkloadID string) int {
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		return snapshot.principalActiveCount(principalID, excludeWorkloadID)
+	}
 	if principalID == "" {
 		return 0
 	}
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return 0
 	}
@@ -6885,7 +8582,11 @@ func (m *Manager) retryBudgetCleanupIntent(ctx context.Context, workload *domain
 	latest.BudgetCleanupToken = ""
 	latest.BudgetCleanupAttempt = 0
 	latest.UpdatedAt = time.Now().UTC()
-	_, err = m.replaceWorkloadCAS(ctx, latest, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadPendingApproval), latest.CancellationOwner)
+	allowed := workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadPendingApproval)
+	if latest.CancellationOwner != "" {
+		allowed[domain.WorkloadRunning] = true
+	}
+	_, err = m.replaceWorkloadCAS(ctx, latest, allowed, latest.CancellationOwner)
 	return err
 }
 
@@ -6939,6 +8640,16 @@ func (m *Manager) recordProviderFailure(target Target, failure error) (time.Time
 	m.providerMu.Lock()
 	circuit := m.providerCircuits[target.ID]
 	circuit.Failures++
+	if target.CloudProviderID != "" {
+		delay = 30 * time.Second
+		for i := 1; i < circuit.Failures && delay < 5*time.Minute; i++ {
+			delay *= 2
+		}
+		delay = min(delay, 5*time.Minute)
+		if _, account := cloudAccountError(failure); account {
+			delay = cloudAccountPause
+		}
+	}
 	circuit.OpenUntil = time.Now().UTC().Add(delay)
 	m.providerCircuits[target.ID] = circuit
 	m.providerMu.Unlock()
@@ -6958,12 +8669,26 @@ func (m *Manager) recordProviderSuccess(target Target) {
 // recoverable work and structured transient failures. It never loops inside
 // an adapter, persists the failed-target cooldown, and caps total attempts.
 func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Workload, target Target, failure error) bool {
+	samplerInit := isLlamaSamplerInitFailure(workload, failure)
 	retryAt, retryable := m.recordProviderFailure(target, failure)
+	if samplerInit {
+		retryAt, retryable = time.Now().UTC(), true
+	}
 	notLoaded := backendModelNotLoaded(failure)
+	var backend *BackendError
+	if workload.Request.Adapter == "llamacpp" && errors.As(failure, &backend) && backend != nil && backend.Status == 400 && !samplerInit && !notLoaded {
+		retryable = false
+	}
 	overflow := backendContextExceeded(failure)
 	if overflow {
 		// The shared context pool overflowed before anything was generated:
 		// retry with twice the reservation so admission leaves more room.
+		retryAt, retryable = time.Now().UTC(), true
+	}
+	parked := backendParked(failure)
+	if parked {
+		// The attached stream owns any partial assistant prefill; background
+		// jobs replay in full, with their prompt restored from RAM.
 		retryAt, retryable = time.Now().UTC(), true
 	}
 	if notLoaded {
@@ -6973,26 +8698,50 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 		m.markModelNotResident(ctx, target, workloadModel(workload))
 		retryAt, retryable = time.Now().UTC(), true
 	}
-	if !retryable || !workload.Request.Recoverable && !notLoaded && !overflow || workload.ExecutionAttempts >= 4 {
+	// Nothing has reached a client that does not stream, so a transient
+	// failure (a full GPU, a dropped connection, a 5xx) is simply run again,
+	// on another route if there is one: the client gets its answer instead of
+	// the error. Streaming clients have seen output; they need Recoverable.
+	var preDeliveryRetry *retryBeforeDeliveryError
+	nothingDelivered := !workload.Request.InteractiveStream || errors.As(failure, &preDeliveryRetry) && !m.streamBytesForwarded(workload)
+	if samplerInit && workload.Request.InteractiveStream && m.streamBytesForwarded(workload) {
+		return false
+	}
+	if samplerInit && (workload.LlamaSamplerInitRetried || !nothingDelivered) {
+		return false
+	}
+	if !retryable || !workload.Request.Recoverable && !notLoaded && !overflow && !parked && !nothingDelivered && !samplerInit || workload.ExecutionAttempts >= 4 && !parked && !samplerInit {
 		return false
 	}
 	latest, err := m.store.GetWorkload(ctx, workload.Request.ID)
-	if err != nil || latest.Status == domain.WorkloadCancelled {
+	if err != nil || latest.Status == domain.WorkloadCancelled || samplerInit && latest.LlamaSamplerInitRetried {
 		return false
 	}
 	if latest.TargetRetryAfter == nil {
 		latest.TargetRetryAfter = make(map[string]time.Time)
 	}
 	latest.TargetRetryAfter[target.ID] = retryAt
+	if samplerInit {
+		latest.LlamaSamplerInitRetried = true
+	}
 	if overflow {
 		reserved := latest.Request.Bounds.ContextTokens
 		if reserved <= 0 {
 			reserved = len(latest.Request.Payload)/3 + 1
 		}
-		latest.Request.Bounds.ContextTokens = reserved * 2
+		// Doubling past the largest pool turned a retry into "request context
+		// exceeds every eligible route" (2026-11-22); the biggest card, run
+		// alone, is the most any retry can get.
+		latest.Request.Bounds.ContextTokens = max(reserved, min(reserved*2, m.largestLLMPrompt(latest.Request)))
 	}
 	latest.Status = domain.WorkloadQueued
 	latest.Decision = domain.AdmissionDecision{Admitted: false, Blocker: target.ID + ": transient provider failure; selecting fallback", Confidence: .8, Alternatives: []string{failure.Error()}}
+	if parked {
+		latest.Decision.Blocker = target.ID + ": " + parkedMessage
+		if latest.ExecutionAttempts > 0 {
+			latest.ExecutionAttempts-- // a pause is not a failed attempt
+		}
+	}
 	latest.Plan = nil
 	latest.Execution = nil
 	latest.Error = failure.Error()
@@ -7015,16 +8764,53 @@ func (m *Manager) retryProviderFailure(ctx context.Context, workload *domain.Wor
 		_, _ = m.replaceWorkloadCAS(ctx, latest, workloadStatuses(domain.WorkloadQueued), "")
 		return true
 	}
-	m.audit(ctx, latest.Request.OwnerID, latest.Request.ID, "workload.provider_fallback", "warn", map[string]any{"failed_target": target.ID, "retry_after": retryAt, "attempt": latest.ExecutionAttempts, "error": failure.Error()})
+	if samplerInit {
+		m.audit(ctx, latest.Request.OwnerID, latest.Request.ID, "workload.provider_fallback", "warn", map[string]any{"failed_target": target.ID, "retry_after": retryAt, "attempt": latest.ExecutionAttempts, "error": failure.Error(), "reason": "llama sampler init failed"})
+	} else {
+		m.audit(ctx, latest.Request.OwnerID, latest.Request.ID, "workload.provider_fallback", "warn", map[string]any{"failed_target": target.ID, "retry_after": retryAt, "attempt": latest.ExecutionAttempts, "error": failure.Error()})
+	}
 	m.signal()
 	return true
+}
+
+func llamaSamplerInitBackendMessage(status int, message string) bool {
+	return status == 400 && strings.Contains(message, "llama backend returned 400:") && strings.Contains(message, "Failed to initialize samplers")
+}
+
+func isLlamaSamplerInitFailure(workload *domain.Workload, failure error) bool {
+	if workload == nil || workload.Request.Adapter != "llamacpp" {
+		return false
+	}
+	var backend *BackendError
+	return errors.As(failure, &backend) && backend != nil && llamaSamplerInitBackendMessage(backend.Status, backend.Message)
+}
+
+func (m *Manager) streamBytesForwarded(workload *domain.Workload) bool {
+	if workload == nil || !workload.Request.InteractiveStream {
+		return false
+	}
+	if durableInference(workload.Request) {
+		if workload.ResumeDelivered != nil && len(workload.ResumeDelivered.Events) > 0 {
+			return true
+		}
+		return m.inferenceStreamDelivered(workload.Request.ID)
+	}
+	m.mu.RLock()
+	session := m.streamSessions[workload.Request.ID]
+	m.mu.RUnlock()
+	if session == nil {
+		return false
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.delivered || len(session.transcript) > 0
 }
 
 // backendModelNotLoaded reports llama.cpp's rejection of a request for a
 // model that is not loaded (its router answers 400 before running anything).
 func backendModelNotLoaded(failure error) bool {
 	var backend *BackendError
-	return errors.As(failure, &backend) && backend.Status == 400 && strings.Contains(backend.Message, "model is not loaded")
+	return errors.As(failure, &backend) && backend.Status == 400 && strings.Contains(strings.ToLower(backend.Message), "model is not loaded")
 }
 
 // backendContextExceeded reports llama.cpp's refusal when a shared context
@@ -7034,11 +8820,42 @@ func backendContextExceeded(failure error) bool {
 	return errors.As(failure, &backend) && strings.Contains(backend.Message, "Context size has been exceeded")
 }
 
+// workloadModel decoded the whole payload (24 KB+ for chat jobs) on each
+// of its 36 call sites: 13% of controller CPU with ~200 jobs queued
+// (2026-11-22). A request's payload never changes, so the model is memoized
+// by request id and payload length.
+type workloadModelKey struct {
+	id     string
+	length int
+}
+
+var workloadModels = struct {
+	sync.Mutex
+	entries map[workloadModelKey]string
+}{entries: make(map[workloadModelKey]string)}
+
 func workloadModel(workload *domain.Workload) string {
+	key := workloadModelKey{id: workload.Request.ID, length: len(workload.Request.Payload)}
+	if key.id != "" {
+		workloadModels.Lock()
+		model, ok := workloadModels.entries[key]
+		workloadModels.Unlock()
+		if ok {
+			return model
+		}
+	}
 	var body struct {
 		Model string `json:"model"`
 	}
 	_ = json.Unmarshal(workload.Request.Payload, &body)
+	if key.id != "" {
+		workloadModels.Lock()
+		if len(workloadModels.entries) >= 8192 {
+			workloadModels.entries = make(map[workloadModelKey]string)
+		}
+		workloadModels.entries[key] = body.Model
+		workloadModels.Unlock()
+	}
 	return body.Model
 }
 
@@ -7063,6 +8880,9 @@ func (m *Manager) markModelNotResident(ctx context.Context, target Target, model
 		residency.TargetGeneration = m.targetGeneration(target.ID)
 		residency.ExecutionFingerprint = targetExecutionFingerprint(m.targetByID(target.ID))
 		if _, casErr := m.store.CompareAndSwapModelResidency(ctx, residency, expected); casErr == nil {
+			if err := m.setTargetResident(target.ID, model, false, residency.TargetGeneration); err != nil {
+				m.log.Warn("publish absent runtime model", "target", target.ID, "model", model, "err", err)
+			}
 			m.log.Info("model was not loaded on its runtime; marked cold", "target", target.ID, "model", model)
 			return
 		}
@@ -7106,9 +8926,13 @@ func (m *Manager) boundTarget(ctx context.Context, req domain.WorkloadRequest) s
 	if req.PlacementKey == "" {
 		return ""
 	}
-	rows, err := m.store.ListWorkloads(ctx)
+	rows, err := m.workloadHistory(ctx, store.WorkloadHistoryFilter{OwnerID: req.OwnerID, Adapter: req.Adapter, PlacementKey: req.PlacementKey})
 	if err != nil {
 		return ""
+	}
+	active, activeErr := m.listWorkloads(ctx)
+	if activeErr == nil {
+		rows = append(rows, active...)
 	}
 	var target string
 	var newest time.Time
@@ -7125,25 +8949,27 @@ func (m *Manager) boundTarget(ctx context.Context, req domain.WorkloadRequest) s
 }
 
 type targetReservation struct {
-	targetID         string
-	workloadID       string
-	targetGeneration uint64
-	comfySchemaProof comfySchemaProof
-	lease            *domain.AcceleratorLease
-	shared           bool
-	predictedVRAMMB  int64
-	reserveVRAMMB    int64
-	capacityVRAMMB   int64
-	maxSlowdown      float64
-	exploration      bool
-	profileKey       string
-	workloadClasses  []string
-	runtimeVersion   string
-	exactProfileKey  string
-	releaseRequested bool
-	releaseInFlight  bool
-	released         bool
-	cleanupIntent    *domain.AcceleratorLeaseCleanupIntent
+	targetID          string
+	workloadID        string
+	targetGeneration  uint64
+	comfySchemaProof  comfySchemaProof
+	lease             *domain.AcceleratorLease
+	shared            bool
+	predictedVRAMMB   int64
+	reserveVRAMMB     int64
+	capacityVRAMMB    int64
+	maxSlowdown       float64
+	exploration       bool
+	profileKey        string
+	workloadClasses   []string
+	runtimeVersion    string
+	exactProfileKey   string
+	releaseRequested  bool
+	releaseInFlight   bool
+	released          bool
+	admitted          bool
+	placementReleased bool
+	cleanupIntent     *domain.AcceleratorLeaseCleanupIntent
 	// backendCleanup retains the exact handle/adapter/target while a physical
 	// stop is still unconfirmed. Capacity remains fenced until the retry worker
 	// confirms cancellation and release; a lease cleanup intent alone is not
@@ -7176,6 +9002,7 @@ const (
 )
 
 type activePlacement struct {
+	owner              *targetReservation // exact execution segment; workload IDs are reused on retry
 	workloadID         string
 	targetID           string
 	acceleratorID      string
@@ -7194,6 +9021,9 @@ type activePlacement struct {
 	sharedObserved     bool
 	model              string
 	contextTokens      int
+	outputTokens       int  // part of contextTokens reserved for the answer
+	parkable           bool // the job can be paused at a safe output boundary
+	engineQueued       bool // actor lease beyond runtime slots; no KV/context is allocated yet
 	targetGeneration   uint64
 	profileID          string
 	runtimeIdentity    string
@@ -7203,6 +9033,10 @@ type activePlacement struct {
 	requestIncrementVerified bool
 }
 
+type streamClient struct {
+	ctx context.Context
+}
+
 type pendingStream struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -7210,12 +9044,39 @@ type pendingStream struct {
 	reservation *targetReservation
 	timer       *time.Timer
 	timerDone   sync.Once
+	clientCtx   context.Context
+	attached    chan struct{}
+	attachDone  sync.Once
+}
+
+func (p *pendingStream) waitForAbandonedClient() bool {
+	// Admission can finish long before Submit or the HTTP admission poll returns.
+	if p.clientCtx != nil {
+		select {
+		case <-p.clientCtx.Done():
+		case <-p.attached:
+			return false
+		case <-p.ctx.Done():
+			return false
+		}
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-p.attached:
+		return false
+	case <-p.ctx.Done():
+		return false
+	}
 }
 
 // errStreamPreempted is an internal segment result.  It is deliberately not
 // exposed as a workload failure: the durable workload is requeued and the
 // attached interactive session waits for the next admission segment.
 var errStreamPreempted = errors.New("interactive stream backend segment preempted")
+var errStreamRetry = errors.New("interactive stream backend segment will retry")
 
 type streamSegment struct {
 	ctx         context.Context
@@ -7228,9 +9089,25 @@ type streamSession struct {
 	segments   chan streamSegment
 	clientDone chan struct{}
 
-	mu                 sync.Mutex
-	preemptRequested   bool
-	clientDisconnected bool
+	finishMu                 sync.Mutex
+	mu                       sync.Mutex
+	preemptRequested         bool
+	clientDisconnected       bool
+	delivered                bool
+	segmentDelivered         bool // output from this backend attempt, excluding the resume prefix
+	lastActivity             time.Time
+	poolPaused               bool
+	responseOutput           json.RawMessage
+	transcript               []byte
+	partial                  *streamAggregate
+	poolResumeSupported      bool
+	poolUnsafe               bool
+	routeStallFailure        error
+	routeStallBeforeDelivery bool
+	poolOutputLimit          int64
+	forwardedTokens          int64
+	resumePrefixTokens       int64
+	runtimeAttempts          []streamRuntimeAttempt
 }
 
 func newStreamSession(emit func([]byte) error) *streamSession {
@@ -7289,7 +9166,13 @@ func (s *streamSession) isDisconnected() bool {
 // proves that the callback will not run. If Stop returns false, the callback
 // owns the slot and releases it in its defer after all expiration work ends.
 func (m *Manager) stopPendingStreamTimer(pending *pendingStream) {
-	if pending == nil || pending.timer == nil {
+	if pending == nil {
+		return
+	}
+	if pending.attached != nil {
+		pending.attachDone.Do(func() { close(pending.attached) })
+	}
+	if pending.timer == nil {
 		return
 	}
 	if pending.timer.Stop() {
@@ -7298,6 +9181,30 @@ func (m *Manager) stopPendingStreamTimer(pending *pendingStream) {
 }
 
 func (m *Manager) expirePendingStream(id string, pending *pendingStream) {
+	m.mu.RLock()
+	live := m.pendingStreams[id] == pending
+	m.mu.RUnlock()
+	if !live {
+		return
+	}
+	ctx := m.lifecycleContext()
+	w, getErr := m.store.GetWorkload(ctx, id)
+	if getErr != nil {
+		m.log.Error("expired stream workload lookup failed; keeping pending attachment", "workload_id", id, "error", getErr)
+		m.retryPendingStreamExpiry(id, pending)
+		return
+	}
+	if w.Request.EdgeRequestID != "" && w.CancellationOwner == "" && !isTerminalWorkloadStatus(w.Status) {
+		// The core's attach timer does not own the edge client's lifetime. Finish
+		// into the retained inference hub so a late edge can replay the answer.
+		if err := m.HoldInference(ctx, id); err != nil {
+			m.log.Error("expired edge stream hold failed", "workload_id", id, "error", err)
+			m.retryPendingStreamExpiry(id, pending)
+			return
+		}
+		m.ensureInferenceHub(w)
+		return
+	}
 	m.mu.Lock()
 	if m.pendingStreams[id] != pending {
 		m.mu.Unlock()
@@ -7307,20 +9214,25 @@ func (m *Manager) expirePendingStream(id string, pending *pendingStream) {
 	delete(m.cancels, id)
 	m.mu.Unlock()
 	pending.cancel()
-	ctx := m.lifecycleContext()
-	w, getErr := m.store.GetWorkload(ctx, id)
-	if getErr != nil {
-		m.log.Error("expired stream workload lookup failed", "workload_id", id, "error", getErr)
-		m.signal()
-		return
-	}
 	if releaseErr := m.releaseBeforeTerminal(ctx, w, pending.reservation, "failure", "stream client did not attach within 5 seconds"); releaseErr != nil {
 		m.log.Error("expired stream remains non-terminal until accelerator cleanup is durable", "workload_id", id, "error", releaseErr)
 		m.signal()
 		return
 	}
 	m.fail(ctx, w, "stream client did not attach within 5 seconds")
+	if pending.reservation == nil {
+		m.simpleLLMRelease(id)
+	}
 	m.signal()
+}
+
+func (m *Manager) retryPendingStreamExpiry(id string, pending *pendingStream) {
+	m.mu.RLock()
+	live := m.pendingStreams[id] == pending
+	m.mu.RUnlock()
+	if live && m.trackAsync() {
+		time.AfterFunc(time.Second, func() { defer m.untrackAsync(); m.expirePendingStream(id, pending) })
+	}
 }
 
 func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *domain.Workload, requirements Requirements) (*targetReservation, bool, string, error) {
@@ -7330,6 +9242,15 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 	// placement facts behind.
 	if current := m.targetByID(target.ID); current.ID != "" {
 		target = current
+	}
+	if m.placementCleanupPending(target) {
+		return nil, false, "prior execution cleanup remains fenced", nil
+	}
+	m.observePoolRuntime(ctx, target, requirements.Model)
+	finishCompanionClaim := m.beginCompanionClaim(ctx, target.ID)
+	defer finishCompanionClaim()
+	if reason := m.unresolvedResidencyBlocker(ctx, target, requirements.Model); reason != "" {
+		return nil, false, reason, nil
 	}
 	m.mu.RLock()
 	blockedReason := m.runtimeProfileTargetBlockerLocked(target)
@@ -7402,6 +9323,10 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 	if leaseID == "" {
 		leaseID = "virtual/" + target.ID
 	}
+	baseSlots := slots
+	actorSlots := m.dispatchLeaseLimit(ctx, target.ID, slots)
+	actorQueueEnabled := actorSlots > slots
+	slots = actorSlots
 	placement := activePlacement{
 		workloadID: workloadID, targetID: target.ID, acceleratorID: leaseID,
 		workloadClass: targetWorkloadClass(target), runtimeVersion: target.CapabilityVersion, fingerprint: workloadProfileFingerprint(target, workload.Request), disruption: workload.Request.Disruption,
@@ -7410,6 +9335,7 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		guardedExploration: target.GuardedExploration, predictedSlowdown: target.PredictedSlowdown,
 		maxSlowdown: target.MaxSlowdown, safetyCritical: target.SafetyCritical,
 		model: requirements.Model, contextTokens: requirements.ContextTokens,
+		outputTokens: requirements.OutputTokens, parkable: true,
 		targetGeneration: targetGeneration, profileID: target.ActiveRuntimeProfile,
 		runtimeIdentity: residencyCapacityIdentity(target),
 	}
@@ -7460,17 +9386,48 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			return nil, false, "target facts changed before placement", nil
 		}
 		m.placementMu.Lock()
+		if _, exists := m.activePlacements[workloadID]; exists {
+			m.placementMu.Unlock()
+			targetFence.RUnlock()
+			m.residencyAdmissionMu.Unlock()
+			return nil, false, "prior execution placement is still owned", nil
+		}
+		if m.plannerReservationConflictLocked(target, workloadID) {
+			m.placementMu.Unlock()
+			targetFence.RUnlock()
+			m.residencyAdmissionMu.Unlock()
+			return nil, false, "planner residency command requires free cards", nil
+		}
+		if m.residencyRecoveryBusyLocked(target) && !residentServing(target, requirements.Model) {
+			m.placementMu.Unlock()
+			targetFence.RUnlock()
+			m.residencyAdmissionMu.Unlock()
+			return nil, false, "accelerator residency recovery in progress", nil
+		}
 		if m.targetActive[target.ID] >= slots {
+			if m.waitedFairShareLocked(target.ID, m.targetActive[target.ID], requirements.Model, workload, time.Now()) {
+				m.placementMu.Unlock()
+				targetFence.RUnlock()
+				m.residencyAdmissionMu.Unlock()
+				return nil, false, "all execution slots are busy; aged admission priority will take the next free slot on this route", nil
+			}
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
 			m.residencyAdmissionMu.Unlock()
 			return nil, false, "all execution slots are busy", nil
 		}
+		placement.engineQueued = actorQueueEnabled && m.targetActive[target.ID] >= baseSlots
 		if pooled {
-			if reason := m.poolFullLocked(target.ID, pool, requirements.ContextTokens); reason != "" {
+			if _, reason := m.poolAdmitForWorkloadLocked(target.ID, pool, requirements.ContextTokens, m.poolPrompt(workload, requirements), workload, requirements.Model); reason != "" {
 				m.placementMu.Unlock()
 				targetFence.RUnlock()
 				m.residencyAdmissionMu.Unlock()
+				if strings.HasPrefix(reason, "context pool is full") && ctx.Value(poolRecheckKey{}) == nil {
+					// Reconcile (store reads) only when the pool would be reported full,
+					// not on every admission attempt.
+					m.reconcileActivePlacements(ctx, nil, "before_pool_admission", target.ID)
+					return m.reserveTarget(context.WithValue(ctx, poolRecheckKey{}, true), target, workload, requirements)
+				}
 				return nil, false, reason, nil
 			}
 		}
@@ -7488,17 +9445,19 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 				return nil, false, fmt.Sprintf("model accelerator limit %d reached", modelLimit), nil
 			}
 		}
-		if lease := m.targetLeases[target.ID]; lease != nil {
+		if lease := m.targetLeases[target.ID]; lease != nil && !m.leaseReleaseInFlightLocked(lease.AcceleratorID) {
+			placement.owner = &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: lease}
 			m.targetActive[target.ID]++
 			m.activePlacements[workloadID] = placement
+			m.noteCapabilityConcurrencyLocked(placement.targetID)
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
 			m.residencyAdmissionMu.Unlock()
-			return &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: lease}, true, "", nil
+			return placement.owner, true, "", nil
 		}
 		var sharedLease *domain.AcceleratorLease
 		for _, lease := range m.targetLeases {
-			if lease.AcceleratorID == leaseID {
+			if lease.AcceleratorID == leaseID && !m.leaseReleaseInFlightLocked(lease.AcceleratorID) {
 				sharedLease = lease
 				break
 			}
@@ -7520,13 +9479,16 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 				}
 			}
 			placement.sharedObserved = true
+			placement.owner = &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: sharedLease}
 			m.activePlacements[workloadID] = placement
+			m.noteCapabilityConcurrencyLocked(placement.targetID)
 			profileKey, classes, runtimeVersions := m.sharingProfileKeyLocked(placement)
 			exactProfileKey := m.sharingExactProfileKeyLocked(placement, profileKey)
+			*placement.owner = targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: sharedLease, shared: true, predictedVRAMMB: predictedVRAM, reserveVRAMMB: reserve, capacityVRAMMB: capacity, maxSlowdown: slowdown, exploration: exploration, profileKey: profileKey, exactProfileKey: exactProfileKey, workloadClasses: classes, runtimeVersion: runtimeVersions}
 			m.placementMu.Unlock()
 			targetFence.RUnlock()
 			m.residencyAdmissionMu.Unlock()
-			return &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: sharedLease, shared: true, predictedVRAMMB: predictedVRAM, reserveVRAMMB: reserve, capacityVRAMMB: capacity, maxSlowdown: slowdown, exploration: exploration, profileKey: profileKey, exactProfileKey: exactProfileKey, workloadClasses: classes, runtimeVersion: runtimeVersions}, true, "", nil
+			return placement.owner, true, "", nil
 		}
 		m.placementMu.Unlock()
 		targetFence.RUnlock()
@@ -7541,9 +9503,11 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		// with every manager/placement lock released.
 		lease, acquired, err := m.store.AcquireAcceleratorLease(ctx, leaseID, workloadID, m.leaseTTL)
 		if err != nil {
+			m.dropIdleCompanionHold(ctx, target.ID)
 			return nil, false, "", err
 		}
 		if !acquired {
+			m.dropIdleCompanionHold(ctx, target.ID)
 			return nil, false, acceleratorReservedBy + lease.WorkloadID, nil
 		}
 
@@ -7580,8 +9544,14 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 		}
 		m.placementMu.Lock()
 		poolReason := ""
-		if pooled {
-			poolReason = m.poolFullLocked(target.ID, pool, requirements.ContextTokens)
+		if m.plannerReservationConflictLocked(target, workloadID) {
+			poolReason = "planner residency command requires free cards"
+		}
+		if m.residencyRecoveryBusyLocked(target) && !residentServing(target, requirements.Model) {
+			poolReason = "accelerator residency recovery in progress"
+		}
+		if pooled && poolReason == "" {
+			_, poolReason = m.poolAdmitLocked(target.ID, pool, requirements.ContextTokens, m.poolPrompt(workload, requirements), true, requirements.Model)
 		}
 		if poolReason != "" {
 			m.placementMu.Unlock()
@@ -7589,6 +9559,10 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			m.residencyAdmissionMu.Unlock()
 			if rollbackErr := m.rollbackAcceleratorLease(context.Background(), lease, workloadID); rollbackErr != nil {
 				return nil, false, "accelerator lease publication requires reconciliation", rollbackErr
+			}
+			if strings.HasPrefix(poolReason, "context pool is full") && ctx.Value(poolRecheckKey{}) == nil {
+				m.reconcileActivePlacements(ctx, nil, "before_pool_admission", target.ID)
+				return m.reserveTarget(context.WithValue(ctx, poolRecheckKey{}, true), target, workload, requirements)
 			}
 			return nil, false, poolReason, nil
 		}
@@ -7601,13 +9575,15 @@ func (m *Manager) reserveTarget(ctx context.Context, target Target, workload *do
 			}
 			continue
 		}
+		placement.owner = &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: lease}
 		m.targetActive[target.ID] = 1
 		m.targetLeases[target.ID] = lease
 		m.activePlacements[workloadID] = placement
+		m.noteCapabilityConcurrencyLocked(placement.targetID)
 		m.placementMu.Unlock()
 		targetFence.Unlock()
 		m.residencyAdmissionMu.Unlock()
-		return &targetReservation{targetID: target.ID, workloadID: workloadID, targetGeneration: targetGeneration, lease: lease}, true, "", nil
+		return placement.owner, true, "", nil
 	}
 }
 
@@ -7783,8 +9759,13 @@ func (m *Manager) restoreCheckpointVictim(ctx context.Context, victim *domain.Wo
 	// the physical snapshot is committed.  Compensation must therefore accept
 	// an already-absent exact lease, while still fencing any live owner that
 	// appeared under the same accelerator before reacquisition.
-	if err := m.store.ReleaseAcceleratorLease(compCtx, oldLease.AcceleratorID, oldLease.WorkloadID, oldLease.FencingToken); err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, nil, fmt.Errorf("checkpoint compensation could not release stale lease: %w", err)
+	if !m.beginLeaseRelease(oldLease.AcceleratorID, victim.Request.ID, oldLease.WorkloadID) {
+		return nil, nil, fmt.Errorf("checkpoint compensation cannot replace a lease still used by another placement")
+	}
+	releaseErr := m.store.ReleaseAcceleratorLease(compCtx, oldLease.AcceleratorID, oldLease.WorkloadID, oldLease.FencingToken)
+	m.endLeaseRelease(oldLease.AcceleratorID)
+	if releaseErr != nil && !errors.Is(releaseErr, store.ErrNotFound) {
+		return nil, nil, fmt.Errorf("checkpoint compensation could not release stale lease: %w", releaseErr)
 	}
 	if current, getErr := m.store.GetAcceleratorLease(compCtx, oldLease.AcceleratorID); getErr == nil && current != nil {
 		if current.WorkloadID != oldLease.WorkloadID || current.FencingToken != oldLease.FencingToken {
@@ -7809,7 +9790,14 @@ func (m *Manager) restoreCheckpointVictim(ctx context.Context, victim *domain.Wo
 		// No physical restore has started yet.  Release this unused fresh lease
 		// immediately; if the release itself is ambiguous, persist the generic
 		// durable lease-cleanup intent so admission remains fenced for retry.
-		if releaseErr := m.store.ReleaseAcceleratorLease(compCtx, lease.AcceleratorID, lease.WorkloadID, lease.FencingToken); releaseErr != nil && !errors.Is(releaseErr, store.ErrNotFound) {
+		var releaseErr error
+		if m.beginLeaseRelease(lease.AcceleratorID, lease.WorkloadID) {
+			releaseErr = m.store.ReleaseAcceleratorLease(compCtx, lease.AcceleratorID, lease.WorkloadID, lease.FencingToken)
+			m.endLeaseRelease(lease.AcceleratorID)
+		} else {
+			releaseErr = fmt.Errorf("fresh checkpoint fence is still used by another placement")
+		}
+		if releaseErr != nil && !errors.Is(releaseErr, store.ErrNotFound) {
 			_ = m.recordLeaseCleanupIntent(context.WithoutCancel(compCtx), lease, lease.WorkloadID, releaseErr, 1)
 			return nil, lease, fmt.Errorf("checkpoint compensation could not arm fresh cleanup custody: %w; unused lease release remains pending: %v", armErr, releaseErr)
 		}
@@ -8103,6 +10091,11 @@ func (m *Manager) checkpointCleanupOperationForHandle(ctx context.Context, workl
 // running durable workload; a newcomer CAS conflict can remove that placement
 // after the victim row has already been durably queued.
 func (m *Manager) abandonRestoredCheckpointVictim(ctx context.Context, victim *domain.Workload, target Target, adapter Adapter, handle *domain.ExecutionHandle, lease *domain.AcceleratorLease, keepFence bool) error {
+	var before activePlacement
+	var owned bool
+	if victim != nil {
+		before, owned = m.snapshotAdmissionPlacement(victim.Request.ID)
+	}
 	operationID := checkpointOperationIDFromHandle(handle)
 	if victim != nil {
 		if durableID := m.checkpointCleanupOperationForHandle(context.WithoutCancel(ctx), victim.Request.ID, target.ID, handle, lease); durableID != "" {
@@ -8117,14 +10110,8 @@ func (m *Manager) abandonRestoredCheckpointVictim(ctx context.Context, victim *d
 	}
 	if victim != nil && !keepFence {
 		m.placementMu.Lock()
-		if active, ok := m.activePlacements[victim.Request.ID]; ok && active.targetID == target.ID {
-			delete(m.activePlacements, victim.Request.ID)
-			m.targetReleasedAt[target.ID] = time.Now()
-			if count := m.targetActive[target.ID]; count <= 1 {
-				delete(m.targetActive, target.ID)
-			} else {
-				m.targetActive[target.ID] = count - 1
-			}
+		if active, ok := m.activePlacements[victim.Request.ID]; ok && owned && active == before && active.targetID == target.ID {
+			m.removePlacementLocked(active)
 		}
 		m.placementMu.Unlock()
 	}
@@ -8454,6 +10441,9 @@ func (m *Manager) tryPreempt(ctx context.Context, newcomer *domain.Workload, tar
 		victim.FinishedAt = nil
 	}
 	victim.Error = "preempted: " + resultAction
+	if resultAction == "cancelled" {
+		victim.Error = "controller preemption by workload " + newcomer.Request.ID + ": " + resultAction
+	}
 	victim.UpdatedAt = now
 	updatedVictim, err := m.replaceWorkloadCAS(ctx, victim, workloadStatuses(domain.WorkloadRunning), "")
 	if err != nil {
@@ -8499,6 +10489,7 @@ func (m *Manager) tryPreempt(ctx context.Context, newcomer *domain.Workload, tar
 	victim = updatedVictim
 	if resultAction == "cancelled" {
 		m.settleWorkloadBudget(ctx, victim)
+		m.audit(ctx, victim.Request.OwnerID, victim.Request.ID, "workload.cancelled", "warn", map[string]string{"actor": "controller.preemption", "reason": victim.Error})
 	}
 	newcomer.PreemptionsInitiated++
 	newcomer.TransitionPlanIDs = append(newcomer.TransitionPlanIDs, transition.ID)
@@ -8583,6 +10574,81 @@ func (m *Manager) tryPreempt(ctx context.Context, newcomer *domain.Workload, tar
 	return true
 }
 
+// leaseReleaseInFlightLocked prevents a placement from adopting a lease after
+// its last holder has elected to release it but before the store confirms delete.
+// The caller must hold placementMu.
+func (m *Manager) leaseReleaseInFlightLocked(acceleratorID string) bool {
+	if m.leaseReleaseInFlight[acceleratorID] > 0 {
+		return true
+	}
+	for _, placement := range m.activePlacements {
+		if placement.acceleratorID == acceleratorID && placement.owner != nil && placement.owner.releaseInFlight {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) beginLeaseCleanupRetry(acceleratorID string) bool {
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
+	if m.leaseReleaseInFlight[acceleratorID] > 0 {
+		return false
+	}
+	for _, placement := range m.activePlacements {
+		if placement.acceleratorID != acceleratorID {
+			continue
+		}
+		reservation := placement.owner
+		if reservation == nil || !reservation.releaseRequested || !reservation.backendStopConfirmed {
+			return false
+		}
+	}
+	if m.leaseReleaseInFlight == nil {
+		m.leaseReleaseInFlight = make(map[string]int)
+	}
+	m.leaseReleaseInFlight[acceleratorID]++
+	return true
+}
+
+func (m *Manager) beginLeaseRelease(acceleratorID string, workloadIDs ...string) bool {
+	excluded := make(map[string]struct{}, len(workloadIDs))
+	for _, id := range workloadIDs {
+		if id != "" {
+			excluded[id] = struct{}{}
+		}
+	}
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
+	if m.leaseReleaseInFlight[acceleratorID] > 0 {
+		return false
+	}
+	for id, placement := range m.activePlacements {
+		if placement.acceleratorID != acceleratorID {
+			continue
+		}
+		if _, ok := excluded[id]; ok {
+			continue
+		}
+		return false
+	}
+	if m.leaseReleaseInFlight == nil {
+		m.leaseReleaseInFlight = make(map[string]int)
+	}
+	m.leaseReleaseInFlight[acceleratorID]++
+	return true
+}
+
+func (m *Manager) endLeaseRelease(acceleratorID string) {
+	m.placementMu.Lock()
+	if m.leaseReleaseInFlight[acceleratorID] <= 1 {
+		delete(m.leaseReleaseInFlight, acceleratorID)
+	} else {
+		m.leaseReleaseInFlight[acceleratorID]--
+	}
+	m.placementMu.Unlock()
+}
+
 func (m *Manager) releaseTarget(ctx context.Context, reservation *targetReservation) error {
 	var intent *domain.AcceleratorLeaseCleanupIntent
 	if reservation != nil {
@@ -8598,6 +10664,12 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 		return nil
 	}
 	m.placementMu.Lock()
+	if active, ok := m.activePlacements[reservation.workloadID]; ok && !placementOwnedBy(active, reservation) {
+		reservation.released = true
+		m.placementMu.Unlock()
+		return nil
+	}
+	stopped := reservation.backendStopConfirmed
 	if reservation.backendStopPending && !reservation.backendStopConfirmed {
 		reservation.releaseRequested = true
 		m.placementMu.Unlock()
@@ -8620,31 +10692,38 @@ func (m *Manager) releaseTargetWithIntent(ctx context.Context, reservation *targ
 	if !stillActive {
 		reservation.releaseRequested = true
 		reservation.releaseInFlight = true
+		if m.leaseReleaseInFlight == nil {
+			m.leaseReleaseInFlight = make(map[string]int)
+		}
+		m.leaseReleaseInFlight[reservation.lease.AcceleratorID]++
 	} else {
 		// Remove a non-last co-scheduled workload while holding the same fence
 		// used for election. This makes the last-releaser decision atomic and
 		// prevents two concurrent finalizers from both issuing Release.
 		reservation.released = true
-		delete(m.activePlacements, reservation.workloadID)
-		m.targetReleasedAt[reservation.targetID] = time.Now()
-		active := m.targetActive[reservation.targetID]
-		if active > 1 {
-			m.targetActive[reservation.targetID] = active - 1
-		} else {
-			delete(m.targetActive, reservation.targetID)
-			delete(m.targetLeases, reservation.targetID)
+		if active, ok := m.activePlacements[reservation.workloadID]; ok && placementOwnedBy(active, reservation) {
+			m.removePlacementLocked(active)
+		}
+		if stopped {
+			m.noteTargetCapacityReleasedLocked(reservation.targetID)
 		}
 	}
 	m.placementMu.Unlock()
 	if stillActive {
+		m.recordTraceRelease(m.lifecycleContext(), reservation.workloadID)
 		m.mu.Lock()
 		if current := m.reservations[reservation.workloadID]; current == reservation {
 			delete(m.reservations, reservation.workloadID)
 		}
 		m.mu.Unlock()
+		m.dropIdleCompanionHold(ctx, reservation.targetID)
+		if stopped {
+			m.signal()
+		}
 		return nil
 	}
 	cleanupErr := m.rollbackAcceleratorLeaseWithIntent(ctx, reservation.lease, reservation.lease.WorkloadID, false, terminal)
+	m.endLeaseRelease(reservation.lease.AcceleratorID)
 	if cleanupErr != nil && !errors.Is(cleanupErr, errLeaseCleanupRecorded) {
 		m.placementMu.Lock()
 		reservation.releaseInFlight = false
@@ -8716,13 +10795,34 @@ func (m *Manager) finishReleasedReservation(reservation *targetReservation) {
 		m.placementMu.Unlock()
 		return
 	}
+	stopped := reservation.backendStopConfirmed
+	disposition := ""
+	if reservation.cleanupIntent != nil {
+		disposition = reservation.cleanupIntent.TerminalDisposition
+	}
 	m.finishReleasedReservationLocked(reservation)
+	if stopped {
+		m.noteTargetCapacityReleasedLocked(reservation.targetID)
+	}
 	m.placementMu.Unlock()
+	m.recordTraceRelease(m.lifecycleContext(), reservation.workloadID)
 	m.mu.Lock()
 	if current := m.reservations[reservation.workloadID]; current == reservation {
 		delete(m.reservations, reservation.workloadID)
 	}
 	m.mu.Unlock()
+	m.dropIdleCompanionHold(m.lifecycleContext(), reservation.targetID)
+	if stopped {
+		m.signal()
+		switch disposition {
+		case "failure":
+			m.sendDispatchEvent(reservation.targetID, JobFailed{ID: reservation.workloadID})
+		case "cancel":
+			m.sendDispatchEvent(reservation.targetID, JobCancelled{ID: reservation.workloadID})
+		default:
+			m.sendDispatchEvent(reservation.targetID, JobCompleted{ID: reservation.workloadID})
+		}
+	}
 }
 
 func (m *Manager) finishReleasedReservationLocked(reservation *targetReservation) {
@@ -8736,16 +10836,29 @@ func (m *Manager) finishReleasedReservationLocked(reservation *targetReservation
 	reservation.backendStopConfirmed = true
 	reservation.backendCleanupMessage = ""
 	reservation.backendCleanupTerminal = ""
-	delete(m.activePlacements, reservation.workloadID)
-	m.targetReleasedAt[reservation.targetID] = time.Now()
-	m.capacityReleases.Add(1)
-	active := m.targetActive[reservation.targetID]
-	if active > 1 {
-		m.targetActive[reservation.targetID] = active - 1
-	} else {
-		delete(m.targetActive, reservation.targetID)
-		delete(m.targetLeases, reservation.targetID)
+	if active, ok := m.activePlacements[reservation.workloadID]; ok && placementOwnedBy(active, reservation) {
+		m.removePlacementLocked(active)
 	}
+}
+
+// runEndsWithController reports a running workload whose execution is an
+// HTTP request held by this controller process (local llama.cpp, speech) and
+// whose client does not stream: a controller restart ended the run and
+// nothing reached the client. ComfyUI prompts keep running on their own.
+func (m *Manager) runEndsWithController(w *domain.Workload) bool {
+	if w.Request.InteractiveStream {
+		return false
+	}
+	m.mu.RLock()
+	adapter := m.adapters[w.Request.Adapter]
+	m.mu.RUnlock()
+	switch a := adapter.(type) {
+	case *SpeechAdapter:
+		return true
+	case *HTTPAdapter:
+		return a.kind == "llama"
+	}
+	return false
 }
 
 // lifecycleContext returns the manager-owned cancellation context without
@@ -8857,6 +10970,9 @@ func (m *Manager) targetFenceMatches(expected Target, generation uint64) bool {
 // node command; the generation checks fence the snapshot after those reads.
 func (m *Manager) validateExecutionFacts(ctx context.Context, expected Target, expectedGeneration uint64, req Requirements, workloadID string) (Target, error) {
 	current := m.targetByID(expected.ID)
+	if m.runtimeUnavailable(current, req.Model) {
+		return Target{}, fmt.Errorf("runtime unavailable before execution")
+	}
 	if !targetIdentityMatches(expected, current) {
 		return Target{}, fmt.Errorf("target facts changed before execution")
 	}
@@ -8896,7 +11012,7 @@ func (m *Manager) validateExecutionFacts(ctx context.Context, expected Target, e
 // RunStream claims an admitted interactive stream and synchronously proxies
 // it through emit. The caller's context owns cancellation, while the manager
 // continues to own the accelerator reservation and fencing lease.
-func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) error) (*domain.Workload, error) {
+func (m *Manager) runStream(ctx context.Context, id string, emit func([]byte) error) (*domain.Workload, error) {
 	if emit == nil {
 		return nil, fmt.Errorf("stream emitter is required")
 	}
@@ -8904,26 +11020,74 @@ func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) er
 		return nil, fmt.Errorf("manager is closed")
 	}
 	defer m.untrackAsync()
-	m.mu.Lock()
-	pending := m.pendingStreams[id]
-	if pending != nil {
-		delete(m.pendingStreams, id)
-		m.stopPendingStreamTimer(pending)
-	}
-	m.mu.Unlock()
-	if pending == nil {
-		return nil, fmt.Errorf("workload %s has no attachable stream", id)
-	}
+	// Register before taking mu so a contended attachment still owns its deadline.
+	client := &streamClient{ctx: ctx}
+	m.streamClients.LoadOrStore(id, client)
+	defer m.streamClients.CompareAndDelete(id, client)
 	session := newStreamSession(emit)
-	m.mu.Lock()
-	// The pending entry is consumed exactly once. A second HTTP attachment is
-	// never accepted while the first response still owns the session.
-	if prior := m.streamSessions[id]; prior != nil {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("workload %s already has an attached stream", id)
+	if row, err := m.store.GetWorkload(ctx, id); err == nil {
+		session.partial = newStreamAggregate(row.Request.WorkloadType == WorkloadTypeCompletion)
+		if row.ResumeDelivered != nil {
+			for _, event := range row.ResumeDelivered.Events {
+				chunk := append(append([]byte("data: "), event...), []byte("\n\n")...)
+				session.recordForwardedLocked(chunk)
+				session.transcript = append(session.transcript, chunk...)
+			}
+			session.poolPaused = len(row.ResumeDelivered.Events) > 0
+			session.delivered = session.poolPaused
+		}
 	}
-	m.streamSessions[id] = session
-	m.mu.Unlock()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	var pending *pendingStream
+	var checkedAt time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.lifecycleMu.Lock()
+		closed := m.lifecycleClosed
+		m.lifecycleMu.Unlock()
+		if closed {
+			return nil, fmt.Errorf("manager is closed")
+		}
+		m.mu.Lock()
+		if m.streamSessions[id] != nil {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("workload %s already has an attached stream", id)
+		}
+		pending = m.pendingStreams[id]
+		if pending != nil {
+			delete(m.pendingStreams, id)
+			m.stopPendingStreamTimer(pending)
+			// Publish the session with the claim so re-admission cannot lose it.
+			m.streamSessions[id] = session
+			m.streamClients.Delete(id)
+		}
+		m.mu.Unlock()
+		if pending != nil {
+			break
+		}
+		// The pending stream is checked in memory every tick; the durable row
+		// only once a second, since a requeued stream can wait for minutes.
+		if time.Since(checkedAt) >= time.Second {
+			checkedAt = time.Now()
+			row, err := m.store.GetWorkload(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if !row.Request.InteractiveStream || isTerminalWorkloadStatus(row.Status) {
+				return row, fmt.Errorf("workload %s has no attachable stream (%s)", id, row.Status)
+			}
+		}
+		// Running is durable before its pending stream is published. Requeues
+		// also retain this caller until a later admission supplies the segment.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 	defer func() {
 		m.mu.Lock()
 		if m.streamSessions[id] == session {
@@ -8932,9 +11096,15 @@ func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) er
 		m.mu.Unlock()
 	}()
 
+	if row, getErr := m.store.GetWorkload(ctx, id); getErr == nil {
+		var stopTracking func()
+		session.emit, stopTracking = m.trackLiveProgress(id, row.Request.Payload, emit, row.Request.Adapter)
+		defer stopTracking()
+	}
+
 	// Client disconnect is a session event, not a backend-segment event. The
 	// callback cancels only the currently running segment; if the victim is
-	// waiting for re-admission the cancellation path below settles it durably.
+	// waiting for re-admission the disconnect path below preserves edge ownership.
 	stopClientCancellation := context.AfterFunc(ctx, func() {
 		session.disconnect()
 		m.mu.RLock()
@@ -8947,9 +11117,32 @@ func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) er
 	defer stopClientCancellation()
 
 	segment := streamSegment{ctx: pending.ctx, target: pending.target, reservation: pending.reservation}
+	if pending.reservation == nil && m.simpleLLMEnabled() {
+		for {
+			row, streamErr := m.executeSimpleLLMStream(segment.ctx, id, segment.target, session)
+			if !errors.Is(streamErr, errStreamRetry) {
+				return row, streamErr
+			}
+			select {
+			case segment = <-session.segments:
+			case <-ctx.Done():
+				if current, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id); getErr == nil {
+					_ = m.cancelDisconnectedStream(context.WithoutCancel(ctx), current)
+				}
+				return row, ctx.Err()
+			}
+		}
+	}
 	for {
 		row, streamErr := m.executeStreamSegment(segment.ctx, id, segment.target, segment.reservation, session)
-		if !errors.Is(streamErr, errStreamPreempted) {
+		if !errors.Is(streamErr, errStreamPreempted) && !errors.Is(streamErr, errStreamRetry) {
+			if errors.Is(streamErr, context.Canceled) && row != nil && row.Status == domain.WorkloadFailed && row.Error != "" {
+				if row.Error == ErrUnsafeToolResume.Error() {
+					streamErr = ErrUnsafeToolResume
+				} else {
+					streamErr = errors.New(row.Error)
+				}
+			}
 			if streamErr != nil {
 				status := ""
 				if row != nil {
@@ -8962,28 +11155,57 @@ func (m *Manager) RunStream(ctx context.Context, id string, emit func([]byte) er
 		// The backend segment was checkpointed and its physical reservation was
 		// released. Wait for the normal admission loop to deliver a new segment
 		// while keeping this HTTP response/emitter alive.
-		select {
-		case <-ctx.Done():
-			// A queued checkpoint victim has no active segment for the callback to
-			// cancel. Use the manager's durable cancellation path to settle it.
-			cancelCtx := context.WithoutCancel(ctx)
-			if current, getErr := m.store.GetWorkload(cancelCtx, id); getErr == nil {
-				if cancelErr := m.Cancel(cancelCtx, id, current.Request.OwnerID, false); cancelErr != nil {
-					m.log.Error("interactive stream cancellation cleanup remains fenced", "workload_id", id, "error", cancelErr)
+		keepalive := time.NewTicker(parkInterval)
+	waitSegment:
+		for {
+			select {
+			case <-keepalive.C:
+				if current, getErr := m.store.GetWorkload(ctx, id); getErr == nil && isTerminalWorkloadStatus(current.Status) {
+					keepalive.Stop()
+					if current.Status == domain.WorkloadSucceeded {
+						return current, nil
+					}
+					return current, errors.New(current.Error)
 				}
-			}
-			return row, ctx.Err()
-		case segment = <-session.segments:
-			if session.isDisconnected() {
+				if err := session.emit([]byte(": waiting for context\n\n")); err != nil {
+					keepalive.Stop()
+					session.disconnect()
+					cancelCtx := context.WithoutCancel(ctx)
+					if current, getErr := m.store.GetWorkload(cancelCtx, id); getErr == nil {
+						_ = m.cancelDisconnectedStream(cancelCtx, current)
+					}
+					return row, err
+				}
+			case <-ctx.Done():
+				keepalive.Stop()
+				// A queued checkpoint victim has no active segment for the callback to
+				// cancel. Settle a direct client, or leave an edge client for reattachment.
 				cancelCtx := context.WithoutCancel(ctx)
 				if current, getErr := m.store.GetWorkload(cancelCtx, id); getErr == nil {
-					if cancelErr := m.Cancel(cancelCtx, id, current.Request.OwnerID, false); cancelErr != nil {
-						m.log.Error("interactive stream disconnect cleanup remains fenced", "workload_id", id, "error", cancelErr)
+					if cancelErr := m.cancelDisconnectedStream(cancelCtx, current); cancelErr != nil {
+						m.log.Error("interactive stream cancellation cleanup remains fenced", "workload_id", id, "error", cancelErr)
 					}
 				}
-				return row, context.Canceled
+				return row, ctx.Err()
+			case segment = <-session.segments:
+				keepalive.Stop()
+				if session.isDisconnected() {
+					cancelCtx := context.WithoutCancel(ctx)
+					if current, getErr := m.store.GetWorkload(cancelCtx, id); getErr == nil {
+						if cancelErr := m.cancelDisconnectedStream(cancelCtx, current); cancelErr != nil {
+							m.log.Error("interactive stream disconnect cleanup remains fenced", "workload_id", id, "error", cancelErr)
+						}
+					}
+					return row, context.Canceled
+				}
+				session.mu.Lock()
+				session.routeStallFailure = nil
+				session.routeStallBeforeDelivery = false
+				session.mu.Unlock()
+				session.clearPreempting()
+				keepalive.Stop()
+				break waitSegment
 			}
-			session.clearPreempting()
 		}
 	}
 }
@@ -8996,13 +11218,41 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	if session == nil {
 		session = newStreamSession(nil)
 	}
-	emit := session.emit
+	session.mu.Lock()
+	session.segmentDelivered = false
+	session.mu.Unlock()
+	emit := func(chunk []byte) error {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.poolPaused {
+			return context.Canceled
+		}
+		session.lastActivity = time.Now()
+		chunk = session.resumeUsageLocked(chunk)
+		err := session.emit(chunk)
+		if err == nil && len(chunk) > 0 {
+			session.delivered = true
+			session.segmentDelivered = true
+			session.recordForwardedLocked(chunk)
+			session.transcript = append(session.transcript, chunk...)
+		}
+		// Record a failed write under the same lock as a pause decision.
+		if err != nil && !session.clientDisconnected {
+			session.clientDisconnected = true
+			close(session.clientDone)
+		}
+		return err
+	}
 	var adapter Adapter
 	var handle *domain.ExecutionHandle
 	backendStopConfirmed := false
 	backendStopUnconfirmed := false
 	cleanupDisposition := ""
 	cleanupMessage := ""
+	failStream := func(w *domain.Workload, message string) {
+		cleanupDisposition, cleanupMessage = "failure", message
+		m.failAfterReservation(context.WithoutCancel(ctx), w, reservation, message)
+	}
 	defer func() {
 		// Segment cancellation is expected during checkpoint preemption and
 		// client disconnect. Cleanup must still use the manager-owned authority;
@@ -9013,8 +11263,9 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 		if reservation != nil {
 			checkpointOperationID = reservation.checkpointOperationID
 		}
+		cleanupOwned := reservation != nil && reservation.releaseRequested && reservation.backendCleanupTerminal != ""
 		m.placementMu.Unlock()
-		cancellationOwnedExternally := m.isCancelling(id)
+		cancellationOwnedExternally := m.isCancelling(id) || cleanupOwned
 		var cleanupErr error
 		if !reservationReleased && !cancellationOwnedExternally && backendStopUnconfirmed {
 			cleanupErr = fmt.Errorf("backend stop unconfirmed: no cancellable execution handle")
@@ -9033,12 +11284,12 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 		if cleanupErr == nil && !reservationReleased && !cancellationOwnedExternally {
 			cleanupErr = m.releaseTarget(context.WithoutCancel(ctx), reservation)
 		}
-		if cleanupErr == nil && checkpointOperationID != "" {
+		if cleanupErr == nil && checkpointOperationID != "" && !cancellationOwnedExternally {
 			if _, journalErr := m.recordCheckpointCleanupState(context.WithoutCancel(ctx), checkpointOperationID, "confirmed", handle, target, reservation.lease, cleanupDisposition, cleanupMessage); journalErr != nil {
 				m.log.Warn("checkpoint cleanup confirmation marker deferred after exact release", "workload_id", id, "error", journalErr)
 			}
 		}
-		if cleanupErr == nil && cleanupDisposition == "failure" && !m.isCancelling(id) {
+		if cleanupErr == nil && cleanupDisposition == "failure" && !cancellationOwnedExternally {
 			if current, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id); getErr == nil && !isTerminalWorkloadStatus(current.Status) {
 				m.fail(context.WithoutCancel(ctx), current, cleanupMessage)
 			}
@@ -9060,11 +11311,13 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 			m.log.Error("stream execution cleanup failed", "workload_id", id, "error", cleanupErr)
 		}
 		m.mu.Lock()
-		delete(m.cancels, id)
+		if current := m.reservations[id]; current == nil || current == reservation {
+			delete(m.cancels, id)
+		}
 		m.mu.Unlock()
 		m.signal()
 	}()
-	w, err := m.store.GetWorkload(ctx, id)
+	w, err := m.store.GetWorkload(context.WithoutCancel(ctx), id)
 	if err != nil {
 		return nil, err
 	}
@@ -9077,25 +11330,51 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	m.mu.RUnlock()
 	streaming, ok := adapter.(StreamingAdapter)
 	if !ok {
-		m.fail(ctx, w, "adapter does not support interactive streaming")
+		failStream(w, "adapter does not support interactive streaming")
 		return m.store.GetWorkload(ctx, id)
+	}
+	if ctx.Err() != nil || session.isDisconnected() {
+		return m.endStreamFailure(ctx, w, target, reservation, session, adapter, nil, context.Canceled, nil)
 	}
 	liveStreaming, hasLiveStreaming := adapter.(LiveStreamingAdapter)
 	leaseStreaming, hasLeaseStreaming := adapter.(LeaseAwareStreamingAdapter)
 	if capability, ok := adapter.(LeaseAwareStreamingCapability); ok && !capability.LeaseStreamingEnabled() {
 		hasLeaseStreaming = false
 	}
+	// Nothing reached the client before this fence. Keep its session attached
+	// while fresh admission replaces the stale reservation.
+	preDispatchDrift := func(failure error) (*domain.Workload, error) {
+		session.mu.Lock()
+		delivered := session.delivered
+		session.mu.Unlock()
+		if delivered && (!nodeLossReplayable(adapter) || !session.resumeSafe(w.Request)) {
+			failStream(w, failure.Error())
+		} else {
+			session.mu.Lock()
+			session.poolPaused = delivered
+			session.mu.Unlock()
+			m.requeueAfterPreDispatchDrift(context.WithoutCancel(ctx), w, reservation, failure.Error())
+		}
+		latest, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id)
+		if getErr == nil && (latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || (latest.Status == domain.WorkloadRunning && latest.Plan != nil && latest.Plan.ID != planID)) {
+			return latest, errStreamRetry
+		}
+		return latest, getErr
+	}
 	// Requirements may query a remote/runtime adapter.  Do this before taking
 	// the refresh fence so a blocked attach cannot starve RegisterTarget.
 	requirements, requirementsErr := adapter.Requirements(ctx, w.Request)
 	if requirementsErr != nil {
-		m.failAfterReservation(ctx, w, reservation, "runtime requirements changed before stream attach: "+requirementsErr.Error())
+		if ctx.Err() == nil && !session.isDisconnected() && localRuntimeFailure(target, requirementsErr) {
+			return m.endStreamFailure(ctx, w, target, reservation, session, adapter, nil, requirementsErr, nil)
+		}
+		failStream(w, "runtime requirements changed before stream attach: "+requirementsErr.Error())
 		return m.store.GetWorkload(ctx, id)
 	}
+
 	currentTarget, validationErr := m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id)
 	if validationErr != nil {
-		m.failAfterReservation(ctx, w, reservation, validationErr.Error())
-		return m.store.GetWorkload(ctx, id)
+		return preDispatchDrift(validationErr)
 	}
 	target = currentTarget
 	if capability, ok := adapter.(TargetLeaseAwareStreamingCapability); ok && !capability.LeaseStreamingEnabledForTarget(target) {
@@ -9105,18 +11384,16 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	defer stopRun()
 	activeKey := fmt.Sprintf("gpu-power:active:%s:%s:%d", id, reservation.lease.AcceleratorID, reservation.lease.FencingToken)
 	if err := m.setGPUPerformanceProfile(runCtx, reservation.lease.AcceleratorID, "active", activeKey); err != nil {
-		m.failAfterReservation(ctx, w, reservation, "GPU active performance transition failed: "+err.Error())
+		failStream(w, "GPU active performance transition failed: "+err.Error())
 		return m.store.GetWorkload(ctx, id)
 	}
 	// The profile command is also an external wait. Revalidate immediately
 	// after it returns, closing the attach-delay interleaving before StartStream.
 	currentTarget, validationErr = m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id)
 	if validationErr != nil {
-		m.failAfterReservation(ctx, w, reservation, validationErr.Error())
-		return m.store.GetWorkload(ctx, id)
+		return preDispatchDrift(validationErr)
 	}
 	target = currentTarget
-	var clientWriteErr error
 	streamCommand := CheckpointCommand{ID: "stream:" + id + ":" + fmt.Sprint(reservation.lease.FencingToken), IdempotencyKey: "stream:" + id + ":" + fmt.Sprint(reservation.lease.FencingToken), OwnerID: w.Request.OwnerID, WorkloadID: id, WorkloadRevision: w.Revision, Generation: reservation.targetGeneration, RuntimeIdentity: target.RuntimeIdentity, ModelFingerprint: w.Plan.ModelFingerprint, ProfileFingerprint: w.Plan.ProfileDigest, ContextLimit: w.Plan.TargetContextLimit, Fence: uint64(reservation.lease.FencingToken)}
 	if streamCommand.ContextLimit <= 0 {
 		streamCommand.ContextLimit = target.ContextLimit
@@ -9126,11 +11403,11 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	var resumeCleanup resumeProtocolCleanupResult
 	if resumingCheckpoint {
 		if _, journalErr := m.prepareResumeCleanupJournal(context.WithoutCancel(ctx), w, target, reservation, checkpointRef); journalErr != nil {
-			m.failAfterReservation(ctx, w, reservation, "checkpoint cleanup journal unavailable before resume: "+journalErr.Error())
+			failStream(w, "checkpoint cleanup journal unavailable before resume: "+journalErr.Error())
 			return m.store.GetWorkload(ctx, id)
 		}
 		if _, journalErr := m.recordCheckpointCleanupState(context.WithoutCancel(ctx), reservation.checkpointOperationID, "pending", nil, target, reservation.lease, "failure", "resumed backend cleanup pending"); journalErr != nil {
-			m.failAfterReservation(ctx, w, reservation, "checkpoint cleanup custody could not be armed before resume: "+journalErr.Error())
+			failStream(w, "checkpoint cleanup custody could not be armed before resume: "+journalErr.Error())
 			return m.store.GetWorkload(ctx, id)
 		}
 	}
@@ -9155,21 +11432,26 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 			return handle, err
 		}
 		if hasLeaseStreaming {
-			return leaseStreaming.StartStreamWithLease(runCtx, w.Request, w.Plan, target, SlotLease{TargetID: target.ID, AcceleratorID: reservation.lease.AcceleratorID, SlotID: -1, OwnerID: w.Request.OwnerID, WorkloadID: id, Generation: reservation.targetGeneration, Fence: uint64(reservation.lease.FencingToken), RuntimeIdentity: target.RuntimeIdentity, ModelFingerprint: streamCommand.ModelFingerprint, ProfileFingerprint: streamCommand.ProfileFingerprint, ContextLimit: streamCommand.ContextLimit}, streamCommand, func(chunk []byte) error { clientWriteErr = emit(chunk); return clientWriteErr })
+			return leaseStreaming.StartStreamWithLease(runCtx, w.Request, w.Plan, target, SlotLease{TargetID: target.ID, AcceleratorID: reservation.lease.AcceleratorID, SlotID: -1, OwnerID: w.Request.OwnerID, WorkloadID: id, Generation: reservation.targetGeneration, Fence: uint64(reservation.lease.FencingToken), RuntimeIdentity: target.RuntimeIdentity, ModelFingerprint: streamCommand.ModelFingerprint, ProfileFingerprint: streamCommand.ProfileFingerprint, ContextLimit: streamCommand.ContextLimit}, streamCommand, emit)
 		}
 		if hasLiveStreaming {
-			return liveStreaming.StartStreamLive(runCtx, w.Request, w.Plan, target, func(chunk []byte) error {
-				clientWriteErr = emit(chunk)
-				return clientWriteErr
-			})
+			return liveStreaming.StartStreamLive(runCtx, w.Request, w.Plan, target, emit)
 		}
-		return streaming.StartStream(runCtx, w.Request, w.Plan, target, func(chunk []byte) error {
-			clientWriteErr = emit(chunk)
-			return clientWriteErr
-		})
+		return streaming.StartStream(runCtx, w.Request, w.Plan, target, emit)
 	}
+	if httpAdapter, ok := adapter.(*HTTPAdapter); !resumingCheckpoint && (ok && httpAdapter.kind == "llama" || w.ResumeDelivered != nil) {
+		var resumeErr error
+		w.Plan, resumeErr = session.poolResumePlan(w.Request, w.Plan)
+		if resumeErr != nil {
+			return nil, resumeErr
+		}
+	}
+	m.beginStreamPrompt(id)
 	handle, err = startStream()
-	if handle != nil {
+	if handle != nil && !resumeCleanup.confirmed {
+		if httpAdapter, ok := adapter.(*HTTPAdapter); ok && httpAdapter.kind == "llama" {
+			m.asyncRuns.Store(id, asyncRunRef{adapter: adapter, runID: handle.ExternalID, session: session})
+		}
 		m.rememberReservationBackend(reservation, adapter, target, handle)
 		if resumingCheckpoint {
 			if _, journalErr := m.recordCheckpointCleanupState(context.WithoutCancel(ctx), reservation.checkpointOperationID, "owned", handle, target, reservation.lease, "", ""); journalErr != nil {
@@ -9191,8 +11473,8 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	}
 	if err != nil {
 		if resumeCleanup.confirmed {
-			// The bounded watcher cancelled the malformed resumed generation
-			// before ResumeWithLease returned. Its cleanup owns the signed stop;
+			// ResumeWithLease completed the signed cleanup before returning
+			// its failure. The adapter owns that physical stop boundary;
 			// let the outer defer release the controller fence and publish the
 			// visible protocol failure without issuing a second Cancel.
 			return nil, err
@@ -9234,40 +11516,11 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 			}
 			return latest, errStreamPreempted
 		}
-		m.recordProviderFailure(target, err)
-		if leaseErr := takeLeaseError(leaseErrors); leaseErr != nil {
-			m.failAfterReservation(ctx, w, reservation, "accelerator lease lost: "+leaseErr.Error())
-		} else if runCtx.Err() != nil || clientWriteErr != nil {
-			if m.isCancelling(id) {
-				latest, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id)
-				if getErr != nil {
-					return nil, getErr
-				}
-				return latest, err
-			}
-			stopErr := m.cancelReservationBackend(context.WithoutCancel(ctx), reservation, adapter, handle, target)
-			if stopErr != nil {
-				cleanupDisposition = "cancel"
-				cleanupMessage = "stream client disconnected; backend stop is unconfirmed: " + stopErr.Error()
-				m.retainReservationForBackendCleanup(context.WithoutCancel(ctx), id, reservation, adapter, target, handle, cleanupDisposition, cleanupMessage)
-				m.log.Error("stream cancellation backend cleanup failed; accelerator remains fenced", "workload_id", id, "error", stopErr)
-			} else {
-				backendStopConfirmed = true
-				m.confirmReservationBackendStopped(reservation)
-				if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, reservation, "cancel", "stream client disconnected"); releaseErr == nil {
-					m.markStreamCancelled(id, "stream client disconnected")
-				} else {
-					m.log.Error("stream cancellation deferred until accelerator cleanup is durable", "workload_id", id, "error", releaseErr)
-				}
-			}
-		} else {
-			m.failAfterReservation(ctx, w, reservation, err.Error())
-		}
-		latest, getErr := m.store.GetWorkload(ctx, id)
-		if getErr != nil {
-			return nil, getErr
-		}
-		return latest, err
+		return m.endStreamFailure(ctx, w, target, reservation, session, adapter, handle, err, takeLeaseError(leaseErrors))
+	}
+
+	if ctx.Err() != nil || session.isDisconnected() {
+		return m.endStreamFailure(ctx, w, target, reservation, session, adapter, handle, context.Canceled, takeLeaseError(leaseErrors))
 	}
 	// Publish the live handle before observation. A failed durable CAS cancels
 	// the real backend generation so no unowned slot continues after return.
@@ -9312,7 +11565,16 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 				err = observeErr
 				break
 			}
-			if observation.Status == domain.WorkloadSucceeded || observation.Status == domain.WorkloadFailed || observation.Status == domain.WorkloadCancelled {
+			if observation.Status == domain.WorkloadFailed || observation.Status == domain.WorkloadCancelled {
+				backendStopConfirmed = true
+				m.confirmReservationBackendStopped(reservation)
+				err = fmt.Errorf("stream backend ended %s: %s", observation.Status, observation.Error)
+				if observation.Status == domain.WorkloadFailed && !target.Cloud {
+					err = fmt.Errorf("%w: %v", errLocalStreamFailed, err)
+				}
+				break
+			}
+			if observation.Status == domain.WorkloadSucceeded {
 				// Observe has authoritatively reported that this stream generation
 				// reached a terminal backend state. Mark the physical stop before
 				// any workload refresh/terminal CAS can return through the defer;
@@ -9344,79 +11606,39 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 				}
 				return latest, errStreamPreempted
 			}
-			m.recordProviderFailure(target, err)
-			if leaseErr := takeLeaseError(leaseErrors); leaseErr != nil {
-				m.failAfterReservation(ctx, w, reservation, "accelerator lease lost: "+leaseErr.Error())
-			} else if runCtx.Err() != nil || clientWriteErr != nil {
-				if m.isCancelling(id) {
-					latest, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), id)
-					if getErr != nil {
-						return nil, getErr
-					}
-					return latest, err
-				}
-				stopErr := m.cancelReservationBackend(context.WithoutCancel(ctx), reservation, adapter, handle, target)
-				if stopErr != nil {
-					cleanupDisposition = "cancel"
-					cleanupMessage = "stream client disconnected; backend stop is unconfirmed: " + stopErr.Error()
-					m.retainReservationForBackendCleanup(context.WithoutCancel(ctx), id, reservation, adapter, target, handle, cleanupDisposition, cleanupMessage)
-					m.log.Error("stream cancellation backend cleanup failed; accelerator remains fenced", "workload_id", id, "error", stopErr)
-				} else {
-					backendStopConfirmed = true
-					m.confirmReservationBackendStopped(reservation)
-					if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, reservation, "cancel", "stream client disconnected"); releaseErr == nil {
-						m.markStreamCancelled(id, "stream client disconnected")
-					}
-				}
-			} else {
-				// An observe/stream protocol error does not prove that a
-				// lease-aware or restored backend stopped. Cancel it before the
-				// terminal release path; otherwise failAfterReservation can leave
-				// the workload non-terminal while its fresh fence is still live.
-				stopErr := m.cancelReservationBackend(context.WithoutCancel(ctx), reservation, adapter, handle, target)
-				if stopErr != nil {
-					cleanupDisposition = "failure"
-					cleanupMessage = "stream observation failed and backend stop is unconfirmed: " + stopErr.Error()
-					m.retainReservationForBackendCleanup(context.WithoutCancel(ctx), id, reservation, adapter, target, handle, cleanupDisposition, cleanupMessage)
-					// Surface the failure immediately while retainReservation keeps
-					// the exact accelerator fence for bounded cleanup retry.
-					m.fail(context.WithoutCancel(ctx), w, cleanupMessage)
-				} else {
-					backendStopConfirmed = true
-					m.confirmReservationBackendStopped(reservation)
-					m.failAfterReservation(ctx, w, reservation, err.Error())
-				}
-			}
-			latest, getErr := m.store.GetWorkload(ctx, id)
-			if getErr != nil {
-				return nil, getErr
-			}
-			return latest, err
+			return m.endStreamFailure(ctx, w, target, reservation, session, adapter, handle, err, takeLeaseError(leaseErrors))
 		}
 	}
-	// A refresh can complete while the runtime is attaching. Do not let a
-	// successful handle turn a cold/stale target into a runnable stream.
-	currentTarget, validationErr = m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id)
-	if validationErr != nil {
-		if m.isCancelling(id) {
-			return m.store.GetWorkload(context.WithoutCancel(ctx), id)
-		}
-		cancelErr := m.cancelReservationBackend(context.WithoutCancel(ctx), reservation, adapter, handle, target)
-		message := validationErr.Error()
-		if cancelErr != nil {
-			message += "; signed backend cancellation failed: " + cancelErr.Error()
-			cleanupDisposition = "failure"
-			cleanupMessage = message
-			m.retainReservationForBackendCleanup(context.WithoutCancel(ctx), id, reservation, adapter, target, handle, cleanupDisposition, cleanupMessage)
-			return m.store.GetWorkload(ctx, id)
-		}
-		backendStopConfirmed = true
-		m.confirmReservationBackendStopped(reservation)
-		m.failAfterReservation(ctx, w, reservation, message)
-		return m.store.GetWorkload(ctx, id)
+	// The backend generation has finished. Clients close the connection as
+	// soon as they read [DONE], which cancels ctx; recording the outcome with
+	// it failed ("context canceled") and left the row running forever.
+	ctx = context.WithoutCancel(ctx)
+	// The stream has finished and the client has the whole answer. A target
+	// refresh while it ran (the node agent re-advertises the route regularly,
+	// so a 15-minute stream nearly always sees one) is not a reason to call
+	// it failed: that discarded finished answers as "target facts changed".
+	if currentTarget, validationErr := m.validateExecutionFacts(ctx, target, reservation.targetGeneration, requirements, id); validationErr == nil {
+		target = currentTarget
+	} else {
+		m.log.Info("target facts changed while a stream ran; recording its finished answer", "workload_id", id, "target_id", target.ID, "change", validationErr.Error())
 	}
-	target = currentTarget
-	if err := m.store.RenewAcceleratorLease(ctx, reservation.lease.AcceleratorID, reservation.lease.WorkloadID, reservation.lease.FencingToken, m.leaseTTL); err != nil {
+	leaseErr := m.store.RenewAcceleratorLease(ctx, reservation.lease.AcceleratorID, reservation.lease.WorkloadID, reservation.lease.FencingToken, m.leaseTTL)
+	if errors.Is(leaseErr, store.ErrNotFound) {
+		// A shared lease may have been released while this stream was finishing.
+		// The backend has completed and the answer has reached the client, so an
+		// absent row alone cannot invalidate that result. A replacement row is
+		// different: it proves another holder acquired the accelerator.
+		current, getErr := m.store.GetAcceleratorLease(ctx, reservation.lease.AcceleratorID)
+		if errors.Is(getErr, store.ErrNotFound) {
+			m.log.Info("accelerator lease disappeared after stream completion; preserving finished answer", "workload_id", id, "accelerator_id", reservation.lease.AcceleratorID)
+			leaseErr = nil
+		} else if getErr != nil {
+			leaseErr = errors.Join(leaseErr, getErr)
+		} else if current != nil && (current.WorkloadID != reservation.lease.WorkloadID || current.FencingToken != reservation.lease.FencingToken) {
+			leaseErr = fmt.Errorf("accelerator lease is held by another owner")
+		}
+	}
+	if leaseErr != nil {
 		if m.isCancelling(id) {
 			return m.store.GetWorkload(context.WithoutCancel(ctx), id)
 		}
@@ -9425,11 +11647,11 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 			cleanupMessage = "accelerator lease renewal failed before stream completion; backend stop is unconfirmed: " + stopErr.Error()
 			m.retainReservationForBackendCleanup(context.WithoutCancel(ctx), id, reservation, adapter, target, handle, cleanupDisposition, cleanupMessage)
 			latest, _ := m.store.GetWorkload(context.WithoutCancel(ctx), id)
-			return latest, err
+			return latest, leaseErr
 		}
 		backendStopConfirmed = true
 		m.confirmReservationBackendStopped(reservation)
-		m.failAfterReservation(ctx, w, reservation, "accelerator lease lost before stream completion")
+		failStream(w, "accelerator lease lost before stream completion")
 		latest, _ := m.store.GetWorkload(ctx, id)
 		return latest, err
 	}
@@ -9452,6 +11674,17 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 		latest.CheckpointRef = ""
 	}
 	latest.InlineOutput = json.RawMessage(`{"streamed":true}`)
+	session.mu.Lock()
+	latest.StreamOutput = append([]byte(nil), session.transcript...)
+	if session.partial != nil {
+		if answer, err := session.partial.result(); err == nil {
+			latest.InlineOutput = answer
+		}
+	}
+	if len(session.responseOutput) > 0 {
+		latest.InlineOutput = combinedResponseOutput(session.responseOutput, session.partial)
+	}
+	session.mu.Unlock()
 	latest.UpdatedAt = now
 	latest.FinishedAt = &now
 	if releaseErr := m.releaseBeforeTerminal(ctx, latest, reservation, "success", ""); releaseErr != nil {
@@ -9477,7 +11710,187 @@ func (m *Manager) executeStreamSegment(ctx context.Context, id string, target Ta
 	return latest, nil
 }
 
+func (m *Manager) endStreamFailure(ctx context.Context, w *domain.Workload, target Target, reservation *targetReservation, session *streamSession, adapter Adapter, handle *domain.ExecutionHandle, failure, leaseErr error) (*domain.Workload, error) {
+	session.finishMu.Lock()
+	defer session.finishMu.Unlock()
+	current, getErr := m.store.GetWorkload(context.WithoutCancel(ctx), w.Request.ID)
+	if getErr != nil {
+		return nil, getErr
+	}
+	if current.Status != domain.WorkloadRunning || current.Plan == nil || w.Plan == nil || current.Plan.ID != w.Plan.ID {
+		if current.Status == domain.WorkloadQueued || current.Status == domain.WorkloadWaiting || (current.Status == domain.WorkloadRunning && current.Plan != nil && w.Plan != nil && current.Plan.ID != w.Plan.ID) {
+			return current, errStreamRetry
+		}
+		return current, failure
+	}
+	session.mu.Lock()
+	routeStallFailure := session.routeStallFailure
+	routeStallBeforeDelivery := session.routeStallBeforeDelivery
+	session.mu.Unlock()
+	if routeStallFailure != nil {
+		failure = routeStallFailure
+	}
+	// A dead client/segment must not revoke the authority to settle its row.
+	// The watchdog deliberately cancels only the backend segment; keep the
+	// attached client alive for its retry continuation.
+	clientGone := session.isDisconnected() || ctx.Err() != nil && routeStallFailure == nil
+	ctx = context.WithoutCancel(ctx)
+	if m.isCancelling(w.Request.ID) {
+		latest, _ := m.store.GetWorkload(ctx, w.Request.ID)
+		return latest, failure
+	}
+	_, markedFailed := m.runtimeFailures.Load(target.ID)
+	runtimeFailed := !target.Cloud && (markedFailed || localRuntimeFailure(target, failure) || errors.Is(failure, errLocalStreamFailed))
+	if !clientGone && leaseErr == nil && runtimeFailed {
+		m.markRuntimeFailed(target)
+		if backendModelUnavailable(target, failure) {
+			m.markModelNotResident(ctx, target, workloadModel(current))
+		}
+	}
+	if !clientGone && leaseErr == nil {
+		m.recordProviderFailure(target, failure)
+	}
+	nodeLost := !clientGone && leaseErr == nil && !target.Cloud && m.targetNodeLost(ctx, target) &&
+		(errors.Is(failure, errRunningNodeLost) || !probeRuntimeHealth(ctx, target))
+	if errors.Is(failure, errRunningNodeLost) && !nodeLost {
+		return current, nil // the node reconnected while stream finalization was contended
+	}
+	if nodeLost {
+		runtimeFailed = true
+		m.markRuntimeFailed(target)
+	}
+	session.mu.Lock()
+	delivered := session.delivered || len(session.transcript) > 0
+	nodeReplay := nodeLost && nodeLossReplayable(adapter) &&
+		(!delivered || session.nodeLossResumeSafeLocked(current.Request))
+	runtimeReplay := !clientGone && leaseErr == nil && runtimeFailed && nodeLossReplayable(adapter) &&
+		(!delivered || session.nodeLossResumeSafeLocked(current.Request))
+	if nodeReplay || runtimeReplay {
+		// Fence emit before Cancel, including a segment with no output yet:
+		// no late token or tool delta may escape the continuation decision.
+		session.poolPaused = true
+	}
+	session.mu.Unlock()
+	disposition, message := "failure", failure.Error()
+	if clientGone {
+		disposition, message = "cancel", "stream client disconnected"
+	} else if leaseErr != nil {
+		message = "accelerator lease lost: " + leaseErr.Error()
+	}
+	if stopErr := m.cancelReservationBackend(ctx, reservation, adapter, handle, target); stopErr != nil {
+		m.retainReservationForBackendCleanup(ctx, w.Request.ID, reservation, adapter, target, handle, disposition, message)
+		latest, _ := m.store.GetWorkload(ctx, w.Request.ID)
+		return latest, errors.Join(failure, stopErr)
+	}
+	m.confirmReservationBackendStopped(reservation)
+	if reservation != nil && reservation.checkpointOperationID != "" {
+		if _, journalErr := m.recordCheckpointCleanupState(ctx, reservation.checkpointOperationID, "stopped", handle, target, reservation.lease, disposition, message); journalErr != nil {
+			m.retainReservationForBackendCleanup(ctx, w.Request.ID, reservation, nil, target, nil, disposition, message)
+			return current, errors.Join(failure, journalErr)
+		}
+	}
+	if err := m.persistStreamPrefix(ctx, w.Request.ID, session); err != nil {
+		return current, errors.Join(failure, err)
+	}
+	if isLlamaSamplerInitFailure(current, failure) {
+		if delivered {
+			if releaseErr := m.releaseBeforeTerminal(ctx, current, reservation, "failure", failure.Error()); releaseErr != nil {
+				return nil, errors.Join(failure, releaseErr)
+			}
+			m.fail(ctx, current, failure.Error())
+			latest, getErr := m.store.GetWorkload(ctx, w.Request.ID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			return latest, failure
+		}
+		failure = &retryBeforeDeliveryError{cause: failure}
+	}
+	if routeStallFailure != nil {
+		retried := false
+		if reservation != nil {
+			retried = m.retryProviderFailureAfterReservation(ctx, current, target, reservation, routeStallFailure)
+		} else {
+			retried = m.retryProviderFailure(ctx, current, target, routeStallFailure)
+		}
+		if retried {
+			latest, getErr := m.store.GetWorkload(ctx, w.Request.ID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			if latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || latest.Status == domain.WorkloadRunning && latest.Plan != nil && w.Plan != nil && latest.Plan.ID != w.Plan.ID {
+				return latest, errStreamRetry
+			}
+			return latest, errors.New(latest.Error)
+		}
+		return current, failure
+	}
+	if !clientGone && leaseErr == nil && backendParked(failure) {
+		if releaseErr := m.releaseTarget(ctx, reservation); releaseErr != nil {
+			return current, errors.Join(failure, releaseErr)
+		}
+		if m.retryProviderFailure(ctx, current, target, failure) {
+			latest, getErr := m.store.GetWorkload(ctx, w.Request.ID)
+			if getErr != nil {
+				return nil, getErr
+			}
+			return latest, errStreamRetry
+		}
+	}
+	if runtimeReplay || nodeReplay {
+		if exhausted, err := m.streamRuntimeExhausted(ctx, current, target, session, failure, markedFailed); err != nil {
+			nodeReplay = false
+			runtimeReplay = false
+			failure = err
+			message = err.Error()
+		} else if exhausted != nil {
+			nodeReplay = false
+			runtimeReplay = false
+			failure = exhausted
+			message = exhausted.Error()
+		}
+	}
+	session.mu.Lock()
+	if delivered && session.poolUnsafe && !clientGone && leaseErr == nil && (runtimeFailed || nodeLost) {
+		failure = ErrUnsafeToolResume
+		message = failure.Error()
+	}
+	canResume := session.poolResumeSupported && !session.poolUnsafe
+	canRetry := routeStallBeforeDelivery || nodeReplay || runtimeReplay || nodeLost && current.Request.Recoverable && !delivered ||
+		(!runtimeFailed || !nodeLossReplayable(adapter)) && !nodeLost && !clientGone && !session.segmentDelivered && (!session.delivered || canResume) && leaseErr == nil && (w.ExecutionAttempts < 4 || localRuntimeFailure(target, failure))
+	if canRetry && session.delivered {
+		session.poolPaused = true // rebuild the same assistant prefill on the next attempt
+	}
+	session.mu.Unlock()
+	if canRetry {
+		m.requeueAfterReleasedAttempt(ctx, w, reservation, message, "stream interrupted; retrying with attached client")
+	} else {
+		if releaseErr := m.releaseBeforeTerminal(ctx, w, reservation, disposition, message); releaseErr != nil {
+			return nil, errors.Join(failure, releaseErr)
+		}
+		if m.draining.Load() && w.Request.EdgeRequestID != "" {
+			return current, failure
+		}
+		if disposition == "cancel" {
+			m.markStreamCancelled(w.Request.ID, message)
+		} else {
+			m.fail(ctx, w, message)
+		}
+	}
+	latest, getErr := m.store.GetWorkload(ctx, w.Request.ID)
+	if getErr != nil {
+		return nil, getErr
+	}
+	if canRetry && (latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || (latest.Status == domain.WorkloadRunning && latest.Plan != nil && w.Plan != nil && latest.Plan.ID != w.Plan.ID)) {
+		return latest, errStreamRetry
+	}
+	return latest, failure
+}
+
 func (m *Manager) markStreamCancelled(id, reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "cancelled by controller/backend: stream backend reported cancellation without a reason"
+	}
 	ctx := m.lifecycleContext()
 	w, err := m.store.GetWorkload(ctx, id)
 	if err != nil || w.Status != domain.WorkloadRunning {
@@ -9628,6 +12041,11 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 	// that call so a signed node refresh can complete while admission is waiting.
 	requirements, requirementsErr := adapter.Requirements(ctx, w.Request)
 	if requirementsErr != nil {
+		if ctx.Err() == nil && localRuntimeFailure(target, requirementsErr) {
+			m.markRuntimeFailed(target)
+			m.requeueAfterPreDispatchDrift(context.WithoutCancel(ctx), w, reservation, requirementsErr.Error())
+			return
+		}
 		m.failAfterReservation(ctx, w, reservation, "runtime requirements changed before execution: "+requirementsErr.Error())
 		return
 	}
@@ -9675,6 +12093,7 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 			return
 		}
 	}
+	m.noteRuntimeCacheWork(target)
 	if w.CheckpointRef != "" {
 		if aware, ok := adapter.(LeaseAwareCheckpointAdapter); ok && w.Plan != nil {
 			contextLimit := w.Plan.TargetContextLimit
@@ -9708,8 +12127,9 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 			handle, err = adapter.Start(runCtx, w.Request, w.Plan, target)
 		}
 	}
-	if handle != nil {
+	if handle != nil && !resumeCleanup.confirmed {
 		m.rememberReservationBackend(reservation, adapter, target, handle)
+		m.rememberAsyncRun(id, adapter, handle)
 		if resumingCheckpoint {
 			if _, journalErr := m.recordCheckpointCleanupState(context.WithoutCancel(ctx), reservation.checkpointOperationID, "owned", handle, target, reservation.lease, "", ""); journalErr != nil {
 				backendStopUnconfirmed = true
@@ -9731,7 +12151,7 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 	if err != nil {
 		if resumeCleanup.confirmed {
 			// ResumeWithLease was interrupted after its live stream reported a
-			// protocol failure. The watcher completed the signed cancel, so the
+			// protocol failure. The adapter completed the signed cancel, so the
 			// defer may release the controller fence without a second adapter call.
 			return
 		}
@@ -9832,8 +12252,31 @@ func (m *Manager) execute(ctx context.Context, id string, target Target, reserva
 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	var observeFailingSince time.Time
 	for {
 		obs, err := adapter.Observe(runCtx, w.Request, w.Plan, handle, target)
+		if err == nil {
+			observeFailingSince = time.Time{}
+		}
+		if err != nil && runCtx.Err() == nil && !m.isCancelling(id) && observeOutlivesConnection(target) {
+			// A transport blip (the CMP's reverse tunnel dropping) must not
+			// cost a finished job: one failed observe cancelled the backend,
+			// the cancel could not get through either, and a Pixal3D job that
+			// ComfyUI completed stayed "running" for good (2026-11-26). Keep
+			// observing for a grace window; the next success sees the result.
+			if observeFailingSince.IsZero() {
+				observeFailingSince = time.Now()
+			}
+			if time.Since(observeFailingSince) < observeFailureGrace {
+				m.log.Warn("backend observation failed; retrying", "workload_id", id, "target_id", target.ID, "failing_for", time.Since(observeFailingSince).Round(time.Second), "error", err)
+				select {
+				case <-runCtx.Done():
+					return
+				case <-time.After(observeRetryDelay):
+					continue
+				}
+			}
+		}
 		if err != nil {
 			if m.isCancelling(id) {
 				// Cancellation owns the physical lease until Adapter.Cancel has
@@ -10115,6 +12558,7 @@ func sharingViolation(reservation *targetReservation, observation Observation) s
 
 func (m *Manager) recordSchedulingSample(ctx context.Context, workload *domain.Workload, target Target, reservation *targetReservation, observation Observation, outcome string) {
 	if outcome == "succeeded" {
+		m.learnAnswer(workload)
 		m.observeSpeed(workload, target)
 	}
 	if reservation == nil {
@@ -10294,6 +12738,9 @@ func cloneInterferenceProfile(profile *domain.InterferenceProfile) *domain.Inter
 }
 
 func (m *Manager) fail(ctx context.Context, w *domain.Workload, message string) {
+	if m.draining.Load() && w.Request.EdgeRequestID != "" {
+		return
+	}
 	if m.isCancelling(w.Request.ID) {
 		return
 	}
@@ -10312,6 +12759,9 @@ func (m *Manager) fail(ctx context.Context, w *domain.Workload, message string) 
 		return
 	}
 	m.settleWorkloadBudget(ctx, latest)
+	if !latest.Decision.Admitted && latest.Plan != nil {
+		m.sendDispatchEvent(latest.Plan.TargetID, JobFailed{ID: latest.Request.ID})
+	}
 	m.audit(ctx, latest.Request.OwnerID, latest.Request.ID, "workload.failed", "error", map[string]string{"error": message})
 	if latest.Request.Notifications.OnFinish {
 		m.enqueueNotification(ctx, latest, "workload.failed")
@@ -10332,38 +12782,49 @@ func (m *Manager) failAfterReservation(ctx context.Context, w *domain.Workload, 
 // admission and the first backend command. Nothing was dispatched, so the
 // workload returns to the queue for fresh placement instead of failing; the
 // reservation is released through the same confirmed-intent path as provider
-// fallback, and repeated drift is bounded by the execution attempt cap.
+// fallback. Pre-delivery attempts may wait for runtime recovery without a cap.
 func (m *Manager) requeueAfterPreDispatchDrift(ctx context.Context, w *domain.Workload, reservation *targetReservation, message string) {
-	if strings.TrimSpace(w.CheckpointRef) != "" || reservation.checkpointOperationID != "" {
+	if strings.TrimSpace(w.CheckpointRef) != "" || (reservation != nil && reservation.checkpointOperationID != "") {
 		// Checkpoint resumes own a durable restore protocol with its own
 		// recovery; keep their established fail-and-reconcile semantics.
 		m.failAfterReservation(ctx, w, reservation, message)
 		return
 	}
-	intent, prepareErr := m.prepareTerminalLeaseIntent(ctx, w, reservation, "failure", message)
-	if prepareErr != nil {
-		return
+	m.requeueAfterReleasedAttempt(ctx, w, reservation, message, "target changed before dispatch; re-placing")
+}
+
+func (m *Manager) requeueAfterReleasedAttempt(ctx context.Context, w *domain.Workload, reservation *targetReservation, message, blocker string) {
+	if reservation != nil {
+		intent, prepareErr := m.prepareTerminalLeaseIntent(ctx, w, reservation, "failure", message)
+		if prepareErr != nil {
+			return
+		}
+		if releaseErr := m.releaseTargetWithIntent(ctx, reservation, intent); releaseErr != nil {
+			return
+		}
+		intent.ReleaseConfirmed = true
+		if _, phaseErr := m.store.RecordAcceleratorLeaseCleanupIntent(ctx, intent); phaseErr != nil {
+			scheduleLeaseCleanupRetry(intent, phaseErr)
+			recordCtx, recordCancel := leaseCleanupContext(ctx)
+			_, _ = m.store.RecordAcceleratorLeaseCleanupIntent(recordCtx, intent)
+			recordCancel()
+			return
+		}
+		deleteCtx, deleteCancel := leaseCleanupContext(ctx)
+		_ = m.deleteLeaseCleanupIntent(deleteCtx, intent)
+		deleteCancel()
 	}
-	if releaseErr := m.releaseTargetWithIntent(ctx, reservation, intent); releaseErr != nil {
-		return
-	}
-	intent.ReleaseConfirmed = true
-	if _, phaseErr := m.store.RecordAcceleratorLeaseCleanupIntent(ctx, intent); phaseErr != nil {
-		scheduleLeaseCleanupRetry(intent, phaseErr)
-		recordCtx, recordCancel := leaseCleanupContext(ctx)
-		_, _ = m.store.RecordAcceleratorLeaseCleanupIntent(recordCtx, intent)
-		recordCancel()
-		return
-	}
-	deleteCtx, deleteCancel := leaseCleanupContext(ctx)
-	_ = m.deleteLeaseCleanupIntent(deleteCtx, intent)
-	deleteCancel()
 	latest, err := m.store.GetWorkload(ctx, w.Request.ID)
-	if err == nil && latest.Status != domain.WorkloadCancelled && latest.ExecutionAttempts < 4 {
+	if err == nil && latest.Status == domain.WorkloadRunning {
 		latest.Status = domain.WorkloadQueued
-		latest.Decision = domain.AdmissionDecision{Admitted: false, Blocker: "target changed before dispatch; re-placing", Confidence: .8, Alternatives: []string{message}}
+		latest.Decision = domain.AdmissionDecision{Admitted: false, Blocker: blocker, Confidence: .8, Alternatives: []string{message}}
+		// Fail-fast only governs initial admission. An accepted request keeps
+		// its attached client while a pre-delivery runtime failure recovers.
+		latest.Request.QueuePolicy = domain.QueueWait
 		latest.Plan = nil
 		latest.Execution = nil
+		latest.StartedAt = nil
+		latest.CheckpointRef = ""
 		latest.Error = message
 		latest.UpdatedAt = time.Now().UTC()
 		latest.FinishedAt = nil
@@ -10380,6 +12841,14 @@ func (m *Manager) requeueAfterPreDispatchDrift(ctx context.Context, w *domain.Wo
 }
 
 func (m *Manager) retryProviderFailureAfterReservation(ctx context.Context, w *domain.Workload, target Target, reservation *targetReservation, failure error) bool {
+	if ctx.Err() == nil && !w.Request.InteractiveStream && localRuntimeFailure(target, failure) {
+		m.markRuntimeFailed(target)
+		if backendModelUnavailable(target, failure) {
+			m.markModelNotResident(ctx, target, workloadModel(w))
+		}
+		m.requeueAfterPreDispatchDrift(context.WithoutCancel(ctx), w, reservation, failure.Error())
+		return true
+	}
 	// A provider failure owns a typed failure continuation before its first
 	// release attempt. If release cannot be confirmed, leave that exact intent
 	// pending; retry/recovery will publish failure only after the fenced lease is
@@ -10415,6 +12884,16 @@ func (m *Manager) retryProviderFailureAfterReservation(ctx context.Context, w *d
 }
 
 func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) error {
+	return m.CancelWithReason(ctx, id, ownerID, admin, "explicit cancellation requested by "+ownerID)
+}
+
+// CancelWithReason persists the actor and cause before any interruptible cleanup.
+func (m *Manager) CancelWithReason(ctx context.Context, id, ownerID string, admin bool, reason string) (err error) {
+	defer func() {
+		if err != nil {
+			m.log.Error("workload cancellation remains pending", "workload_id", id, "error", err)
+		}
+	}()
 	w, err := m.store.GetWorkload(ctx, id)
 	if err != nil {
 		return err
@@ -10436,41 +12915,55 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 		}
 		return nil
 	}
-	if w.CancellationOwner == cancellationOwner {
-		m.mu.RLock()
-		_, reservationExists := m.reservations[id]
-		m.mu.RUnlock()
-		if !reservationExists {
-			// A prior caller already owns cancellation and there is no physical
-			// reservation left for this retry to finish.
-			return nil
-		}
+	if w.CancellationOwner != "" && w.CancellationOwner != cancellationOwner {
+		return store.ErrWorkloadConflict
 	}
-	// Claim cancellation durably before calling the backend. This is the
-	// ownership boundary that prevents an observer from publishing progress or
-	// failure while the stop operation is in flight.
-	claimedRow, err := m.mutateWorkloadCAS(ctx, id, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), "", func(current *domain.Workload) error {
-		current.CancellationOwner = cancellationOwner
-		current.UpdatedAt = time.Now().UTC()
+	m.mu.Lock()
+	if _, live := m.cancelling[id]; live {
+		m.mu.Unlock()
 		return nil
-	})
-	if err != nil {
-		if errors.Is(err, store.ErrWorkloadConflict) {
-			latest, getErr := m.store.GetWorkload(ctx, id)
-			if getErr == nil && (latest.Status == domain.WorkloadCancelled || latest.Status == domain.WorkloadSucceeded || latest.Status == domain.WorkloadFailed) {
-				return nil
-			}
-			if getErr == nil && latest.CancellationOwner == cancellationOwner &&
-				(latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || latest.Status == domain.WorkloadRunning || latest.Status == domain.WorkloadPendingApproval) {
-				// The same caller retried while its durable stop claim is still
-				// in flight. Continue the physical stop/release path so a prior
-				// cleanup-intent persistence failure can make progress.
-				claimedRow = latest
+	}
+	m.cancelling[id] = struct{}{}
+	m.mu.Unlock()
+	defer func() { m.mu.Lock(); delete(m.cancelling, id); m.mu.Unlock() }()
+	if strings.TrimSpace(reason) == "" {
+		reason = "cancellation requested"
+	}
+	reason = "cancelled by " + cancellationOwner + ": " + reason
+	var claimedRow *domain.Workload
+	if w.CancellationOwner != "" {
+		claimedRow = w
+		if strings.TrimSpace(w.Error) != "" {
+			reason = w.Error
+		}
+	} else {
+		// Claim cancellation durably before calling the backend. This is the
+		// ownership boundary that prevents an observer from publishing progress or
+		// failure while the stop operation is in flight.
+		claimedRow, err = m.mutateWorkloadCAS(ctx, id, workloadStatuses(domain.WorkloadQueued, domain.WorkloadWaiting, domain.WorkloadRunning, domain.WorkloadPendingApproval), "", func(current *domain.Workload) error {
+			current.CancellationOwner = cancellationOwner
+			current.Error = reason
+			current.UpdatedAt = time.Now().UTC()
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, store.ErrWorkloadConflict) {
+				latest, getErr := m.store.GetWorkload(ctx, id)
+				if getErr == nil && (latest.Status == domain.WorkloadCancelled || latest.Status == domain.WorkloadSucceeded || latest.Status == domain.WorkloadFailed) {
+					return nil
+				}
+				if getErr == nil && latest.CancellationOwner == cancellationOwner &&
+					(latest.Status == domain.WorkloadQueued || latest.Status == domain.WorkloadWaiting || latest.Status == domain.WorkloadRunning || latest.Status == domain.WorkloadPendingApproval) {
+					// The same caller retried while its durable stop claim is still
+					// in flight. Continue the physical stop/release path so a prior
+					// cleanup-intent persistence failure can make progress.
+					claimedRow = latest
+				} else {
+					return err
+				}
 			} else {
 				return err
 			}
-		} else {
-			return err
 		}
 	}
 	w = claimedRow
@@ -10483,10 +12976,12 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 	pending := m.pendingStreams[id]
 	if pending != nil {
 		delete(m.pendingStreams, id)
-		delete(m.cancels, id)
 		m.stopPendingStreamTimer(pending)
 	}
 	m.mu.Unlock()
+	if target.ID == "" && w.Plan != nil {
+		target = m.targetByID(w.Plan.TargetID)
+	}
 	physicalHandle := w.Execution
 	physicalAdapter := adapter
 	physicalTarget := target
@@ -10533,20 +13028,10 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 		waitCancel()
 	}
 	if physicalHandle != nil {
+		if physicalAdapter == nil || physicalTarget.ID == "" {
+			return errors.New("cancellation awaits backend registration")
+		}
 		if cancelErr := m.cancelReservationBackend(context.WithoutCancel(ctx), reservation, physicalAdapter, physicalHandle, physicalTarget); cancelErr != nil {
-			// Release ownership only if the same durable revision is still ours;
-			// a concurrent terminal result remains authoritative.
-			_, releaseOwnerErr := m.mutateWorkloadCAS(ctx, id, workloadStatuses(w.Status), cancellationOwner, func(released *domain.Workload) error {
-				released.CancellationOwner = ""
-				released.UpdatedAt = time.Now().UTC()
-				return nil
-			})
-			m.mu.Lock()
-			delete(m.cancelling, id)
-			m.mu.Unlock()
-			if releaseOwnerErr != nil {
-				return fmt.Errorf("cancel backend execution: %w; cancellation claim cleanup failed: %v", cancelErr, releaseOwnerErr)
-			}
 			return fmt.Errorf("cancel backend execution: %w", cancelErr)
 		}
 		if reservation != nil {
@@ -10556,15 +13041,67 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 			m.confirmReservationBackendStopped(reservation)
 		}
 	}
+	// Release the token through a durable intent before publishing a terminal row.
+	if w.BudgetReservationToken != "" {
+		updated, cleanupErr := m.mutateWorkloadCAS(ctx, id, workloadStatuses(w.Status), cancellationOwner, func(current *domain.Workload) error {
+			current.BudgetCleanupToken = current.BudgetReservationToken
+			current.BudgetCleanupAttempt = current.BudgetReservationAttempt
+			return nil
+		})
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		if cleanupErr = m.retryBudgetCleanupIntent(ctx, updated); cleanupErr != nil {
+			return cleanupErr
+		}
+		w, err = m.store.GetWorkload(ctx, id)
+		if err != nil {
+			return err
+		}
+	}
+	// Persist the cause before terminal publication; a failed audit leaves the claim retryable.
+	payload, _ := json.Marshal(map[string]string{"actor": cancellationOwner, "reason": reason})
+	if auditErr := m.store.AppendAuditEvent(ctx, &domain.AuditEvent{ID: "cancellation-" + id, Timestamp: time.Now().UTC(), OwnerID: w.Request.OwnerID, WorkloadID: id, Type: "workload.cancellation_requested", Severity: "warn", Payload: payload}); auditErr != nil {
+		return auditErr
+	}
+	if reservation == nil {
+		// After restart only the durable leases remain. Never release another generation.
+		accelerators := targetAccelerators(target)
+		if w.Plan != nil && w.Plan.AcceleratorID != "" {
+			accelerators = append(accelerators, w.Plan.AcceleratorID)
+		}
+		if w.Decision.AcceleratorID != "" {
+			accelerators = append(accelerators, w.Decision.AcceleratorID)
+		}
+		for _, acceleratorID := range accelerators {
+			lease, leaseErr := m.store.GetAcceleratorLease(ctx, acceleratorID)
+			if errors.Is(leaseErr, store.ErrNotFound) {
+				continue
+			}
+			if leaseErr != nil {
+				return leaseErr
+			}
+			if lease != nil && lease.WorkloadID == id {
+				if !m.beginLeaseRelease(acceleratorID, id) {
+					continue
+				}
+				leaseErr = m.store.ReleaseAcceleratorLease(ctx, acceleratorID, id, lease.FencingToken)
+				m.endLeaseRelease(acceleratorID)
+				if leaseErr != nil {
+					return leaseErr
+				}
+			}
+		}
+	}
 	// Do not publish cancellation until the physical reservation/lease has
 	// been released or a durable terminal continuation has been recorded.
 	if reservation != nil {
-		if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, reservation, "cancel", "workload cancellation"); releaseErr != nil {
+		if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, reservation, "cancel", reason); releaseErr != nil {
 			return releaseErr
 		}
 	}
 	if pending != nil && (reservation == nil || pending.reservation != reservation) {
-		if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, pending.reservation, "cancel", "workload cancellation"); releaseErr != nil {
+		if releaseErr := m.releaseBeforeTerminal(context.WithoutCancel(ctx), w, pending.reservation, "cancel", reason); releaseErr != nil {
 			return releaseErr
 		}
 	}
@@ -10581,14 +13118,18 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 	cancelled, err := m.mutateWorkloadCAS(ctx, id, workloadStatuses(w.Status), cancellationOwner, func(current *domain.Workload) error {
 		current.Status = domain.WorkloadCancelled
 		current.CancellationOwner = ""
+		current.Error = reason
 		current.UpdatedAt = now
 		current.FinishedAt = &now
 		return nil
 	})
 	if err == nil {
 		w = cancelled
+		if cancelled.Plan != nil {
+			m.sendDispatchEvent(cancelled.Plan.TargetID, JobCancelled{ID: id})
+		}
 		m.settleWorkloadBudget(ctx, w)
-		m.audit(ctx, w.Request.OwnerID, id, "workload.cancelled", "warn", nil)
+		m.audit(ctx, w.Request.OwnerID, id, "workload.cancelled", "warn", map[string]string{"actor": cancellationOwner, "reason": reason})
 		if w.Request.Notifications.OnFinish {
 			m.enqueueNotification(ctx, w, "workload.cancelled")
 		}
@@ -10606,7 +13147,21 @@ func (m *Manager) Cancel(ctx context.Context, id, ownerID string, admin bool) er
 	if pending != nil {
 		m.signal()
 	}
+	if m.simpleLLMEnabled() && w.Request.Adapter == "llamacpp" {
+		m.simpleLLMRelease(id)
+	}
 	return err
+}
+
+// redriveCancellation needs no process-local reservation: durable claims survive
+// both store failures and restarts. CancelWithReason fences live callers under mu.
+func (m *Manager) redriveCancellation(ctx context.Context, w *domain.Workload) {
+	if w.CancellationOwner == "" || isTerminalWorkloadStatus(w.Status) {
+		return
+	}
+	if err := m.CancelWithReason(ctx, w.Request.ID, w.CancellationOwner, true, w.Error); err != nil {
+		m.log.Warn("cancellation reconciliation will retry", "workload_id", w.Request.ID, "error", err)
+	}
 }
 
 func (m *Manager) isCancelling(id string) bool {
@@ -10667,4 +13222,213 @@ func (m *Manager) auditActor(ctx context.Context, actorID, ownerID, workloadID, 
 		default:
 		}
 	}
+}
+
+// recordForwardedLocked keeps only bytes accepted by the client. The pause
+// decision shares this lock so it cannot split a tool-call delta.
+func (s *streamSession) recordForwardedLocked(chunk []byte) {
+	if s.partial == nil {
+		s.partial = newStreamAggregate(false)
+	}
+	for _, line := range bytes.Split(chunk, []byte("\n")) {
+		if data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:")); ok {
+			data = bytes.TrimSpace(data)
+			if bytes.Equal(data, []byte("[DONE]")) {
+				s.poolResumeSupported = false
+				continue
+			}
+			if inspectSSEBlock(line).unsafe {
+				s.poolUnsafe = true
+			}
+			var event struct {
+				Type     string          `json:"type"`
+				Delta    string          `json:"delta"`
+				Response json.RawMessage `json:"response"`
+			}
+			_ = json.Unmarshal(data, &event)
+			if strings.Contains(event.Type, "function_call") || responseToolEvent(data) {
+				s.poolUnsafe = true
+			}
+			if event.Type == "response.completed" {
+				s.responseOutput = append(json.RawMessage(nil), event.Response...)
+			}
+			if event.Type == "response.output_text.delta" {
+				translated, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": event.Delta}}}})
+				s.forwardedTokens += int64(s.partial.add(translated))
+			} else {
+				s.forwardedTokens += int64(s.partial.add(data))
+			}
+		}
+	}
+}
+
+func (s *streamSession) pauseStateLocked() (bool, bool) {
+	if !s.poolResumeSupported || s.poolUnsafe || s.poolPaused || s.clientDisconnected || s.preemptRequested || s.poolOutputLimit > 0 && s.forwardedTokens >= s.poolOutputLimit {
+		return false, false
+	}
+	reasoning := false
+	if s.partial != nil {
+		if len(s.partial.choices) > 1 {
+			return false, false
+		}
+		for _, c := range s.partial.choices {
+			// A tool call has no safe intermediate assistant prefill.
+			if len(c.ToolCalls) > 0 || c.FinishReason != nil {
+				return false, false
+			}
+			reasoning = c.Reasoning.Len() > 0 && c.Content.Len() == 0
+		}
+	}
+	return true, reasoning
+}
+
+// nodeLossResumeSafeLocked validates the existing continuation builder without
+// consuming the live session's prefix. The caller holds s.mu.
+func (s *streamSession) nodeLossResumeSafeLocked(req domain.WorkloadRequest) bool {
+	if s.clientDisconnected || s.poolUnsafe {
+		return false
+	}
+	if s.partial != nil {
+		for _, choice := range s.partial.choices {
+			if choice.FinishReason != nil || len(choice.ToolCalls) > 0 {
+				return false
+			}
+		}
+	}
+	preview := newStreamSession(nil)
+	preview.partial = s.partial
+	preview.poolPaused = true
+	preview.forwardedTokens = s.forwardedTokens
+	_, err := preview.poolResumePlan(req, &domain.ExecutionPlan{Material: req.Payload})
+	return err == nil
+}
+
+// poolResumePlan lets llama.cpp prefill the final assistant message. Its
+// continuation parser starts there, so even repeated text is a new delta.
+func (s *streamSession) poolResumePlan(req domain.WorkloadRequest, plan *domain.ExecutionPlan) (*domain.ExecutionPlan, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	source := req.Payload
+	if plan != nil && len(plan.Material) > 0 {
+		source = plan.Material
+	}
+	if len(bytes.TrimSpace(source)) == 0 {
+		source = []byte(`{}`)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(source, &body); err != nil {
+		return nil, err
+	}
+	messages, chat := body["messages"].([]any)
+	n, _ := body["n"].(float64)
+	s.poolResumeSupported = chat && n <= 1
+	s.poolOutputLimit = requestMaxTokens(body)
+	if !s.poolPaused {
+		return plan, nil
+	}
+	s.poolPaused = false
+	s.resumePrefixTokens = s.forwardedTokens
+	if s.partial == nil || len(s.partial.choices) == 0 {
+		return plan, nil
+	}
+	c := s.partial.choices[s.partial.order[0]]
+	if c.Content.Len() == 0 && c.Reasoning.Len() == 0 && c.Text.Len() == 0 {
+		return plan, nil
+	}
+	assistant := map[string]any{"role": "assistant", "content": c.Content.String()}
+	body["continue_final_message"] = "content"
+	// llama.cpp defaults add_generation_prompt to true and refuses it beside
+	// a continuation ("Cannot set both ..."): every resume failed.
+	body["add_generation_prompt"] = false
+	if c.Reasoning.Len() > 0 {
+		assistant["reasoning_content"] = c.Reasoning.String()
+		if c.Content.Len() == 0 {
+			// llama.cpp renders the thinking opener and leaves its closing tag out
+			// when continuing reasoning_content; a normal assistant turn closes it.
+			body["continue_final_message"] = "reasoning_content"
+		}
+	}
+	if s.poolUnsafe || len(s.partial.choices) > 1 || n > 1 {
+		return nil, fmt.Errorf("assistant output cannot be safely prefilled")
+	}
+	switch req.WorkloadType {
+	case WorkloadTypeCompletion:
+		prompt, ok := body["prompt"].(string)
+		if !ok {
+			return nil, fmt.Errorf("completion prefill requires one text prompt")
+		}
+		body["prompt"] = prompt + c.Text.String()
+		delete(body, "continue_final_message")
+		delete(body, "add_generation_prompt")
+	case WorkloadTypeResponses:
+		var input []any
+		switch value := body["input"].(type) {
+		case string:
+			input = []any{map[string]any{"role": "user", "content": value}}
+		case []any:
+			input = append([]any(nil), value...)
+		default:
+			return nil, fmt.Errorf("responses prefill requires text or message input")
+		}
+		body["input"] = append(input, assistant)
+	default:
+		if !chat {
+			return nil, fmt.Errorf("assistant prefill requires chat messages")
+		}
+		body["messages"] = append(append([]any(nil), messages...), assistant)
+	}
+	// A pause must not renew the caller's total generation allowance.
+	written := int64(0)
+	if s.partial != nil {
+		written = s.forwardedTokens
+	}
+	for _, key := range []string{"max_completion_tokens", "max_tokens", "max_output_tokens", "n_predict"} {
+		if limit, ok := body[key].(float64); ok && limit > 0 {
+			body[key] = limit - float64(written)
+		}
+	}
+	material, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	copied := *plan
+	copied.Material = material
+	return &copied, nil
+}
+
+// poolPrompt includes the assistant prefix that a parked stream must read
+// again; its original reservation already included those output tokens.
+func (m *Manager) poolPrompt(workload *domain.Workload, requirements Requirements) int {
+	prompt := requirements.ContextTokens - requirements.OutputTokens
+	if workload.Request.InteractiveStream {
+		if live, ok := m.LiveProgress(workload.Request.ID); ok {
+			prompt += int(live.Tokens)
+		}
+	}
+	return prompt
+}
+
+// largestLLMPrompt is the most prompt any route can hold for the request's
+// model beside its output bound: the biggest pool minus that output.
+func (m *Manager) largestLLMPrompt(req domain.WorkloadRequest) int {
+	var body struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(req.Payload, &body)
+	output := req.Bounds.MaxOutput
+	if output <= 0 {
+		output = defaultReservedOutputTokens
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	largest := 0
+	for _, target := range m.targets {
+		if pool, ok := modelPool(target, body.Model); ok {
+			largest = max(largest, pool.PoolTokens-output)
+		}
+	}
+	if largest <= 0 {
+		return math.MaxInt32
+	}
+	return largest
 }

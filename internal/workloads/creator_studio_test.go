@@ -30,3 +30,14 @@ func TestRuntimeProfileRegistrationRequiresCallableWorkflowContract(t *testing.T
 		t.Fatalf("runnable workflow definition missing: %+v", profiles)
 	}
 }
+
+func TestComfyRunsThreeDOperations(t *testing.T) {
+	for _, op := range []string{"3d.image_to_model", "3d.multiview_to_model"} {
+		if !adapterOperationRunnable("comfy", op) {
+			t.Fatalf("comfy must run %s", op)
+		}
+	}
+	if adapterOperationRunnable("llamacpp", "3d.image_to_model") {
+		t.Fatal("llamacpp must not run 3d operations")
+	}
+}

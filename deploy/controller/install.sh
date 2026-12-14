@@ -48,7 +48,7 @@ done
 for command in install systemctl getent id; do
   command -v "$command" >/dev/null || { echo "required command not found: $command" >&2; exit 1; }
 done
-for package_file in "$service_name" "$service_name.service" validate-controller.sh apply-migrations.sh controller.yaml.template controller.env.example; do
+for package_file in "$service_name" "$service_name.service" validate-controller.sh apply-migrations.sh runtime-tunnel-deny-command controller.yaml.template controller.env.example; do
   [[ -r "$script_dir/$package_file" ]] || { echo "package is missing $package_file" >&2; exit 1; }
 done
 [[ -d "$script_dir/migrations" ]] || { echo "package is missing migrations" >&2; exit 1; }
@@ -76,6 +76,7 @@ install -d -m 0755 -o root -g root "$libexec_dir" "$migration_dir"
 install -m 0755 "$script_dir/$service_name" "/usr/local/bin/$service_name"
 install -m 0755 "$script_dir/validate-controller.sh" "$libexec_dir/validate-controller.sh"
 install -m 0755 "$script_dir/apply-migrations.sh" "$libexec_dir/apply-migrations.sh"
+install -m 0755 "$script_dir/runtime-tunnel-deny-command" "$libexec_dir/runtime-tunnel-deny-command"
 install -m 0644 "$script_dir/$service_name.service" "/etc/systemd/system/$service_name.service"
 install -m 0640 -o root -g vram-governor "$script_dir/controller.yaml.template" "$config_dir/controller.yaml.example"
 install -m 0640 -o root -g vram-governor "$script_dir/controller.env.example" "$config_dir/controller.env.example"

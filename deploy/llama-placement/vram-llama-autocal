@@ -1,51 +1,108 @@
 #!/bin/bash
 # Calibrate router models that have no result for the current model files,
 # GPUs and llama.cpp build, without an operator: triggered when the models
-# directory changes (vram-llama-autocal.path), nightly and at boot
-# (vram-llama-autocal.timer). Waits until the router is idle, stops it for
-# the few minutes the runs take, regenerates the presets and starts it again.
+# directory changes (vram-llama-autocal.path), hourly and at boot
+# (vram-llama-autocal.timer). Runs only after sustained node idleness and an
+# acknowledged controller admission hold; busy nodes try again next timer.
 set -u
-export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/root/llama.cpp-mixed/build/bin}
+# the fleet build (build-llama-master.sh) once installed, else the old one
+LLAMA_DIR=${VG_LLAMA_DIR:-/root/llama.cpp-mixed}
+[ -n "${VG_LLAMA_DIR:-}" ] || [ ! -x /root/llama.cpp-master/build/bin/llama-server ] || LLAMA_DIR=/root/llama.cpp-master
+export VG_LLAMA_SERVER=${VG_LLAMA_SERVER:-$LLAMA_DIR/build/bin/llama-server}
+export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-$LLAMA_DIR/build/bin}
 QUICKCAL=${QUICKCAL:-/usr/local/sbin/vram-llama-quickcal}
-# every router unit on the node and its port (per-GPU layout: one per GPU
-# plus the split router; units that do not exist are skipped)
-ROUTERS=${ROUTERS:-"llama-server:8080 llama-gpu1:8085 llama-split:8086"}
-MAX_WAIT=${MAX_WAIT_SECONDS:-3600}
-LOCK=/run/vram-llama-autocal.lock
+# every llama.cpp router unit on the node and its port (one per GPU and per
+# GPU combination; vram-gpu-onboard adds new ones), read from the units
+if [ -z "${ROUTERS:-}" ]; then
+    ROUTERS=""
+    for file in /etc/systemd/system/llama-*.service; do
+        [ -e "$file" ] || continue
+        port=$(grep -o -- '--port [0-9]*' "$file" | head -1 | cut -d' ' -f2)
+        [ -n "$port" ] && ROUTERS="$ROUTERS $(basename "$file" .service):$port"
+    done
+fi
+MAINTENANCE=${VRAM_LLAMA_MAINTENANCE_FILE:-/var/lib/vram-governor/calibration/fence}
+ACK_WAIT=${MAINTENANCE_ACK_SECONDS:-15}
+# 0 = no limit: a model that is not calibrated cannot be served anyway, so a
+# run measures everything missing in one go instead of stopping midway.
+BUDGET_SECONDS=${QUICKCAL_BUDGET_SECONDS:-0}
+# Quiet time the controller requires on the node before it acknowledges the
+# fence; it also requires no queued or running job for the node's models, so
+# a gap inside a pipeline does not count. The timer period (3600 s) was used
+# before and a busy node never got a full quiet hour: 42 refused fences in
+# three days and no prefix probe ever ran (2026-10-28).
+IDLE_SECONDS=${CALIBRATION_IDLE_SECONDS:-600}
+[[ "$IDLE_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "CALIBRATION_IDLE_SECONDS must be a positive integer"; exit 0; }
+LOCK=${CALIBRATION_LOCK_FILE:-/run/vram-llama-autocal.lock}
+RESERVATIONS=${VRAM_CARD_RESERVATIONS_FILE:-/var/lib/vram-governor/card-reservations.json}
 
 exec 9>"$LOCK"
 flock -n 9 || { echo "another calibration is running"; exit 0; }
+stopped=""
+child=""
+cleanup() {
+    result=$?
+    trap - TERM INT EXIT
+    if [ -n "$child" ]; then
+        kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    for unit in $stopped; do
+        systemctl cat "$unit" >/dev/null 2>&1 || continue
+        systemctl start "$unit" || echo "could not restore $unit" >&2
+    done
+    rm -f "$MAINTENANCE" "$MAINTENANCE.ack"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
-# Anything to do? (quickcal --missing exits 3 when every model is current;
-# a dry check needs no GPU.)
-if ! python3 - <<'PY'
-import importlib.machinery, importlib.util, os, sys
-l = importlib.machinery.SourceFileLoader("q", os.environ.get("QUICKCAL", "/usr/local/sbin/vram-llama-quickcal"))
-s = importlib.util.spec_from_loader("q", l); q = importlib.util.module_from_spec(s); l.exec_module(q)
-P = q.P
-cards = P.devices()
-build = q.build_id()
-results = P.load_calibration()
-import configparser
-base = configparser.ConfigParser(interpolation=None, strict=False); base.optionxform = str; base.read(P.BASE)
-missing = []
-for model, path in P.models().items():
-    options = base[model] if base.has_section(model) else {}
-    if options.get("embeddings") in ("1", "true", "on"):
+# This script stops whole router units, so conservatively skip the run when
+# any card is reserved. quickcal independently filters cards as a second gate.
+python3 - "$RESERVATIONS" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+existing = os.path.exists(path) or os.path.exists(path + ".previous")
+doc = None
+for candidate in (path, path + ".previous"):
+    try:
+        with open(candidate, encoding="utf-8") as stream:
+            doc = json.load(stream)
+        if not isinstance(doc.get("cards"), dict):
+            raise ValueError("invalid cards map")
+        break
+    except FileNotFoundError:
         continue
-    record = results.get(P.sweep_key(model, path, cards))
-    if not record or record.get("build") != build:
-        missing.append(model)
-print("uncalibrated:", " ".join(missing) or "none")
-sys.exit(0 if missing else 3)
+    except (OSError, ValueError, AttributeError):
+        doc = None
+if doc is None:
+    if existing:
+        print("card reservation state unreadable; skipping autocal", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(0)
+reserved = [(card, owner) for card, owner in doc["cards"].items()
+            if str(owner).strip().lower() not in ("", "none", "llm")]
+if reserved:
+    print("reserved cards present; skipping autocal: " + ", ".join(f"{card}={owner}" for card, owner in sorted(reserved)))
+    sys.exit(3)
 PY
-then
-    exit 0
+reservation_status=$?
+[ "$reservation_status" = 0 ] || exit 0
+# Only the lock holder creates the fence, so a marker found here is left over
+# from a run that died without its EXIT trap (hard freeze, power loss). It
+# survives reboots in /var/lib and would otherwise block every later run and
+# keep the controller holding this node's admission (USB worker, 2026-11-13).
+if [ -e "$MAINTENANCE" ] || [ -e "$MAINTENANCE.ack" ]; then
+    echo "removing a fence left by a calibration that did not finish"
+    rm -f "$MAINTENANCE" "$MAINTENANCE.ack"
 fi
 
 # Wait until no loaded model is processing a request.
 idle() {
     for entry in $ROUTERS; do
+        unit=${entry%%:*}
+        systemctl is-active --quiet "$unit" || continue
         port=${entry##*:}
         router_idle "http://127.0.0.1:$port" || return 1
     done
@@ -57,35 +114,226 @@ base = sys.argv[1]
 try:
     models = json.load(urllib.request.urlopen(base + "/models", timeout=5))["data"]
 except Exception:
-    sys.exit(0)  # router down: nothing to interrupt
+    sys.exit(1)  # unknown: leave it alone
 for m in models:
     if (m.get("status") or {}).get("value") != "loaded":
         continue
     try:
         slots = json.load(urllib.request.urlopen(base + "/slots?model=" + urllib.request.quote(m["id"]), timeout=5))
     except Exception:
-        continue
+        sys.exit(1)  # unknown slot state: leave it alone
     if any(s.get("is_processing") for s in slots):
         sys.exit(1)
 sys.exit(0)
 PY
 }
-waited=0
-while ! idle; do
-    [ "$waited" -ge "$MAX_WAIT" ] && { echo "router stayed busy for ${MAX_WAIT}s; trying again next time"; exit 0; }
-    sleep 15; waited=$((waited + 15))
-done
+router_empty() {
+    python3 - "$1" <<'PY'
+import json, sys, urllib.request
+try:
+    models = json.load(urllib.request.urlopen(sys.argv[1] + "/models", timeout=5))["data"]
+except Exception:
+    sys.exit(1)  # unknown: leave it alone
+busy = [m for m in models if (m.get("status") or {}).get("value") in ("loaded", "loading")]
+sys.exit(1 if busy else 0)
+PY
+}
 
+# Slots follow the job sizes each model has served: restart an idle router
+# whose generated pools (slots, pool) differ from what it runs with.
+# Would resize_idle_routers restart anything? Same dry-run comparison, no restart.
+resize_needed() {
+    for entry in $ROUTERS; do
+        unit=${entry%%:*} port=${entry##*:}
+        env=$(systemctl show -p Environment --value "$unit")
+        pools=$(echo "$env" | tr ' ' '\n' | sed -n 's/^VG_LLAMA_POOLS=//p')
+        [ -n "$pools" ] && [ -f "$pools" ] || continue
+        # shellcheck disable=SC2086
+        if env $env "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --dry-run 2>/dev/null | python3 -c '
+import json, sys
+text = sys.stdin.read()
+new = json.loads(text[text.rindex("\n{") + 1:]) if "\n{" in text else {}
+old = json.load(open(sys.argv[1]))
+pick = lambda d: {m: (v.get("slots"), v.get("pool_tokens")) for m, v in d.items()}
+sys.exit(0 if pick(new) != pick(old) else 1)' "$pools" && router_empty "http://127.0.0.1:$port"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Passive checks only (no GPU, no router stop): is there calibration, prefix
+# or sizing work at all? The hourly run used to request the maintenance fence
+# first and find nothing to do, which paused admission and stopped the miner
+# every hour on a node with nothing pending (2026-10-28).
+pending_work() {
+    "$QUICKCAL" --check >/dev/null 2>&1 && return 0
+    for entry in $ROUTERS; do
+        unit=${entry%%:*}
+        env=$(systemctl show -p Environment --value "$unit")
+        # shellcheck disable=SC2086
+        env $env "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --prefix-check >/dev/null 2>&1 && return 0
+    done
+    resize_needed
+}
+
+resize_idle_routers() {
+    for entry in $ROUTERS; do
+        unit=${entry%%:*} port=${entry##*:}
+        env=$(systemctl show -p Environment --value "$unit")
+        pools=$(echo "$env" | tr ' ' '\n' | sed -n 's/^VG_LLAMA_POOLS=//p')
+        [ -n "$pools" ] && [ -f "$pools" ] || continue
+        # shellcheck disable=SC2086
+        if env $env "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --dry-run 2>/dev/null | python3 -c '
+import json, sys
+text = sys.stdin.read()
+new = json.loads(text[text.rindex("\n{") + 1:]) if "\n{" in text else {}
+old = json.load(open(sys.argv[1]))
+pick = lambda d: {m: (v.get("slots"), v.get("pool_tokens")) for m, v in d.items()}
+sys.exit(0 if pick(new) != pick(old) else 1)' "$pools"; then
+            # Only a router with no model loaded: one that looks idle may be
+            # between jobs of a running pipeline (a restart at 23:00 killed
+            # them). New sizing otherwise applies at the router's next start.
+            if router_empty "http://127.0.0.1:$port"; then
+                echo "resizing slots: restarting $unit"
+                systemctl restart "$unit"
+            fi
+        fi
+    done
+}
+
+# Only request new prefix flags for a changed winner while this invocation
+# owns the acknowledged fence and has stopped the idle router.
+prefix_regeneration_needed() {
+    [ "$1" = 10 ] || return 1
+    [ "$(cat "$MAINTENANCE.ack" 2>/dev/null)" = "$token" ] || return 1
+    case " $stopped " in *" $2 "*) return 0 ;; esac
+    return 1
+}
+
+# A short empty-slot gap is not sufficient. The controller checks queued and
+# recent LB work, then fences admission before acknowledging this exact marker.
 units=""
 for entry in $ROUTERS; do
     unit=${entry%%:*}
-    systemctl cat "$unit" >/dev/null 2>&1 && units="$units $unit"
+    systemctl is-active --quiet "$unit" && units="$units $unit"
 done
+[ -n "$units" ] || { echo "no running routers; trying again next time"; exit 0; }
+journal_units=()
+for unit in $units; do journal_units+=(-u "$unit"); done
+recent=$(journalctl "${journal_units[@]}" --since "$IDLE_SECONDS seconds ago" --no-pager -o cat) || {
+    echo "router activity unknown; trying again next time"; exit 0;
+}
+# the router logs each forwarded request as "proxying request to model"
+if echo "$recent" | grep -Eq 'proxying request to model|POST[[:space:]]+(/v1/|/)?(chat/completions|completions|completion|embeddings)'; then
+    echo "routers served a recent request; trying again next time"
+    exit 0
+fi
+idle || { echo "router busy or slots unknown; trying again next time"; exit 0; }
+# CPU-only and allowed beside running routers, so no fence: a missing slot cost
+# must not depend on there also being GPU work to fence for.
+"$QUICKCAL" --slot-costs || echo "slot cost measurement failed"
+pending_work || { echo "nothing to calibrate, probe or resize; no maintenance fence requested"; exit 0; }
+
+rm -f "$MAINTENANCE.ack"
+# The agent (user vram-governor, writable only /var/lib/vram-governor) reads
+# the marker and writes the ack next to it: its directory belongs to that user
+# and the marker is group-readable. A root-only marker in /run was never
+# acknowledged on bare metal (USB worker, 2026-11-09).
+FENCE_DIR=$(dirname "$MAINTENANCE")
+install -d -m 0750 "$FENCE_DIR"
+getent group vram-governor >/dev/null && chown vram-governor:vram-governor "$FENCE_DIR"
+token=$(python3 - "$MAINTENANCE" "$IDLE_SECONDS" <<'PY'
+import grp, json, os, sys, uuid
+token = str(uuid.uuid4())
+with open(sys.argv[1], "x") as marker:
+    json.dump({"token": token, "idle_seconds": int(sys.argv[2])}, marker)
+try:
+    os.chown(sys.argv[1], 0, grp.getgrnam("vram-governor").gr_gid)
+    os.chmod(sys.argv[1], 0o640)
+except KeyError:
+    os.chmod(sys.argv[1], 0o600)
+print(token)
+PY
+) || { echo "maintenance marker already exists; leaving it alone"; trap - EXIT; exit 0; }
+
+# Poll for an actual acknowledgement, never assume propagation after a sleep.
+if ! python3 - "$MAINTENANCE.ack" "$token" "$ACK_WAIT" <<'PY'
+import pathlib, sys, time
+path, token, timeout = pathlib.Path(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+deadline = time.monotonic() + timeout
+while time.monotonic() < deadline:
+    try:
+        if path.read_text() == token:
+            sys.exit(0)
+    except FileNotFoundError:
+        pass
+    time.sleep(0.1)
+sys.exit(1)
+PY
+then
+    echo "controller did not acknowledge the maintenance fence; trying again next time"
+    exit 0
+fi
+idle || { echo "router became busy; trying again next time"; exit 0; }
+
+# Anything to do? --check is passive; resizing runs only under the same hold
+# as full calibration.
+prefix_pending=0
+for entry in $ROUTERS; do
+    unit=${entry%%:*}
+    env=$(systemctl show -p Environment --value "$unit")
+    # Same configuration and identity as ExecStartPre, with no server loads.
+    # shellcheck disable=SC2086
+    env $env "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --prefix-check && prefix_pending=1
+done
+quick_pending=0
+"$QUICKCAL" --check && quick_pending=1
+if [ "$quick_pending" = 0 ] && [ "$prefix_pending" = 0 ]; then
+    resize_idle_routers
+    exit 0
+fi
+
+idle || { echo "router became busy before calibration; trying again next time"; exit 0; }
 echo "stopping$units for calibration"
-systemctl stop $units
-"$QUICKCAL" --missing
-status=$?
-systemctl start $units
-echo "calibration exit $status;$units started"
+for unit in $units; do
+    # Record before stop so a signal during systemctl still restores the unit.
+    stopped="$stopped $unit"
+    systemctl stop "$unit" || exit 1
+done
+if [ "$quick_pending" = 1 ]; then
+    QUICKCAL_TRIGGER=autocal QUICKCAL_MAINTENANCE_ACK="$MAINTENANCE.ack" QUICKCAL_MAINTENANCE_TOKEN="$token" \
+        setsid "$QUICKCAL" --missing --budget-seconds "$BUDGET_SECONDS" &
+    child=$!
+    wait "$child"
+    status=$?
+    child=""
+else
+    status=3
+fi
+# Prefix probes run only here: admission is acknowledged/fenced, idle was
+# rechecked, and every active router has been stopped. Restoration regenerates
+# presets through their cache-only ExecStartPre before releasing the fence.
+for entry in $ROUTERS; do
+    unit=${entry%%:*}
+    case " $stopped " in *" $unit "*) ;; *) continue ;; esac
+    env=$(systemctl show -p Environment --value "$unit")
+    # shellcheck disable=SC2086
+    env $env setsid "${PLACEMENT:-/usr/local/sbin/vram-llama-placement}" --calibrate-prefix &
+    child=$!
+    wait "$child"
+    prefix_status=$?
+    child=""
+    case "$prefix_status" in
+        0) echo "$unit: prefix settings unchanged" ;;
+        10) if prefix_regeneration_needed "$prefix_status" "$unit"; then
+                echo "$unit: prefix winner changed; requesting regeneration on idle fenced restoration"
+            fi ;;
+        *) echo "$unit: prefix calibration failed; keeping plain preset" ;;
+    esac
+done
+# Card sets that gained or lost models get or lose their routers.
+${ONBOARD:-/usr/local/sbin/vram-gpu-onboard} || echo "vram-gpu-onboard failed"
+echo "calibration exit $status; restoring$stopped"
 [ "$status" = 3 ] && exit 0
 exit "$status"

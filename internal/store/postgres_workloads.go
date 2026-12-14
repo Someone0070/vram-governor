@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -232,6 +233,12 @@ func OpenPostgresWorkloadStore(ctx context.Context, dsn string) (*PostgresWorklo
 		_ = db.Close()
 		return nil, err
 	}
+	// Below PostgreSQL's max_connections (100, 3 reserved): a burst of ~600
+	// queued requests opened every slot and the server refused the rest,
+	// failing heartbeats and admissions. Callers wait for a connection instead.
+	db.SetMaxOpenConns(64)
+	db.SetMaxIdleConns(16)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	return &PostgresWorkloadStore{db: db, modelCapacityBeginTx: func(ctx context.Context) (modelCapacityTx, error) {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -375,6 +382,44 @@ func (p *PostgresWorkloadStore) ListWorkloads(ctx context.Context) ([]*domain.Wo
 		out = append(out, &w)
 	}
 	return out, rows.Err()
+}
+
+// ListLatestWorkloads returns every unfinished workload plus the newest
+// finished ones, so console views never decode the whole history.
+func (p *PostgresWorkloadStore) ListLatestWorkloads(ctx context.Context, finished int) ([]*domain.Workload, error) {
+	return p.listLatestWorkloads(ctx, "body", finished)
+}
+
+// ListLatestWorkloadSummaries is ListLatestWorkloads without prompts, outputs
+// and opaque runtime material, which the console never shows.
+func (p *PostgresWorkloadStore) ListLatestWorkloadSummaries(ctx context.Context, finished int) ([]*domain.Workload, error) {
+	return p.listLatestWorkloads(ctx, `body #- '{request,payload}' #- '{request,transformation_parameters}' #- '{inline_output}' #- '{plan,material}' #- '{execution,opaque}'`, finished)
+}
+
+func (p *PostgresWorkloadStore) listLatestWorkloads(ctx context.Context, column string, finished int) ([]*domain.Workload, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT `+column+` FROM workloads WHERE status NOT IN ('succeeded','failed','cancelled','rejected')
+UNION ALL (SELECT `+column+` FROM workloads WHERE status IN ('succeeded','failed','cancelled','rejected') ORDER BY created_at DESC LIMIT $1)`, finished)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*domain.Workload
+	for rows.Next() {
+		var body []byte
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		var w domain.Workload
+		if err := json.Unmarshal(body, &w); err != nil {
+			return nil, err
+		}
+		out = append(out, &w)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
 }
 
 func (p *PostgresWorkloadStore) UpsertRuntimeProfile(ctx context.Context, profile *domain.RuntimeProfile) (*domain.RuntimeProfile, bool, error) {
@@ -670,10 +715,14 @@ func lockResidencyLeaseOrigin(ctx context.Context, tx *sql.Tx, lease *domain.Acc
 	if lease == nil || lease.AcceleratorID == "" || lease.WorkloadID == "" || lease.FencingToken <= 0 {
 		return fmt.Errorf("%w: incomplete accelerator lease origin", ErrResidencyTransitionConflict)
 	}
-	if err := lockAcceleratorLeaseFence(ctx, tx, lease.AcceleratorID); err != nil { return err }
+	if err := lockAcceleratorLeaseFence(ctx, tx, lease.AcceleratorID); err != nil {
+		return err
+	}
 	var current domain.AcceleratorLease
 	if err := tx.QueryRowContext(ctx, `SELECT accelerator_id,workload_id,fencing_token,expires_at FROM accelerator_leases WHERE accelerator_id=$1 FOR UPDATE`, lease.AcceleratorID).Scan(&current.AcceleratorID, &current.WorkloadID, &current.FencingToken, &current.ExpiresAt); err != nil {
-		if errors.Is(err, sql.ErrNoRows) { return ErrResidencyTransitionConflict }
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrResidencyTransitionConflict
+		}
 		return err
 	}
 	return validateCurrentResidencyLeaseOrigin(&current, lease, time.Now().UTC())
@@ -682,7 +731,9 @@ func lockResidencyLeaseOrigin(ctx context.Context, tx *sql.Tx, lease *domain.Acc
 func recheckLockedResidencyLeaseOrigin(ctx context.Context, tx *sql.Tx, lease *domain.AcceleratorLease) error {
 	var current domain.AcceleratorLease
 	if err := tx.QueryRowContext(ctx, `SELECT accelerator_id,workload_id,fencing_token,expires_at FROM accelerator_leases WHERE accelerator_id=$1 FOR UPDATE`, lease.AcceleratorID).Scan(&current.AcceleratorID, &current.WorkloadID, &current.FencingToken, &current.ExpiresAt); err != nil {
-		if errors.Is(err, sql.ErrNoRows) { return ErrResidencyTransitionConflict }
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrResidencyTransitionConflict
+		}
 		return err
 	}
 	return validateCurrentResidencyLeaseOrigin(&current, lease, time.Now().UTC())
@@ -694,16 +745,24 @@ func (p *PostgresWorkloadStore) RenewAcceleratorLease(ctx context.Context, accel
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockAcceleratorLeaseFence(ctx, tx, acceleratorID); err != nil { return err }
+	if err := lockAcceleratorLeaseFence(ctx, tx, acceleratorID); err != nil {
+		return err
+	}
 	var current domain.AcceleratorLease
 	if err := tx.QueryRowContext(ctx, `SELECT accelerator_id,workload_id,fencing_token,expires_at FROM accelerator_leases WHERE accelerator_id=$1 FOR UPDATE`, acceleratorID).Scan(&current.AcceleratorID, &current.WorkloadID, &current.FencingToken, &current.ExpiresAt); err != nil {
 		return translateSQLError(err)
 	}
-	if current.WorkloadID != workloadID || current.FencingToken != fencingToken { return ErrNotFound }
+	if current.WorkloadID != workloadID || current.FencingToken != fencingToken {
+		return ErrNotFound
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE accelerator_leases SET expires_at=$4 WHERE accelerator_id=$1 AND workload_id=$2 AND fencing_token=$3`, acceleratorID, workloadID, fencingToken, time.Now().UTC().Add(ttl).Truncate(time.Microsecond))
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	rows, _ := result.RowsAffected()
-	if rows == 0 { return ErrNotFound }
+	if rows == 0 {
+		return ErrNotFound
+	}
 	return tx.Commit()
 }
 func (p *PostgresWorkloadStore) ReleaseAcceleratorLease(ctx context.Context, acceleratorID, workloadID string, fencingToken int64) error {
@@ -712,16 +771,24 @@ func (p *PostgresWorkloadStore) ReleaseAcceleratorLease(ctx context.Context, acc
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockAcceleratorLeaseFence(ctx, tx, acceleratorID); err != nil { return err }
+	if err := lockAcceleratorLeaseFence(ctx, tx, acceleratorID); err != nil {
+		return err
+	}
 	var current domain.AcceleratorLease
 	if err := tx.QueryRowContext(ctx, `SELECT accelerator_id,workload_id,fencing_token,expires_at FROM accelerator_leases WHERE accelerator_id=$1 FOR UPDATE`, acceleratorID).Scan(&current.AcceleratorID, &current.WorkloadID, &current.FencingToken, &current.ExpiresAt); err != nil {
 		return translateSQLError(err)
 	}
-	if current.WorkloadID != workloadID || current.FencingToken != fencingToken { return ErrNotFound }
+	if current.WorkloadID != workloadID || current.FencingToken != fencingToken {
+		return ErrNotFound
+	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM accelerator_leases WHERE accelerator_id=$1 AND workload_id=$2 AND fencing_token=$3`, acceleratorID, workloadID, fencingToken)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	rows, _ := result.RowsAffected()
-	if rows == 0 { return ErrNotFound }
+	if rows == 0 {
+		return ErrNotFound
+	}
 	return tx.Commit()
 }
 
@@ -997,7 +1064,9 @@ func (p *PostgresWorkloadStore) ListModelResidencies(ctx context.Context) ([]*do
 
 func (p *PostgresWorkloadStore) CreateResidencyTransition(ctx context.Context, transition *domain.ResidencyTransition) (*domain.ResidencyTransition, bool, error) {
 	if err := validateResidencyTransitionStoredOrigin(transition); err != nil || residencyTransitionHasLeaseOrigin(transition) {
-		if err != nil { return nil, false, err }
+		if err != nil {
+			return nil, false, err
+		}
 		return nil, false, fmt.Errorf("%w: CreateResidencyTransition cannot issue or accept lease-origin provenance", ErrResidencyTransitionConflict)
 	}
 	body, err := json.Marshal(transition)
@@ -1029,7 +1098,9 @@ func (p *PostgresWorkloadStore) CreateResidencyTransition(ctx context.Context, t
 
 func (p *PostgresWorkloadStore) AllocateResidencyTransition(ctx context.Context, transition *domain.ResidencyTransition) (*domain.ResidencyTransition, bool, error) {
 	if err := validateResidencyTransitionStoredOrigin(transition); err != nil || residencyTransitionHasLeaseOrigin(transition) {
-		if err != nil { return nil, false, err }
+		if err != nil {
+			return nil, false, err
+		}
 		return nil, false, fmt.Errorf("%w: unleased allocation cannot issue or accept lease-origin provenance", ErrResidencyTransitionConflict)
 	}
 	tx, err := p.db.BeginTx(ctx, nil)
@@ -1072,8 +1143,12 @@ func (p *PostgresWorkloadStore) AllocateResidencyTransition(ctx context.Context,
 			allocated.FencingToken = 1
 		}
 	} else {
-		if *highwater == math.MaxInt64 { return rollback(fmt.Errorf("%w: residency transition model fence exhausted", ErrResidencyTransitionConflict)) }
-		if allocated.FencingToken <= *highwater { allocated.FencingToken = *highwater + 1 }
+		if *highwater == math.MaxInt64 {
+			return rollback(fmt.Errorf("%w: residency transition model fence exhausted", ErrResidencyTransitionConflict))
+		}
+		if allocated.FencingToken <= *highwater {
+			allocated.FencingToken = *highwater + 1
+		}
 	}
 	body, err := json.Marshal(allocated)
 	if err != nil {
@@ -1090,91 +1165,165 @@ func (p *PostgresWorkloadStore) AllocateResidencyTransition(ctx context.Context,
 
 func (p *PostgresWorkloadStore) AllocateResidencyTransitionWithLease(ctx context.Context, transition *domain.ResidencyTransition, lease *domain.AcceleratorLease) (*domain.ResidencyTransition, bool, error) {
 	resource, err := validateResidencyTransitionLeaseOriginRequest(transition, lease)
-	if err != nil { return nil, false, err }
+	if err != nil {
+		return nil, false, err
+	}
 	tx, err := p.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
-	if err != nil { return nil, false, err }
+	if err != nil {
+		return nil, false, err
+	}
 	rollback := func(err error) (*domain.ResidencyTransition, bool, error) { _ = tx.Rollback(); return nil, false, err }
 	// Lease writers, lease-aware allocation and lifecycle coordination share
 	// fence-sentinel -> lease-row ordering. The expiry check follows the row
 	// lock, so time spent waiting cannot turn an expired tuple into authority.
-	if err := lockResidencyLeaseOrigin(ctx, tx, lease); err != nil { return rollback(err) }
+	if err := lockResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+		return rollback(err)
+	}
 	resourceKey := transition.TargetID + "\x1f" + transition.Model // NUL is invalid in a PostgreSQL text parameter
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, resourceKey); err != nil { return rollback(err) }
-	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil { return rollback(err) }
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, resourceKey); err != nil {
+		return rollback(err)
+	}
+	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+		return rollback(err)
+	}
 	var keyBody []byte
 	keyErr := tx.QueryRowContext(ctx, `SELECT body FROM residency_transitions WHERE idempotency_key=$1 FOR UPDATE`, transition.IdempotencyKey).Scan(&keyBody)
-	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil { return rollback(err) }
+	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+		return rollback(err)
+	}
 	if keyErr == nil {
 		var existing domain.ResidencyTransition
-		if err := json.Unmarshal(keyBody, &existing); err != nil { return rollback(err) }
+		if err := json.Unmarshal(keyBody, &existing); err != nil {
+			return rollback(err)
+		}
 		var idBody []byte
 		idErr := tx.QueryRowContext(ctx, `SELECT body FROM residency_transitions WHERE id=$1 FOR UPDATE`, transition.ID).Scan(&idBody)
-		if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil { return rollback(err) }
+		if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+			return rollback(err)
+		}
 		if idErr == nil {
 			var byID domain.ResidencyTransition
-			if err := json.Unmarshal(idBody, &byID); err != nil { return rollback(err) }
-			if byID.ID != existing.ID { return rollback(fmt.Errorf("%w: transition id and idempotency key identify different rows", ErrResidencyTransitionConflict)) }
-		} else if !errors.Is(idErr, sql.ErrNoRows) { return rollback(idErr) }
-		if err := verifyResidencyTransitionLeaseReplay(&existing, transition, lease); err != nil { return rollback(err) }
-		if err := tx.Commit(); err != nil { return nil, false, err }
+			if err := json.Unmarshal(idBody, &byID); err != nil {
+				return rollback(err)
+			}
+			if byID.ID != existing.ID {
+				return rollback(fmt.Errorf("%w: transition id and idempotency key identify different rows", ErrResidencyTransitionConflict))
+			}
+		} else if !errors.Is(idErr, sql.ErrNoRows) {
+			return rollback(idErr)
+		}
+		if err := verifyResidencyTransitionLeaseReplay(&existing, transition, lease); err != nil {
+			return rollback(err)
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
 		return &existing, false, nil
 	}
-	if !errors.Is(keyErr, sql.ErrNoRows) { return rollback(keyErr) }
+	if !errors.Is(keyErr, sql.ErrNoRows) {
+		return rollback(keyErr)
+	}
 	var idBody []byte
 	idErr := tx.QueryRowContext(ctx, `SELECT body FROM residency_transitions WHERE id=$1 FOR UPDATE`, transition.ID).Scan(&idBody)
-	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil { return rollback(err) }
+	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+		return rollback(err)
+	}
 	if idErr == nil {
 		var existing domain.ResidencyTransition
-		if err := json.Unmarshal(idBody, &existing); err != nil { return rollback(err) }
-		if err := verifyResidencyTransitionLeaseReplay(&existing, transition, lease); err != nil { return rollback(err) }
-		if err := tx.Commit(); err != nil { return nil, false, err }
+		if err := json.Unmarshal(idBody, &existing); err != nil {
+			return rollback(err)
+		}
+		if err := verifyResidencyTransitionLeaseReplay(&existing, transition, lease); err != nil {
+			return rollback(err)
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
 		return &existing, false, nil
 	}
-	if !errors.Is(idErr, sql.ErrNoRows) { return rollback(idErr) }
+	if !errors.Is(idErr, sql.ErrNoRows) {
+		return rollback(idErr)
+	}
 	var highwater *int64
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(NULLIF(body->>'fencing_token','')::bigint) FROM residency_transitions WHERE target_id=$1 AND model=$2`, transition.TargetID, transition.Model).Scan(&highwater); err != nil { return rollback(err) }
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(NULLIF(body->>'fencing_token','')::bigint) FROM residency_transitions WHERE target_id=$1 AND model=$2`, transition.TargetID, transition.Model).Scan(&highwater); err != nil {
+		return rollback(err)
+	}
 	allocated := cloneTransition(transition)
-	if allocated.Revision == 0 { allocated.Revision = 1 }
+	if allocated.Revision == 0 {
+		allocated.Revision = 1
+	}
 	if highwater != nil {
-		if *highwater == math.MaxInt64 { return rollback(fmt.Errorf("%w: residency transition model fence exhausted", ErrResidencyTransitionConflict)) }
-		if allocated.FencingToken <= *highwater { allocated.FencingToken = *highwater + 1 }
+		if *highwater == math.MaxInt64 {
+			return rollback(fmt.Errorf("%w: residency transition model fence exhausted", ErrResidencyTransitionConflict))
+		}
+		if allocated.FencingToken <= *highwater {
+			allocated.FencingToken = *highwater + 1
+		}
 	}
 	allocated.LeaseOriginAcceleratorID = resource
 	allocated.LeaseOriginWorkloadID = lease.WorkloadID
 	allocated.LeaseOriginFencingToken = lease.FencingToken
 	allocated.LeaseOriginAllocated = true
 	body, err := json.Marshal(allocated)
-	if err != nil { return rollback(err) }
-	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil { return rollback(err) }
-	if _, err := tx.ExecContext(ctx, `INSERT INTO residency_transitions(id,idempotency_key,target_id,accelerator_id,model,status,body,created_at,updated_at) VALUES($1,$2,$3,NULLIF($4,''),$5,$6,$7,$8,$8)`, allocated.ID, allocated.IdempotencyKey, allocated.TargetID, allocated.AcceleratorID, allocated.Model, allocated.Status, body, allocated.CreatedAt); err != nil { return rollback(err) }
-	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil { return rollback(err) }
-	if err := tx.Commit(); err != nil { return nil, false, err }
+	if err != nil {
+		return rollback(err)
+	}
+	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+		return rollback(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO residency_transitions(id,idempotency_key,target_id,accelerator_id,model,status,body,created_at,updated_at) VALUES($1,$2,$3,NULLIF($4,''),$5,$6,$7,$8,$8)`, allocated.ID, allocated.IdempotencyKey, allocated.TargetID, allocated.AcceleratorID, allocated.Model, allocated.Status, body, allocated.CreatedAt); err != nil {
+		return rollback(err)
+	}
+	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+		return rollback(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
 	return allocated, true, nil
 }
 
 func (p *PostgresWorkloadStore) GetResidencyTransitionByIdempotencyForLease(ctx context.Context, idempotencyKey string, lease *domain.AcceleratorLease) (*domain.ResidencyTransition, error) {
-	if idempotencyKey == "" { return nil, ErrNotFound }
+	if idempotencyKey == "" {
+		return nil, ErrNotFound
+	}
 	tx, err := p.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer tx.Rollback()
-	if err := lockResidencyLeaseOrigin(ctx, tx, lease); err != nil { return nil, err }
+	if err := lockResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+		return nil, err
+	}
 	var body []byte
 	readErr := tx.QueryRowContext(ctx, `SELECT body FROM residency_transitions WHERE idempotency_key=$1 FOR UPDATE`, idempotencyKey).Scan(&body)
-	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil { return nil, err }
-	if readErr != nil { return nil, translateSQLError(readErr) }
+	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+		return nil, err
+	}
+	if readErr != nil {
+		return nil, translateSQLError(readErr)
+	}
 	var transition domain.ResidencyTransition
-	if err := json.Unmarshal(body, &transition); err != nil { return nil, err }
+	if err := json.Unmarshal(body, &transition); err != nil {
+		return nil, err
+	}
 	if transition.LeaseOriginAcceleratorID != lease.AcceleratorID || transition.LeaseOriginWorkloadID != lease.WorkloadID ||
 		transition.LeaseOriginFencingToken != lease.FencingToken || !transition.LeaseOriginAllocated || transition.FencingToken < lease.FencingToken {
 		return nil, fmt.Errorf("%w: transition replay has no exact allocated lease origin", ErrResidencyTransitionConflict)
 	}
-	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil { return nil, err }
-	if err := tx.Commit(); err != nil { return nil, err }
+	if err := recheckLockedResidencyLeaseOrigin(ctx, tx, lease); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return &transition, nil
 }
 
 func (p *PostgresWorkloadStore) CompareAndSwapResidencyTransition(ctx context.Context, transition *domain.ResidencyTransition, expectedRevision uint64, expectedStatus domain.ResidencyTransitionStatus, expectedFence int64) (*domain.ResidencyTransition, error) {
-	if err := validateResidencyTransitionStoredOrigin(transition); err != nil { return nil, err }
+	if err := validateResidencyTransitionStoredOrigin(transition); err != nil {
+		return nil, err
+	}
 	var currentBody []byte
 	if err := p.db.QueryRowContext(ctx, `SELECT body FROM residency_transitions WHERE id=$1`, transition.ID).Scan(&currentBody); err != nil {
 		return nil, translateSQLError(err)
@@ -1208,7 +1357,9 @@ func (p *PostgresWorkloadStore) CompareAndSwapResidencyTransition(ctx context.Co
 }
 
 func (p *PostgresWorkloadStore) UpdateResidencyTransition(ctx context.Context, transition *domain.ResidencyTransition) (*domain.ResidencyTransition, error) {
-	if err := validateResidencyTransitionStoredOrigin(transition); err != nil { return nil, err }
+	if err := validateResidencyTransitionStoredOrigin(transition); err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(transition)
 	if err != nil {
 		return nil, err
@@ -1289,30 +1440,11 @@ func (p *PostgresWorkloadStore) ListActiveResidencyTransitions(ctx context.Conte
 }
 
 func (p *PostgresWorkloadStore) ListResidencyTransitions(ctx context.Context, limit int) ([]*domain.ResidencyTransition, error) {
-	if limit < 0 {
-		rows, err := p.db.QueryContext(ctx, `SELECT body FROM residency_transitions ORDER BY created_at DESC`)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var out []*domain.ResidencyTransition
-		for rows.Next() {
-			var body []byte
-			if err := rows.Scan(&body); err != nil {
-				return nil, err
-			}
-			var transition domain.ResidencyTransition
-			if err := json.Unmarshal(body, &transition); err != nil {
-				return nil, err
-			}
-			out = append(out, &transition)
-		}
-		return out, rows.Err()
-	}
-	if limit <= 0 || limit > 1000 {
+
+	if limit <= 0 || limit > ControllerHistoryLimit {
 		limit = 100
 	}
-	rows, err := p.db.QueryContext(ctx, `SELECT body FROM residency_transitions ORDER BY created_at DESC LIMIT $1`, limit)
+	rows, err := p.db.QueryContext(ctx, `SELECT body FROM residency_transitions ORDER BY created_at DESC, id DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1746,23 +1878,11 @@ func (p *PostgresWorkloadStore) PromoteNodeCommandUncertain(ctx context.Context,
 	return nil, ErrNodeCommandConflict
 }
 
-func (p *PostgresWorkloadStore) ListNodeCommandRecovery(ctx context.Context, nodeID, reconcilesCommandID string) ([]*domain.NodeCommand, error) {
-	query := `SELECT body FROM node_commands`
-	args := make([]any, 0, 2)
-	where := make([]string, 0, 2)
-	if nodeID != "" {
-		where = append(where, "node_id=$1")
-		args = append(args, nodeID)
-	}
-	if reconcilesCommandID != "" {
-		where = append(where, fmt.Sprintf("body->>'reconciles_command_id'=$%d", len(args)+1))
-		args = append(args, reconcilesCommandID)
-	}
-	if len(where) > 0 {
-		query += ` WHERE ` + strings.Join(where, " AND ")
-	}
-	query += ` ORDER BY created_at ASC`
-	rows, err := p.db.QueryContext(ctx, query, args...)
+// ListNodeCommandsOfType returns one node's commands of one type, oldest
+// first. Callers that reduce a single command type must not decode the node's
+// whole command history (it is read on every capability advertisement).
+func (p *PostgresWorkloadStore) ListNodeCommandsOfType(ctx context.Context, nodeID, command string) ([]*domain.NodeCommand, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT body FROM node_commands WHERE node_id=$1 AND body->>'command'=$2 ORDER BY created_at ASC`, nodeID, command)
 	if err != nil {
 		return nil, err
 	}
@@ -1773,13 +1893,33 @@ func (p *PostgresWorkloadStore) ListNodeCommandRecovery(ctx context.Context, nod
 		if err := rows.Scan(&body); err != nil {
 			return nil, err
 		}
-		var command domain.NodeCommand
-		if err := json.Unmarshal(body, &command); err != nil {
+		var c domain.NodeCommand
+		if err := json.Unmarshal(body, &c); err != nil {
 			return nil, err
 		}
-		out = append(out, &command)
+		out = append(out, &c)
 	}
 	return out, rows.Err()
+}
+
+func (p *PostgresWorkloadStore) ListNodeCommandRecovery(ctx context.Context, nodeID, reconcilesCommandID string) ([]*domain.NodeCommand, error) {
+	query := `SELECT body FROM node_commands WHERE `
+	args := []any{}
+	if nodeID != "" {
+		query += `node_id=$1 AND `
+		args = append(args, nodeID)
+	}
+	if reconcilesCommandID != "" {
+		args = append(args, reconcilesCommandID)
+		query += fmt.Sprintf("body->>'reconciles_command_id'=$%d", len(args))
+	} else {
+		parentNode := ""
+		if nodeID != "" {
+			parentNode = "node_id=$1 AND "
+		}
+		query += `(` + unsettledCommandSQL + ` OR body->>'reconciles_command_id' IN (SELECT id FROM node_commands WHERE ` + parentNode + unsettledCommandSQL + `))`
+	}
+	return p.listFilteredCommands(ctx, query+` ORDER BY created_at ASC, id ASC`, args...)
 }
 
 func (p *PostgresWorkloadStore) GetNodeCommand(ctx context.Context, id string) (*domain.NodeCommand, error) {
@@ -1795,16 +1935,16 @@ func (p *PostgresWorkloadStore) GetNodeCommand(ctx context.Context, id string) (
 }
 
 func (p *PostgresWorkloadStore) ListNodeCommands(ctx context.Context, nodeID string, limit int) ([]*domain.NodeCommand, error) {
-	if limit <= 0 || limit > 1000 {
+	if limit <= 0 || limit > ControllerHistoryLimit {
 		limit = 100
 	}
 	query := `SELECT body FROM node_commands`
 	var rows *sql.Rows
 	var err error
 	if nodeID == "" {
-		rows, err = p.db.QueryContext(ctx, query+` ORDER BY created_at DESC LIMIT $1`, limit)
+		rows, err = p.db.QueryContext(ctx, query+` ORDER BY created_at DESC, id DESC LIMIT $1`, limit)
 	} else {
-		rows, err = p.db.QueryContext(ctx, query+` WHERE node_id=$1 ORDER BY created_at DESC LIMIT $2`, nodeID, limit)
+		rows, err = p.db.QueryContext(ctx, query+` WHERE node_id=$1 ORDER BY created_at DESC, id DESC LIMIT $2`, nodeID, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -2470,4 +2610,92 @@ func (p *PostgresWorkloadStore) ListIncidents(ctx context.Context, ownerID strin
 		out = append(out, incident)
 	}
 	return out, rows.Err()
+}
+
+// Controller scans exclude historical rows before decoding their payloads.
+// The budget clause is written exactly as workloads_budget_flag_idx (0047) indexes
+// it. As a bare OR it was flattened into the status OR and estimated at every row
+// (missing keys made it NULL), so after a cold restart each admission pass
+// scanned the whole 10 GB table: 25 s+ per pass, GPUs idle (2026-11-21).
+func (p *PostgresWorkloadStore) ListControllerWorkloads(ctx context.Context) ([]*domain.Workload, error) {
+	return p.listFilteredWorkloads(ctx, `SELECT body FROM workloads WHERE (status IN ('queued', 'waiting', 'pending_approval', 'running') OR ((COALESCE(body->>'budget_cleanup_token', '') <> '' OR COALESCE(body->>'budget_settlement_pending', '') = 'true') IS TRUE)) ORDER BY created_at`)
+}
+
+func (p *PostgresWorkloadStore) ListBudgetIntentWorkloads(ctx context.Context) ([]*domain.Workload, error) {
+	return p.listFilteredWorkloads(ctx, `SELECT body FROM workloads WHERE ((COALESCE(body->>'budget_cleanup_token', '') <> '' OR COALESCE(body->>'budget_settlement_pending', '') = 'true') IS TRUE) ORDER BY created_at`)
+}
+
+func (p *PostgresWorkloadStore) listFilteredWorkloads(ctx context.Context, query string, args ...any) ([]*domain.Workload, error) {
+	rows, err := p.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*domain.Workload
+	for rows.Next() {
+		var body []byte
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		var row domain.Workload
+		if err := json.Unmarshal(body, &row); err != nil {
+			return nil, err
+		}
+		out = append(out, &row)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresWorkloadStore) ListRecoverableResidencyTransitions(ctx context.Context, targetID string) ([]*domain.ResidencyTransition, error) {
+	query := `SELECT body FROM residency_transitions WHERE (status IN ('planned', 'running') OR (status = 'succeeded' AND body->>'projection_repair_pending' = 'true'))`
+	if targetID != "" {
+		return p.listFilteredTransitions(ctx, query+` AND target_id = $1 ORDER BY created_at DESC`, targetID)
+	}
+	return p.listFilteredTransitions(ctx, query+` ORDER BY created_at DESC`)
+}
+
+func (p *PostgresWorkloadStore) ListTargetResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error) {
+	where := "WHERE target_id=$1"
+	args := []any{targetID}
+	if model != "" {
+		where += " AND model=$2"
+		args = append(args, model)
+	}
+	return p.listFilteredTransitions(ctx, `SELECT body FROM residency_transitions WHERE id IN (`+targetTransitionWindowSQL(where)+`) ORDER BY created_at DESC,id DESC`, args...)
+}
+
+func (p *PostgresWorkloadStore) listFilteredTransitions(ctx context.Context, query string, args ...any) ([]*domain.ResidencyTransition, error) {
+	rows, err := p.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*domain.ResidencyTransition
+	for rows.Next() {
+		var body []byte
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		var row domain.ResidencyTransition
+		if err := json.Unmarshal(body, &row); err != nil {
+			return nil, err
+		}
+		out = append(out, &row)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresWorkloadStore) ListRecentWorkloads(ctx context.Context, since time.Time) ([]*domain.Workload, error) {
+	return p.listFilteredWorkloads(ctx, `SELECT body FROM workloads WHERE updated_at >= $1 ORDER BY created_at`, since)
+}
+
+func (p *PostgresWorkloadStore) ListWorkloadHistory(ctx context.Context, filter WorkloadHistoryFilter) ([]*domain.Workload, error) {
+	if filter.PlacementKey != "" {
+		return p.listFilteredWorkloads(ctx, `SELECT body FROM workloads WHERE body->'plan'->>'target_id' IS NOT NULL AND owner_id = $1 AND body->'request'->>'adapter' = $2 AND body->'request'->>'placement_key' = $3 ORDER BY created_at DESC LIMIT 2`, filter.OwnerID, filter.Adapter, filter.PlacementKey)
+	}
+	if filter.AffinityKey != "" {
+		return p.listFilteredWorkloads(ctx, `SELECT DISTINCT ON (body->'plan'->>'target_id') body FROM workloads WHERE status = 'succeeded' AND owner_id = $1 AND body->'request'->>'affinity_key' = $2 AND body->'plan'->>'target_id' IS NOT NULL ORDER BY body->'plan'->>'target_id', created_at DESC`, filter.OwnerID, filter.AffinityKey)
+	}
+	// Duration estimates need timestamps and placement, never request/output payloads.
+	return p.listFilteredWorkloads(ctx, `SELECT jsonb_build_object('status', status, 'request', jsonb_build_object('id', id, 'workload_type', body->'request'->>'workload_type'), 'plan', jsonb_build_object('target_id', body->'plan'->>'target_id'), 'execution', jsonb_build_object('started_at', body->'execution'->'started_at'), 'started_at', body->'started_at', 'finished_at', body->'finished_at') FROM workloads WHERE status = 'succeeded' AND COALESCE(body->'request'->>'workload_type', '') = $1 AND body->'plan'->>'target_id' IS NOT NULL AND body->>'finished_at' IS NOT NULL AND (body->>'started_at' IS NOT NULL OR body->'execution'->>'started_at' IS NOT NULL) ORDER BY created_at`, filter.WorkloadType)
 }

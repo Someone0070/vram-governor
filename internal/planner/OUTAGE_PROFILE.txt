@@ -1,0 +1,283 @@
+Matched fixture: cmp170 (3 cards), 780m (1 card), 12 router targets, a ready three-card gemma instance, 25 models, 200 capability records, 650 historical scored plans. Search benchmark: 100 queued jobs of one model, one evaluation per iteration. Retention tests: 50 and 300 jobs, 1000 snapshot+search passes each.
+
+Environment: Go 1.23.4 windows/amd64 on AMD Ryzen 9 7900X. Values are cumulative allocated bytes, not RSS. A private writable GOCACHE was used; TMP/TEMP and test paths were not changed.
+
+BEFORE: commit 1e5e709, matched benchmark harness
+goos: windows
+goarch: amd64
+pkg: vram-governor/internal/workloads
+cpu: AMD Ryzen 9 7900X 12-Core Processor            
+BenchmarkPlannerOutageSnapshot-24    	       1	 127882300 ns/op	54810536 B/op	  513456 allocs/op
+BenchmarkPlannerOutageSearch-24      	       1	 131253900 ns/op	207772640 B/op	  396594 allocs/op
+PASS
+ok  	vram-governor/internal/workloads	0.836s
+
+BEFORE UNCHANGED CONTROLLER PASS
+goos: windows
+goarch: amd64
+pkg: vram-governor/internal/workloads
+cpu: AMD Ryzen 9 7900X 12-Core Processor            
+BenchmarkPlannerOutageUnchangedPass-24    	      30	 134739400 ns/op	55100421 B/op	  512472 allocs/op
+PASS
+ok  	vram-governor/internal/workloads	7.359s
+
+AFTER COLD SNAPSHOT AND ONE-EVALUATION SEARCH
+goos: windows
+goarch: amd64
+pkg: vram-governor/internal/workloads
+cpu: AMD Ryzen 9 7900X 12-Core Processor            
+BenchmarkPlannerOutageSnapshot-24    	       1	 144367000 ns/op	54286744 B/op	  512648 allocs/op
+BenchmarkPlannerOutageSearch-24      	       1	   5202900 ns/op	 4989240 B/op	   14351 allocs/op
+PASS
+ok  	vram-governor/internal/workloads	0.776s
+
+AFTER SEARCH (100 iterations for CPU sampling)
+goos: windows
+goarch: amd64
+pkg: vram-governor/internal/workloads
+cpu: AMD Ryzen 9 7900X 12-Core Processor            
+BenchmarkPlannerOutageSearch-24    	     100	   4573959 ns/op	 4988048 B/op	   14347 allocs/op
+PASS
+ok  	vram-governor/internal/workloads	1.073s
+
+AFTER UNCHANGED CONTROLLER PASS
+goos: windows
+goarch: amd64
+pkg: vram-governor/internal/workloads
+cpu: AMD Ryzen 9 7900X 12-Core Processor            
+BenchmarkPlannerOutageUnchangedPass-24    	     100	   3633840 ns/op	 3074274 B/op	   15728 allocs/op
+PASS
+ok  	vram-governor/internal/workloads	1.093s
+
+PPROF BEFORE ALLOC_SPACE, search-only
+File: workloads.test.exe
+Build ID: C:\Users\Sasha\AppData\Local\Temp\go-build415731950\b001\workloads.test.exe2026-10-20 21:50:08.2566726 -0700 PDT
+Type: alloc_space
+Time: Oct 20, 2026 at 9:50pm (PDT)
+Active filters:
+   focus=SearchWithBudget
+Showing nodes accounting for 211.66MB, 57.04% of 371.05MB total
+Dropped 12 nodes (cum <= 1.86MB)
+      flat  flat%   sum%        cum   cum%
+  131.52MB 35.44% 35.44%   131.52MB 35.44%  vram-governor/internal/planner.drain
+   20.65MB  5.57% 41.01%   152.67MB 41.14%  vram-governor/internal/planner.bestDrainFor
+   20.03MB  5.40% 46.41%   184.66MB 49.77%  vram-governor/internal/planner.evaluate
+      15MB  4.04% 50.45%    24.50MB  6.60%  vram-governor/internal/planner.placementKey
+   11.39MB  3.07% 53.52%    11.39MB  3.07%  encoding/json.Marshal
+    9.04MB  2.44% 55.96%   196.33MB 52.91%  vram-governor/internal/planner.Keep
+    2.50MB  0.67% 56.63%        8MB  2.16%  vram-governor/internal/planner.finishObjective
+    1.52MB  0.41% 57.04%    14.57MB  3.93%  vram-governor/internal/planner.assignReplicas
+         0     0% 57.04%     1.50MB   0.4%  sort.Slice
+         0     0% 57.04%        2MB  0.54%  sort.SliceStable
+         0     0% 57.04%     1.50MB   0.4%  sort.insertionSort_func
+         0     0% 57.04%     1.50MB   0.4%  sort.partialInsertionSort_func
+         0     0% 57.04%     1.50MB   0.4%  sort.pdqsort_func
+         0     0% 57.04%     1.50MB   0.4%  sort.stable_func
+         0     0% 57.04%   215.33MB 58.03%  testing.(*B).run1.func1
+         0     0% 57.04%   215.33MB 58.03%  testing.(*B).runN
+         0     0% 57.04%     4.43MB  1.19%  vram-governor/internal/planner.Canonical
+         0     0% 57.04%     1.50MB   0.4%  vram-governor/internal/planner.Canonical.func10
+         0     0% 57.04%       23MB  6.20%  vram-governor/internal/planner.Same
+         0     0% 57.04%   215.33MB 58.03%  vram-governor/internal/planner.SearchWithBudget (inline)
+         0     0% 57.04%     1.50MB   0.4%  vram-governor/internal/planner.evaluate.func1
+         0     0% 57.04%   213.66MB 57.58%  vram-governor/internal/planner.searchCore
+         0     0% 57.04%    14.57MB  3.93%  vram-governor/internal/planner.searchCore.func3
+         0     0% 57.04%   215.33MB 58.03%  vram-governor/internal/planner.searchDisk
+         0     0% 57.04%       11MB  2.96%  vram-governor/internal/planner.selectedCurrent (inline)
+         0     0% 57.04%     1.50MB   0.4%  vram-governor/internal/planner.valid
+         0     0% 57.04%   215.33MB 58.03%  vram-governor/internal/workloads.BenchmarkPlannerOutageSearch
+
+PPROF AFTER ALLOC_SPACE, search-only
+File: outage-after.test.exe
+Build ID: E:\Anti Gravity\lbp-wt-r7\internal\planner\outage-after.test.exe2026-10-20 22:05:59.6894471 -0700 PDT
+Type: alloc_space
+Time: Oct 20, 2026 at 10:08pm (PDT)
+Active filters:
+   focus=SearchWithBudget
+Showing nodes accounting for 492.59MB, 74.87% of 657.91MB total
+Dropped 12 nodes (cum <= 3.29MB)
+      flat  flat%   sum%        cum   cum%
+  244.40MB 37.15% 37.15%   244.40MB 37.15%  vram-governor/internal/planner.drain
+   54.56MB  8.29% 45.44%    54.56MB  8.29%  slices.Clone[go.shape.[]vram-governor/internal/planner.Placement,go.shape.d3a3966b016008e7353d9908e5ffcb621dc7f7c5c8f90940f190ed0b00cde078] (inline)
+   40.50MB  6.16% 51.60%    69.01MB 10.49%  vram-governor/internal/planner.placementKey
+   31.16MB  4.74% 56.33%    31.16MB  4.74%  vram-governor/internal/planner.withoutFetch (inline)
+   28.50MB  4.33% 60.67%    28.50MB  4.33%  encoding/json.Marshal
+   21.54MB  3.27% 63.94%    30.04MB  4.57%  vram-governor/internal/planner.groups
+   19.56MB  2.97% 66.91%   100.77MB 15.32%  vram-governor/internal/planner.evaluate
+   17.68MB  2.69% 69.60%   202.89MB 30.84%  vram-governor/internal/planner.assignReplicas
+    7.17MB  1.09% 70.69%     7.17MB  1.09%  slices.Clone[go.shape.[]vram-governor/internal/planner.Job,go.shape.f7c5d87f814122ace549bd6d82b06501e396c3e63a74439a89800afc8b476c58] (inline)
+       7MB  1.06% 71.75%    10.51MB  1.60%  vram-governor/internal/planner.finishObjective
+    6.01MB  0.91% 72.67%     6.51MB  0.99%  vram-governor/internal/planner.actionPredictions.func1
+       4MB  0.61% 73.28%        4MB  0.61%  slices.Clone[go.shape.[]string,go.shape.string] (inline)
+    3.50MB  0.53% 73.81%     3.50MB  0.53%  vram-governor/internal/planner.quantile
+       3MB  0.46% 74.26%        3MB  0.46%  maps.clone
+       3MB  0.46% 74.72%   247.40MB 37.60%  vram-governor/internal/planner.bestDrainFor
+    0.50MB 0.076% 74.80%   424.06MB 64.46%  vram-governor/internal/planner.searchCore
+    0.50MB 0.076% 74.87%     7.01MB  1.07%  vram-governor/internal/planner.actionPredictions
+         0     0% 74.87%        3MB  0.46%  maps.Clone[go.shape.map[int]vram-governor/internal/planner.RateDistribution,go.shape.int,go.shape.struct { Decode vram-governor/internal/capability.Distribution "json:\"decode\""; Prompt vram-governor/internal/capability.Distribution "json:\"prompt\"" }] (inline)
+         0     0% 74.87%    61.01MB  9.27%  sort.Slice
+         0     0% 74.87%        3MB  0.46%  sort.insertionSort_func
+         0     0% 74.87%    56.51MB  8.59%  sort.partialInsertionSort_func
+         0     0% 74.87%    59.51MB  9.04%  sort.pdqsort_func
+         0     0% 74.87%   489.48MB 74.40%  testing.(*B).launch
+         0     0% 74.87%     5.61MB  0.85%  testing.(*B).run1.func1
+         0     0% 74.87%   495.10MB 75.25%  testing.(*B).runN
+         0     0% 74.87%   128.23MB 19.49%  vram-governor/internal/planner.Canonical
+         0     0% 74.87%    58.51MB  8.89%  vram-governor/internal/planner.Canonical.func10
+         0     0% 74.87%   133.24MB 20.25%  vram-governor/internal/planner.Keep
+         0     0% 74.87%   495.10MB 75.25%  vram-governor/internal/planner.SearchWithBudget (inline)
+         0     0% 74.87%    68.73MB 10.45%  vram-governor/internal/planner.cloneSnapshot
+         0     0% 74.87%    61.56MB  9.36%  vram-governor/internal/planner.cloneSnapshot.func1
+         0     0% 74.87%     7.01MB  1.07%  vram-governor/internal/planner.explainActions
+         0     0% 74.87%    92.25MB 14.02%  vram-governor/internal/planner.keepColdQueue
+         0     0% 74.87%   202.89MB 30.84%  vram-governor/internal/planner.searchCore.func3
+         0     0% 74.87%   495.10MB 75.25%  vram-governor/internal/planner.searchDisk
+         0     0% 74.87%   495.10MB 75.25%  vram-governor/internal/workloads.BenchmarkPlannerOutageSearch
+
+PPROF BEFORE CPU, search-only
+File: workloads.test.exe
+Build ID: C:\Users\Sasha\AppData\Local\Temp\go-build415731950\b001\workloads.test.exe2026-10-20 21:50:08.2566726 -0700 PDT
+Type: cpu
+Time: Oct 20, 2026 at 9:50pm (PDT)
+Duration: 703.38ms, Total samples = 600ms (85.30%)
+Active filters:
+   focus=SearchWithBudget
+Showing nodes accounting for 130ms, 21.67% of 600ms total
+      flat  flat%   sum%        cum   cum%
+      30ms  5.00%  5.00%       30ms  5.00%  runtime.duffcopy
+      20ms  3.33%  8.33%       70ms 11.67%  vram-governor/internal/planner.drain
+      10ms  1.67% 10.00%       10ms  1.67%  encoding/json.(*decodeState).rescanLiteral
+      10ms  1.67% 11.67%       10ms  1.67%  encoding/json.stringEncoder
+      10ms  1.67% 13.33%       10ms  1.67%  encoding/json.typeEncoder
+      10ms  1.67% 15.00%       10ms  1.67%  gcWriteBarrier
+      10ms  1.67% 16.67%       10ms  1.67%  runtime.mapassign_faststr
+      10ms  1.67% 18.33%       10ms  1.67%  runtime.memclrNoHeapPointers
+      10ms  1.67% 20.00%       80ms 13.33%  vram-governor/internal/planner.bestDrainFor
+      10ms  1.67% 21.67%       10ms  1.67%  vram-governor/internal/planner.finishObjective
+         0     0% 21.67%       10ms  1.67%  encoding/json.(*decodeState).array
+         0     0% 21.67%       10ms  1.67%  encoding/json.(*decodeState).object
+         0     0% 21.67%       10ms  1.67%  encoding/json.(*decodeState).unmarshal
+         0     0% 21.67%       10ms  1.67%  encoding/json.(*decodeState).value
+         0     0% 21.67%       20ms  3.33%  encoding/json.(*encodeState).marshal
+         0     0% 21.67%       20ms  3.33%  encoding/json.(*encodeState).reflectValue
+         0     0% 21.67%       20ms  3.33%  encoding/json.Marshal
+         0     0% 21.67%       10ms  1.67%  encoding/json.Unmarshal
+         0     0% 21.67%       10ms  1.67%  encoding/json.arrayEncoder.encode
+         0     0% 21.67%       10ms  1.67%  encoding/json.sliceEncoder.encode
+         0     0% 21.67%       10ms  1.67%  encoding/json.structEncoder.encode
+         0     0% 21.67%       10ms  1.67%  encoding/json.valueEncoder
+         0     0% 21.67%       20ms  3.33%  runtime.growslice
+         0     0% 21.67%       10ms  1.67%  runtime.heapSetType
+         0     0% 21.67%       20ms  3.33%  runtime.mallocgc
+         0     0% 21.67%      130ms 21.67%  testing.(*B).run1.func1
+         0     0% 21.67%      130ms 21.67%  testing.(*B).runN
+         0     0% 21.67%       10ms  1.67%  vram-governor/internal/planner.Canonical
+         0     0% 21.67%      110ms 18.33%  vram-governor/internal/planner.Keep
+         0     0% 21.67%       10ms  1.67%  vram-governor/internal/planner.Rate
+         0     0% 21.67%       30ms  5.00%  vram-governor/internal/planner.Same
+         0     0% 21.67%      130ms 21.67%  vram-governor/internal/planner.SearchWithBudget (inline)
+         0     0% 21.67%       10ms  1.67%  vram-governor/internal/planner.assignReplicas
+         0     0% 21.67%      110ms 18.33%  vram-governor/internal/planner.evaluate
+         0     0% 21.67%       20ms  3.33%  vram-governor/internal/planner.placementKey
+         0     0% 21.67%      120ms 20.00%  vram-governor/internal/planner.searchCore
+         0     0% 21.67%       10ms  1.67%  vram-governor/internal/planner.searchCore.func3
+         0     0% 21.67%      130ms 21.67%  vram-governor/internal/planner.searchDisk
+         0     0% 21.67%      130ms 21.67%  vram-governor/internal/workloads.BenchmarkPlannerOutageSearch
+
+PPROF AFTER CPU, search-only
+File: outage-after.test.exe
+Build ID: E:\Anti Gravity\lbp-wt-r7\internal\planner\outage-after.test.exe2026-10-20 22:05:59.6894471 -0700 PDT
+Type: cpu
+Time: Oct 20, 2026 at 10:08pm (PDT)
+Duration: 1.01s, Total samples = 900ms (89.50%)
+Active filters:
+   focus=SearchWithBudget
+Showing nodes accounting for 440ms, 48.89% of 900ms total
+      flat  flat%   sum%        cum   cum%
+     100ms 11.11% 11.11%      260ms 28.89%  vram-governor/internal/planner.drain
+      90ms 10.00% 21.11%       90ms 10.00%  runtime.duffcopy
+      40ms  4.44% 25.56%       40ms  4.44%  runtime.memclrNoHeapPointers
+      30ms  3.33% 28.89%       30ms  3.33%  vram-governor/internal/planner.finishObjective
+      20ms  2.22% 31.11%       70ms  7.78%  runtime.mapassign_faststr
+      20ms  2.22% 33.33%       20ms  2.22%  vram-governor/internal/capability.Distribution.InverseMean
+      10ms  1.11% 34.44%       10ms  1.11%  aeshashbody
+      10ms  1.11% 35.56%       10ms  1.11%  math.archMin
+      10ms  1.11% 36.67%       10ms  1.11%  runtime.(*spanSet).push
+      10ms  1.11% 37.78%       10ms  1.11%  runtime.evacuate_faststr
+      10ms  1.11% 38.89%       10ms  1.11%  runtime.memhash64
+      10ms  1.11% 40.00%       10ms  1.11%  runtime.memmove
+      10ms  1.11% 41.11%       10ms  1.11%  runtime.pcvalue
+      10ms  1.11% 42.22%       10ms  1.11%  runtime.rand
+      10ms  1.11% 43.33%       10ms  1.11%  runtime.strhash
+      10ms  1.11% 44.44%       10ms  1.11%  runtime.typedmemmove
+      10ms  1.11% 45.56%       10ms  1.11%  strconv.formatBits
+      10ms  1.11% 46.67%       10ms  1.11%  vram-governor/internal/planner.actionPredictions
+      10ms  1.11% 47.78%      230ms 25.56%  vram-governor/internal/planner.assignReplicas
+      10ms  1.11% 48.89%       10ms  1.11%  vram-governor/internal/planner.speedKnown
+         0     0% 48.89%       20ms  2.22%  encoding/json.(*encodeState).marshal
+         0     0% 48.89%       20ms  2.22%  encoding/json.(*encodeState).reflectValue
+         0     0% 48.89%       20ms  2.22%  encoding/json.Marshal
+         0     0% 48.89%       10ms  1.11%  encoding/json.intEncoder
+         0     0% 48.89%       10ms  1.11%  encoding/json.structEncoder.encode
+         0     0% 48.89%       10ms  1.11%  encoding/json.typeEncoder
+         0     0% 48.89%       10ms  1.11%  encoding/json.valueEncoder
+         0     0% 48.89%       10ms  1.11%  math.Min (inline)
+         0     0% 48.89%       10ms  1.11%  runtime.(*hmap).newoverflow
+         0     0% 48.89%       10ms  1.11%  runtime.(*mcache).nextFree
+         0     0% 48.89%       10ms  1.11%  runtime.(*mcache).refill
+         0     0% 48.89%       10ms  1.11%  runtime.(*mcentral).uncacheSpan
+         0     0% 48.89%       10ms  1.11%  runtime.(*unwinder).next
+         0     0% 48.89%       10ms  1.11%  runtime.(*unwinder).resolveInternal
+         0     0% 48.89%       10ms  1.11%  runtime.callers
+         0     0% 48.89%       10ms  1.11%  runtime.callers.func1
+         0     0% 48.89%       10ms  1.11%  runtime.convT
+         0     0% 48.89%       10ms  1.11%  runtime.funcspdelta (inline)
+         0     0% 48.89%       10ms  1.11%  runtime.growWork_faststr
+         0     0% 48.89%       30ms  3.33%  runtime.growslice
+         0     0% 48.89%       10ms  1.11%  runtime.hashGrow
+         0     0% 48.89%       10ms  1.11%  runtime.mProf_Malloc
+         0     0% 48.89%       10ms  1.11%  runtime.makeBucketArray
+         0     0% 48.89%       10ms  1.11%  runtime.makemap_small
+         0     0% 48.89%       20ms  2.22%  runtime.makeslice
+         0     0% 48.89%       60ms  6.67%  runtime.mallocgc
+         0     0% 48.89%       10ms  1.11%  runtime.mapaccess2
+         0     0% 48.89%       10ms  1.11%  runtime.newarray
+         0     0% 48.89%       10ms  1.11%  runtime.newobject (inline)
+         0     0% 48.89%       10ms  1.11%  runtime.nilinterhash
+         0     0% 48.89%       10ms  1.11%  runtime.profilealloc
+         0     0% 48.89%       10ms  1.11%  runtime.systemstack
+         0     0% 48.89%       10ms  1.11%  runtime.tracebackPCs
+         0     0% 48.89%       10ms  1.11%  runtime.typehash
+         0     0% 48.89%       40ms  4.44%  sort.Slice
+         0     0% 48.89%       10ms  1.11%  sort.choosePivot_func
+         0     0% 48.89%       10ms  1.11%  sort.medianAdjacent_func (inline)
+         0     0% 48.89%       10ms  1.11%  sort.median_func
+         0     0% 48.89%       10ms  1.11%  sort.order2_func (inline)
+         0     0% 48.89%       30ms  3.33%  sort.partialInsertionSort_func
+         0     0% 48.89%       40ms  4.44%  sort.pdqsort_func
+         0     0% 48.89%       10ms  1.11%  strconv.AppendInt
+         0     0% 48.89%       10ms  1.11%  sync.(*Map).Load
+         0     0% 48.89%      430ms 47.78%  testing.(*B).launch
+         0     0% 48.89%       10ms  1.11%  testing.(*B).run1.func1
+         0     0% 48.89%      440ms 48.89%  testing.(*B).runN
+         0     0% 48.89%       40ms  4.44%  vram-governor/internal/planner.Canonical
+         0     0% 48.89%       40ms  4.44%  vram-governor/internal/planner.Canonical.func10
+         0     0% 48.89%      120ms 13.33%  vram-governor/internal/planner.Keep
+         0     0% 48.89%       20ms  2.22%  vram-governor/internal/planner.Rate
+         0     0% 48.89%      440ms 48.89%  vram-governor/internal/planner.SearchWithBudget (inline)
+         0     0% 48.89%      270ms 30.00%  vram-governor/internal/planner.bestDrainFor
+         0     0% 48.89%      110ms 12.22%  vram-governor/internal/planner.evaluate
+         0     0% 48.89%       10ms  1.11%  vram-governor/internal/planner.explainActions
+         0     0% 48.89%       30ms  3.33%  vram-governor/internal/planner.groups
+         0     0% 48.89%       10ms  1.11%  vram-governor/internal/planner.insertPartition
+         0     0% 48.89%      100ms 11.11%  vram-governor/internal/planner.keepColdQueue
+         0     0% 48.89%       30ms  3.33%  vram-governor/internal/planner.placementKey
+         0     0% 48.89%       10ms  1.11%  vram-governor/internal/planner.propose
+         0     0% 48.89%      410ms 45.56%  vram-governor/internal/planner.searchCore
+         0     0% 48.89%      230ms 25.56%  vram-governor/internal/planner.searchCore.func3
+         0     0% 48.89%      440ms 48.89%  vram-governor/internal/planner.searchDisk
+         0     0% 48.89%       10ms  1.11%  vram-governor/internal/planner.valid
+         0     0% 48.89%       10ms  1.11%  vram-governor/internal/planner.withoutFetch (inline)
+         0     0% 48.89%      440ms 48.89%  vram-governor/internal/workloads.BenchmarkPlannerOutageSearch
+
+CPU and allocation profiles include harness setup outside the focus filter. Raw sampled totals differ in iteration count; compare B/op and ns/op above. The cold MemoryStore snapshot remains costly: MemoryStore clones rows before applying its result limit. Production Postgres applies the measured limit before decoding JSON. Warm passes use incremental scalar summaries and one cached snapshot.

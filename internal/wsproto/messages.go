@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/planner"
 	checkpointRuntime "vram-governor/internal/runtime"
 )
 
@@ -441,17 +442,32 @@ type MsgType string
 
 const (
 	// Node -> Controller
-	MsgRegister     MsgType = "register"
-	MsgHeartbeat    MsgType = "heartbeat"
-	MsgTelemetry    MsgType = "telemetry"
-	MsgCapabilities MsgType = "capabilities"
-	MsgEvent        MsgType = "event"
+	MsgRegister        MsgType = "register"
+	MsgHeartbeat       MsgType = "heartbeat"
+	MsgTelemetry       MsgType = "telemetry"
+	MsgLoadObservation MsgType = "load_observation"
+	MsgCapabilities    MsgType = "capabilities"
+	MsgEvent           MsgType = "event"
 
 	// Controller -> Node
-	MsgAck           MsgType = "ack"
-	MsgCommand       MsgType = "command"
-	MsgCommandResult MsgType = "command_result"
+	MsgAck             MsgType = "ack"
+	MsgCommand         MsgType = "command"
+	MsgCommandResult   MsgType = "command_result"
+	MsgCommandProgress MsgType = "command_progress"
+	// MsgWarmHint is advisory and unsigned: it only orders which model files
+	// the node keeps in RAM, never loads or runs anything.
+	MsgWarmHint MsgType = "warm_hint"
 )
+
+// WarmHintPayload ranks expected RAM benefit per node. Models preserves the
+// priority list for older keepers; Ranked carries values and their inputs.
+type WarmHintPayload struct {
+	Models          []string         `json:"models"`
+	Ranked          []planner.RAMPin `json:"ranked"`
+	ParkedKVBytes   int64            `json:"parked_kv_bytes"`
+	ParkedKVUnknown bool             `json:"parked_kv_unknown,omitempty"`
+	At              time.Time        `json:"at"`
+}
 
 // Envelope is the outer frame for every message on the control channel.
 type Envelope struct {
@@ -588,12 +604,13 @@ func validateRuntimeProfileJSON(raw []byte) error {
 
 func validateAdapterAdvertisementJSON(raw []byte) error {
 	fields, err := strictObjectFields(raw, "adapter advertisement", map[string]struct{}{
-		"id": {}, "adapter": {}, "endpoint": {}, "accelerator_index": {}, "models": {},
+		"id": {}, "adapter": {}, "endpoint": {}, "accelerator_index": {}, "accelerator_id": {}, "companion_accelerator_ids": {}, "disabled": {}, "models": {},
 		"resident_models": {}, "custom_nodes": {}, "version": {}, "model_fingerprint": {},
-		"context_limit": {}, "slots": {}, "capacity_source": {}, "capabilities_verified": {},
+		"context_limit": {}, "slots": {}, "workload_class": {}, "vram_reserve_mb": {}, "accelerator_vram_mb": {}, "capacity_source": {}, "capabilities_verified": {},
 		"runtime_args": {}, "supports_model_lifecycle": {}, "supports_accelerator_reclaim": {},
 		"max_resident_models": {}, "warm_ram_supported": {}, "queue_running": {}, "queue_pending": {},
-		"standalone_vram_mb": {}, "standalone_vram_source": {}, "standalone_vram_verified": {},
+		"idle_unload_seconds": {},
+		"standalone_vram_mb":  {}, "standalone_vram_source": {}, "standalone_vram_verified": {},
 		"runtime_profiles": {}, "active_runtime_profile": {}, "supports_runtime_profile_switch": {},
 		"capability_version": {}, "capability_revision": {}, "capability_generation": {}, "capabilities": {}, "capacity": {},
 		"max_accelerators_per_workload": {}, "model_capacity_observations": {}, "checkpoint_proof": {},
@@ -605,13 +622,19 @@ func validateAdapterAdvertisementJSON(raw []byte) error {
 	if err := validateNonNullFields(fields, "adapter advertisement"); err != nil {
 		return err
 	}
+	if raw := fields["idle_unload_seconds"]; raw != nil {
+		var seconds int
+		if err := json.Unmarshal(raw, &seconds); err != nil || seconds <= 0 {
+			return fmt.Errorf("adapter advertisement idle_unload_seconds must be positive")
+		}
+	}
 	if raw := fields["model_pools"]; raw != nil {
 		var pools map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &pools); err != nil || pools == nil {
 			return fmt.Errorf("adapter advertisement model_pools must be an object")
 		}
 		for model, pool := range pools {
-			poolFields, err := strictObjectFields(pool, "model pool "+model, map[string]struct{}{"pool_tokens": {}, "slots": {}, "max_request_tokens": {}, "decode_tps": {}, "prompt_tps": {}})
+			poolFields, err := strictObjectFields(pool, "model pool "+model, map[string]struct{}{"pool_tokens": {}, "slots": {}, "max_request_tokens": {}, "decode_tps": {}, "prompt_tps": {}, "vision": {}})
 			if err != nil {
 				return err
 			}
@@ -862,6 +885,13 @@ type AdapterAdvertisement struct {
 	Adapter          string `json:"adapter"`
 	Endpoint         string `json:"endpoint"`
 	AcceleratorIndex int    `json:"accelerator_index"`
+	// Stable identities accompany legacy indexes so controller targets follow
+	// the node's PCI-backed inventory even when driver enumeration changes.
+	AcceleratorID           string   `json:"accelerator_id,omitempty"`
+	CompanionAcceleratorIDs []string `json:"companion_accelerator_ids,omitempty"`
+	// Disabled retains a known route in node state while preventing admission
+	// when its stable physical accelerator is absent.
+	Disabled bool `json:"disabled,omitempty"`
 	// CompanionAcceleratorIndexes are further GPUs the runtime uses (a router
 	// splitting models across cards); the controller holds their leases too.
 	CompanionAcceleratorIndexes  []int                                   `json:"companion_accelerator_indexes,omitempty"`
@@ -872,12 +902,16 @@ type AdapterAdvertisement struct {
 	ModelFingerprint             string                                  `json:"model_fingerprint,omitempty"`
 	ContextLimit                 int                                     `json:"context_limit,omitempty"`
 	Slots                        int                                     `json:"slots,omitempty"`
+	WorkloadClass                string                                  `json:"workload_class,omitempty"`
+	VRAMReserveMB                int64                                   `json:"vram_reserve_mb,omitempty"`
+	AcceleratorVRAMMB            int64                                   `json:"accelerator_vram_mb,omitempty"`
 	CapacitySource               string                                  `json:"capacity_source,omitempty"`
 	CapabilitiesVerified         bool                                    `json:"capabilities_verified,omitempty"`
 	RuntimeArgs                  []string                                `json:"runtime_args,omitempty"`
 	SupportsModelLifecycle       bool                                    `json:"supports_model_lifecycle,omitempty"`
 	SupportsAcceleratorReclaim   bool                                    `json:"supports_accelerator_reclaim,omitempty"`
 	MaxResidentModels            int                                     `json:"max_resident_models,omitempty"`
+	IdleUnloadSeconds            int                                     `json:"idle_unload_seconds,omitempty"`
 	WarmRAMSupported             bool                                    `json:"warm_ram_supported,omitempty"`
 	QueueRunning                 int                                     `json:"queue_running,omitempty"`
 	QueuePending                 int                                     `json:"queue_pending,omitempty"`
@@ -916,6 +950,8 @@ type RuntimeProfileAdvertisement struct {
 // agent through NVIDIA or AMD's driver interfaces.
 type AcceleratorTelemetry struct {
 	Index            int     `json:"index"`
+	PCIBusID         string  `json:"pci_bus_id,omitempty"` // 0000:07:00.0; keys the stable index
+	GPUUUID          string  `json:"-"`                    // Internal stable identity; never sent to the controller.
 	Name             string  `json:"name"`
 	Vendor           string  `json:"vendor,omitempty"`
 	MemoryKind       string  `json:"memory_kind,omitempty"`
@@ -939,16 +975,38 @@ type AcceleratorTelemetry struct {
 // richer telemetry rides in TelemetryPayload on the same cadence in Phase 1
 // (they could be decoupled later).
 type HeartbeatPayload struct {
-	NodeID string `json:"node_id"`
-	Ready  bool   `json:"ready"`
+	NodeID      string          `json:"node_id"`
+	Ready       bool            `json:"ready"`
+	Calibration json.RawMessage `json:"calibration,omitempty"`
+}
+
+// RuntimeVRAMObservation is one process allocation on a physical accelerator.
+// SampledAt remains unchanged when an agent reuses a cached sample.
+type RuntimeVRAMObservation struct {
+	TargetID      string    `json:"target_id"`
+	AcceleratorID string    `json:"accelerator_id"`
+	Model         string    `json:"model"`
+	PID           int       `json:"pid"`
+	VRAMUsedMB    int64     `json:"vram_used_mb"`
+	Yielding      bool      `json:"yielding,omitempty"`
+	SampledAt     time.Time `json:"sampled_at"`
 }
 
 // TelemetryPayload carries GPU telemetry gathered from the active driver.
 type TelemetryPayload struct {
-	NodeID       string                 `json:"node_id"`
-	Accelerators []AcceleratorTelemetry `json:"accelerators"`
-	System       SystemTelemetry        `json:"system"`
-	AgentLogs    []LogEntry             `json:"agent_logs,omitempty"`
+	Processes    []RuntimeVRAMObservation `json:"processes"`
+	RAM          json.RawMessage          `json:"ram,omitempty"`
+	NodeID       string                   `json:"node_id"`
+	Accelerators []AcceleratorTelemetry   `json:"accelerators"`
+	System       SystemTelemetry          `json:"system"`
+	AgentLogs    []LogEntry               `json:"agent_logs,omitempty"`
+	AIMode       *AIModeStatus            `json:"ai_mode,omitempty"`
+}
+
+type AIModeStatus struct {
+	Supported bool   `json:"supported"`
+	Enabled   bool   `json:"enabled"`
+	Until     string `json:"until"`
 }
 
 type SystemTelemetry struct {
@@ -1217,10 +1275,20 @@ type EventPayload struct {
 
 // AckPayload is the controller's reply to register/heartbeat/telemetry.
 type AckPayload struct {
-	OK      bool   `json:"ok"`
-	Message string `json:"message,omitempty"`
+	OK               bool                `json:"ok"`
+	Message          string              `json:"message,omitempty"`
+	CardReservations map[string]string   `json:"card_reservations,omitempty"`
+	Uses             map[string][]string `json:"uses,omitempty"`
 	// ServerTime lets the node agent sanity-check clock skew.
-	ServerTime time.Time `json:"server_time"`
+	ServerTime    time.Time `json:"server_time"`
+	ReservedCards []string  `json:"reserved_cards,omitempty"`
+}
+
+// CardReservationsPayload is the controller's idempotent desired state for
+// calibration eligibility on a node. Keys are node-local stable gpuN IDs.
+type CardReservationsPayload struct {
+	Cards map[string]string   `json:"cards"`
+	Uses  map[string][]string `json:"uses,omitempty"`
 }
 
 // CommandPayload is a signed, idempotent controller-to-node command. The node
@@ -1250,6 +1318,14 @@ type CommandResultPayload struct {
 	Result      map[string]any `json:"result,omitempty"`
 	Error       string         `json:"error,omitempty"`
 	CompletedAt time.Time      `json:"completed_at"`
+}
+
+type CommandProgressPayload struct {
+	ID      string    `json:"id"`
+	NodeID  string    `json:"node_id"`
+	Phase   string    `json:"phase"`
+	Percent int       `json:"percent,omitempty"`
+	At      time.Time `json:"at"`
 }
 
 func (p *CommandResultPayload) UnmarshalJSON(data []byte) error {
@@ -1328,4 +1404,18 @@ type ModelPool struct {
 	MaxRequestTokens int     `json:"max_request_tokens"`
 	DecodeTPS        float64 `json:"decode_tps,omitempty"`
 	PromptTPS        float64 `json:"prompt_tps,omitempty"`
+	// Vision reports whether the runtime loads the model with its vision
+	// projector; nil when the node's placement does not say (older nodes).
+	Vision *bool `json:"vision,omitempty"`
+}
+
+// CommandStatus is a read-only ledger lookup carried by a signed command.
+const CommandStatus = "command_status"
+
+type CommandStatusResult struct {
+	CommandID      string                `json:"command_id"`
+	IdempotencyKey string                `json:"idempotency_key"`
+	Status         string                `json:"status"`
+	Result         *CommandResultPayload `json:"result,omitempty"`
+	Observation    *CommandResultPayload `json:"observation,omitempty"`
 }

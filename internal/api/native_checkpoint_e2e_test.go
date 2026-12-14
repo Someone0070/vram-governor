@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,6 +44,7 @@ type nativeLlamaBackend struct {
 	toolEventResumed     bool
 	mu                   sync.Mutex
 	slotProcessing       bool
+	slotOwner            *nativeBackendStream
 	streams              map[string]*nativeBackendStream
 	history              map[string][]byte
 	requests             []nativeBackendRequest
@@ -165,11 +167,30 @@ func (b *nativeLlamaBackend) handleSlotAction(w http.ResponseWriter, r *http.Req
 	}
 }
 
+func (b *nativeLlamaBackend) beginSlotStream() *nativeBackendStream {
+	stream := &nativeBackendStream{stop: make(chan struct{})}
+	b.mu.Lock()
+	b.slotOwner, b.slotProcessing = stream, true
+	b.mu.Unlock()
+	return stream
+}
+
+// Retired handlers must not clear a replacement stream's slot.
+func (b *nativeLlamaBackend) finishSlotStream(stream *nativeBackendStream) {
+	b.mu.Lock()
+	if b.slotOwner == stream {
+		b.slotOwner, b.slotProcessing = nil, false
+	}
+	b.mu.Unlock()
+}
+
 func (b *nativeLlamaBackend) handleStreamDelete(w http.ResponseWriter, r *http.Request) {
 	conversation := r.URL.Query().Get("conv_id")
 	b.mu.Lock()
 	stream := b.streams[conversation]
-	b.slotProcessing = false
+	if stream != nil && b.slotOwner == stream {
+		b.slotOwner, b.slotProcessing = nil, false
+	}
 	b.cancelCount++
 	b.deleteCount++
 	b.mu.Unlock()
@@ -211,19 +232,25 @@ func (b *nativeLlamaBackend) handleCompletion(w http.ResponseWriter, r *http.Req
 	b.mu.Lock()
 	b.requests = append(b.requests, nativeBackendRequest{Body: body, Conversation: conversation, Stream: stream, Resumed: resumed})
 	b.mu.Unlock()
-	if !stream {
-		b.mu.Lock()
-		b.slotProcessing = true
-		b.mu.Unlock()
-		defer func() { b.mu.Lock(); b.slotProcessing = false; b.mu.Unlock() }()
+	// The urgent request is non-streaming for its client, but the gateway
+	// streams every chat request upstream (so a disconnect stops it), so it
+	// may arrive here with stream=true. Either way it completes at once.
+	if !stream || isNativeUrgentBody(body) {
+		owner := b.beginSlotStream()
+		defer b.finishSlotStream(owner)
+		if stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, `data: {"id":"urgent-completion","choices":[{"index":0,"delta":{"role":"assistant","content":"URGENT_DONE"}}]}`+"\n\n")
+			_, _ = fmt.Fprint(w, `data: {"id":"urgent-completion","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`+"\n\ndata: [DONE]\n\n")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "urgent-completion", "choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": "URGENT_DONE"}}}, "usage": map[string]any{"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}})
 		return
 	}
 
+	backendStream := b.beginSlotStream()
 	b.mu.Lock()
-	b.slotProcessing = true
-	backendStream := &nativeBackendStream{stop: make(chan struct{})}
 	if conversation == "" {
 		conversation = "missing-conversation"
 	}
@@ -259,9 +286,7 @@ func (b *nativeLlamaBackend) handleCompletion(w http.ResponseWriter, r *http.Req
 			case <-r.Context().Done():
 			}
 		} else {
-			b.mu.Lock()
-			b.slotProcessing = false
-			b.mu.Unlock()
+			b.finishSlotStream(backendStream)
 		}
 		return
 	}
@@ -294,21 +319,15 @@ func (b *nativeLlamaBackend) handleCompletion(w http.ResponseWriter, r *http.Req
 		if flusher != nil {
 			flusher.Flush()
 		}
-		b.mu.Lock()
-		b.slotProcessing = false
-		b.mu.Unlock()
+		b.finishSlotStream(backendStream)
 		return
 	}
 	select {
 	case <-backendStream.stop:
-		b.mu.Lock()
-		b.slotProcessing = false
-		b.mu.Unlock()
+		b.finishSlotStream(backendStream)
 		<-r.Context().Done()
 	case <-r.Context().Done():
-		b.mu.Lock()
-		b.slotProcessing = false
-		b.mu.Unlock()
+		b.finishSlotStream(backendStream)
 	}
 }
 
@@ -392,6 +411,23 @@ func nativeCheckpointProof(nodeID, targetID string) checkpointRuntime.Checkpoint
 	return proof
 }
 
+type nativeCheckpointLog struct {
+	mu   sync.Mutex
+	body bytes.Buffer
+}
+
+func (l *nativeCheckpointLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.body.Write(p)
+}
+
+func (l *nativeCheckpointLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.body.String()
+}
+
 func newNativeCheckpointFixture(t *testing.T, blockResumed bool) *nativeCheckpointFixture {
 	t.Helper()
 	root := t.TempDir()
@@ -401,7 +437,13 @@ func newNativeCheckpointFixture(t *testing.T, blockResumed bool) *nativeCheckpoi
 	backend := newNativeLlamaBackend(root, blockResumed)
 	backendHTTP := httptest.NewServer(backend)
 	backing := store.NewMemoryStore()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logs := &nativeCheckpointLog{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(logs.String())
+		}
+	})
 	manager := workloads.NewManager(logger, backing, time.Second)
 	adapter := workloads.NewHTTPAdapter("llamacpp", "llama", backendHTTP.Client())
 	snapshotStore, err := workloads.NewSnapshotStore(root, 1<<20, 32)
@@ -823,7 +865,8 @@ func TestHTTPAdapterNodeCommandCheckpointContinuationE2E(t *testing.T) {
 		request := &requests[i]
 		if request.Resumed {
 			resumed = request
-		} else if !request.Stream {
+		} else if isNativeUrgentBody(request.Body) {
+			// Non-streaming for its client, streamed upstream by the gateway.
 			urgentBackend = request
 		} else {
 			initial = request
@@ -972,21 +1015,40 @@ func TestNativeCheckpointNormalCompletionReleasesDurableSlot(t *testing.T) {
 
 func TestNativeCheckpointPublicStreamMissingDoneFailsWithoutSuccess(t *testing.T) {
 	fixture := newNativeCheckpointFixture(t, false)
+	t.Cleanup(func() {
+		if t.Failed() {
+			rows, _ := fixture.backing.ListWorkloads(context.Background())
+			for _, row := range rows {
+				t.Logf("owner=%s status=%s error=%q", row.Request.OwnerID, row.Status, row.Error)
+			}
+		}
+	})
 	response := nativeRunCheckpointedResumedStream(t, fixture, func(backend *nativeLlamaBackend) {
 		backend.omitDoneResumed = true
 	})
 	if strings.Contains(string(response), "[DONE]") {
 		t.Fatalf("missing-DONE resumed backend was given a synthetic terminal marker: %q", response)
 	}
-	nativeWaitFor(t, 10*time.Second, "missing-DONE workload failure", func() bool {
+	var terminal *domain.Workload
+	nativeWaitFor(t, 10*time.Second, "missing-DONE workload terminal", func() bool {
 		rows, _ := fixture.backing.ListWorkloads(context.Background())
 		for _, row := range rows {
 			if row.Request.OwnerID == "victim-owner" {
-				return row.Status == domain.WorkloadFailed
+				switch row.Status {
+				case domain.WorkloadFailed, domain.WorkloadSucceeded, domain.WorkloadCancelled:
+					terminal = row
+					return true
+				}
 			}
 		}
 		return false
 	})
+	if terminal.Status != domain.WorkloadFailed {
+		t.Fatalf("missing-DONE workload ended %s: %s", terminal.Status, terminal.Error)
+	}
+	if lease, err := fixture.backing.GetAcceleratorLease(context.Background(), "native-node-gpu0"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing-DONE terminal workload retained its accelerator lease: lease=%+v err=%v", lease, err)
+	}
 	operations, err := fixture.backing.ListLLMCheckpointOperations(context.Background(), "victim-owner")
 	if err != nil {
 		t.Fatal(err)
@@ -1071,7 +1133,7 @@ func TestNativeCheckpointPublicStreamIgnoresDuplicateDoneAndPostDoneContent(t *t
 	}
 }
 
-func TestNativeNodeCheckpointResumedDisconnectSignsCancelAndRelease(t *testing.T) {
+func TestNativeNodeCheckpointResumedExplicitCancelSignsCancelAndRelease(t *testing.T) {
 	fixture := newNativeCheckpointFixture(t, true)
 	reqBody := nativeVictimBody()
 	payload, err := json.Marshal(reqBody)
@@ -1116,6 +1178,14 @@ func TestNativeNodeCheckpointResumedDisconnectSignsCancelAndRelease(t *testing.T
 	case <-time.After(10 * time.Second):
 		t.Fatal("resumed backend stream did not start")
 	}
+	rows, _ := fixture.backing.ListWorkloads(context.Background())
+	for _, row := range rows {
+		if row.Request.OwnerID == "victim-owner" && row.Status == domain.WorkloadRunning {
+			if err := fixture.manager.Cancel(context.Background(), row.Request.ID, row.Request.OwnerID, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	_ = response.Body.Close()
 	select {
 	case <-responseDone:
@@ -1148,4 +1218,82 @@ func TestNativeNodeCheckpointResumedDisconnectSignsCancelAndRelease(t *testing.T
 		}
 		return false
 	})
+}
+
+// isNativeUrgentBody reports whether body is nativeSubmitUrgent's request.
+func isNativeUrgentBody(body map[string]any) bool {
+	messages, _ := body["messages"].([]any)
+	for _, raw := range messages {
+		if message, ok := raw.(map[string]any); ok && message["content"] == "urgent" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNativeBackendOldStreamCleanupPreservesCurrentSlot(t *testing.T) {
+	backend := newNativeLlamaBackend("", false)
+	server := httptest.NewServer(backend)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client := server.Client()
+	start := func(conversation string) *http.Response {
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[{"role":"user","content":"victim"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("X-Conversation-Id", conversation)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	stop := func(conversation string) {
+		request, err := http.NewRequestWithContext(ctx, http.MethodDelete, server.URL+"/v1/stream?conv_id="+conversation, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+	}
+	processing := func() bool {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/slots", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var slots []struct {
+			Processing bool `json:"is_processing"`
+		}
+		if err := json.NewDecoder(response.Body).Decode(&slots); err != nil {
+			t.Fatal(err)
+		}
+		if len(slots) != 1 {
+			t.Fatalf("slots=%+v", slots)
+		}
+		return slots[0].Processing
+	}
+	old := start("old")
+	defer old.Body.Close()
+	stop("old")
+	current := start("current")
+	defer current.Body.Close()
+	stop("old")
+	if !processing() {
+		t.Fatal("old stream cancellation marked the current slot idle")
+	}
+	stop("current")
+	if processing() {
+		t.Fatal("current stream cancellation left its slot busy")
+	}
 }

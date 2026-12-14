@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -124,6 +125,20 @@ func TestOpenAIUnservedModelIsModelNotFound(t *testing.T) {
 	}
 }
 
+// A model that only an OCR/speech server lists is not a chat model: the chat
+// request must fail fast instead of waiting forever on the llama routes.
+func TestOpenAIChatForSpeechOnlyModelIsModelNotFound(t *testing.T) {
+	credential := CredentialConfig{ID: "client", Token: "client-token", OwnerID: "owner", Plane: "api", Scopes: []string{"inference:submit"}, Adapters: []string{"llamacpp", "speech"}, MaxPriority: 10, EgressPolicy: "local_only"}
+	manager, gateway := newOpenAIBlockerGateway(t, credential, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("backend must not be called for a model no chat route serves")
+	}))
+	manager.RegisterTarget(workloads.Target{ID: "ocr", Adapter: "speech", Endpoint: "http://127.0.0.1:1", Slots: 1, Enabled: true, Models: []string{"pp-ocrv5"}})
+	status, body := postOpenAIChat(t, gateway, `{"model":"pp-ocrv5","messages":[{"role":"user","content":"x"}],"governor":{"context_tokens":256}}`)
+	if status != http.StatusNotFound || body.Error.Code != "model_not_found" {
+		t.Fatalf("status=%d body=%+v", status, body)
+	}
+}
+
 func TestOpenAIWaitTimeoutReportsLatestDecision(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
@@ -173,24 +188,34 @@ func TestOpenAISchedulingControlsPrecedence(t *testing.T) {
 		return r
 	}
 	bare := Principal{}
+	seconds := func(n int) *int { return &n }
 	credential := Principal{DefaultQueuePolicy: "fail_fast", MaxQueueWaitSeconds: 60}
 	cases := []struct {
 		name      string
 		r         *http.Request
 		p         Principal
 		bodyQueue string
-		bodyWait  int
+		bodyWait  *int
 		defQueue  string
 		defWait   int
 		queue     domain.QueuePolicy
 		wait      time.Duration
 	}{
-		{"built-in fallback", request(nil), bare, "", 0, "", 0, domain.QueueFailFast, 120 * time.Second},
-		{"workloads default", request(nil), bare, "", 0, "wait", 300, domain.QueueWait, 300 * time.Second},
-		{"credential beats workloads default", request(nil), credential, "", 0, "wait", 300, domain.QueueFailFast, 60 * time.Second},
-		{"header beats credential", request(map[string]string{"X-VRAM-Queue-Policy": "wait", "X-VRAM-Max-Wait-Seconds": "30"}), credential, "", 0, "fail_fast", 300, domain.QueueWait, 30 * time.Second},
-		{"body beats header", request(map[string]string{"X-VRAM-Queue-Policy": "wait", "X-VRAM-Max-Wait-Seconds": "30"}), credential, "fail_fast", 10, "wait", 300, domain.QueueFailFast, 10 * time.Second},
-		{"credential wait is a ceiling", request(map[string]string{"X-VRAM-Max-Wait-Seconds": "600"}), credential, "", 0, "", 0, domain.QueueFailFast, 60 * time.Second},
+		{"unbounded default", request(nil), bare, "", nil, "wait", 0, domain.QueueWait, 0},
+		{"negative default", request(nil), bare, "", nil, "wait", -1, domain.QueueWait, 0},
+		{"negative credential", request(nil), Principal{MaxQueueWaitSeconds: -1}, "", nil, "wait", 300, domain.QueueWait, 0},
+		{"zero header", request(map[string]string{"X-VRAM-Max-Wait-Seconds": "0"}), bare, "", nil, "wait", 300, domain.QueueWait, 0},
+		{"negative header", request(map[string]string{"X-VRAM-Max-Wait-Seconds": "-1"}), bare, "", nil, "wait", 300, domain.QueueWait, 0},
+		{"zero body", request(nil), bare, "", seconds(0), "wait", 300, domain.QueueWait, 0},
+		{"negative body", request(nil), bare, "", seconds(-1), "wait", 300, domain.QueueWait, 0},
+		{"unlimited request still capped", request(nil), credential, "", seconds(0), "wait", 0, domain.QueueFailFast, 60 * time.Second},
+		{"long wait is uncapped", request(nil), bare, "", seconds(7200), "wait", 0, domain.QueueWait, 7200 * time.Second},
+		{"built-in fallback", request(nil), bare, "", nil, "", 0, domain.QueueFailFast, 0},
+		{"workloads default", request(nil), bare, "", nil, "wait", 300, domain.QueueWait, 300 * time.Second},
+		{"credential beats workloads default", request(nil), credential, "", nil, "wait", 300, domain.QueueFailFast, 60 * time.Second},
+		{"header beats credential", request(map[string]string{"X-VRAM-Queue-Policy": "wait", "X-VRAM-Max-Wait-Seconds": "30"}), credential, "", nil, "fail_fast", 300, domain.QueueWait, 30 * time.Second},
+		{"body beats header", request(map[string]string{"X-VRAM-Queue-Policy": "wait", "X-VRAM-Max-Wait-Seconds": "30"}), credential, "fail_fast", seconds(10), "wait", 300, domain.QueueFailFast, 10 * time.Second},
+		{"credential wait is a ceiling", request(map[string]string{"X-VRAM-Max-Wait-Seconds": "600"}), credential, "", nil, "", 0, domain.QueueFailFast, 60 * time.Second},
 	}
 	for _, tc := range cases {
 		_, queue, wait := openAISchedulingControls(tc.r, tc.p, nil, tc.bodyQueue, tc.bodyWait, tc.defQueue, tc.defWait)
@@ -206,14 +231,20 @@ func TestOpenAIQueueDefaultsConfigValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.Workloads.OpenAIDefaultQueuePolicy != "fail_fast" || config.Workloads.OpenAIDefaultMaxWaitSeconds != 120 {
-		t.Fatalf("backward-compatible defaults changed: %+v", config.Workloads)
+	if config.Workloads.OpenAIDefaultQueuePolicy != "fail_fast" || config.Workloads.OpenAIDefaultMaxWaitSeconds != 0 {
+		t.Fatalf("unexpected queue defaults: %+v", config.Workloads)
 	}
 	config, err = LoadConfig(writeConfig(t, base+"  openai_default_queue_policy: wait\n  openai_default_max_wait_seconds: 900\n"))
 	if err != nil || config.Workloads.OpenAIDefaultQueuePolicy != "wait" || config.Workloads.OpenAIDefaultMaxWaitSeconds != 900 {
 		t.Fatalf("valid queue defaults rejected: %+v err=%v", config, err)
 	}
-	for _, bad := range []string{"  openai_default_queue_policy: forever\n", "  openai_default_max_wait_seconds: 901\n", "  openai_default_max_wait_seconds: -1\n"} {
+	for _, wait := range []int{0, 3601, 7200} {
+		config, err := LoadConfig(writeConfig(t, base+fmt.Sprintf("  openai_default_max_wait_seconds: %d\n", wait)))
+		if err != nil || config.Workloads.OpenAIDefaultMaxWaitSeconds != wait {
+			t.Fatalf("valid max wait %d rejected: %+v err=%v", wait, config, err)
+		}
+	}
+	for _, bad := range []string{"  openai_default_queue_policy: forever\n", "  openai_default_max_wait_seconds: -1\n"} {
 		if _, err := LoadConfig(writeConfig(t, base+bad)); err == nil || !strings.Contains(err.Error(), "openai_default") {
 			t.Fatalf("invalid queue default %q accepted: %v", bad, err)
 		}

@@ -8,29 +8,91 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"vram-governor/internal/domain"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/workflowtpl"
 )
 
+// WorkloadRetentionConfig treats malformed retention scalars as disabled
+// settings so a cleanup typo cannot prevent the controller from starting.
+type WorkloadRetentionConfig struct {
+	PayloadDays         *int `yaml:"payload_days"`
+	PlannerDecisionDays *int `yaml:"planner_decision_days"`
+	HistoryDays         *int `yaml:"history_days"`
+}
+
+func (c *WorkloadRetentionConfig) UnmarshalYAML(node *yaml.Node) error {
+	invalid := -1
+	if node.Kind != yaml.MappingNode {
+		c.PayloadDays, c.PlannerDecisionDays = &invalid, &invalid
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key, value := node.Content[i].Value, node.Content[i+1]
+		if key != "payload_days" && key != "planner_decision_days" && key != "history_days" {
+			continue
+		}
+		parsed, err := strconv.Atoi(value.Value)
+		if value.Kind != yaml.ScalarNode || err != nil {
+			parsed = -1
+		}
+		valueCopy := parsed
+		switch key {
+		case "payload_days":
+			c.PayloadDays = &valueCopy
+		case "planner_decision_days":
+			c.PlannerDecisionDays = &valueCopy
+		case "history_days":
+			c.HistoryDays = &valueCopy
+		}
+	}
+	return nil
+}
+
 // Config is the controller's configuration file shape (configs/controller.yaml).
 type Config struct {
-	ListenAddr  string `yaml:"listen_addr"`
-	LogLevel    string `yaml:"log_level"`
-	DatabaseURL string `yaml:"database_url"`
-	Production  bool   `yaml:"production"`
-	TLSCertFile string `yaml:"tls_cert_file"`
-	TLSKeyFile  string `yaml:"tls_key_file"`
+	// LLMScheduler selects the controller path for llama.cpp workloads only.
+	// The zero value is normalized to legacy for upgrade compatibility.
+	LLMScheduler string `yaml:"llm_scheduler"`
+	NodeJoin     struct {
+		PublicBaseURL string `yaml:"public_base_url"`
+	} `yaml:"node_join"`
+	Alerts struct {
+		WebhookURL string `yaml:"webhook_url"`
+	} `yaml:"alerts"`
+	// Exact deterministic answers: default TTL 1h, default LRU budget 64 MiB.
+	DuplicateCacheTTL               string `yaml:"duplicate_cache_ttl"`
+	DuplicateCacheBytes             int64  `yaml:"duplicate_cache_bytes"`
+	CoreSocketPath                  string `yaml:"core_socket_path"`
+	HoldUnattachedSeconds           int    `yaml:"hold_unattached_seconds"`
+	HeldAnswerTTL                   string `yaml:"held_answer_ttl"`
+	ListenAddr                      string `yaml:"listen_addr"`
+	LogLevel                        string `yaml:"log_level"`
+	DatabaseURL                     string `yaml:"database_url"`
+	Production                      bool   `yaml:"production"`
+	TLSCertFile                     string `yaml:"tls_cert_file"`
+	TLSKeyFile                      string `yaml:"tls_key_file"`
+	NodeAssetsDir                   string `yaml:"node_assets_dir"`
+	RuntimeTunnelAuthorizedKeysFile string `yaml:"runtime_tunnel_authorized_keys_file"`
+	RuntimeTunnelSSHUser            string `yaml:"runtime_tunnel_ssh_user"`
+	RuntimeTunnelSSHHost            string `yaml:"runtime_tunnel_ssh_host"`
+	RuntimeTunnelSSHPort            int    `yaml:"runtime_tunnel_ssh_port"`
+	RuntimeTunnelSSHHostKey         string `yaml:"runtime_tunnel_ssh_host_key"`
 
 	// Auth defines scoped identities for every security plane. SharedToken is
 	// retained only for development compatibility and is forbidden in production.
 	Auth struct {
 		SharedToken       string `yaml:"shared_token"`
 		DevelopmentBypass bool   `yaml:"development_bypass"`
+		// OpenLANAPI permits tokenless client and administrator API requests
+		// from AdminPrivateCIDRs. It intentionally defaults to false in code.
+		OpenLANAPI bool `yaml:"open_lan_api"`
 		// PasswordlessAdminLAN temporarily permits blank-token admin browser
 		// sessions from admin_private_cidrs. API and node bearer tokens remain required.
 		PasswordlessAdminLAN    bool               `yaml:"passwordless_admin_lan"`
@@ -51,6 +113,19 @@ type Config struct {
 		LANCredential string `yaml:"lan_credential"`
 	} `yaml:"comfy_ui"`
 	Workloads struct {
+		DispatchActorV1 struct {
+			Enabled           bool     `yaml:"enabled"`
+			Routes            []string `yaml:"routes"`
+			EngineQueueFactor float64  `yaml:"engine_queue_factor"`
+			MetricsStaleMS    int      `yaml:"metrics_stale_ms"`
+		} `yaml:"dispatch_actor_v1"`
+		Planner struct {
+			DiskMode   string            `yaml:"disk_mode"`
+			Objective  planner.Objective `yaml:"objective"`
+			Mode       string            `yaml:"mode"`
+			LiveModels []string          `yaml:"live_models"`
+		} `yaml:"planner"`
+		ProbesEnabled                  bool                         `yaml:"probes_enabled"`
 		LeaseTTLSeconds                int                          `yaml:"lease_ttl_seconds"`
 		DefaultMaxAcceleratorsPerModel int                          `yaml:"default_max_accelerators_per_model"`
 		MaxAcceleratorsPerWorkload     int                          `yaml:"max_accelerators_per_workload"`
@@ -61,11 +136,15 @@ type Config struct {
 		ArtifactRoot                   string                       `yaml:"artifact_root"`
 		ArtifactStore                  ArtifactStoreConfig          `yaml:"artifact_store"`
 		Checkpoint                     CheckpointConfig             `yaml:"checkpoint"`
+		Retention                      WorkloadRetentionConfig      `yaml:"retention"`
 		Residency                      ResidencyConfig              `yaml:"residency"`
 		Targets                        []WorkloadTargetConfig       `yaml:"targets"`
 		// WorkflowTemplatesDir holds parameterized Comfy workflow templates
 		// (internal/workflowtpl). Each must name a configured profile.
 		WorkflowTemplatesDir string `yaml:"workflow_templates_dir"`
+		// PausedPrincipals: these clients' queued LLM jobs wait (running ones
+		// finish) so the cards serve everyone else.
+		PausedPrincipals []string `yaml:"paused_principals"`
 		// GPUIdleLingerSeconds delays parking a released GPU so queued and
 		// back-to-back jobs keep active clocks. Unset means 5; 0 parks at once.
 		GPUIdleLingerSeconds *int `yaml:"gpu_idle_linger_seconds"`
@@ -81,7 +160,10 @@ type Config struct {
 		OpenAIDefaultQueuePolicy    string `yaml:"openai_default_queue_policy"`
 		OpenAIDefaultMaxWaitSeconds int    `yaml:"openai_default_max_wait_seconds"`
 	} `yaml:"workloads"`
-	SmartPlugs []SmartPlugConfig `yaml:"smart_plugs"`
+	SmartPlugs            []SmartPlugConfig `yaml:"smart_plugs"`
+	BurstNodes            []BurstNodeConfig `yaml:"burst_nodes"`
+	BurstStateDir         string            `yaml:"burst_state_dir"`
+	RuntimePackBundlePath string            `yaml:"runtime_pack_bundle_path"`
 
 	// WorkflowTemplates is loaded from Workloads.WorkflowTemplatesDir.
 	WorkflowTemplates *workflowtpl.Registry `yaml:"-"`
@@ -149,11 +231,8 @@ func (c *Config) validateOpenAIQueueDefaults() error {
 		return fmt.Errorf("workloads.openai_default_queue_policy must be fail_fast or wait")
 	}
 	c.Workloads.OpenAIDefaultQueuePolicy = policy
-	if c.Workloads.OpenAIDefaultMaxWaitSeconds == 0 {
-		c.Workloads.OpenAIDefaultMaxWaitSeconds = 120
-	}
-	if c.Workloads.OpenAIDefaultMaxWaitSeconds < 1 || c.Workloads.OpenAIDefaultMaxWaitSeconds > 900 {
-		return fmt.Errorf("workloads.openai_default_max_wait_seconds must be between 1 and 900")
+	if c.Workloads.OpenAIDefaultMaxWaitSeconds < 0 {
+		return fmt.Errorf("workloads.openai_default_max_wait_seconds must be non-negative (0 means no limit)")
 	}
 	return nil
 }
@@ -167,11 +246,24 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	if c.Workloads.Retention.HistoryDays == nil {
+		defaultHistoryDays := 7
+		c.Workloads.Retention.HistoryDays = &defaultHistoryDays
+	}
+	if value := os.Getenv("VG_ALERT_WEBHOOK"); value != "" {
+		c.Alerts.WebhookURL = value
+	}
 	if c.ListenAddr == "" {
 		c.ListenAddr = ":8080"
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
+	}
+	if c.LLMScheduler == "" {
+		c.LLMScheduler = "legacy"
+	}
+	if c.LLMScheduler != "legacy" && c.LLMScheduler != "simple" {
+		return nil, fmt.Errorf("llm_scheduler must be simple or legacy")
 	}
 	if c.Liveness.HeartbeatIntervalSeconds == 0 {
 		c.Liveness.HeartbeatIntervalSeconds = 2
@@ -190,6 +282,24 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.Jobs.DefaultMaxAttempts == 0 {
 		c.Jobs.DefaultMaxAttempts = 8
+	}
+	if c.Workloads.Planner.DiskMode == "" {
+		c.Workloads.Planner.DiskMode = "shadow"
+	}
+	if c.Workloads.Planner.DiskMode != "off" && c.Workloads.Planner.DiskMode != "shadow" && c.Workloads.Planner.DiskMode != "live" {
+		return nil, fmt.Errorf("workloads.planner.disk_mode must be off, shadow or live")
+	}
+	if c.Workloads.Planner.Objective == "" {
+		c.Workloads.Planner.Objective = planner.Throughput
+	}
+	if !c.Workloads.Planner.Objective.Valid() {
+		return nil, fmt.Errorf("workloads.planner.objective must be throughput or latency")
+	}
+	if c.Workloads.Planner.Mode == "" {
+		c.Workloads.Planner.Mode = "shadow"
+	}
+	if c.Workloads.Planner.Mode != "off" && c.Workloads.Planner.Mode != "shadow" && c.Workloads.Planner.Mode != "live" {
+		return nil, fmt.Errorf("workloads.planner.mode must be off, shadow or live")
 	}
 	if c.Workloads.LeaseTTLSeconds == 0 {
 		c.Workloads.LeaseTTLSeconds = 30
@@ -235,6 +345,25 @@ func LoadConfig(path string) (*Config, error) {
 	if err := c.Workloads.Capacity.Validate(); err != nil {
 		return nil, fmt.Errorf("workloads.capacity: %w", err)
 	}
+	if c.HoldUnattachedSeconds < 0 {
+		return nil, fmt.Errorf("hold_unattached_seconds must be positive")
+	}
+	if c.HoldUnattachedSeconds == 0 {
+		c.HoldUnattachedSeconds = 120
+	}
+	if c.HeldAnswerTTL == "" {
+		c.HeldAnswerTTL = "24h"
+	}
+	if d, err := time.ParseDuration(c.HeldAnswerTTL); err != nil || d <= 0 {
+		return nil, fmt.Errorf("held_answer_ttl must be a positive duration")
+	}
+	if base := strings.TrimSpace(c.NodeJoin.PublicBaseURL); base != "" {
+		u, err := url.Parse(base)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(base, "\r\n\x00") {
+			return nil, fmt.Errorf("node_join.public_base_url must be an absolute HTTPS URL without credentials, query, or fragment")
+		}
+		c.NodeJoin.PublicBaseURL = strings.TrimRight(base, "/")
+	}
 	if err := c.validateOpenAIQueueDefaults(); err != nil {
 		return nil, err
 	}
@@ -243,7 +372,8 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	seenPlugNodes := map[string]bool{}
 	seenPlugHosts := map[string]bool{}
-	for _, plug := range c.SmartPlugs {
+	for i := range c.SmartPlugs {
+		plug := &c.SmartPlugs[i]
 		parsed, err := url.Parse(plug.URL)
 		if plug.NodeID == "" || err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.User != nil || parsed.Fragment != "" {
 			return nil, fmt.Errorf("smart_plugs require node_id and a bare http URL")
@@ -256,6 +386,80 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("smart plug node IDs and addresses must be unique")
 		}
 		seenPlugNodes[plug.NodeID], seenPlugHosts[parsed.Host] = true, true
+		r := &plug.HangRecovery
+		if r.Enabled {
+			switch {
+			case !plug.ControlEnabled:
+				r.DisabledReason = "hang recovery requires control_enabled: true"
+			case plug.PowersController:
+				r.DisabledReason = "hang recovery is forbidden because this plug powers the controller"
+			case strings.TrimSpace(r.Host) == "":
+				r.DisabledReason = "hang recovery requires a host address"
+			case !validHangRecoveryHost(r.Host):
+				r.DisabledReason = "hang recovery host must be an IP address or hostname"
+			}
+			if len(r.ProbePorts) == 0 {
+				r.ProbePorts = []int{22}
+			}
+			if r.SuspectAfterSeconds == 0 {
+				r.SuspectAfterSeconds = 300
+			}
+			if r.OffSeconds == 0 {
+				r.OffSeconds = 15
+			}
+			if r.BootGraceSeconds == 0 {
+				r.BootGraceSeconds = 600
+			}
+			if r.HardwareGraceSeconds == 0 {
+				r.HardwareGraceSeconds = 300
+			}
+			if r.MissingCardsOffSeconds == 0 {
+				r.MissingCardsOffSeconds = 60
+			}
+			if r.MaxCyclesPerWindow == 0 {
+				r.MaxCyclesPerWindow = 2
+			}
+			if r.WindowSeconds == 0 {
+				r.WindowSeconds = 21600
+			}
+			for _, port := range r.ProbePorts {
+				if (port < 1 || port > 65535) && r.DisabledReason == "" {
+					r.DisabledReason = "hang recovery probe_ports must be between 1 and 65535"
+				}
+			}
+			if (r.SuspectAfterSeconds < 1 || r.OffSeconds < 1 || r.BootGraceSeconds < 1 || r.HardwareGraceSeconds < 1 || r.MissingCardsOffSeconds < 1 || r.MaxCyclesPerWindow < 1 || r.WindowSeconds < 1) && r.DisabledReason == "" {
+				r.DisabledReason = "hang recovery timing and cycle limits must be positive"
+			}
+		}
+	}
+	seenBurstNodes := map[string]bool{}
+	for i := range c.BurstNodes {
+		burst := &c.BurstNodes[i]
+		if burst.Mode == "" {
+			burst.Mode = "burst"
+		}
+		if burst.IdleOffSeconds == 0 {
+			burst.IdleOffSeconds = 300
+		}
+		if burst.PlugCutDelaySeconds == 0 {
+			burst.PlugCutDelaySeconds = 60
+		}
+		if burst.MaxPowerCyclesPerHour == 0 {
+			burst.MaxPowerCyclesPerHour = 4
+		}
+		if burst.DefaultTimeToUsefulSeconds == 0 {
+			burst.DefaultTimeToUsefulSeconds = 120
+		}
+		if burst.NodeID == "" || seenBurstNodes[burst.NodeID] || (burst.Mode != "burst" && burst.Mode != "always_on" && burst.Mode != "manual") {
+			return nil, fmt.Errorf("burst_nodes require unique node_id and mode burst, always_on or manual")
+		}
+		if burst.IdleOffSeconds < 1 || burst.PlugCutDelaySeconds < 1 || burst.MaxPowerCyclesPerHour < 1 {
+			return nil, fmt.Errorf("burst node %q timing and cycle limits must be positive", burst.NodeID)
+		}
+		if burst.StartupMarginSeconds < 0 || burst.DefaultTimeToUsefulSeconds < 1 {
+			return nil, fmt.Errorf("burst node %q startup margin must be nonnegative and default time-to-useful must be positive", burst.NodeID)
+		}
+		seenBurstNodes[burst.NodeID] = true
 	}
 	seenModelPolicies := make(map[string]struct{}, len(c.Workloads.ModelCapacityPolicies))
 	for _, policy := range c.Workloads.ModelCapacityPolicies {
@@ -298,6 +502,11 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if c.Workloads.Residency.ReconcileSeconds < 0 || c.Workloads.Residency.IdleUnloadSeconds < 0 || c.Workloads.Residency.MinResidencySeconds < 0 || c.Workloads.Residency.TransitionTimeoutSeconds < 0 {
 		return nil, fmt.Errorf("workload residency durations may not be negative")
+	}
+	for nodeID, seconds := range c.Workloads.Residency.NodeIdleUnloadSeconds {
+		if strings.TrimSpace(nodeID) == "" || seconds <= 0 {
+			return nil, fmt.Errorf("residency node_idle_unload_seconds requires non-empty node IDs and positive seconds")
+		}
 	}
 	quietStart := c.Workloads.Residency.QuietHoursStart
 	quietEnd := c.Workloads.Residency.QuietHoursEnd
@@ -534,6 +743,26 @@ func LoadConfig(path string) (*Config, error) {
 	return &c, nil
 }
 
+func validHangRecoveryHost(host string) bool {
+	if host == "" || strings.TrimSpace(host) != host || len(host) > 253 || strings.ContainsAny(host, "/\\:@") {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // validateWorkflowTemplates requires every template to run under a configured
 // profile that offers its operation, so a typo fails -check-config instead of
 // every request.
@@ -593,6 +822,48 @@ type SmartPlugConfig struct {
 	NodeID         string `yaml:"node_id"`
 	URL            string `yaml:"url"`
 	ControlEnabled bool   `yaml:"control_enabled"`
+	// PowersController marks a plug that also feeds the controller's own
+	// host: the LB never switches it off, manually or automatically.
+	PowersController bool               `yaml:"powers_controller"`
+	HangRecovery     HangRecoveryConfig `yaml:"hang_recovery"`
+}
+
+// HangRecoveryConfig opts a worker into controller-side host recovery.
+type HangRecoveryConfig struct {
+	Enabled                bool   `yaml:"enabled" json:"enabled"`
+	Host                   string `yaml:"host" json:"host"`
+	ProbePorts             []int  `yaml:"probe_ports" json:"probe_ports"`
+	SuspectAfterSeconds    int    `yaml:"suspect_after_seconds" json:"suspect_after_seconds"`
+	OffSeconds             int    `yaml:"off_seconds" json:"off_seconds"`
+	BootGraceSeconds       int    `yaml:"boot_grace_seconds" json:"boot_grace_seconds"`
+	HardwareGraceSeconds   int    `yaml:"hardware_grace_seconds" json:"hardware_grace_seconds"`
+	RecycleOnMissingCards  bool   `yaml:"recycle_on_missing_cards" json:"recycle_on_missing_cards"`
+	MissingCardsOffSeconds int    `yaml:"missing_cards_off_seconds" json:"missing_cards_off_seconds"`
+	MaxCyclesPerWindow     int    `yaml:"max_cycles_per_window" json:"max_cycles_per_window"`
+	WindowSeconds          int    `yaml:"window_seconds" json:"window_seconds"`
+	DisabledReason         string `yaml:"-" json:"disabled_reason,omitempty"`
+}
+
+// BurstNodeConfig defines a powered-off worker that can be started when
+// measured queue pressure justifies its boot and model-load time.
+type BurstNodeConfig struct {
+	NodeID                     string            `yaml:"node_id" json:"node_id"`
+	Mode                       string            `yaml:"mode" json:"mode"`
+	Plug                       string            `yaml:"plug" json:"plug"`
+	PoweroffSSH                PoweroffSSHConfig `yaml:"poweroff_ssh" json:"-"`
+	IdleOffSeconds             int               `yaml:"idle_off_seconds" json:"idle_off_seconds"`
+	PlugCutDelaySeconds        int               `yaml:"plug_cut_delay_seconds" json:"plug_cut_delay_seconds"`
+	MaxPowerCyclesPerHour      int               `yaml:"max_power_cycles_per_hour" json:"max_power_cycles_per_hour"`
+	StartupMarginSeconds       int               `yaml:"startup_margin_seconds" json:"startup_margin_seconds"`
+	DefaultTimeToUsefulSeconds int               `yaml:"default_time_to_useful_seconds" json:"default_time_to_useful_seconds"`
+}
+
+type PoweroffSSHConfig struct {
+	Host            string `yaml:"host" json:"-"`
+	User            string `yaml:"user" json:"-"`
+	KeyFile         string `yaml:"key_file" json:"-"`
+	KnownHosts      string `yaml:"known_hosts" json:"-"`
+	SupportsRestart bool   `yaml:"supports_restart" json:"-"`
 }
 
 type NotificationConfig struct {
@@ -618,13 +889,14 @@ type AgentConfig struct {
 }
 
 type ResidencyConfig struct {
-	Enabled                  *bool  `yaml:"enabled"`
-	ReconcileSeconds         int    `yaml:"reconcile_seconds"`
-	IdleUnloadSeconds        int    `yaml:"idle_unload_seconds"`
-	MinResidencySeconds      int    `yaml:"min_residency_seconds"`
-	TransitionTimeoutSeconds int    `yaml:"transition_timeout_seconds"`
-	QuietHoursStart          string `yaml:"quiet_hours_start"`
-	QuietHoursEnd            string `yaml:"quiet_hours_end"`
+	Enabled                  *bool          `yaml:"enabled"`
+	ReconcileSeconds         int            `yaml:"reconcile_seconds"`
+	IdleUnloadSeconds        int            `yaml:"idle_unload_seconds"`
+	NodeIdleUnloadSeconds    map[string]int `yaml:"node_idle_unload_seconds"`
+	MinResidencySeconds      int            `yaml:"min_residency_seconds"`
+	TransitionTimeoutSeconds int            `yaml:"transition_timeout_seconds"`
+	QuietHoursStart          string         `yaml:"quiet_hours_start"`
+	QuietHoursEnd            string         `yaml:"quiet_hours_end"`
 }
 
 type CredentialConfig struct {
@@ -655,10 +927,12 @@ type WorkloadTargetConfig struct {
 	Endpoint                   string                       `yaml:"endpoint"`
 	RuntimeProtocol            string                       `yaml:"runtime_protocol"`
 	AcceleratorID              string                       `yaml:"accelerator_id"`
+	CompanionAcceleratorIDs    []string                     `yaml:"companion_accelerator_ids"`
 	Models                     []string                     `yaml:"models"`
 	Profiles                   []domain.RuntimeProfile      `yaml:"profiles"`
 	ResidentModels             []string                     `yaml:"resident_models"`
 	CustomNodes                []string                     `yaml:"custom_nodes"`
+	ComfyInventoryPolicy       string                       `yaml:"comfy_inventory_policy,omitempty"`
 	ContextLimit               int                          `yaml:"context_limit"`
 	Slots                      int                          `yaml:"slots"`
 	CapabilityVersion          string                       `yaml:"capability_version"`
@@ -692,7 +966,7 @@ type WorkloadTargetConfig struct {
 	MaxSlowdown                float64                      `yaml:"max_slowdown"`
 	SafetyCritical             bool                         `yaml:"safety_critical"`
 	// ComfyUI marks the native ComfyUI behind the LB-hosted web UI (/comfy/).
-	ComfyUI bool `yaml:"comfy_ui"`
-	Provider                   string                       `yaml:"provider"`
-	Quarantined                bool                         `yaml:"quarantined"`
+	ComfyUI     bool   `yaml:"comfy_ui"`
+	Provider    string `yaml:"provider"`
+	Quarantined bool   `yaml:"quarantined"`
 }

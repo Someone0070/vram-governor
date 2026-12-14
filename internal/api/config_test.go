@@ -32,6 +32,62 @@ func TestSampleControllerConfigParsesResidencyPolicy(t *testing.T) {
 	if config.Workloads.DefaultMaxAcceleratorsPerModel != 1 {
 		t.Fatalf("sample config must default each model to one accelerator, got %d", config.Workloads.DefaultMaxAcceleratorsPerModel)
 	}
+	if config.Workloads.Retention.PayloadDays == nil || *config.Workloads.Retention.PayloadDays != 30 || config.Workloads.Retention.PlannerDecisionDays == nil || *config.Workloads.Retention.PlannerDecisionDays != 14 {
+		t.Fatalf("sample workload retention config is incorrect: %+v", config.Workloads.Retention)
+	}
+	if !config.Auth.OpenLANAPI {
+		t.Fatal("sample controller config should enable auth.open_lan_api")
+	}
+	if config.LLMScheduler != "simple" {
+		t.Fatalf("sample controller config should select simple LLM scheduling, got %q", config.LLMScheduler)
+	}
+}
+
+func TestLLMSchedulerConfigDefaultsLegacyAndValidates(t *testing.T) {
+	config, err := LoadConfig(writeConfig(t, "auth:\n  credentials: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.LLMScheduler != "legacy" {
+		t.Fatalf("omitted llm_scheduler must default to legacy, got %q", config.LLMScheduler)
+	}
+	config, err = LoadConfig(writeConfig(t, "llm_scheduler: simple\nauth:\n  credentials: []\n"))
+	if err != nil || config.LLMScheduler != "simple" {
+		t.Fatalf("simple llm_scheduler was not accepted: config=%+v err=%v", config, err)
+	}
+	if _, err = LoadConfig(writeConfig(t, "llm_scheduler: experimental\nauth:\n  credentials: []\n")); err == nil || !strings.Contains(err.Error(), "llm_scheduler") {
+		t.Fatalf("unknown llm_scheduler was accepted: %v", err)
+	}
+}
+
+func TestOpenLANAPIDefaultsFalseWhenOmitted(t *testing.T) {
+	config, err := LoadConfig(writeConfig(t, "auth:\n  credentials: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Auth.OpenLANAPI {
+		t.Fatal("auth.open_lan_api must default false when omitted")
+	}
+}
+
+func TestResidencyNodeIdleUnloadOverrideParsesAndRequiresPositiveSeconds(t *testing.T) {
+	sample, err := os.ReadFile("../../configs/controller.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.ReplaceAll(string(sample), "\r\n", "\n")
+	body = strings.Replace(body, "    # node_idle_unload_seconds:\n    #   cmp170-node: 60", "    node_idle_unload_seconds:\n      cmp170-node: 60", 1)
+	config, err := LoadConfig(writeConfig(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Workloads.Residency.NodeIdleUnloadSeconds["cmp170-node"] != 60 {
+		t.Fatalf("node idle unload override was not parsed: %+v", config.Workloads.Residency.NodeIdleUnloadSeconds)
+	}
+	invalid := strings.Replace(body, "cmp170-node: 60", "cmp170-node: 0", 1)
+	if _, err := LoadConfig(writeConfig(t, invalid)); err == nil {
+		t.Fatal("non-positive node idle unload override was accepted")
+	}
 }
 
 func signedAPIProof(secret, nonce string, generation, fence uint64) checkpointRuntime.CheckpointCapabilityProof {

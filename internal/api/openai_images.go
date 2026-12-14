@@ -161,7 +161,9 @@ func (s *Server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 	for _, id := range ids {
 		row, err := s.workloads.Wait(r.Context(), id)
 		if err != nil {
-			s.cancelImageWorkloads(ids, p.OwnerID)
+			if r.Context().Err() != nil {
+				s.cancelImageWorkloads(ids, p.OwnerID)
+			}
 			writeOpenAIError(w, http.StatusServiceUnavailable, err.Error(), "server_error")
 			return
 		}
@@ -214,7 +216,7 @@ func (s *Server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) cancelImageWorkloads(ids []string, owner string) {
 	for _, id := range ids {
-		_ = s.workloads.Cancel(context.Background(), id, owner, false)
+		_ = s.workloads.CancelWithReason(context.Background(), id, owner, false, "HTTP image batch aborted after disconnect or sibling failure")
 	}
 }
 

@@ -219,7 +219,7 @@ func (s *Server) comfyUIPrompt(w http.ResponseWriter, r *http.Request, p Princip
 		select {
 		case <-r.Context().Done():
 			// The browser left before the prompt was queued anywhere it can see.
-			_ = s.workloads.Cancel(context.Background(), row.Request.ID, p.OwnerID, false)
+			_ = s.workloads.CancelWithReason(context.Background(), row.Request.ID, p.OwnerID, false, "ComfyUI browser disconnected before prompt publication")
 			return
 		case <-time.After(250 * time.Millisecond):
 		}
@@ -246,7 +246,10 @@ func writeComfyUIFailure(w http.ResponseWriter, row *domain.Workload) {
 }
 
 func (s *Server) comfyUIWorkloads(r *http.Request, p Principal) []*domain.Workload {
-	rows, err := s.workloads.List(r.Context())
+	f := ownerWorkloadFilter(p)
+	f.TargetID = s.cfg.ComfyUI.TargetID
+	f.Statuses = activeWorkloadStatuses()
+	rows, err := s.workloads.QuerySummaries(r.Context(), f)
 	if err != nil {
 		return nil
 	}
@@ -320,6 +323,10 @@ func (s *Server) comfyUIQueue(w http.ResponseWriter, r *http.Request, p Principa
 	number := 1 << 30
 	for _, row := range s.comfyUIWorkloads(r, p) {
 		if !activeComfyUIStatus(row.Status) || row.Execution != nil {
+			continue
+		}
+		row, err := s.workloads.Get(r.Context(), row.Request.ID)
+		if err != nil {
 			continue
 		}
 		var body struct {

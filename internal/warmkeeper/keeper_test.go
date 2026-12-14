@@ -3,6 +3,7 @@ package warmkeeper
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -49,13 +50,13 @@ func (n *fakeNode) avail() int64 {
 }
 
 func (n *fakeNode) keeper(cfg Config) *Keeper {
-	if cfg.BudgetBytes == 0 {
-		cfg.BudgetBytes = 40 * gib
+	if cfg.BudgetBytes > 0 {
+		n.free = cfg.BudgetBytes + 16*gib
 	}
 	if cfg.FloorBytes == 0 {
 		cfg.FloorBytes = 16 * gib
 	}
-	cfg.PollEvery, cfg.Cooldown = time.Second, 2*time.Minute
+	cfg.PollEvery = time.Second
 	k := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), func(path string, abort func() bool) (Pin, error) {
 		if n.pinErr != nil {
 			return nil, n.pinErr
@@ -71,10 +72,21 @@ func (n *fakeNode) keeper(cfg Config) *Keeper {
 		n.locked[path] = n.sizes[filepath.Base(path)]
 		return &fakePin{n: n, path: path}, nil
 	})
+	// Existing tests isolate container accounting; host-specific tests override this.
+	k.hostMem = func() (HostMemory, error) {
+		return HostMemory{Updated: n.now, MemTotal: 125 * gib, MemAvailable: 125*gib - k.pinnedBytes()}, nil
+	}
 	k.now = func() time.Time { return n.now }
+	k.memTotal = func() (int64, error) { return 125 * gib, nil }
 	k.memAvail = func() (int64, error) { return n.avail(), nil }
 	k.stat = func(path string) (FileID, error) {
-		return FileID{Path: path, Size: n.sizes[filepath.Base(path)], Inode: n.inode[path]}, nil
+		inode := n.inode[path]
+		if inode == 0 {
+			for _, c := range path {
+				inode = inode*131 + uint64(c)
+			}
+		}
+		return FileID{Path: path, Device: 1, Size: n.sizes[filepath.Base(path)], Inode: inode}, nil
 	}
 	k.router = func(context.Context) ([]RouterModel, error) {
 		ids := make([]string, 0, len(n.sizes))
@@ -174,6 +186,9 @@ func TestKeeperNeedsHeadroomAndDoesNotSkipAhead(t *testing.T) {
 	for _, id := range []string{"small", "big"} {
 		delete(n.locked, "/cache/"+id)
 		delete(k.pins, id)
+		for key := range k.shared {
+			delete(k.shared, key)
+		}
 	}
 	n.use(k, "big", 3)
 	if got := pinnedIDs(k); len(got) != 0 {
@@ -200,7 +215,7 @@ func TestKeeperAbortsPinWhenPressureArrivesMidway(t *testing.T) {
 	if len(k.pins) != 0 || len(n.locked) != 0 {
 		t.Fatalf("aborted pin left state: pins=%v locked=%v", k.pins, n.locked)
 	}
-	if !k.cooldownUntil.After(n.now) {
+	if !k.pressure["a"].until.After(n.now) {
 		t.Fatal("aborted pin should start the cooldown")
 	}
 }
@@ -279,5 +294,147 @@ func TestParseBytes(t *testing.T) {
 		if _, err := ParseBytes(bad); err == nil {
 			t.Errorf("ParseBytes(%q) accepted", bad)
 		}
+	}
+}
+
+func TestKeeperPressureProtectsAlwaysAndHintedOutsideBudget(t *testing.T) {
+	n := newFake(t, map[string]int64{"always": 4 * gib, "queued": 4 * gib, "old": 4 * gib, "recent": 4 * gib})
+	hint := filepath.Join(t.TempDir(), "warm-hint.json")
+	k := n.keeper(Config{Always: []string{"always"}, HintPath: hint})
+	n.use(k, "queued", 2)
+	n.use(k, "old", 2)
+	n.use(k, "recent", 2)
+	if got := pinnedIDs(k); len(got) != 4 {
+		t.Fatalf("initial pins = %v, want all four", got)
+	}
+	if err := writeFileAtomic(hint, map[string]any{"models": []string{"queued"}, "at": n.now}); err != nil {
+		t.Fatal(err)
+	}
+	// A budget change must not make the queued pin an unprotected victim.
+	k.cfg.BudgetBytes = 4 * gib
+	n.free = 0
+	for _, victim := range []string{"old", "recent", "queued"} {
+		before := len(k.pins)
+		n.use(k, "", 1)
+		if k.pins[victim] != nil || len(k.pins) != before-1 {
+			t.Fatalf("expected pressure to release %s, remaining pins = %v", victim, pinnedIDs(k))
+		}
+	}
+	if n.closes != 3 || k.pins["always"] == nil {
+		t.Fatalf("Always floor was not retained: closes=%d", n.closes)
+	}
+}
+
+func TestKeeperPressureCooldownIsPerModel(t *testing.T) {
+	n := newFake(t, map[string]int64{"a": 10 * gib, "b": 10 * gib})
+	k := n.keeper(Config{})
+	n.use(k, "a", 1)
+	n.free = 25 * gib
+	n.use(k, "", 1)
+	a := k.pressure["a"]
+	n.free = 100 * gib
+	n.use(k, "b", 1)
+	if got, want := pinnedIDs(k), []string{"b"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("another model should pin during a's cooldown: %v", got)
+	}
+	n.free = 25 * gib
+	n.use(k, "", 1)
+	if k.pressure["b"].delay != k.cfg.Cooldown || k.pressure["a"] != a {
+		t.Fatalf("pressure backoff leaked between models: %+v", k.pressure)
+	}
+}
+
+func TestKeeperPressureBackoffAndAdmission(t *testing.T) {
+	n := newFake(t, map[string]int64{"a": 10 * gib})
+	k := n.keeper(Config{HeadroomBytes: 4 * gib})
+	n.use(k, "a", 1)
+	for _, delay := range []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+		n.free = 25 * gib
+		k.Tick(context.Background())
+		p := k.pressure["a"]
+		if k.pins["a"] != nil || p.delay != delay || !p.until.Equal(n.now.Add(delay)) {
+			t.Fatalf("pressure backoff = %+v, want %s; pins = %v", p, delay, pinnedIDs(k))
+		}
+		n.free = 100 * gib
+		n.now = p.until.Add(-time.Nanosecond)
+		k.Tick(context.Background())
+		if k.pins["a"] != nil {
+			t.Fatal("re-pinned before cooldown expired despite ample memory")
+		}
+		n.now = p.until
+		n.free = 30*gib - 1 // floor + headroom + model size, minus one byte
+		k.Tick(context.Background())
+		if k.pins["a"] != nil {
+			t.Fatal("re-pinned after cooldown without enough memory for the whole model")
+		}
+		n.free++
+		k.Tick(context.Background())
+		if k.pins["a"] == nil {
+			t.Fatal("did not re-pin at the cooldown and memory boundaries")
+		}
+	}
+	// An hour without a pressure release resets this model's backoff.
+	n.now = k.pressure["a"].lastRelease.Add(time.Hour)
+	n.free = 25 * gib
+	k.Tick(context.Background())
+	if p := k.pressure["a"]; p.delay != k.cfg.Cooldown || !p.until.Equal(n.now.Add(k.cfg.Cooldown)) {
+		t.Fatalf("backoff did not reset after an hour: %+v", p)
+	}
+}
+
+func TestKeeperPinAdmissionLeavesFloorAndHeadroom(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		for _, fits := range []bool{false, true} {
+			t.Run(fmt.Sprintf("existing=%t/fits=%t", existing, fits), func(t *testing.T) {
+				n := newFake(t, map[string]int64{"a": 20 * gib, "b": 4 * gib})
+				k := n.keeper(Config{HeadroomBytes: 4 * gib})
+				n.free = 40 * gib
+				if existing {
+					n.use(k, "b", 1)
+					n.free += 4 * gib
+				}
+				if !fits {
+					n.free--
+				}
+				calls := 0
+				n.onChunk = func() { calls++ }
+				n.use(k, "a", 1)
+				if (k.pins["a"] != nil) != fits || (calls > 0) != fits {
+					t.Fatalf("pin started with avail=%d, fits=%t: pins=%v, chunk calls=%d", n.avail(), fits, pinnedIDs(k), calls)
+				}
+				if fits && n.avail() != k.cfg.FloorBytes+k.cfg.HeadroomBytes {
+					t.Fatalf("post-pin available memory = %d", n.avail())
+				}
+			})
+		}
+	}
+}
+
+func TestKeeperRechecksMemoryBeforePinning(t *testing.T) {
+	n := newFake(t, map[string]int64{"a": 20 * gib})
+	k := n.keeper(Config{HeadroomBytes: 4 * gib})
+	reads, chunks := 0, 0
+	k.memAvail = func() (int64, error) {
+		reads++
+		if reads == 1 {
+			return 100 * gib, nil
+		}
+		return 40*gib - 1, nil
+	}
+	n.onChunk = func() { chunks++ }
+	n.use(k, "a", 1)
+	if len(k.pins) != 0 || chunks != 0 {
+		t.Fatalf("pin started after memory fell: pins=%v, chunks=%d", pinnedIDs(k), chunks)
+	}
+}
+
+func TestKeeperPressureUsesConfiguredCooldown(t *testing.T) {
+	n := newFake(t, map[string]int64{"a": 10 * gib})
+	k := n.keeper(Config{Cooldown: 5 * time.Minute})
+	n.use(k, "a", 1)
+	n.free = 25 * gib
+	n.use(k, "", 1)
+	if p := k.pressure["a"]; p.delay != 5*time.Minute || !p.until.Equal(n.now.Add(5*time.Minute)) {
+		t.Fatalf("configured cooldown was ignored: %+v", p)
 	}
 }

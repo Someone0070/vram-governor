@@ -1,0 +1,1233 @@
+#!/usr/bin/env python3
+"""Give every llama.cpp route on this node its router, for any number of GPUs,
+so a newly added card serves models without manual setup and no model is
+tied to a card.
+
+Routes are the roles in llama-roles.json:
+  gpuN       one GPU; added here for every card found (step 2 below)
+  gpusA-B-C  a set of GPUs splitting a model; vram-llama-quickcal adds one
+             when its calibration puts a model there and drops it when none
+             is left, so only card sets that are worth it get a router
+  split      the hand-made 4070 SUPER + 6900 XT router
+For each GPU:
+  1. a stable index from its PCI address (same table and rule as the node
+     agent: /var/lib/vram-governor/gpu-index.json; new cards take the lowest
+     free index, so existing cards never renumber),
+  2. a role gpuN -> the stable gpuN identity, resolved to a current llama.cpp
+     device by PCI address (CUDA from the driver, Vulkan from vulkaninfo).
+For each route without a router unit (units are found by their
+VG_LLAMA_ROLE, so the hand-made ones count):
+  3. a router unit llama-<role>.service on port 8200+n, n from a stable
+     table (/var/lib/vram-governor/route-ports.json),
+  4. a node-agent llamacpp server entry, public port 9470+n through the
+     runtime tunnel, allocated from a stable table that grows with routes; a multi-GPU
+     route runs on its lowest GPU with the others as companions, so the LB
+     holds every card it uses,
+  5. a tunnel forward.
+Routes this tool created whose role definition is removed lose their unit,
+entry and forward. A defined route with an absent card stays installed but is
+disabled until every card returns. Changed services are restarted; a new card starts vram-llama-autocal,
+which measures it (and the card sets it makes possible) when idle.
+
+  vram-gpu-onboard            apply
+  vram-gpu-onboard --dry-run  print what it would change
+"""
+
+import ctypes
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
+INDEX = os.environ.get("VG_GPU_INDEX_TABLE", "/var/lib/vram-governor/gpu-index.json")
+RESERVED = os.environ.get("VG_GPU_RESERVED_FILE", "/etc/vram-governor/gpu-reserved.json")
+# Cards that never get a llama.cpp route but stay usable for ComfyUI/speech
+# (the RTX 5090 is images/video only; same schema as gpu-reserved.json).
+NO_LLM = os.environ.get("VG_GPU_NO_LLM_FILE", "/etc/vram-governor/gpu-no-llm.json")
+PORTS = "/var/lib/vram-governor/route-ports.json"
+ROLES = os.environ.get("VG_LLAMA_ROLES", "/etc/vram-governor/llama-roles.json")
+AGENT = "/etc/vram-governor/node-agent.yaml"
+TUNNEL = "/etc/systemd/system/vram-governor-runtime-tunnel.service"
+# The fleet build (build-llama-master.sh) once installed, else the old one.
+LLAMA_DIR = os.environ.get("VG_LLAMA_DIR") or next((d for d in ("/root/llama.cpp-master", "/root/llama.cpp-mixed") if os.path.isfile(d + "/build/bin/llama-server")), "/root/llama.cpp-mixed")
+SERVER = os.environ.get("VG_LLAMA_SERVER", LLAMA_DIR + "/build/bin/llama-server")
+UNIT_DIR = "/etc/systemd/system"
+# zz- sorts last: an older routes.conf drop-in kept stale device maps winning
+SPEECH_DROPIN = "/etc/systemd/system/vram-governor-speech.service.d/zz-gpu-devices.conf"
+COMFY_DROPIN = "/etc/systemd/system/comfyui.service.d/zz-gpu-device.conf"
+MARK = "created by vram-gpu-onboard"
+BASE_SLOTS = 60  # legacy minimum; allocation grows with discovered routes
+DRY = "--dry-run" in sys.argv
+
+UNIT = """[Unit]
+Description=llama.cpp router: {label} ({role}, """ + MARK + """)
+After=network.target mnt-models.mount
+RequiresMountsFor=/mnt/models
+
+[Service]
+Type=simple
+WorkingDirectory=""" + LLAMA_DIR + """
+Environment=LD_LIBRARY_PATH=""" + LLAMA_DIR + """/build/bin
+# placement numbers CUDA devices in PCI bus order; llama-server must too
+# (default is fastest first, which differs once cards are mixed)
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+# 2026-10-28: CPU sampling and RAM prompt-cache thrash were measured bottlenecks.
+Environment=LLAMA_ARG_BACKEND_SAMPLING=1
+Environment=LLAMA_ARG_CACHE_RAM=0
+# Keep PTX JIT artifacts across router restarts; populated only for CUDA routes.
+{cuda_cache_env}
+Environment=VG_LLAMA_ROLE={role}
+Environment=VG_LLAMA_ROLE_MODELS_DIR=/etc/vram-governor/llama-models-{role}
+Environment=VG_LLAMA_PRESETS=/etc/vram-governor/llama-presets-{role}.ini
+Environment=VG_LLAMA_POOLS=/etc/vram-governor/llama-model-pools-{role}.json
+ExecStartPre=/usr/local/sbin/vram-llama-placement
+ExecStart={env}""" + SERVER + """ --host 127.0.0.1 --port {port} --no-webui --models-dir /etc/vram-governor/llama-models-{role} --models-preset /etc/vram-governor/llama-presets-{role}.ini --models-max 1 --metrics
+TimeoutStartSec=600s
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def log(*args):
+    print(*args, flush=True)
+
+
+def write(path, text, mode=0o644):
+    if DRY:
+        log(f"--- would write {path}\n{text}")
+        return
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    # Keep an existing file's owner and mode: the node agent runs as
+    # vram-governor and must still read its config.
+    if os.path.exists(path):
+        st = os.stat(path)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        mode = st.st_mode & 0o7777
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def normalize_pci(value):
+    value = value.strip().lower()
+    domain, _, rest = value.partition(":")
+    try:
+        domain = "%04x" % int(domain, 16)
+    except ValueError:
+        pass
+    return f"{domain}:{rest}"
+
+
+def uuid_key(value):
+    value = value.strip()
+    return value if not value or value.startswith("GPU-") else "GPU-" + value
+
+
+def physical_gpus():
+    """[(pci, vendor, name)] in the order the node agent reports them."""
+    gpus = []
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-gpu=pci.bus_id,name,uuid", "--format=csv,noheader"], capture_output=True, text=True, timeout=30, check=True)
+        out = result.stdout
+        for line in out.splitlines():
+            fields = [part.strip() for part in line.split(",", 2)]
+            pci, name, uuid = (fields + [""] * 3)[:3]
+            if pci.strip():
+                gpus.append((normalize_pci(pci), "nvidia", name.strip(), uuid))
+    except (OSError, subprocess.SubprocessError) as error:
+        nvidia_error = error
+    else:
+        nvidia_error = None
+    drm = "/sys/class/drm"
+    vulkan_names = None
+    for card in sorted(os.listdir(drm)):
+        if not re.fullmatch(r"card\d+", card):
+            continue
+        device = os.path.join(drm, card, "device")
+        try:
+            if open(os.path.join(device, "vendor")).read().strip().lower() != "0x1002":
+                continue
+        except OSError:
+            continue
+        name = ""
+        try:
+            name = open(os.path.join(device, "product_name")).read().strip()
+        except OSError:
+            pass
+        pci = normalize_pci(os.path.basename(os.path.realpath(device)))
+        if not name:
+            if vulkan_names is None:
+                vulkan_names = dict((address, value) for address, value in vulkan_pci())
+            name = vulkan_names.get(pci, "")
+            name = re.sub(r"\s*\(RADV [^)]*\)\s*$", "", name).strip()
+        if not name:
+            name = amd_lspci_name(pci)
+        if not name:
+            try:
+                pci_id = open(os.path.join(device, "device")).read().strip()
+            except OSError:
+                pci_id = ""
+            name = amd_pci_ids_name(pci_id)
+        gpus.append((pci, "amd", name or "AMD GPU", ""))
+    # nvidia-smi also fails when no NVIDIA card is installed (driver loaded,
+    # nothing to manage). That is a complete discovery with zero NVIDIA cards;
+    # only an NVIDIA display device on the bus makes the failure "incomplete".
+    if nvidia_error is not None and nvidia_gpus_on_bus():
+        raise RuntimeError(f"NVIDIA GPU discovery failed: {nvidia_error}")
+    return gpus
+
+
+def nvidia_gpus_on_bus(root="/sys/bus/pci/devices"):
+    """True when PCI lists an NVIDIA display controller; unknown counts as True."""
+    try:
+        devices = os.listdir(root)
+    except OSError:
+        return True
+    for device in devices:
+        try:
+            vendor = open(os.path.join(root, device, "vendor")).read().strip().lower()
+            klass = open(os.path.join(root, device, "class")).read().strip().lower()
+        except OSError:
+            continue
+        if vendor == "0x10de" and klass.startswith("0x03"):
+            return True
+    return False
+
+
+def read_index():
+    """Read the stable PCI table without treating an unreadable table as empty."""
+    with open(INDEX, encoding="utf-8") as f:
+        table = json.load(f)
+    if not isinstance(table, dict) or any(not isinstance(k, str) or not isinstance(v, int) for k, v in table.items()):
+        raise ValueError(f"invalid GPU index table: {INDEX}")
+    return table
+
+
+def stable_indexes(gpus):
+    """Shared UUID-first table; PCI migration prevents the 2026-10-28 5090/2080 Ti slot swap."""
+    table = read_index()
+    used = set(table.values())
+    changed = False
+    claimed = {index for key, index in table.items() if key.startswith("GPU-")}
+    for pci, vendor, _, uuid in gpus:
+        key = uuid_key(uuid) if vendor == "nvidia" and uuid else pci
+        if key in table:
+            continue
+        if pci in table and table[pci] not in claimed:
+            index = table[pci]
+            if key != pci:
+                table[key], changed = index, True
+                claimed.add(index)
+            continue
+        index = 0
+        while index in used:
+            index += 1
+        table[key], changed = index, True
+        used.add(index)
+        if key.startswith("GPU-"):
+            claimed.add(index)
+    if changed:
+        write(INDEX, json.dumps(table, indent=2) + "\n")
+    return table
+
+
+def reserved_entries(path=None):
+    path = path or RESERVED
+    try:
+        with open(path, encoding="utf-8") as source:
+            entries = json.load(source)
+    except FileNotFoundError:
+        return []
+    if not isinstance(entries, list) or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not re.fullmatch(r"(?:GPU-[^\s]+|[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])", row["id"]) or not isinstance(row.get("use"), str) or not row["use"].strip() for row in entries):
+        raise ValueError(f"invalid GPU reservation file: {path}")
+    for row in entries:
+        if not row["id"].startswith("GPU-"):
+            row["id"] = normalize_pci(row["id"])
+    return entries
+
+
+def is_reserved(gpu, table, entries):
+    pci, _, _, uuid = gpu
+    index = table.get(uuid_key(uuid), table.get(pci))
+    return any(row["id"] in (pci, uuid_key(uuid)) or (index is not None and row["id"] == f"gpu{index}") for row in entries)
+
+
+def llama_devices():
+    """{device name: label} from llama.cpp, numbered as the routers see them."""
+    hide_integrated_vulkan()
+    out = subprocess.run([SERVER, "--list-devices"], capture_output=True, text=True, errors="replace", timeout=120, env=dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", LD_LIBRARY_PATH=os.path.dirname(SERVER))).stdout
+    found = {}
+    for line in out.splitlines():
+        match = re.match(r"\s+(\w+): (.+?) \(\d+ MiB, \d+ MiB free\)", line)
+        if match:
+            found[match.group(1)] = re.sub(r"\s*\(.*\)$", "", match.group(2)).strip()
+    return found
+
+
+def cuda_pci():
+    """PCI address of each CUDA device in CUDA's own order (the order
+    llama.cpp's CUDA0, CUDA1... follow)."""
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+        if lib.cuInit(0) != 0:
+            return []
+        count = ctypes.c_int()
+        lib.cuDeviceGetCount(ctypes.byref(count))
+        out = []
+        for i in range(count.value):
+            device = ctypes.c_int()
+            lib.cuDeviceGet(ctypes.byref(device), i)
+            buf = ctypes.create_string_buffer(64)
+            lib.cuDeviceGetPCIBusId(buf, 64, device)
+            out.append(normalize_pci(buf.value.decode()))
+        return out
+    except (OSError, AttributeError):
+        return []
+
+
+def vulkan_pci():
+    """[(PCI address, name)] of the Vulkan devices llama.cpp uses, in its
+    order: GPUs only, the discrete ones when there are any."""
+    try:
+        out = subprocess.run(["vulkaninfo"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    devices, current = [], None
+    for line in out.splitlines():
+        if re.match(r"^GPU\d+:", line):
+            current = {}
+            devices.append(current)
+        elif current is not None:
+            match = re.match(r"\s+(deviceType|deviceName|pciDomain|pciBus|pciDevice|pciFunction)\s*=\s*(.+)", line)
+            if match and match.group(1) not in current:
+                current[match.group(1)] = match.group(2).strip()
+    gpus = [d for d in devices if d.get("deviceType", "").endswith(("DISCRETE_GPU", "INTEGRATED_GPU"))]
+    if any(d["deviceType"].endswith("DISCRETE_GPU") for d in gpus):
+        gpus = [d for d in gpus if d["deviceType"].endswith("DISCRETE_GPU")]
+    out = []
+    for d in gpus:
+        try:
+            pci = "%04x:%02x:%02x.%x" % (int(d.get("pciDomain", "0")), int(d["pciBus"]), int(d["pciDevice"]), int(d.get("pciFunction", "0")))
+        except (KeyError, ValueError):
+            pci = ""
+        out.append((pci, d.get("deviceName", "")))
+    return out
+
+
+def amd_name_from_vulkan(raw, pci):
+    """Return a Vulkan device name only when its PCI address matches."""
+    for address, name in parse_vulkan_summary(raw):
+        if normalize_pci(address) == normalize_pci(pci):
+            return name
+    return ""
+
+
+def parse_vulkan_summary(raw):
+    devices, current = [], None
+    for line in raw.splitlines():
+        if re.match(r"^GPU\d+:", line):
+            current = {}
+            devices.append(current)
+        elif current is not None:
+            match = re.match(r"\s+(deviceName|pciDomain|pciBus|pciDevice|pciFunction)\s*=\s*(.+)", line)
+            if match:
+                current.setdefault(match.group(1), match.group(2).strip().strip('"'))
+    out = []
+    for device in devices:
+        try:
+            pci = "%04x:%02x:%02x.%x" % (int(device.get("pciDomain", "0"), 0), int(device["pciBus"], 10), int(device["pciDevice"], 10), int(device.get("pciFunction", "0"), 10))
+        except (KeyError, ValueError):
+            continue
+        out.append((pci, device.get("deviceName", "")))
+    return out
+
+
+def amd_lspci_name(pci):
+    try:
+        out = subprocess.run(["lspci", "-mm", "-s", pci], capture_output=True, text=True, timeout=15, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return amd_name_from_pci_description(out)
+
+
+def amd_name_from_lspci(raw):
+    return amd_name_from_pci_description(raw)
+
+
+def amd_name_from_pci_description(raw):
+    for model in reversed(re.findall(r"\[([^\]]+)\]", raw)):
+        model = model.strip()
+        if model.lower().startswith("radeon "):
+            return "AMD " + model
+        if "radeon" in model.lower() or "rx " in model.lower():
+            return "AMD Radeon " + model
+    return ""
+
+
+def amd_pci_ids_name(pci_id, paths=("/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids")):
+    device = pci_id.strip().lower()
+    if device.startswith("0x"):
+        device = device[2:]
+    if not re.fullmatch(r"[0-9a-f]{4}", device):
+        return ""
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as source:
+                vendor = False
+                for line in source:
+                    if not line.strip() or line.startswith("#"):
+                        continue
+                    if not line.startswith("\t"):
+                        vendor = line.lower().startswith("1002 ")
+                    elif vendor and re.match(r"\t" + device + r"\s", line, re.I):
+                        name = amd_name_from_pci_description(line)
+                        if name:
+                            return name
+        except OSError:
+            continue
+    return ""
+
+
+def simple(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower().replace("nvidia", "").replace("geforce", "").replace("amd", "").replace("radeon", ""))
+
+
+def same_name(a, b):
+    return bool(simple(a)) and bool(simple(b)) and (simple(a) in simple(b) or simple(b) in simple(a))
+
+
+def migrate_role_cards(roles, legacy_device_to_gpu):
+    """Convert old llama names to stable IDs only when they are unambiguous."""
+    migrated, changed = {}, False
+    for role, value in roles.items():
+        if role.startswith("_"):
+            continue
+        cards = value.get("cards", []) if isinstance(value, dict) else value
+        converted = []
+        for card in cards if isinstance(cards, list) else []:
+            if isinstance(card, str) and re.fullmatch(r"gpu\d+", card):
+                converted.append(card)
+            elif isinstance(card, str) and len(legacy_device_to_gpu.get(card, [])) == 1:
+                converted.append(legacy_device_to_gpu[card][0])
+                changed = True
+            else:
+                converted.append(card)
+        migrated[role] = converted
+    return migrated, changed
+
+
+def absent_role_cards(roles, present):
+    """{role: missing stable IDs}; a route is present only as a whole."""
+    return {role: [card for card in cards if card not in present]
+            for role, cards in roles.items()
+            if not role.startswith("_")
+            if any(card not in present for card in cards)}
+
+
+def validate_discovery(gpus, table):
+    if not gpus:
+        if table:
+            raise RuntimeError("GPU discovery returned zero cards while gpu-index.json contains configured cards")
+        raise RuntimeError("GPU discovery returned zero cards")
+
+
+def classify_role_cards(roles, pci_present, resolved):
+    """Separate confirmed PCI absence from cards present but unresolved by llama.cpp."""
+    absent, unresolved = {}, {}
+    for role, cards in roles.items():
+        if role.startswith("_"):
+            continue
+        missing = [card for card in cards if card not in pci_present]
+        unmatched = [card for card in cards if card in pci_present and card not in resolved]
+        if missing:
+            absent[role] = missing
+        if unmatched:
+            unresolved[role] = unmatched
+    return absent, unresolved
+
+
+def device_for(pci, vendor, name, devices, taken):
+    """The llama.cpp device for a card, matched only by its PCI address."""
+    if vendor == "nvidia":
+        for i, address in enumerate(cuda_pci()):
+            if address == pci and f"CUDA{i}" in devices:
+                return f"CUDA{i}"
+    else:
+        for i, (address, vk_name) in enumerate(vulkan_pci()):
+            device = f"Vulkan{i}"
+            if address == pci and device in devices and same_name(devices[device], vk_name):
+                return device
+    return None
+
+
+def speech_device_maps(gpus, table, cuda_devices=None, vulkan_devices=None):
+    """Return speech's stable-id to driver-index maps, joined by PCI address."""
+    indexes = {}
+    for gpu in gpus:
+        pci, _, _ = gpu[:3]
+        uuid = gpu[3] if len(gpu) > 3 else ""
+        index = table.get(uuid_key(uuid), table.get(pci))
+        if index is not None:
+            indexes[normalize_pci(pci)] = f"gpu{index}"
+    cuda_devices = cuda_pci() if cuda_devices is None else cuda_devices
+    vulkan_devices = vulkan_pci() if vulkan_devices is None else vulkan_devices
+    cuda = [f"{indexes[normalize_pci(pci)]}={index}" for index, pci in enumerate(cuda_devices)
+            if normalize_pci(pci) in indexes]
+    vulkan = [f"{indexes[normalize_pci(pci)]}={index}" for index, (pci, _) in enumerate(vulkan_devices)
+              if pci and normalize_pci(pci) in indexes]
+    return ",".join(cuda), ",".join(vulkan)
+
+
+def speech_device_dropin(gpus, table, cuda_devices=None, vulkan_devices=None):
+    cuda, vulkan = speech_device_maps(gpus, table, cuda_devices, vulkan_devices)
+    # the CUDA map is in PCI bus order (cuda_pci); without this the speech
+    # process numbers cards fastest first and gpu4=2 picks another card
+    return ("[Service]\n"
+            "Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID\n"
+            f"Environment=VG_CUDA_DEVICES={cuda}\n"
+            f"Environment=VG_VULKAN_DEVICES={vulkan}\n")
+
+
+def speech_runtime_targets(agent, gpus, table, existing=None):
+    """One truthful speech runtime observation target per usable physical card.
+
+    A card that already has a speech target keeps its id (existing maps
+    accelerator_id -> target_id). New ids never start with the node id: the
+    controller drops runtime targets named "<node>-..." (ReconcileNodeTargets),
+    and "<node>-speech-gpuN" duplicates beside the worker's "worker181-speech-*"
+    crash-looped its agent, taking every LLM route offline (2026-11-22)."""
+    node_id = str(agent.get("node_id") or agent.get("node_name") or "node")
+    existing = existing or {}
+
+    def usable(prefix):
+        return bool(prefix) and prefix != node_id and not prefix.startswith(node_id + "-")
+
+    candidates = [tid.rsplit("-speech-gpu", 1)[0] for tid in existing.values() if "-speech-gpu" in tid]
+    candidates += [str(agent.get("node_name") or ""), node_id[:-len("-node")] if node_id.endswith("-node") else ""]
+    prefix = next((c for c in candidates if usable(c)), "lb-" + node_id)
+    targets = []
+    for pci, _, _, uuid in gpus:
+        index = table.get(uuid_key(uuid), table.get(pci))
+        if index is None:
+            continue
+        accelerator = f"{node_id}-gpu{index}"
+        targets.append({"target_id": existing.get(accelerator) or f"{prefix}-speech-gpu{index}",
+                        "unit": "vram-governor-speech.service",
+                        "accelerator_id": accelerator})
+    return targets
+
+
+def update_speech_runtime_targets(agent_text, agent, gpus, table):
+    """Replace only speech entries in runtime_targets; retain unrelated runtimes."""
+    lines = agent_text.splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines) if line.startswith("runtime_targets:")), None)
+    if start is None:
+        return agent_text, False
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].strip() and not lines[i].startswith((" ", "\t", "#"))), len(lines))
+    starts = [i for i in range(start + 1, end) if re.match(r"^\s+-\s", lines[i])]
+    chunks = []
+    for position, chunk_start in enumerate(starts):
+        chunk_end = starts[position + 1] if position + 1 < len(starts) else end
+        chunks.append("".join(lines[chunk_start:chunk_end]))
+    retained = []
+    existing = {}
+    for chunk in chunks:
+        # block style ("unit: ..." on its own line) and flow style
+        # ("- {target_id: ..., unit: ...}") both name the speech unit
+        if re.search(r"unit:\s*[\"']?vram-governor-speech\.service", chunk):
+            target = re.search(r"target_id:\s*[\"']?([^,}\s\"']+)", chunk)
+            card = re.search(r"accelerator_id:\s*[\"']?([^,}\s\"']+)", chunk)
+            if target and card and card.group(1) not in existing:
+                existing[card.group(1)] = target.group(1)
+        else:
+            retained.append(chunk)
+    desired = speech_runtime_targets(agent, gpus, table, existing)
+    indent = "  "
+    rendered = []
+    for target in desired:
+        rendered.append(f"{indent}- target_id: {target['target_id']}\n"
+                        f"{indent}  unit: {target['unit']}\n"
+                        f"{indent}  accelerator_id: {target['accelerator_id']}\n")
+    replacement = retained + rendered
+    updated = lines[:start + 1] + replacement + lines[end:]
+    text = "".join(updated)
+    return text, text != agent_text
+
+
+def comfy_device_dropin(agent, available_gpus, table):
+    """Bind ComfyUI to its stable card; 2026-10-28 showed shared visibility was unsafe."""
+    comfy = agent.get("comfyui") or {}
+    index = comfy.get("accelerator_index")
+    if index is None:
+        return None, None  # no ComfyUI on this node
+    for pci, vendor, _, uuid in available_gpus:
+        stable_index = table.get(uuid_key(uuid), table.get(pci))
+        if stable_index == index:
+            if vendor != "nvidia" or not uuid:
+                return None, f"ComfyUI card gpu{index} is not a CUDA device; leaving its drop-in unchanged"
+            return ("[Service]\n"
+                    f"Environment=CUDA_VISIBLE_DEVICES={uuid_key(uuid)}\n"), None
+    return None, f"ComfyUI card gpu{index} is absent or reserved; leaving its drop-in unchanged"
+
+
+def comfy_queue_empty(url="http://127.0.0.1:8188/queue"):
+    """Unknown Comfy queue state is busy: do not interrupt submitted work."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            queue = json.load(response)
+        return not queue.get("queue_running") and not queue.get("queue_pending")
+    except Exception:
+        return False
+
+
+def update_device_accelerator_indexes(agent_text, devices_to_indexes):
+    """Refresh only the legacy device-name map used by capability placement."""
+    lines = agent_text.splitlines(keepends=True)
+    blocks, _ = agent_blocks([line.rstrip("\n") for line in lines])
+    mapping = "{" + ", ".join(f"{name}: {index}" for name, index in sorted(devices_to_indexes.items())) + "}"
+    changed = False
+    for start, end, _ in reversed(blocks):
+        existing = next((i for i in range(start + 1, end)
+                         if re.match(r"\s+device_accelerator_indexes:", lines[i])), None)
+        if not devices_to_indexes:
+            if existing is not None:
+                del lines[existing]
+                changed = True
+            continue
+        indent = re.match(r"\s*", lines[start]).group(0) + "  "
+        desired = f"{indent}device_accelerator_indexes: {mapping}\n"
+        if existing is not None:
+            if lines[existing] != desired:
+                lines[existing] = desired
+                changed = True
+        else:
+            lines.insert(start + 1, desired)
+            changed = True
+    return "".join(lines), changed
+
+
+def remove_llama_tunnel_dependencies(text):
+    """Keep disabled routers out of the tunnel service's boot dependency graph."""
+    changed = False
+    output = []
+    for line in text.splitlines(keepends=True):
+        match = re.match(r"^(\s*(?:Wants|After)=)(.*?)(\r?\n)?$", line)
+        if not match:
+            output.append(line)
+            continue
+        units = match.group(2).split()
+        retained = [unit for unit in units if not re.match(r"llama-.*\.service$", unit)]
+        if len(retained) != len(units):
+            changed = True
+            if retained:
+                output.append(match.group(1) + " ".join(retained) + (match.group(3) or ""))
+            elif match.group(3):
+                output.append(match.group(1).rstrip() + match.group(3))
+        else:
+            output.append(line)
+    return "".join(output), changed
+
+
+_VK_VISIBLE = []
+
+
+def vulkan_visible_discrete():
+    """GGML_VK_VISIBLE_DEVICES value that hides integrated GPUs, or "".
+
+    Only when the machine has both: llama.cpp otherwise initialises an Intel
+    UHD 630 (48 GiB of shared RAM) beside the real cards, and a vision model's
+    load hard-froze the USB worker (2026-11-13). Indices are vulkaninfo's GPUn
+    numbers, which are the physical-device indices llama.cpp uses."""
+    if _VK_VISIBLE:
+        return _VK_VISIBLE[0]
+    try:
+        out = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, errors="replace", timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    _VK_VISIBLE.append(discrete_vulkan_indices(out))
+    return _VK_VISIBLE[0]
+
+
+def hide_integrated_vulkan():
+    """Discovery must number Vulkan devices exactly like the routers, which run
+    with integrated GPUs hidden."""
+    visible = vulkan_visible_discrete()
+    if visible and "GGML_VK_VISIBLE_DEVICES" not in os.environ:
+        os.environ["GGML_VK_VISIBLE_DEVICES"] = visible
+
+
+def discrete_vulkan_indices(summary):
+    kinds, index = {}, None
+    for line in summary.splitlines():
+        match = re.match(r"^GPU(\d+):", line)
+        if match:
+            index = int(match.group(1))
+            continue
+        match = re.match(r"\s+deviceType\s*=\s*(\S+)", line)
+        if match and index is not None:
+            kinds[index] = match.group(1)
+    discrete = [i for i, kind in sorted(kinds.items()) if kind.endswith("DISCRETE_GPU")]
+    integrated = any(kind.endswith("INTEGRATED_GPU") for kind in kinds.values())
+    return ",".join(str(i) for i in discrete) if discrete and integrated else ""
+
+
+def router_device_environment(devices, vk_visible=None):
+    vulkan_only = all(device.startswith("Vulkan") for device in devices)
+    vk_visible = vulkan_visible_discrete() if vk_visible is None else vk_visible
+    parts = (["CUDA_VISIBLE_DEVICES="] if vulkan_only else []) + ([f"GGML_VK_VISIBLE_DEVICES={vk_visible}"] if vk_visible else [])
+    env = ("/usr/bin/env " + " ".join(parts) + " ") if parts else ""
+    cuda_cache_env = ("Environment=CUDA_CACHE_MAXSIZE=4294967296\n"
+                      "Environment=CUDA_CACHE_PATH=/var/cache/cuda-jit") if any(
+                          device.startswith("CUDA") for device in devices) else ""
+    return env, cuda_cache_env
+
+
+def ensure_journal_units(agent_text, port_units):
+    """Name the systemd unit of each owned router entry: the agent skips
+    discovery for a stopped unit only when it knows the unit (entries made
+    before 2026-11-05 had none and logged "discovery failed" every pass)."""
+    lines = agent_text.splitlines(keepends=True)
+    blocks, _ = agent_blocks([line.rstrip("\n") for line in lines])
+    changed = False
+    for start, end, _ in reversed(blocks):
+        body = "".join(lines[start:end])
+        if re.search(r"^\s+journal_unit:", body, re.M):
+            continue
+        port = re.search(r"^\s+endpoint:\s*http://127\.0\.0\.1:(\d+)", body, re.M)
+        unit = port and port_units.get(port.group(1))
+        if not unit:
+            continue
+        indent = re.match(r"\s*", lines[start]).group(0) + "  "
+        lines.insert(start + 1, f"{indent}journal_unit: {unit}\n")
+        changed = True
+    return "".join(lines), changed
+
+
+def update_agent_gpu_bindings(agent_text, agent, present_ids):
+    """Move legacy single-card Comfy/speech process bindings onto a present stable ID."""
+    if not present_ids:
+        return agent_text, False
+    present_indexes = sorted(int(card[3:]) for card in present_ids)
+    preferred = present_indexes[0]
+    changed = False
+    comfy = agent.get("comfyui") or {}
+    current_comfy = comfy.get("accelerator_index")
+    if current_comfy not in present_indexes:
+        pattern = r"(?m)^(comfyui:\s*\n(?:(?:[ \t]+|#).*(?:\n|$))*)"
+        match = re.search(pattern, agent_text)
+        if match:
+            block = match.group(1)
+            new_block, count = re.subn(r"(?m)^([ \t]+accelerator_index:[ \t]*)\d+[ \t]*$", rf"\g<1>{preferred}", block, count=1)
+            if count:
+                agent_text = agent_text[:match.start(1)] + new_block + agent_text[match.end(1):]
+                changed = True
+
+    lines = agent_text.splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines) if line.startswith("runtime_targets:")), None)
+    if start is None:
+        return agent_text, changed
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip() and not lines[i].startswith((" ", "\t", "#"))), len(lines))
+    starts = [i for i in range(start + 1, end) if re.match(r"\s+-\s", lines[i])]
+    if not starts:
+        return agent_text, changed
+    chunks = []
+    cursor = start + 1
+    for block_start in starts:
+        chunks.append("".join(lines[cursor:block_start]))
+        next_start = next((candidate for candidate in starts if candidate > block_start), end)
+        chunk = "".join(lines[block_start:next_start])
+        target = re.search(r"target_id:\s*[\"']?([^,}\s\"']+)", chunk)
+        # Speech routes too: a per-card route on a present card keeps its card; one
+        # bound to a card that is gone (or the legacy unsuffixed route) moves.
+        if target and any(name in target.group(1).lower() for name in ("speech", "comfy", "video-managed")):
+            target_card = re.search(r"-gpu(\d+)$", target.group(1))
+            current = re.search(r"accelerator_id:\s*[\"']?([^,}\s\"']+)", chunk)
+            current_id = current.group(1).strip("\"'") if current else ""
+            desired = f"{agent.get('node_id', '')}-gpu{preferred}"
+            suffix = current_id.rsplit("-gpu", 1)[-1] if "-gpu" in current_id else ""
+            # A per-card target keeps its stable identity while absent. Generic
+            # legacy routes follow the currently selected present card.
+            if not (target_card and int(target_card.group(1)) not in present_indexes) and (not suffix.isdigit() or int(suffix) not in present_indexes):
+                if current:
+                    chunk = chunk[:current.start(1)] + desired + chunk[current.end(1):]
+                elif chunk.rstrip().endswith("}"):
+                    chunk = chunk.rstrip()[:-1] + f", accelerator_id: {desired}}}" + ("\n" if chunk.endswith("\n") else "")
+                else:
+                    indent = re.match(r"\s*", lines[block_start]).group(0) + "  "
+                    chunk = chunk + f"{indent}accelerator_id: {desired}\n"
+                changed = True
+        chunks.append(chunk)
+        cursor = next_start
+    chunks.append("".join(lines[cursor:end]))
+    lines[start + 1:end] = chunks
+    return "".join(lines), changed
+
+
+def sync_speech_runtime_state(raw, node_id, present_ids):
+    """Disable persisted speech routes for absent stable IDs without removing them."""
+    state = json.loads(raw)
+    targets = state.get("targets", [])
+    changed = False
+    for target in targets:
+        if target.get("adapter") != "speech":
+            continue
+        identity = f"{node_id}-gpu{target.get('accelerator_index', -1)}"
+        if target.get("accelerator_id") != identity:
+            target["accelerator_id"] = identity
+            changed = True
+        stable_id = identity[len(node_id) + 1:] if identity.startswith(node_id + "-") else identity
+        disabled = stable_id not in present_ids
+        if target.get("disabled", False) != disabled:
+            target["disabled"] = disabled
+            changed = True
+    return json.dumps(state, indent=2) + "\n", changed
+
+
+def units_by_role():
+    """{role: (unit name, port, created here)} of the router units present."""
+    found = {}
+    for entry in sorted(os.listdir(UNIT_DIR)):
+        if not (entry.startswith("llama-") and entry.endswith(".service")):
+            continue
+        try:
+            own = open(os.path.join(UNIT_DIR, entry)).read()
+        except OSError:
+            continue
+        # drop-ins count: the hand-made llama-server gets its role from one
+        text = own
+        dropins = os.path.join(UNIT_DIR, entry + ".d")
+        if os.path.isdir(dropins):
+            for conf in sorted(os.listdir(dropins)):
+                if conf.endswith(".conf"):
+                    try:
+                        text += "\n" + open(os.path.join(dropins, conf)).read()
+                    except OSError:
+                        pass
+        roles = re.findall(r"^Environment=VG_LLAMA_ROLE=(\S+)", text, re.M)
+        ports = re.findall(r"--port (\d+)", text)
+        if roles and ports:
+            found[roles[-1]] = (entry, int(ports[-1]), MARK in own)
+    return found
+
+
+def route_slot_limit(card_count, route_count):
+    """Keep one stable port per route as the node grows beyond legacy range."""
+    return max(BASE_SLOTS, card_count + route_count + 1)
+
+
+def public_port(agent, slot):
+    """LB-side port of a route: inside the node's joined tunnel range when it
+    has one (a node joined after 2026-11 may only listen there; the USB
+    worker's 9470 was refused), else CMP's legacy 9470+n."""
+    tunnel = (agent or {}).get("runtime_tunnel") or {}
+    start, end = tunnel.get("port_range_start"), tunnel.get("port_range_end")
+    if isinstance(start, int):
+        port = start + slot
+        return port if not isinstance(end, int) or port <= end else None
+    return 9470 + slot
+
+
+def foreign_tunnel_ports(unit_dir=None):
+    """LB-side ports forwarded by tunnel units other than the runtime tunnel."""
+    unit_dir = unit_dir or UNIT_DIR
+    ports = set()
+    try:
+        names = os.listdir(unit_dir)
+    except OSError:
+        return ports
+    for name in names:
+        path = os.path.join(unit_dir, name)
+        if not name.endswith(".service") or path == TUNNEL:
+            continue
+        try:
+            text = open(path, encoding="utf-8").read()
+        except OSError:
+            continue
+        if "ssh" in text:
+            ports.update(int(p) for p in re.findall(r"-R\s+127\.0\.0\.1:(\d+):", text))
+    return ports
+
+
+def hold_port_slot(role, slot, marker):
+    """Keep `slot` out of use under `marker` and drop `role`'s claim on it."""
+    try:
+        table = json.load(open(PORTS))
+    except (OSError, ValueError):
+        table = {}
+    if table.get(role) == slot:
+        del table[role]
+    table[marker] = slot
+    write(PORTS, json.dumps(table, indent=2) + "\n")
+
+
+def port_slot(role, units, card_count=0, route_count=0):
+    """A stable slot n for a new route (port 8200+n, public 9470+n)."""
+    try:
+        table = json.load(open(PORTS))
+    except (OSError, ValueError):
+        table = {}
+    # routes made before the table keep their ports
+    for r, (_, port, _) in units.items():
+        if port >= 8200:
+            table.setdefault(r, port - 8200)
+    if role not in table:
+        used = set(table.values()) | {port - 8200 for _, port, _ in units.values()}
+        # A second node behind the same LB tunnel user needs disjoint public
+        # ports: VG_ROUTE_SLOT_BASE shifts where new routes start (default 0).
+        base = int(os.environ.get("VG_ROUTE_SLOT_BASE", "0") or 0)
+        mine = [n - base for n in used if n >= base]
+        limit = max(route_slot_limit(card_count, route_count), max(mine, default=-1) + route_count + 1)
+        free = [n for n in range(base, base + limit) if n not in used]
+        if not free:
+            return None
+        table[role] = free[0]
+        write(PORTS, json.dumps(table, indent=2) + "\n")
+    return table[role]
+
+
+def agent_blocks(lines):
+    """[(start, end, endpoint port)] of the llamacpp server entries."""
+    start = next((i for i, l in enumerate(lines) if l.startswith("llamacpp:")), None)
+    if start is None:
+        return [], len(lines)
+    end = next((i for i in range(start + 1, len(lines)) if lines[i] and not lines[i].startswith((" ", "-", "#"))), len(lines))
+    blocks, current = [], None
+    for i in range(start + 1, end):
+        if re.match(r"^(?: {2}| {4})- id:", lines[i]):
+            if current is not None:
+                blocks.append(current)
+            current = [i, i + 1, None]
+        elif current is not None:
+            current[1] = i + 1
+            match = re.match(r"\s+endpoint: http://127\.0\.0\.1:(\d+)", lines[i])
+            if match:
+                current[2] = int(match.group(1))
+    if current is not None:
+        blocks.append(current)
+    return blocks, end
+
+
+def main():
+    recheck = "--recheck" in sys.argv
+    try:
+        reservations = reserved_entries()
+        table = read_index()
+        gpus = physical_gpus()
+        validate_discovery(gpus, table)
+        if recheck and any(pci not in table and (vendor != "nvidia" or uuid_key(uuid) not in table) for pci, vendor, _, uuid in gpus):
+            raise RuntimeError("recheck found a PCI address missing from gpu-index.json")
+    except Exception as error:
+        log(f"ERROR: discovery incomplete ({error}); leaving routes and role state unchanged")
+        return 1
+    table = stable_indexes(gpus)
+    available_gpus = [gpu for gpu in gpus if not is_reserved(gpu, table, reservations)]
+    # llama.cpp routes only on cards not listed as no-LLM; their roles then look
+    # absent and their routes are disabled (kept, not deleted), across reboots.
+    no_llm = reserved_entries(NO_LLM)
+    llama_gpus = [gpu for gpu in available_gpus if not is_reserved(gpu, table, no_llm)]
+    index_of = {f"gpu{table.get(uuid_key(uuid), table.get(pci))}": table.get(uuid_key(uuid), table.get(pci)) for pci, vendor, _, uuid in llama_gpus}
+    devices = llama_devices()
+    try:
+        roles = json.load(open(ROLES))
+    except (OSError, ValueError):
+        roles = {}
+    old_absent = roles.get("_absent_cards", {})
+    # Role definitions contain stable gpuN identities. Convert old device-name
+    # entries once, only when a device maps to exactly one physical card.
+    gpu_to_device, legacy_device_to_gpu = {}, {}
+    for pci, vendor, name, uuid in sorted(llama_gpus, key=lambda g: table.get(uuid_key(g[3]), table.get(g[0], 1 << 30))):
+        identity = f"gpu{table.get(uuid_key(uuid), table.get(pci))}"
+        device = device_for(pci, vendor, name, devices, set())
+        if device:
+            gpu_to_device[identity] = device
+            legacy_device_to_gpu.setdefault(device, []).append(identity)
+    changed_roles, new_cards = False, []
+    roles, migrated_roles = migrate_role_cards(roles, legacy_device_to_gpu)
+    changed_roles |= migrated_roles
+    for role, cards in roles.items():
+        for card in cards:
+            if card not in index_of:
+                log(f"{role}: cannot resolve card {card!r}; keeping role absent")
+    for pci, vendor, name, uuid in sorted(available_gpus, key=lambda g: table.get(uuid_key(g[3]), table.get(g[0], 1 << 30))):
+        identity = f"gpu{table.get(uuid_key(uuid), table.get(pci))}"
+        role = identity
+        if role in roles or recheck:
+            continue
+        roles[role], changed_roles = [identity], True
+        new_cards.append(f"{identity} {name} ({gpu_to_device.get(identity, 'unmatched')})")
+        log(f"{name} at {pci} -> {role} ({gpu_to_device.get(identity, 'no llama.cpp device')})")
+
+    import yaml
+    agent_text = open(AGENT).read()
+    agent = yaml.safe_load(agent_text)
+    agent_text, speech_targets_changed = update_speech_runtime_targets(agent_text, agent, available_gpus, table)
+    speech_dropin = speech_device_dropin(available_gpus, table)
+    try:
+        with open(SPEECH_DROPIN, encoding="utf-8") as current:
+            restart_speech = current.read() != speech_dropin
+    except OSError:
+        restart_speech = True
+    if restart_speech:
+        if not DRY:
+            os.makedirs(os.path.dirname(SPEECH_DROPIN), exist_ok=True)
+        write(SPEECH_DROPIN, speech_dropin)
+    servers = (agent.get("llamacpp") or {}).get("servers") or []
+    # <node_name>-llm: the first entry's id was only the bare prefix on CMP
+    # ("cmp170-llm"); a fresh node's first entry is "<name>-llm-gpu0", which
+    # named its second route "...-llm-gpu0-gpu1" (USB worker, 2026-11-09)
+    prefix = agent["node_name"] + "-llm" if agent.get("node_name") else (servers[0]["id"] if servers else "node-llm")
+    tunnel_text = open(TUNNEL).read() if os.path.exists(TUNNEL) else ""
+    tunnel_text, tunnel_dependencies_changed = remove_llama_tunnel_dependencies(tunnel_text)
+    agent_text, agent_gpu_bindings_changed = update_agent_gpu_bindings(agent_text, agent, set(index_of))
+    if agent_gpu_bindings_changed:
+        agent = yaml.safe_load(agent_text)
+    restart_agent, restart_tunnel = speech_targets_changed or agent_gpu_bindings_changed, tunnel_dependencies_changed
+    comfy_text, comfy_error = comfy_device_dropin(agent, available_gpus, table)
+    restart_comfy, comfy_dropin_changed = False, False
+    if comfy_error:
+        log("WARNING: " + comfy_error)
+    elif comfy_text is not None:
+        try:
+            with open(COMFY_DROPIN, encoding="utf-8") as current:
+                comfy_changed = current.read() != comfy_text
+        except OSError:
+            comfy_changed = True
+        if comfy_changed:
+            comfy_dropin_changed = True
+            if not DRY:
+                os.makedirs(os.path.dirname(COMFY_DROPIN), exist_ok=True)
+            write(COMFY_DROPIN, comfy_text)
+            if DRY:
+                restart_comfy = True
+                log("--- would restart comfyui.service only when queue_running and queue_pending are empty")
+            elif comfy_queue_empty():
+                restart_comfy = True
+            else:
+                log("ComfyUI queue is non-empty or unavailable; drop-in updated for next start without restarting")
+    command_state_path = agent.get("command_state_path", "")
+    runtime_state_path = command_state_path + ".runtime-targets.json" if os.path.isabs(command_state_path) else ""
+    runtime_state_changed = False
+    if runtime_state_path and os.path.exists(runtime_state_path):
+        try:
+            with open(runtime_state_path, encoding="utf-8") as source:
+                runtime_state_text, runtime_state_changed = sync_speech_runtime_state(source.read(), agent.get("node_id", ""), set(index_of))
+            if runtime_state_changed:
+                write(runtime_state_path, runtime_state_text, 0o600)
+                restart_agent = True
+        except (OSError, ValueError, TypeError) as error:
+            log(f"WARNING: could not synchronize persisted speech targets ({error}); leaving runtime state unchanged")
+    new_units, removed_units = [], []
+    units = units_by_role()
+    agent_ports = {s.get("endpoint", "").rsplit(":", 1)[-1] for s in servers}
+
+    # Keep all role definitions and units when hardware is absent. Only routes
+    # explicitly removed by quickcal may be cleaned up (legacy behavior below).
+    for role, (unit, port, mine) in list(units.items()):
+        if recheck:
+            continue
+        if role in roles or not mine:
+            continue
+        removed_units.append(unit)
+        lines = agent_text.split("\n")
+        blocks, _ = agent_blocks(lines)
+        for start, end, endpoint in reversed(blocks):
+            if endpoint == port:
+                public = next((int(m.group(1)) for l in lines[start:end] for m in [re.match(r"\s+public_endpoint: http://127\.0\.0\.1:(\d+)", l)] if m), None)
+                del lines[start:end]
+                agent_text, restart_agent = "\n".join(lines), True
+                if public:
+                    forward = f" -R 127.0.0.1:{public}:127.0.0.1:{port}"
+                    if forward in tunnel_text:
+                        tunnel_text, restart_tunnel = tunnel_text.replace(forward, ""), True
+        if not DRY:
+            subprocess.run(["systemctl", "disable", "--now", unit], check=False)
+            os.remove(os.path.join(UNIT_DIR, unit))
+        log(f"removed route {role} ({unit})")
+        del units[role]
+
+    pci_present = set(index_of)
+    absent, unresolved_roles = classify_role_cards(roles, pci_present, gpu_to_device)
+    enabled_units, disabled_units = [], []
+    returned_roles = []
+    router_templates_changed = False
+    for role, cards_of_role in sorted(roles.items()):
+        if role in absent:
+            if role in units:
+                unit, _, _ = units[role]
+                was_absent = role in old_absent
+                if not recheck or not was_absent:
+                    disabled_units.append(unit)
+                if not DRY and (not recheck or not was_absent):
+                    subprocess.run(["systemctl", "disable", "--now", unit], check=False)
+            log(f"{role}: absent cards {', '.join(absent[role])}; route disabled")
+            continue
+        unresolved = unresolved_roles.get(role, [])
+        if unresolved:
+            if role in old_absent:
+                absent[role] = old_absent[role]
+            log(f"{role}: unresolved llama.cpp device for present cards {', '.join(unresolved)}; keeping route state")
+            continue
+        devices_of_role = [gpu_to_device[d] for d in cards_of_role]
+        indexes = [index_of[d] for d in cards_of_role]
+        if role in units:
+            unit, port, _ = units[role]
+            public = None
+            if not recheck or role in old_absent:
+                enabled_units.append(unit)
+            if role in old_absent:
+                returned_roles.append(role)
+            if units[role][2]:
+                router_env, cuda_cache_env = router_device_environment(devices_of_role)
+                if cuda_cache_env:
+                    if DRY and not os.path.isdir("/var/cache/cuda-jit"):
+                        log("--- would create /var/cache/cuda-jit")
+                    elif not DRY:
+                        os.makedirs("/var/cache/cuda-jit", exist_ok=True)
+                names = [next((n for p, v, n, u in available_gpus if table.get(uuid_key(u), table.get(p)) == i), f"gpu{i}") for i in indexes]
+                label = (names[0] + " only") if len(names) == 1 else " + ".join(names) + " (models split across cards)"
+                desired_unit = UNIT.format(label=label, role=role, port=port,
+                                            env=router_env,
+                                            cuda_cache_env=cuda_cache_env)
+                try:
+                    with open(os.path.join(UNIT_DIR, unit), encoding="utf-8") as current:
+                        unit_changed = current.read() != desired_unit
+                except OSError:
+                    unit_changed = True
+                if unit_changed:
+                    # Applies at the router's next start, never by restarting it
+                    # here: a new llama-server process makes the GPU filler stop
+                    # the node's miner (2026-11-04: "dont disturb the mining").
+                    write(os.path.join(UNIT_DIR, unit), desired_unit)
+                    router_templates_changed = True
+                    log(f"{unit}: template updated; takes effect at its next start")
+        else:
+            if recheck:
+                continue
+            slot = port_slot(role, units, len(index_of), len(roles))
+            foreign = foreign_tunnel_ports()
+            while slot is not None and public_port(agent, slot) in foreign:
+                # another tunnel on this node already forwards that port: CT200's
+                # instance tunnel held 9478, so the runtime tunnel exited on every
+                # start and CMP was unreachable for two days (2026-11-09)
+                log(f"{role}: public port {public_port(agent, slot)} is forwarded by another tunnel; slot {slot} held")
+                hold_port_slot(role, slot, f"held:{public_port(agent, slot)}")
+                slot = port_slot(role, units, len(index_of), len(roles))
+            if slot is None or public_port(agent, slot) is None:
+                log(f"{role}: no free route port")
+                continue
+            port, public = 8200 + slot, public_port(agent, slot)
+            unit = f"llama-{role}.service"
+            router_env, cuda_cache_env = router_device_environment(devices_of_role)
+            if cuda_cache_env:
+                if DRY:
+                    log("--- would create /var/cache/cuda-jit")
+                else:
+                    os.makedirs("/var/cache/cuda-jit", exist_ok=True)
+            names = [next((n for p, v, n, u in available_gpus if table.get(uuid_key(u), table.get(p)) == i), f"gpu{i}") for i in indexes]
+            label = (names[0] + " only") if len(names) == 1 else " + ".join(names) + " (models split across cards)"
+            write(os.path.join(UNIT_DIR, unit), UNIT.format(label=label, role=role, port=port,
+                                                            env=router_env,
+                                                            cuda_cache_env=cuda_cache_env))
+            units[role] = (unit, port, True)
+            new_units.append(unit)
+        if str(port) not in agent_ports and public is not None:
+            primary = min(indexes)
+            block = [
+                f"  - id: {prefix}-{role}",
+                f"    endpoint: http://127.0.0.1:{port}",
+                f"    public_endpoint: http://127.0.0.1:{public}",
+                f"    accelerator_index: {primary}",
+                f"    journal_unit: {unit}",
+            ]
+            others = [i for i in indexes if i != primary]
+            if others:
+                block += ["    companion_accelerator_indexes:"] + [f"    - {i}" for i in others]
+            block += [
+                "    router_managed: true",
+                "    max_resident_models: 1",
+                "    context_limit: 8192",
+                "    slots: 4",
+                "    runtime_args:",
+                "    - llama.cpp-router",
+                "    - models-max=1",
+                f"    model_pools_file: /etc/vram-governor/llama-model-pools-{role}.json",
+            ]
+            # after the last llamacpp server: before the next top-level key
+            lines = agent_text.split("\n")
+            _, end = agent_blocks(lines)
+            lines[end:end] = block
+            agent_text = "\n".join(lines)
+            yaml.safe_load(agent_text)  # still valid
+            agent_ports.add(str(port))
+            restart_agent = True
+            forward = f"-R 127.0.0.1:{public}:127.0.0.1:{port}"
+            if tunnel_text and forward not in tunnel_text:
+                tunnel_text = re.sub(r"(\S+@\S+)\s*$", forward + r" \1", tunnel_text.rstrip("\n"), count=1, flags=re.M) + "\n"
+                restart_tunnel = True
+    roles["_absent_cards"] = absent
+    devices_to_indexes = {device: index_of[identity] for identity, device in gpu_to_device.items()}
+    agent_text, device_maps_changed = update_device_accelerator_indexes(agent_text, devices_to_indexes)
+    # every route this tool numbered (also roles whose unit is gone, e.g. an
+    # absent card's route); real unit files win over the table
+    try:
+        port_table = json.load(open(PORTS))
+    except (OSError, ValueError):
+        port_table = {}
+    port_units = {str(8200 + slot): f"llama-{role}.service" for role, slot in port_table.items() if isinstance(slot, int)}
+    port_units.update({str(port): unit for unit, port, owned in units.values() if owned})
+    agent_text, journal_units_changed = ensure_journal_units(agent_text, port_units)
+    if journal_units_changed:
+        log("named systemd units for llamacpp entries")
+        device_maps_changed = True
+    if device_maps_changed:
+        log("refreshed llamacpp device_accelerator_indexes from current PCI matched devices")
+        restart_agent = True
+    if (changed_roles and not recheck) or absent != old_absent:
+        if changed_roles and os.path.exists(ROLES) and not DRY and not os.path.exists(ROLES + ".bak"):
+            import shutil
+            shutil.copy2(ROLES, ROLES + ".bak")
+        write(ROLES, json.dumps(roles, indent=2) + "\n")
+    if restart_agent:
+        yaml.safe_load(agent_text)
+        write(AGENT, agent_text, 0o640)
+    if restart_tunnel:
+        write(TUNNEL, tunnel_text)
+    if DRY or not (new_units or removed_units or enabled_units or disabled_units or router_templates_changed or restart_agent or restart_tunnel or restart_speech or comfy_dropin_changed or changed_roles):
+        log("nothing to change" if not DRY else "dry run done")
+        return
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    # --no-block: these units start after this one (the agent is ordered
+    # After it), so waiting for them here deadlocked boot until the 300 s
+    # start timeout killed onboarding (USB worker, 2026-11-09)
+    for unit in new_units:
+        subprocess.run(["systemctl", "enable", "--now", "--no-block", unit], check=False)
+    for unit in enabled_units:
+        subprocess.run(["systemctl", "enable", "--now", "--no-block", unit], check=False)
+    if restart_tunnel:
+        subprocess.run(["systemctl", "restart", "--no-block", "vram-governor-runtime-tunnel"], check=False)
+    if restart_agent:
+        subprocess.run(["systemctl", "restart", "--no-block", "vram-governor-node-agent"], check=False)
+    if restart_speech:
+        subprocess.run(["systemctl", "restart", "--no-block", "vram-governor-speech"], check=False)
+    if restart_comfy:
+        subprocess.run(["systemctl", "restart", "--no-block", "comfyui.service"], check=False)
+    if new_cards or new_units or returned_roles:
+        # Measure new cards, new routes and cards that came back (moved hosts,
+        # were unplugged or blocked) when the routers are idle; known UUIDs
+        # alone are no proof this route was ever calibrated here. quickcal
+        # adds the multi-GPU routes worth keeping.
+        subprocess.run(["systemctl", "start", "--no-block", "vram-llama-autocal.service"], check=False)
+    log("onboarded:", ", ".join(new_cards + [u for u in new_units]) or "routes refreshed",
+        ("; removed: " + ", ".join(removed_units)) if removed_units else "")
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

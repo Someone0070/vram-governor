@@ -3,9 +3,11 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -19,6 +21,78 @@ import (
 	"vram-governor/internal/workloads"
 )
 
+func TestComfyUploadReturnsStockShapeAndResolvesFilename(t *testing.T) {
+	srv, _, cleanup := testServer(t)
+	defer cleanup()
+	upload := func(overwrite bool) map[string]any {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		part, err := form.CreateFormFile("image", "porsche_car_01.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte("image bytes"))
+		if overwrite {
+			_ = form.WriteField("overwrite", "true")
+		}
+		_ = form.Close()
+		req := httptest.NewRequest(http.MethodPost, "/upload/image", &body)
+		req.Header.Set("Content-Type", form.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer alice-token")
+		response := httptest.NewRecorder()
+		srv.handleUploadImage(response, req)
+		if response.Code != http.StatusOK {
+			t.Fatalf("upload status=%d body=%s", response.Code, response.Body.String())
+		}
+		var result map[string]any
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if len(result) != 3 || result["type"] != "input" || result["subfolder"] != "" {
+			t.Fatalf("upload response differs from ComfyUI shape: %v", result)
+		}
+		return result
+	}
+	first := upload(false)
+	second := upload(false)
+	if first["name"] != "porsche_car_01.png" || second["name"] != "porsche_car_01_1.png" {
+		t.Fatalf("filename collision behavior: first=%v second=%v", first, second)
+	}
+	third := upload(true)
+	if third["name"] != "porsche_car_01.png" {
+		t.Fatalf("overwrite did not preserve requested filename: %v", third)
+	}
+	viewRequest := httptest.NewRequest(http.MethodGet, "/view?filename=porsche_car_01.png&type=input", nil)
+	viewRequest.Header.Set("Authorization", "Bearer alice-token")
+	viewResponse := httptest.NewRecorder()
+	srv.handleViewArtifact(viewResponse, viewRequest)
+	if viewResponse.Code != http.StatusOK || viewResponse.Body.String() != "image bytes" {
+		t.Fatalf("uploaded image was not visible via /view: status=%d body=%q", viewResponse.Code, viewResponse.Body.String())
+	}
+	refs, paths, missing := srv.comfyInputArtifacts("alice-owner", []byte(`{"prompt":{"4":{"class_type":"LoadImage","inputs":{"image":"porsche_car_01.png"}}}}`))
+	if len(refs) != 1 || len(missing) != 0 {
+		t.Fatalf("uploaded input did not resolve: refs=%v missing=%v", refs, missing)
+	}
+	if paths[refs[0]] != "porsche_car_01.png" {
+		t.Fatalf("resolved Comfy input path=%q", paths[refs[0]])
+	}
+}
+
+func TestComfyPromptRejectsMissingLoadImageImmediately(t *testing.T) {
+	srv, _, cleanup := testServer(t)
+	defer cleanup()
+	token := "comfy-submit-test"
+	principal := Principal{ID: "comfy-test", Plane: "ui", OwnerID: "alice-owner", Scopes: map[string]struct{}{"comfy:submit": {}}, Adapters: map[string]struct{}{"comfy": {}}}
+	srv.credentials = append(srv.credentials, storedCredential{principal: principal, hash: sha256.Sum256([]byte(token))})
+	req := httptest.NewRequest(http.MethodPost, "/prompt", strings.NewReader(`{"prompt":{"4":{"class_type":"LoadImage","inputs":{"image":"absent.png"}}}}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	srv.handleComfyPrompt(response, req)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "absent.png") {
+		t.Fatalf("missing file did not fail fast: status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
 func comfyHistoryRow(t *testing.T, srv *Server, owner, publicID, status, payload, output, executionID string, runtimeProtocol ...string) {
 	t.Helper()
 	plan := &domain.ExecutionPlan{TargetID: "target-a"}
@@ -27,8 +101,8 @@ func comfyHistoryRow(t *testing.T, srv *Server, owner, publicID, status, payload
 	}
 	row, _, err := srv.workloadStore.CreateWorkload(context.Background(), &domain.Workload{
 		Request: domain.WorkloadRequest{ID: "work-" + publicID, OwnerID: owner, Plane: domain.PlaneComfy, Adapter: "comfy", ItemID: publicID, Payload: []byte(payload)},
-		Status: domain.WorkloadStatus(status), InlineOutput: []byte(output),
-		Plan: plan,
+		Status:  domain.WorkloadStatus(status), InlineOutput: []byte(output),
+		Plan:      plan,
 		Execution: &domain.ExecutionHandle{ExternalID: executionID},
 	})
 	if err != nil {
@@ -268,7 +342,7 @@ func TestComfyHistoryAuthorizationAndOwners(t *testing.T) {
 
 type comfyHistoryListFailure struct{ store.WorkloadStore }
 
-func (s comfyHistoryListFailure) ListWorkloads(context.Context) ([]*domain.Workload, error) {
+func (s comfyHistoryListFailure) QueryWorkloadSummaries(context.Context, store.WorkloadSummaryFilter) ([]*domain.Workload, error) {
 	return nil, context.DeadlineExceeded
 }
 
@@ -337,7 +411,7 @@ func TestComfyHistoryInvalidAndStoreFailures(t *testing.T) {
 	} {
 		row, _, err := srv.workloadStore.CreateWorkload(context.Background(), &domain.Workload{
 			Request: domain.WorkloadRequest{ID: "identity-" + invalidIdentity.publicID, OwnerID: "owner", Plane: invalidIdentity.plane, Adapter: invalidIdentity.adapter, ItemID: invalidIdentity.itemID, Payload: []byte(`{"prompt":{"1":{"class_type":"SaveImage"}}}`)},
-			Status: domain.WorkloadSucceeded, Plan: &domain.ExecutionPlan{TargetID: "target-a"}, InlineOutput: []byte(comfyHistoryRecord("backend-identity", "artifact-identity")),
+			Status:  domain.WorkloadSucceeded, Plan: &domain.ExecutionPlan{TargetID: "target-a"}, InlineOutput: []byte(comfyHistoryRecord("backend-identity", "artifact-identity")),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -355,7 +429,7 @@ func TestComfyHistoryInvalidAndStoreFailures(t *testing.T) {
 	comfyHistoryRow(t, srv, "owner", "mapping-corruption", "succeeded", `{"prompt":{"1":{"class_type":"SaveImage"}}}`, comfyHistoryRecord("backend-mapping", "artifact-mapping"), "backend-mapping")
 	if _, _, err := backingStore.CreateWorkload(context.Background(), &domain.Workload{
 		Request: domain.WorkloadRequest{ID: "mapping-sibling-workload", OwnerID: "owner", Plane: domain.PlaneComfy, Adapter: "comfy", ItemID: "mapping-sibling"},
-		Status: domain.WorkloadWaiting, Plan: &domain.ExecutionPlan{TargetID: "target-a"},
+		Status:  domain.WorkloadWaiting, Plan: &domain.ExecutionPlan{TargetID: "target-a"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +492,7 @@ func TestComfyHistoryInvalidAndStoreFailures(t *testing.T) {
 		publicID := "bounded-row-" + strconv.Itoa(index)
 		_, _, err := boundedServer.workloadStore.CreateWorkload(context.Background(), &domain.Workload{
 			Request: domain.WorkloadRequest{ID: "bounded-work-" + strconv.Itoa(index), OwnerID: "owner", Plane: domain.PlaneComfy, Adapter: "comfy", ItemID: publicID},
-			Status: domain.WorkloadWaiting,
+			Status:  domain.WorkloadWaiting,
 		})
 		if err != nil {
 			t.Fatal(err)

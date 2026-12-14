@@ -1,7 +1,6 @@
 // Package store defines the controller's persistence interfaces. MemoryStore
 // supports deterministic development; PostgresWorkloadStore implements the
-// aggregate production store defined by the ordered migrations/0001 through
-// 0022 (ending at 0022_llm_displacement.sql).
+// aggregate production store defined by the ordered migrations in migrations/.
 package store
 
 import (
@@ -20,6 +19,7 @@ import (
 )
 
 var ErrNotFound = errors.New("store: not found")
+var ErrNodeTunnelRangeExhausted = errors.New("store: node runtime tunnel port range exhausted")
 
 var ErrLLMCheckpointConflict = errors.New("store: llm checkpoint operation conflict")
 
@@ -733,6 +733,11 @@ type WorkloadStore interface {
 	CompareAndSwapWorkload(ctx context.Context, w *domain.Workload, expectedRevision uint64, expectedStatus domain.WorkloadStatus, expectedCancellationOwner string) (*domain.Workload, error)
 	GetWorkload(ctx context.Context, id string) (*domain.Workload, error)
 	ListWorkloads(ctx context.Context) ([]*domain.Workload, error)
+	QueryWorkloadSummaries(ctx context.Context, filter WorkloadSummaryFilter) ([]*domain.Workload, error)
+	ListControllerWorkloads(ctx context.Context) ([]*domain.Workload, error)
+	ListBudgetIntentWorkloads(ctx context.Context) ([]*domain.Workload, error)
+	ListRecentWorkloads(ctx context.Context, since time.Time) ([]*domain.Workload, error)
+	ListWorkloadHistory(ctx context.Context, filter WorkloadHistoryFilter) ([]*domain.Workload, error)
 
 	AcquireAcceleratorLease(ctx context.Context, acceleratorID, workloadID string, ttl time.Duration) (*domain.AcceleratorLease, bool, error)
 	RenewAcceleratorLease(ctx context.Context, acceleratorID, workloadID string, fencingToken int64, ttl time.Duration) error
@@ -762,7 +767,12 @@ type WorkloadStore interface {
 	GetResidencyTransitionByIdempotency(ctx context.Context, idempotencyKey string) (*domain.ResidencyTransition, error)
 	MaxResidencyFencingToken(ctx context.Context, targetID, model string) (int64, error)
 	ListActiveResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error)
+	// Admin/planner history is bounded by ControllerHistoryLimit; recovery has
+	// its own exhaustive unsettled-row query and never uses an unlimited page.
 	ListResidencyTransitions(ctx context.Context, limit int) ([]*domain.ResidencyTransition, error)
+	ListRecoverableResidencyTransitions(ctx context.Context, targetID string) ([]*domain.ResidencyTransition, error)
+	ListTargetResidencyTransitions(ctx context.Context, targetID, model string) ([]*domain.ResidencyTransition, error)
+	ResidencyTargetGenerations(ctx context.Context, targetID, fingerprint string) (uint64, uint64, error)
 
 	// Model capacity is separate from residency state: a model may be cold
 	// while its last measured footprint remains authoritative for admission.
@@ -792,10 +802,15 @@ type WorkloadStore interface {
 	// the uncertainty bit.
 	PromoteNodeCommandUncertain(ctx context.Context, id, nodeID string, result json.RawMessage, commandError string) (*domain.NodeCommand, error)
 	GetNodeCommand(ctx context.Context, id string) (*domain.NodeCommand, error)
+	GetNodeCommandByIdempotency(ctx context.Context, nodeID, key string) (*domain.NodeCommand, error)
 	ListNodeCommands(ctx context.Context, nodeID string, limit int) ([]*domain.NodeCommand, error)
-	// ListNodeCommandRecovery is exhaustive for one node (and optional parent
-	// mutation), so recovery correctness never depends on the newest N rows.
+	// Recovery reads only unsettled commands and children reconciling them.
+	// An explicit parent reads its linked children for authoritative settlement.
 	ListNodeCommandRecovery(ctx context.Context, nodeID, reconcilesCommandID string) ([]*domain.NodeCommand, error)
+	ListNodeCommandDurationSamples(ctx context.Context, nodeID, command string) ([]*domain.NodeCommand, error)
+	// Profile admission reads unsettled switches plus latest successful proof
+	// per route, retaining equal-time ambiguity rather than choosing arbitrarily.
+	ListRuntimeProfileCommandHistory(ctx context.Context, nodeID string) ([]*domain.NodeCommand, error)
 
 	ReserveBudget(ctx context.Context, principalID, workloadID string, amountCents, limitCents int64) (*domain.BudgetReservation, bool, error)
 	ReserveBudgetClaim(ctx context.Context, principalID, workloadID string, amountCents, limitCents int64, attemptToken string) (*domain.BudgetReservation, bool, bool, error)
@@ -857,6 +872,46 @@ type NodeEnrollmentStore interface {
 	RevokeNodeEnrollment(ctx context.Context, nodeID string) error
 }
 
+type NodeJoinCode struct {
+	Hash, CertSHA256  string
+	CodePrefix        string
+	UsedNodeID        string
+	CreatedAt         time.Time
+	ExpiresAt         time.Time
+	UsedAt, RevokedAt *time.Time
+	Failures          int
+}
+
+type NodeJoinCodeStore interface {
+	CreateNodeJoinCode(context.Context, *NodeJoinCode) error
+	ListNodeJoinCodes(context.Context) ([]NodeJoinCode, error)
+	RevokeNodeJoinCode(context.Context, string, time.Time) error
+	ConsumeNodeJoinCode(context.Context, string, string, time.Time) (*NodeJoinCode, error)
+	RecordNodeJoinFailure(context.Context, string, int, time.Time, time.Time) (int, error)
+	NodeJoinLocked(context.Context, string, time.Time) (bool, error)
+	AllocateNodeRuntimeTunnelRange(context.Context, string) (NodeRuntimeTunnelRange, error)
+}
+
+type NodeRuntimeTunnelRange struct {
+	Start int `json:"start"`
+	End   int `json:"end"`
+}
+
+type NodeSetupPlan struct {
+	NodeID         string
+	IdempotencyKey string
+	RequestDigest  string
+	Issuer         string
+	Body           json.RawMessage
+	CreatedAt      time.Time
+}
+
+type NodeSetupPlanStore interface {
+	CreateNodeSetupPlan(context.Context, *NodeSetupPlan) (*NodeSetupPlan, bool, error)
+	GetLatestNodeSetupPlan(context.Context, string) (*NodeSetupPlan, error)
+	ListNodeSetupPlans(context.Context, string, int) ([]*NodeSetupPlan, error)
+}
+
 // CreatorStudioStore persists immutable logical profiles and advisory working
 // sets. RuntimeProfile insertion must reject a changed digest for an existing
 // profile_id + version instead of silently redefining calibration identity.
@@ -872,6 +927,8 @@ type CreatorStudioStore interface {
 // Both development and PostgreSQL stores implement this aggregate surface so
 // controller wiring never mixes durable and ephemeral authority.
 type Store interface {
+	ClientPauseStore
+	CloudProviderStore
 	NodeStore
 	EngineStore
 	ProfileStore
@@ -880,5 +937,13 @@ type Store interface {
 	IncidentStore
 	BrowserSessionStore
 	NodeEnrollmentStore
+	NodeJoinCodeStore
+	NodeSetupPlanStore
 	CreatorStudioStore
+}
+
+// WorkloadHistoryFilter selects only the durable history needed by one
+// admission decision. Active demand belongs to the per-pass workload snapshot.
+type WorkloadHistoryFilter struct {
+	OwnerID, Adapter, WorkloadType, PlacementKey, AffinityKey string
 }

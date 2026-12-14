@@ -39,15 +39,24 @@ func (e *BackendError) Error() string {
 func (e *BackendError) Unwrap() error { return e.Cause }
 
 type Requirements struct {
-	Model                     string   `json:"model,omitempty"`
-	RequiredModels            []string `json:"required_models,omitempty"`
-	CustomNodes               []string `json:"custom_nodes,omitempty"`
-	EstimatedVRAMMB           int64    `json:"estimated_vram_mb,omitempty"`
-	ContextTokens             int      `json:"context_tokens,omitempty"`
-	RuntimeProtocol           string   `json:"runtime_protocol,omitempty"`
-	AcceleratorRequired       bool     `json:"accelerator_required"`
-	WarmModelBytesRequired    bool     `json:"warm_model_bytes_required,omitempty"`
-	SessionCheckpointRequired bool     `json:"session_checkpoint_required,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	RequiredModels  []string `json:"required_models,omitempty"`
+	CustomNodes     []string `json:"custom_nodes,omitempty"`
+	EstimatedVRAMMB int64    `json:"estimated_vram_mb,omitempty"`
+	ContextTokens   int      `json:"context_tokens,omitempty"`
+	// OutputTokens is the part of ContextTokens reserved for the answer
+	// (max_tokens); the rest is the prompt.
+	OutputTokens              int    `json:"output_tokens,omitempty"`
+	RuntimeProtocol           string `json:"runtime_protocol,omitempty"`
+	AcceleratorRequired       bool   `json:"accelerator_required"`
+	WarmModelBytesRequired    bool   `json:"warm_model_bytes_required,omitempty"`
+	SessionCheckpointRequired bool   `json:"session_checkpoint_required,omitempty"`
+	// ImageInput is set when the request carries image content; such work
+	// never goes to a runtime that serves the model text-only.
+	ImageInput bool `json:"image_input,omitempty"`
+	// ImageCount is how many images the prompt carries; their token cost is
+	// learned per model from finished jobs (ContextTokens holds the prior).
+	ImageCount int `json:"image_count,omitempty"`
 }
 
 // RequestVRAMIncrementObservation is an identity-bound, runtime-authoritative
@@ -79,6 +88,10 @@ type RequestVRAMIncrementObserver interface {
 }
 
 type Target struct {
+	CloudUpdatedAt               time.Time                                   `json:"-" yaml:"-"`
+	CloudProviderID              string                                      `json:"cloud_provider_id,omitempty" yaml:"-"`
+	CloudModels                  map[string]domain.CloudModel                `json:"cloud_models,omitempty" yaml:"-"`
+	CapabilityError              string                                      `json:"capability_error,omitempty" yaml:"-"`
 	ID                           string                                      `json:"id" yaml:"id"`
 	NodeID                       string                                      `json:"node_id,omitempty" yaml:"node_id,omitempty"`
 	Adapter                      string                                      `json:"adapter" yaml:"adapter"`
@@ -89,6 +102,7 @@ type Target struct {
 	Profiles                     []domain.RuntimeProfile                     `json:"profiles,omitempty" yaml:"profiles"`
 	ResidentModels               []string                                    `json:"resident_models,omitempty" yaml:"resident_models"`
 	CustomNodes                  []string                                    `json:"custom_nodes,omitempty" yaml:"custom_nodes"`
+	ComfyInventoryPolicy         string                                      `json:"comfy_inventory_policy,omitempty" yaml:"comfy_inventory_policy,omitempty"`
 	ContextLimit                 int                                         `json:"context_limit,omitempty" yaml:"context_limit"`
 	Slots                        int                                         `json:"slots" yaml:"slots"`
 	Active                       int                                         `json:"active" yaml:"-"`
@@ -136,6 +150,7 @@ type Target struct {
 	SupportsRuntimeProfileSwitch bool                                        `json:"supports_runtime_profile_switch" yaml:"supports_runtime_profile_switch"`
 	Provider                     string                                      `json:"provider,omitempty" yaml:"provider"`
 	Quarantined                  bool                                        `json:"quarantined" yaml:"quarantined"`
+	ModelQuarantines             map[string]string                           `json:"model_quarantines,omitempty" yaml:"-"`
 	CheckpointProof              checkpointRuntime.CheckpointCapabilityProof `json:"checkpoint_proof,omitempty" yaml:"-"`
 
 	// ComfyUI marks a native ComfyUI that serves the LB-hosted web UI. Only
@@ -309,4 +324,7 @@ type ModelPool struct {
 	// the one that finishes the request soonest.
 	DecodeTPS float64 `json:"decode_tps,omitempty"`
 	PromptTPS float64 `json:"prompt_tps,omitempty"`
+	// Vision is false when the runtime serves the model without its vision
+	// projector (text only); nil means unknown and is not restricted.
+	Vision *bool `json:"vision,omitempty"`
 }

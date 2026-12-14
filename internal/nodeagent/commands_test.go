@@ -668,20 +668,20 @@ func TestSignedReverifyValidationCloseFailureRetainsPendingAcrossRestart(t *test
 	p.warmRAM = manager
 	command := wsproto.CommandPayload{ID: "reverify-close", IdempotencyKey: "reverify-close", NodeID: cfg.NodeID, Command: "reverify_warm_model", Args: map[string]any{"target_id": "node-1-runtime", "model": "model", "fencing_token": int64(1)}, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
 	command.Signature, _ = wsproto.SignCommand(command, []byte(secret))
-	if result := p.Handle(context.Background(), command); result.OK || !p.HasPending() || p.Ready() || !manager.HasEntryFor("node-1-runtime", "model") || manager.IsVerifiedFor("node-1-runtime", "model") {
-		t.Fatalf("reverify validation close failure was not retained: result=%+v pending=%v ready=%v entry=%v verified=%v", result, p.HasPending(), p.Ready(), manager.HasEntryFor("node-1-runtime", "model"), manager.IsVerifiedFor("node-1-runtime", "model"))
+	if result := p.Handle(context.Background(), command); result.OK || !p.HasPending() || p.TargetReady("node-1-runtime") || !manager.HasEntryFor("node-1-runtime", "model") || manager.IsVerifiedFor("node-1-runtime", "model") {
+		t.Fatalf("reverify validation close failure was not retained: result=%+v pending=%v ready=%v entry=%v verified=%v", result, p.HasPending(), p.TargetReady("node-1-runtime"), manager.HasEntryFor("node-1-runtime", "model"), manager.IsVerifiedFor("node-1-runtime", "model"))
 	}
 	q := newCommandProcessor(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if q.Ready() || !q.HasPending() {
-		t.Fatalf("fresh reverify processor was not blocked: ready=%v pending=%v", q.Ready(), q.HasPending())
+	if q.TargetReady("node-1-runtime") || !q.HasPending() {
+		t.Fatalf("fresh reverify processor was not blocked: ready=%v pending=%v", q.TargetReady("node-1-runtime"), q.HasPending())
 	}
 	fresh := NewWarmRAMManager(policy)
 	fresh.RestoreManifests(q.persistedWarm)
 	q.warmRAM = fresh
 	cleanup := wsproto.CommandPayload{ID: "reverify-cleanup", IdempotencyKey: "reverify-cleanup", NodeID: cfg.NodeID, Command: "cleanup_warm_model", Args: map[string]any{"target_id": "node-1-runtime", "model": "model", "fencing_token": int64(2)}, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
 	cleanup.Signature, _ = wsproto.SignCommand(cleanup, []byte(secret))
-	if result := q.Handle(context.Background(), cleanup); !result.OK || q.HasPending() || !q.Ready() || q.warmRAM.HasEntryFor("node-1-runtime", "model") {
-		t.Fatalf("fresh reverify cleanup did not restore readiness: result=%+v pending=%v ready=%v entry=%v", result, q.HasPending(), q.Ready(), q.warmRAM.HasEntryFor("node-1-runtime", "model"))
+	if result := q.Handle(context.Background(), cleanup); !result.OK || q.HasPending() || !q.TargetReady("node-1-runtime") || q.warmRAM.HasEntryFor("node-1-runtime", "model") {
+		t.Fatalf("fresh reverify cleanup did not restore readiness: result=%+v pending=%v ready=%v entry=%v", result, q.HasPending(), q.TargetReady("node-1-runtime"), q.warmRAM.HasEntryFor("node-1-runtime", "model"))
 	}
 }
 
@@ -1488,27 +1488,27 @@ func TestCommandReplayAndMismatchPreserveReadiness(t *testing.T) {
 	p := newCommandProcessor(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	first := wsproto.CommandPayload{ID: "replay-a", IdempotencyKey: "replay-key", NodeID: cfg.NodeID, Command: "reclaim_accelerator", Args: map[string]any{"target_id": "node-1-comfy", "fencing_token": int64(1)}, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
 	first.Signature, _ = wsproto.SignCommand(first, []byte(secret))
-	if result := p.Handle(context.Background(), first); result.OK || !result.Uncertain || p.Ready() {
-		t.Fatalf("initial unobservable reclaim was not retained: result=%+v ready=%v", result, p.Ready())
+	if result := p.Handle(context.Background(), first); result.OK || !result.Uncertain || p.TargetReady("node-1-comfy") {
+		t.Fatalf("initial unobservable reclaim was not retained: result=%+v ready=%v", result, p.TargetReady("node-1-comfy"))
 	}
 	// An uncertain native reclaim is not a cached success and must remain
 	// blocked until a managed, correlated reconciliation path exists.
-	if replay := p.Handle(context.Background(), first); replay.OK || !strings.Contains(replay.Error, "command state blocked") || p.Ready() {
-		t.Fatalf("uncertain replay escaped reconciliation: result=%+v ready=%v", replay, p.Ready())
+	if replay := p.Handle(context.Background(), first); replay.OK || !strings.Contains(replay.Error, "command state blocked") || p.TargetReady("node-1-comfy") {
+		t.Fatalf("uncertain replay escaped reconciliation: result=%+v ready=%v", replay, p.TargetReady("node-1-comfy"))
 	}
 	// A reused idempotency key and a reused command ID are rejected before any
 	// mutation, while preserving the last durable readiness snapshot.
 	keyMismatch := first
 	keyMismatch.ID, keyMismatch.Command = "replay-b", "drain_runtimes"
 	keyMismatch.Signature, _ = wsproto.SignCommand(keyMismatch, []byte(secret))
-	if result := p.Handle(context.Background(), keyMismatch); result.OK || !strings.Contains(result.Error, "command state blocked") || p.Ready() {
-		t.Fatalf("idempotency mismatch changed readiness: result=%+v ready=%v", result, p.Ready())
+	if result := p.Handle(context.Background(), keyMismatch); result.OK || !strings.Contains(result.Error, "command state blocked") || p.TargetReady("node-1-comfy") {
+		t.Fatalf("idempotency mismatch changed readiness: result=%+v ready=%v", result, p.TargetReady("node-1-comfy"))
 	}
 	idMismatch := first
 	idMismatch.IdempotencyKey, idMismatch.Command = "replay-other", "refresh_capabilities"
 	idMismatch.Signature, _ = wsproto.SignCommand(idMismatch, []byte(secret))
-	if result := p.Handle(context.Background(), idMismatch); result.OK || !strings.Contains(result.Error, "command state blocked") || p.Ready() {
-		t.Fatalf("command ID mismatch changed readiness: result=%+v ready=%v", result, p.Ready())
+	if result := p.Handle(context.Background(), idMismatch); result.OK || !strings.Contains(result.Error, "command state blocked") || p.TargetReady("node-1-comfy") {
+		t.Fatalf("command ID mismatch changed readiness: result=%+v ready=%v", result, p.TargetReady("node-1-comfy"))
 	}
 }
 
@@ -1875,7 +1875,7 @@ func TestCommandBlockingDoesNotBlockHeartbeatReadiness(t *testing.T) {
 	// nevertheless be a lock-free heartbeat snapshot and report the in-flight
 	// mutation as non-ready after multiple heartbeat intervals.
 	for i := 0; i < 3; i++ {
-		if p.Ready() {
+		if !p.Ready() || p.TargetReady("node-1-llm") {
 			t.Fatalf("in-flight lifecycle mutation advertised Ready=true at interval %d", i)
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -1893,23 +1893,23 @@ func TestCommandBlockingDoesNotBlockHeartbeatReadiness(t *testing.T) {
 	case result := <-concurrentResult:
 		t.Fatalf("concurrent external command crossed serialized boundary: %+v", result)
 	case <-time.After(100 * time.Millisecond):
-		if p.Ready() {
+		if p.TargetReady("node-1-llm") {
 			t.Fatal("concurrent external command exposed a stale Ready=true window")
 		}
 	}
 	close(release)
 	select {
 	case result := <-resultCh:
-		if !result.OK || !p.Ready() {
-			t.Fatalf("readiness did not recover after lifecycle completion: result=%+v ready=%v", result, p.Ready())
+		if !result.OK || !p.TargetReady("node-1-llm") {
+			t.Fatalf("readiness did not recover after lifecycle completion: result=%+v ready=%v", result, p.TargetReady("node-1-llm"))
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("blocking lifecycle command did not complete")
 	}
 	select {
 	case result := <-concurrentResult:
-		if !result.OK || !p.Ready() {
-			t.Fatalf("serialized concurrent lifecycle command did not recover readiness: result=%+v ready=%v", result, p.Ready())
+		if !result.OK || !p.TargetReady("node-1-llm") {
+			t.Fatalf("serialized concurrent lifecycle command did not recover readiness: result=%+v ready=%v", result, p.TargetReady("node-1-llm"))
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("serialized concurrent lifecycle command did not complete")
@@ -2039,12 +2039,12 @@ func TestWarmIdentityDriftCloseFailurePersistsPendingAcrossRestartAndCleanupRetr
 	p.warmRAM = manager
 	command := wsproto.CommandPayload{ID: "drift-offload", IdempotencyKey: "drift-offload", NodeID: cfg.NodeID, Command: "offload_model", Args: map[string]any{"target_kind": "llamacpp", "target_id": "node-1-runtime", "model": "model", "runtime_identity": runtimeIdentity, "capability_version": cfg.CapabilityVersion, "capability_revision": domain.CapabilityContractVersion, "expected_tier": "warm_ram", "fencing_token": int64(1)}, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
 	command.Signature, _ = wsproto.SignCommand(command, []byte(secret))
-	if result := p.Handle(context.Background(), command); result.OK || !p.HasPending() || p.Ready() {
-		t.Fatalf("identity drift did not retain durable transition: result=%+v pending=%v ready=%v", result, p.HasPending(), p.Ready())
+	if result := p.Handle(context.Background(), command); result.OK || !p.HasPending() || p.TargetReady("node-1-runtime") {
+		t.Fatalf("identity drift did not retain durable transition: result=%+v pending=%v ready=%v", result, p.HasPending(), p.TargetReady("node-1-runtime"))
 	}
 	q := newCommandProcessor(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), true)
-	if q.Ready() || !q.HasPending() {
-		t.Fatalf("fresh processor lost retained cleanup state: ready=%v pending=%v", q.Ready(), q.HasPending())
+	if q.TargetReady("node-1-runtime") || !q.HasPending() {
+		t.Fatalf("fresh processor lost retained cleanup state: ready=%v pending=%v", q.TargetReady("node-1-runtime"), q.HasPending())
 	}
 	q.warmRAM = manager
 	query := wsproto.CommandPayload{ID: "drift-query", IdempotencyKey: "drift-query", NodeID: cfg.NodeID, Command: "query_model_state", Args: map[string]any{"target_kind": "llamacpp", "target_id": "node-1-runtime", "model": "model", "runtime_identity": runtimeIdentity, "capability_version": cfg.CapabilityVersion, "capability_revision": domain.CapabilityContractVersion, "expected_tier": "query", "fencing_token": int64(1), "expected_fence": int64(1), "observed_after_fence": int64(1), "original_command_id": "drift-offload", "original_idempotency_key": "drift-offload"}, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
@@ -2076,8 +2076,8 @@ func TestWarmIdentityDriftCloseFailurePersistsPendingAcrossRestartAndCleanupRetr
 		t.Fatalf("failed to prepare exact cold inverse observation: %v", err)
 	}
 	query.Signature, _ = wsproto.SignCommand(query, []byte(secret))
-	if result := q.Handle(context.Background(), query); !result.OK || q.HasPending() || !q.Ready() {
-		t.Fatalf("signed authoritative query did not settle retained post-side-effect intent: result=%+v pending=%v ready=%v", result, q.HasPending(), q.Ready())
+	if result := q.Handle(context.Background(), query); !result.OK || q.HasPending() || !q.TargetReady("node-1-runtime") {
+		t.Fatalf("signed authoritative query did not settle retained post-side-effect intent: result=%+v pending=%v ready=%v", result, q.HasPending(), q.TargetReady("node-1-runtime"))
 	}
 	t.Log("live pending wrong-resource query rejected")
 	t.Log("live pending runtime-identity query rejected")
@@ -2105,8 +2105,8 @@ func TestWarmIdentityDriftCloseFailurePersistsPendingAcrossRestartAndCleanupRetr
 	pin.closeErr = nil
 	cleanup := wsproto.CommandPayload{ID: "drift-cleanup", IdempotencyKey: "drift-cleanup", NodeID: cfg.NodeID, Command: "cleanup_warm_model", Args: map[string]any{"target_kind": "llamacpp", "target_id": "node-1-runtime", "model": "model", "runtime_identity": runtimeIdentity, "capability_version": cfg.CapabilityVersion, "capability_revision": domain.CapabilityContractVersion, "expected_tier": "cold_disk", "fencing_token": int64(2)}, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
 	cleanup.Signature, _ = wsproto.SignCommand(cleanup, []byte(secret))
-	if result := q.Handle(context.Background(), cleanup); !result.OK || q.HasPending() || !q.Ready() || q.warmRAM.HasEntryFor("node-1-runtime", "model") {
-		t.Fatalf("cleanup retry did not resolve retained transition: result=%+v pending=%v ready=%v entry=%v", result, q.HasPending(), q.Ready(), q.warmRAM.HasEntryFor("node-1-runtime", "model"))
+	if result := q.Handle(context.Background(), cleanup); !result.OK || q.HasPending() || !q.TargetReady("node-1-runtime") || q.warmRAM.HasEntryFor("node-1-runtime", "model") {
+		t.Fatalf("cleanup retry did not resolve retained transition: result=%+v pending=%v ready=%v entry=%v", result, q.HasPending(), q.TargetReady("node-1-runtime"), q.warmRAM.HasEntryFor("node-1-runtime", "model"))
 	}
 }
 
@@ -2199,12 +2199,12 @@ func TestWarmCommandFailedLRUVictimCleanupRestoresReadiness(t *testing.T) {
 	p.warmRAM = manager
 	request := wsproto.CommandPayload{ID: "lru-request", IdempotencyKey: "lru-request", NodeID: cfg.NodeID, Command: "offload_model", Args: map[string]any{"target_id": "node-1-runtime", "model": "requested", "fencing_token": int64(1)}, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
 	request.Signature, _ = wsproto.SignCommand(request, []byte(secret))
-	if result := p.Handle(context.Background(), request); result.OK || !p.HasPending() || p.Ready() || !manager.HasEntryFor("node-1-runtime", "victim") || !manager.IsVerifiedFor("node-1-runtime", "victim2") || unloadCalls != 0 {
-		t.Fatalf("failed first LRU victim did not block before later eviction/runtime mutation: result=%+v pending=%v ready=%v victim=%v victim2=%v unload=%d", result, p.HasPending(), p.Ready(), manager.HasEntryFor("node-1-runtime", "victim"), manager.IsVerifiedFor("node-1-runtime", "victim2"), unloadCalls)
+	if result := p.Handle(context.Background(), request); result.OK || !p.HasPending() || p.TargetReady("node-1-runtime") || !manager.HasEntryFor("node-1-runtime", "victim") || !manager.IsVerifiedFor("node-1-runtime", "victim2") || unloadCalls != 0 {
+		t.Fatalf("failed first LRU victim did not block before later eviction/runtime mutation: result=%+v pending=%v ready=%v victim=%v victim2=%v unload=%d", result, p.HasPending(), p.TargetReady("node-1-runtime"), manager.HasEntryFor("node-1-runtime", "victim"), manager.IsVerifiedFor("node-1-runtime", "victim2"), unloadCalls)
 	}
 	q := newCommandProcessor(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if q.Ready() || !q.HasPending() {
-		t.Fatalf("restart did not preserve LRU cleanup block: ready=%v pending=%v blocked=%v reason=%q pending_map=%+v", q.Ready(), q.HasPending(), q.stateBlocked, q.stateBlockReason, q.pending)
+	if q.TargetReady("node-1-runtime") || !q.HasPending() {
+		t.Fatalf("restart did not preserve LRU cleanup block: ready=%v pending=%v blocked=%v reason=%q pending_map=%+v", q.TargetReady("node-1-runtime"), q.HasPending(), q.stateBlocked, q.stateBlockReason, q.pending)
 	}
 	freshManager := NewWarmRAMManager(manager.policy)
 	freshManager.RestoreManifests(q.persistedWarm)
@@ -2214,18 +2214,18 @@ func TestWarmCommandFailedLRUVictimCleanupRestoresReadiness(t *testing.T) {
 	}
 	cleanup := wsproto.CommandPayload{ID: "lru-cleanup", IdempotencyKey: "lru-cleanup", NodeID: cfg.NodeID, Command: "cleanup_warm_model", Args: map[string]any{"target_id": "node-1-runtime", "model": "victim", "fencing_token": int64(2)}, IssuedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute)}
 	cleanup.Signature, _ = wsproto.SignCommand(cleanup, []byte(secret))
-	if result := q.Handle(context.Background(), cleanup); !result.OK || q.HasPending() == false || q.Ready() || q.warmRAM.HasEntryFor("node-1-runtime", "victim") {
-		t.Fatalf("victim cleanup did not remove the failed handle before reconciliation: result=%+v pending=%v ready=%v victim=%v", result, q.HasPending(), q.Ready(), q.warmRAM.HasEntryFor("node-1-runtime", "victim"))
+	if result := q.Handle(context.Background(), cleanup); !result.OK || q.HasPending() == false || q.TargetReady("node-1-runtime") || q.warmRAM.HasEntryFor("node-1-runtime", "victim") {
+		t.Fatalf("victim cleanup did not remove the failed handle before reconciliation: result=%+v pending=%v ready=%v victim=%v", result, q.HasPending(), q.TargetReady("node-1-runtime"), q.warmRAM.HasEntryFor("node-1-runtime", "victim"))
 	}
 	if err := q.ReconcileWarmManifests(context.Background()); err != nil {
 		t.Fatalf("fresh-state manifest reconciliation failed: %v", err)
 	}
-	if q.Ready() || !q.HasPending() || !q.warmRAM.IsVerifiedFor("node-1-runtime", "victim2") {
-		t.Fatalf("manifest reconciliation did not preserve pending request until runtime proof: ready=%v pending=%v victim2=%v", q.Ready(), q.HasPending(), q.warmRAM.IsVerifiedFor("node-1-runtime", "victim2"))
+	if q.TargetReady("node-1-runtime") || !q.HasPending() || !q.warmRAM.IsVerifiedFor("node-1-runtime", "victim2") {
+		t.Fatalf("manifest reconciliation did not preserve pending request until runtime proof: ready=%v pending=%v victim2=%v", q.TargetReady("node-1-runtime"), q.HasPending(), q.warmRAM.IsVerifiedFor("node-1-runtime", "victim2"))
 	}
 	requestedLoaded = false
-	if err := q.ReconcilePending(context.Background()); err != nil || !q.Ready() || q.HasPending() {
-		t.Fatalf("fresh-state pending reconciliation did not restore readiness: err=%v ready=%v pending=%v", err, q.Ready(), q.HasPending())
+	if err := q.ReconcilePending(context.Background()); err != nil || !q.TargetReady("node-1-runtime") || q.HasPending() {
+		t.Fatalf("fresh-state pending reconciliation did not restore readiness: err=%v ready=%v pending=%v", err, q.TargetReady("node-1-runtime"), q.HasPending())
 	}
 }
 
@@ -2256,6 +2256,21 @@ func TestPreflightFailuresDoNotRetainPendingOrBlock(t *testing.T) {
 		result := p.Handle(context.Background(), newCommand(cfg, "unknown-model", "load_model", "missing"))
 		if result.OK || p.HasPending() || !p.Ready() {
 			t.Fatalf("unknown model retained mutation state: result=%+v pending=%v ready=%v", result, p.pending, p.Ready())
+		}
+	})
+	t.Run("unload absent model", func(t *testing.T) {
+		server := makeServer("other", "loaded")
+		defer server.Close()
+		cfg := &Config{NodeID: "node-1", CommandSigningSecret: strings.Repeat("x", 32), CommandStatePath: filepath.Join(t.TempDir(), "commands.json")}
+		cfg.LlamaCPP.Servers = []LlamaCPPServerConfig{{ID: "runtime", Endpoint: server.URL}}
+		p := newCommandProcessor(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		result := p.Handle(context.Background(), newCommand(cfg, "unload-absent", "unload_model", "missing"))
+		if !result.OK || result.Result["tier"] != "cold_disk" || result.Result["resident"] != false || result.Result["changed"] != false {
+			t.Fatalf("unload of absent model was not an idempotent success: %+v", result)
+		}
+		load := p.Handle(context.Background(), newCommand(cfg, "load-absent", "load_model", "missing"))
+		if load.OK {
+			t.Fatalf("load of non-allowlisted model was accepted: %+v", load)
 		}
 	})
 	t.Run("unsupported runtime", func(t *testing.T) {

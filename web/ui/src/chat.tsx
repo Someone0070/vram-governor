@@ -1,4 +1,4 @@
-import React, { FormEvent, useEffect, useRef, useState } from "react";
+import React, { useMemo, FormEvent, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Login, Shell, usePoll } from "./common";
 import "./chat.css";
@@ -14,7 +14,9 @@ function modelSizeRank(id:string) {
 
 function Chat() {
   const [ready,setReady]=useState(false);
-  const {data:models,error:modelError}=usePoll<ModelCatalog>(ready?"/v1/models":null,{data:[]},10000);
+  const {data:allModels,error:modelError}=usePoll<ModelCatalog>(ready?"/v1/models":null,{data:[]},10000);
+  // /v1/models also lists ComfyUI workflows and embedding models; only chat models belong here.
+  const models=useMemo(()=>({...allModels,data:allModels.data.filter(row=>!(row as {workflow?:unknown}).workflow&&!/embed|^bge[-_]|rerank/i.test(row.id))}),[allModels]);
   const [model,setModel]=useState("");
   const [messages,setMessages]=useState<ChatMessage[]>([]);
   const [draft,setDraft]=useState("");

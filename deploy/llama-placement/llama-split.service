@@ -4,6 +4,7 @@ After=network.target mnt-models.mount
 RequiresMountsFor=/mnt/models
 
 [Service]
+TimeoutStartSec=600s
 Type=simple
 WorkingDirectory=/root/llama.cpp-mixed
 Environment=LD_LIBRARY_PATH=/root/llama.cpp-mixed/build/bin

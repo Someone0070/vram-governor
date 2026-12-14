@@ -47,6 +47,24 @@
       "produced_media_types": [
         "video/mp4"
       ]
+    },
+    "video-minimax-h3-gen@1": {
+      "production_graph": "video-minimax-h3-i2v.json",
+      
+      "input_placeholders": {
+        "INPUT_IMAGE": "artifact id of the start image",
+        "INPUT_LAST_IMAGE": "artifact id of the end image (first_last_frame graph only)",
+        "REPLACE_POSITIVE_PROMPT": "motion and scene prompt"
+      },
+      "accepted_payload_types": [
+        "application/json",
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+      ],
+      "produced_media_types": [
+        "video/mp4"
+      ]
     }
   }
 }

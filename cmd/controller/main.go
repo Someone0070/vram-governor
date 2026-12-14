@@ -4,12 +4,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
+	"math"
+	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,6 +23,7 @@ import (
 	"vram-governor/internal/domain"
 	"vram-governor/internal/jobs"
 	"vram-governor/internal/logging"
+	"vram-governor/internal/planner"
 	"vram-governor/internal/store"
 	"vram-governor/internal/workloads"
 	"vram-governor/web/dashboard"
@@ -35,6 +39,10 @@ func main() {
 		return
 	}
 	log := logging.New("controller", cfg.LogLevel)
+	memoryCtx, stopMemory := context.WithCancel(context.Background())
+	defer stopMemory()
+	planner.MonitorMemory(memoryCtx, time.Duration(cfg.Jobs.ReaperIntervalMillis)*time.Millisecond, log)
+	startProfiler()
 
 	if cfg.Auth.SharedToken == "" && len(cfg.Auth.Credentials) == 0 {
 		log.Warn("no credentials configured — authenticated API and node channels will reject all callers")
@@ -51,6 +59,22 @@ func main() {
 		}
 		defer postgresStore.Close()
 		controllerStore = postgresStore
+	}
+	if importCalibrationPath != "" {
+		backing, ok := controllerStore.(store.CapabilityStore)
+		if !ok {
+			log.Error("controller store cannot hold capability observations")
+			os.Exit(1)
+		}
+		importCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		count, importErr := api.ImportCalibrationFile(importCtx, backing, importCalibrationPath)
+		cancel()
+		if importErr != nil {
+			log.Error("calibration import failed", "err", importErr)
+			os.Exit(1)
+		}
+		fmt.Printf("calibration import: %d imported, %d skipped\n", count.Imported, count.Skipped)
+		return
 	}
 
 	// Legacy job compatibility uses deterministic in-process workers by
@@ -72,6 +96,20 @@ func main() {
 
 	var workloadStore store.WorkloadStore = controllerStore
 	workloadMgr := workloads.NewManager(log, workloadStore, time.Duration(cfg.Workloads.LeaseTTLSeconds)*time.Second)
+	workloadMgr.SetLLMScheduler(cfg.LLMScheduler)
+	workloadMgr.SetPausedPrincipals(cfg.Workloads.PausedPrincipals)
+	pauseCtx, cancelPauseLoad := context.WithTimeout(context.Background(), 10*time.Second)
+	pauseErr := workloadMgr.RefreshClientPauses(pauseCtx)
+	cancelPauseLoad()
+	if pauseErr != nil {
+		log.Error("load client pauses", "error", pauseErr)
+		os.Exit(1)
+	}
+	workloadMgr.SetDispatchActorV1(workloads.DispatchActorConfig{
+		Enabled: cfg.Workloads.DispatchActorV1.Enabled, Routes: cfg.Workloads.DispatchActorV1.Routes,
+		EngineQueueFactor: cfg.Workloads.DispatchActorV1.EngineQueueFactor,
+		MetricsStaleAfter: time.Duration(cfg.Workloads.DispatchActorV1.MetricsStaleMS) * time.Millisecond,
+	})
 	modelPolicies := make(map[string]int, len(cfg.Workloads.ModelCapacityPolicies))
 	for _, policy := range cfg.Workloads.ModelCapacityPolicies {
 		modelPolicies[policy.Model] = policy.MaxAccelerators
@@ -128,6 +166,23 @@ func main() {
 		os.Exit(1)
 	}
 	workloadMgr.SetArtifactStore(artifactStore)
+	if s3, ok := artifactStore.(*artifacts.S3Store); ok {
+		// Uploads and results live one day past the job history that refers to
+		// them; before this nothing deleted them and the LB disk filled.
+		days := 7
+		if raw := cfg.Workloads.Retention.HistoryDays; raw != nil && *raw > 0 {
+			days = *raw
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := s3.SetExpiration(ctx, days+1); err != nil {
+				log.Warn("artifact expiry rule not set", "days", days+1, "err", err)
+				return
+			}
+			log.Info("artifact expiry rule set", "days", days+1)
+		}()
+	}
 	workloadMgr.SetNodeStore(controllerStore)
 	llamaAdapter := workloads.NewHTTPAdapter("llamacpp", "llama", nil)
 	var checkpointCoordinator *workloads.CheckpointCoordinator
@@ -174,6 +229,7 @@ func main() {
 	comfyAdapter.SetArtifactStore(artifactStore)
 	workloadMgr.RegisterAdapter(comfyAdapter)
 	workloadMgr.RegisterAdapter(workloads.NewHTTPAdapter("openrouter", "openrouter", nil))
+	workloadMgr.RegisterAdapter(workloads.NewSpeechAdapter(artifactStore))
 	workloadMgr.RegisterAdapter(workloads.NewMockAdapter())
 	for _, configured := range cfg.Workloads.Targets {
 		enabled := true
@@ -201,11 +257,11 @@ func main() {
 		if maxAccelerators == 0 {
 			maxAccelerators = cfg.Workloads.MaxAcceleratorsPerWorkload
 		}
-		workloadMgr.RegisterTarget(workloads.Target{ID: configured.ID, Adapter: configured.Adapter, Endpoint: configured.Endpoint, RuntimeProtocol: configured.RuntimeProtocol, AcceleratorID: configured.AcceleratorID, Models: configured.Models, Profiles: configured.Profiles, ResidentModels: configured.ResidentModels, CustomNodes: configured.CustomNodes, ContextLimit: configured.ContextLimit, Slots: configured.Slots, CapabilityVersion: capabilityVersion, CapabilityRevision: capabilityRevision, Capabilities: capabilities, Capacity: capacity, MaxAcceleratorsPerWorkload: maxAccelerators, ModelFingerprint: configured.ModelFingerprint, CapacitySource: configured.CapacitySource, CapacityVerified: configured.CapacityVerified, SupportsModelLifecycle: configured.SupportsModelLifecycle, SupportsAcceleratorReclaim: configured.SupportsAcceleratorReclaim, MaxResidentModels: configured.MaxResidentModels, WarmRAMSupported: configured.WarmRAMSupported, ResidencyPolicy: domain.ResidencyPolicyMode(configured.ResidencyPolicy), IdleUnloadAfter: time.Duration(configured.IdleUnloadSeconds) * time.Second, MinResidency: time.Duration(configured.MinResidencySeconds) * time.Second, Cloud: configured.Cloud, Enabled: enabled, Authorization: authorization, InputCentsPerMTok: configured.InputCentsPerMTok, OutputCentsPerMTok: configured.OutputCentsPerMTok, WorkloadClass: configured.WorkloadClass, StandaloneVRAMMB: configured.StandaloneVRAMMB, AcceleratorVRAMMB: configured.AcceleratorVRAMMB, VRAMReserveMB: configured.VRAMReserveMB, SharingEnabled: configured.SharingEnabled, GuardedExploration: configured.GuardedExploration, PredictedSlowdown: configured.PredictedSlowdown, MaxSlowdown: configured.MaxSlowdown, SafetyCritical: configured.SafetyCritical, Provider: configured.Provider, Quarantined: configured.Quarantined, ComfyUI: configured.ComfyUI})
+		workloadMgr.RegisterTarget(workloads.Target{ID: configured.ID, Adapter: configured.Adapter, Endpoint: configured.Endpoint, RuntimeProtocol: configured.RuntimeProtocol, AcceleratorID: configured.AcceleratorID, CompanionAcceleratorIDs: configured.CompanionAcceleratorIDs, Models: configured.Models, Profiles: configured.Profiles, ResidentModels: configured.ResidentModels, CustomNodes: configured.CustomNodes, ComfyInventoryPolicy: configured.ComfyInventoryPolicy, ContextLimit: configured.ContextLimit, Slots: configured.Slots, CapabilityVersion: capabilityVersion, CapabilityRevision: capabilityRevision, Capabilities: capabilities, Capacity: capacity, MaxAcceleratorsPerWorkload: maxAccelerators, ModelFingerprint: configured.ModelFingerprint, CapacitySource: configured.CapacitySource, CapacityVerified: configured.CapacityVerified, SupportsModelLifecycle: configured.SupportsModelLifecycle, SupportsAcceleratorReclaim: configured.SupportsAcceleratorReclaim, MaxResidentModels: configured.MaxResidentModels, WarmRAMSupported: configured.WarmRAMSupported, ResidencyPolicy: domain.ResidencyPolicyMode(configured.ResidencyPolicy), IdleUnloadAfter: time.Duration(configured.IdleUnloadSeconds) * time.Second, MinResidency: time.Duration(configured.MinResidencySeconds) * time.Second, Cloud: configured.Cloud, Enabled: enabled, Authorization: authorization, InputCentsPerMTok: configured.InputCentsPerMTok, OutputCentsPerMTok: configured.OutputCentsPerMTok, WorkloadClass: configured.WorkloadClass, StandaloneVRAMMB: configured.StandaloneVRAMMB, AcceleratorVRAMMB: configured.AcceleratorVRAMMB, VRAMReserveMB: configured.VRAMReserveMB, SharingEnabled: configured.SharingEnabled, GuardedExploration: configured.GuardedExploration, PredictedSlowdown: configured.PredictedSlowdown, MaxSlowdown: configured.MaxSlowdown, SafetyCritical: configured.SafetyCritical, Provider: configured.Provider, Quarantined: configured.Quarantined, ComfyUI: configured.ComfyUI})
 	}
 	srv := api.NewServer(cfg, log, controllerStore, serverJobs, dashboard.FS())
-	defer srv.Close()
 	srv.SetWorkloadManager(workloadMgr, workloadStore)
+	workloadMgr.SetProgressExit(os.Exit)
 	if checkpointCoordinator != nil {
 		checkpointCoordinator.SetRecoveryEvidenceQuery(func(ctx context.Context, op *store.LLMCheckpointOperation) (workloads.RecoveryObservation, error) {
 			if op == nil {
@@ -371,39 +427,344 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Bound shutdown even if a transport or worker cannot unwind.
+	stopDeadline := context.AfterFunc(ctx, func() {
+		time.AfterFunc(14*time.Second, func() {
+			log.Warn("controller shutdown deadline reached; persisted work will recover")
+			os.Exit(0)
+		})
+	})
+	defer stopDeadline()
 
-	jobsMgr.Start(ctx)
-	defer jobsMgr.Stop()
-	workloadMgr.Start(ctx)
-	defer workloadMgr.Close()
-
-	go srv.RunLivenessMonitor(ctx)
-
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+	serviceCtx, cancelService := context.WithCancel(context.Background())
+	defer cancelService()
+	burstStateDir := cfg.BurstStateDir
+	if burstStateDir == "" {
+		burstStateDir = filepath.Join("/var/lib/vram-governor", "burst")
 	}
-
-	go func() {
-		<-ctx.Done()
-		log.Info("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
-	}()
-
-	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
-	log.Info("controller listening", "addr", cfg.ListenAddr, "tls", tlsEnabled)
-	serve := httpSrv.ListenAndServe
-	if tlsEnabled {
-		serve = func() error { return httpSrv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile) }
+	burstEngines := map[string]*workloads.BurstController{}
+	for _, node := range cfg.BurstNodes {
+		ip := net.ParseIP(node.PoweroffSSH.Host)
+		sshValid := ip != nil && ip.IsPrivate() && node.PoweroffSSH.User != "" && node.PoweroffSSH.KeyFile != "" && node.PoweroffSSH.KnownHosts != ""
+		var plugConfig *api.SmartPlugConfig
+		for i := range cfg.SmartPlugs {
+			if cfg.SmartPlugs[i].NodeID == node.Plug {
+				plugConfig = &cfg.SmartPlugs[i]
+				break
+			}
+		}
+		plugEnabled := plugConfig != nil && plugConfig.ControlEnabled
+		if !sshValid && !plugEnabled {
+			log.Info("power controls unavailable: configure poweroff_ssh or an enabled smart plug", "node_id", node.NodeID)
+			continue
+		}
+		var plug workloads.Plug
+		if plugEnabled {
+			plug = api.TasmotaPower{Plug: *plugConfig}
+		}
+		var host workloads.HostPower
+		var reach workloads.Reachability
+		if sshValid {
+			host = workloads.SSHPoweroff{User: node.PoweroffSSH.User, Host: node.PoweroffSSH.Host, KeyFile: node.PoweroffSSH.KeyFile, KnownHosts: node.PoweroffSSH.KnownHosts}
+			reach = workloads.TCPReachability{}
+		}
+		plugNodeID := ""
+		if plugEnabled {
+			plugNodeID = plugConfig.NodeID
+		}
+		powersController := plugConfig != nil && plugConfig.PowersController
+		engine, err := workloads.NewBurstController(workloads.BurstConfig{NodeID: node.NodeID, Host: node.PoweroffSSH.Host, PowersController: powersController, Mode: node.Mode, IdleOff: time.Duration(node.IdleOffSeconds) * time.Second, PlugCutDelay: time.Duration(node.PlugCutDelaySeconds) * time.Second, CycleCap: node.MaxPowerCyclesPerHour, StartupMargin: time.Duration(node.StartupMarginSeconds) * time.Second, DefaultTimeToUseful: time.Duration(node.DefaultTimeToUsefulSeconds) * time.Second}, filepath.Join(burstStateDir, node.NodeID+".json"), plug, host, reach, controllerBurstFleet{nodes: controllerStore, workloads: workloadMgr, plugNodeID: plugNodeID}, nil, log)
+		if err != nil {
+			log.Error("burst controller initialization failed", "node_id", node.NodeID, "error", err)
+			continue
+		}
+		srv.SetBurstController(node.NodeID, engine)
+		burstEngines[node.NodeID] = engine
+		go engine.Run(serviceCtx)
 	}
-	if err := serve(); err != nil && err != http.ErrServerClosed {
+	for _, plugConfig := range cfg.SmartPlugs {
+		rc := plugConfig.HangRecovery
+		if !rc.Enabled {
+			continue
+		}
+		var nodeID string
+		for _, node := range cfg.BurstNodes {
+			if node.Plug == plugConfig.NodeID {
+				nodeID = node.NodeID
+				break
+			}
+		}
+		if nodeID == "" {
+			nodeID = plugConfig.NodeID
+		}
+		var disabled string
+		disabled = rc.DisabledReason
+		if !plugConfig.ControlEnabled {
+			disabled = "hang recovery requires control_enabled: true"
+		}
+		if plugConfig.PowersController {
+			disabled = "hang recovery is forbidden because this plug powers the controller"
+		}
+		if rc.Host == "" {
+			disabled = "hang recovery requires a host address"
+		}
+		fleet := controllerHangFleet{nodes: controllerStore, nodeID: nodeID, burst: burstEngines[nodeID], plugURL: plugConfig.URL}
+		engine, err := workloads.NewHangRecoveryController(workloads.HangRecoveryConfig{NodeID: nodeID, Host: rc.Host, ProbePorts: rc.ProbePorts, SuspectAfter: time.Duration(rc.SuspectAfterSeconds) * time.Second, OffDuration: time.Duration(rc.OffSeconds) * time.Second, BootGrace: time.Duration(rc.BootGraceSeconds) * time.Second, HardwareGrace: time.Duration(rc.HardwareGraceSeconds) * time.Second, RecycleOnMissingCards: rc.RecycleOnMissingCards, MissingCardsOffDuration: time.Duration(rc.MissingCardsOffSeconds) * time.Second, MaxCycles: rc.MaxCyclesPerWindow, Window: time.Duration(rc.WindowSeconds) * time.Second, DisabledReason: disabled}, filepath.Join(burstStateDir, nodeID+".hang.json"), api.TasmotaPower{Plug: plugConfig}, fleet, nil, nil, log,
+			func(ctx context.Context, id, action string) error {
+				payload, _ := json.Marshal(map[string]string{"node_id": id, "action": action, "source": "hang_recovery"})
+				return controllerStore.AppendAuditEvent(ctx, &domain.AuditEvent{ID: fmt.Sprintf("evt-hang-%d", time.Now().UnixNano()), Timestamp: time.Now().UTC(), ActorID: "system", Type: "node.power.action", Severity: "critical", Payload: payload})
+			},
+			func(id, reason string) { log.Error("automatic hang recovery alert", "node_id", id, "reason", reason) })
+		if err != nil {
+			log.Error("hang recovery initialization failed", "node_id", nodeID, "error", err)
+			continue
+		}
+		srv.SetHangRecovery(nodeID, engine)
+		go engine.Run(serviceCtx)
+	}
+	jobsMgr.Start(serviceCtx)
+	workloadMgr.Start(serviceCtx)
+	go srv.RunLivenessMonitor(serviceCtx)
+	log.Info("controller listening", "addr", cfg.ListenAddr, "core_socket", cfg.CoreSocketPath)
+	if err := serveCore(ctx, cfg, srv); err != nil {
 		log.Error("server error", "err", err)
-		os.Exit(1)
 	}
+	cancelService()
+	closed := make(chan struct{})
+	go func() { workloadMgr.Close(); jobsMgr.Stop(); srv.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(4 * time.Second):
+		log.Warn("controller shutdown budget reached; persisted work will recover")
+		os.Exit(0)
+	}
+
 }
+
+type controllerBurstFleet struct {
+	nodes      store.NodeStore
+	workloads  *workloads.Manager
+	plugNodeID string
+}
+
+type controllerHangFleet struct {
+	nodes   store.NodeStore
+	nodeID  string
+	burst   *workloads.BurstController
+	plugURL string
+}
+
+func (f controllerHangFleet) Connected(ctx context.Context, id string) (bool, error) {
+	n, e := f.nodes.GetNode(ctx, id)
+	if e != nil {
+		return false, e
+	}
+	return n.Observed.Connectivity == domain.ConnectivityConnected, nil
+}
+func (f controllerHangFleet) Accelerators(ctx context.Context, id string) ([]string, error) {
+	n, err := f.nodes.GetNode(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(n.Accelerators))
+	for _, accelerator := range n.Accelerators {
+		ids = append(ids, accelerator.ID)
+	}
+	return ids, nil
+}
+func (f controllerHangFleet) IntentionalOff(ctx context.Context, id string) (bool, string, error) {
+	if api.PlugActionCoolingDown(f.plugURL, 2*time.Minute) {
+		return true, "power action is in progress or within its cooldown", nil
+	}
+	if f.burst != nil {
+		s := f.burst.State()
+		switch s.Phase {
+		case workloads.BurstOff, workloads.BurstPoweringOn, workloads.BurstBooting, workloads.BurstShuttingDown, workloads.BurstWaitingDown, workloads.BurstCutting:
+			return true, "burst controller phase " + string(s.Phase), nil
+		}
+		if s.Override == "manual" && time.Since(s.PhaseSince) < 2*time.Minute {
+			return true, "manual power action is in cooldown", nil
+		}
+	}
+	n, e := f.nodes.GetNode(ctx, id)
+	if e != nil {
+		return false, "", e
+	}
+	if n.Observed.Connectivity == domain.ConnectivityOffline {
+		return true, "node is intentionally offline", nil
+	}
+	return false, "", nil
+}
+
+func (f controllerBurstFleet) PlugMatchesNode(id string) bool { return f.plugNodeID == id }
+func (f controllerBurstFleet) ServablePools(_ context.Context, id string) (map[string]workloads.ModelPool, map[string]float64, error) {
+	out := map[string]workloads.ModelPool{}
+	rates := map[string]float64{}
+	for _, target := range f.workloads.Targets() {
+		if target.NodeID == id {
+			for model, pool := range target.ModelPools {
+				if previous, found := out[model]; found {
+					// The node can serve a feature when any advertised route can.
+					// Unknown capability remains unrestricted, matching placement rules.
+					if previous.Vision == nil || pool.Vision == nil {
+						pool.Vision = nil
+					} else {
+						vision := *previous.Vision || *pool.Vision
+						pool.Vision = &vision
+					}
+				}
+				out[model] = pool
+				if rate := f.workloads.BurstAggregateRouteRate(target.ID, model, pool); rate > 0 {
+					rates[model] += rate
+				}
+			}
+		}
+	}
+	return out, rates, nil
+}
+
+func (f controllerBurstFleet) NodeConnected(ctx context.Context, id string) (bool, error) {
+	n, err := f.nodes.GetNode(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return n.Observed.Connectivity == domain.ConnectivityConnected, nil
+}
+func (f controllerBurstFleet) summaries(ctx context.Context, id string, statuses ...domain.WorkloadStatus) ([]*domain.Workload, error) {
+	filter := store.WorkloadSummaryFilter{Statuses: statuses, Limit: 10000}
+	if id != "" {
+		n, err := f.nodes.GetNode(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range n.Accelerators {
+			filter.AcceleratorIDs = append(filter.AcceleratorIDs, a.ID)
+		}
+	}
+	return f.workloads.QuerySummaries(ctx, filter)
+}
+func (f controllerBurstFleet) RunningOn(ctx context.Context, id string) (int, error) {
+	rows, err := f.summaries(ctx, id, domain.WorkloadRunning)
+	return len(rows), err
+}
+func (f controllerBurstFleet) AdmissibleDemand(ctx context.Context, id string, burstPools map[string]workloads.ModelPool, burstRates map[string]float64) (int, float64, float64, float64, error) {
+	rows, err := f.summaries(ctx, "", domain.WorkloadQueued, domain.WorkloadWaiting)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if len(burstPools) == 0 {
+		return 0, 0, 0, 0, nil
+	}
+	eligible := burstEligibleDemand(rows, burstPools)
+	jobs := len(eligible)
+	if jobs == 0 {
+		return 0, 0, 0, 0, nil
+	}
+	workByModel := map[string]float64{}
+	for _, row := range eligible {
+		work := float64(max(row.Request.Bounds.ContextTokens, row.Request.Bounds.MaxOutput))
+		if work <= 0 {
+			work = 1
+		}
+		workByModel[burstWorkloadModel(row)] += work
+	}
+	// Route rates use the planner's measured aggregate route model.
+	// If any eligible model has no measured rate, fail conservatively rather than inventing drain seconds.
+	rates := map[string]float64{}
+	for _, target := range f.workloads.Targets() {
+		if !target.Enabled {
+			continue
+		}
+		n, e := f.nodes.GetNode(ctx, target.NodeID)
+		if e != nil || n.Observed.Connectivity != domain.ConnectivityConnected {
+			continue
+		}
+		for model, pool := range target.ModelPools {
+			rates[model] += f.workloads.BurstAggregateRouteRate(target.ID, model, pool)
+		}
+	}
+	for model, pool := range burstPools {
+		if burstRates[model] <= 0 {
+			if rate := f.workloads.BurstAggregateRouteRate("", model, pool); rate > 0 {
+				burstRates[model] = rate
+			}
+		}
+	}
+	online, withNode, known := burstDrainTimes(workByModel, rates, burstRates)
+	if !known {
+		return jobs, 0, 0, 0, nil
+	}
+	return jobs, online, withNode, 0, nil
+}
+func burstEligibleDemand(rows []*domain.Workload, burstPools map[string]workloads.ModelPool) []*domain.Workload {
+	var eligible []*domain.Workload
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		model := burstWorkloadModel(row)
+		pool, ok := burstPools[model]
+		if model == "" || !ok {
+			continue
+		}
+		if strings.Contains(strings.ToLower(row.Request.Adapter+" "+row.Request.WorkloadType), "image") && pool.Vision != nil && !*pool.Vision {
+			continue
+		}
+		vision := false
+		for _, feature := range row.Request.CapabilityRequirements.Features {
+			if strings.EqualFold(feature, "vision") {
+				vision = true
+			}
+		}
+		if vision && pool.Vision != nil && !*pool.Vision {
+			continue
+		}
+		eligible = append(eligible, row)
+	}
+	return eligible
+}
+func burstDrainTimes(workByModel, rates, burstRates map[string]float64) (float64, float64, bool) {
+	var online, withNode float64
+	for model, work := range workByModel {
+		rate := rates[model]
+		added := burstRates[model]
+		if added <= 0 {
+			return 0, 0, false
+		}
+		if rate <= 0 {
+			// no connected node serves this model (e.g. the main node is
+			// down): the backlog never drains without the burst node
+			online = math.Inf(1)
+		} else {
+			online += work / rate
+		}
+		withNode += work / (rate + added)
+	}
+	if online <= 0 {
+		return 0, 0, false
+	}
+	return online, withNode, true
+}
+func burstWorkloadModel(w *domain.Workload) string {
+	var body struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(w.Request.Payload, &body)
+	return body.Model
+}
+func (f controllerBurstFleet) SetScheduling(ctx context.Context, id string, enabled bool) error {
+	return f.nodes.UpdateDesired(ctx, id, func(d *domain.Desired, s *domain.SchedulingState) {
+		d.SchedulingEnabled = enabled
+		if enabled {
+			*s = domain.SchedulingEnabled
+		} else {
+			*s = domain.SchedulingDraining
+		}
+	})
+}
+
+// importCalibrationPath is a one-shot maintenance mode: no listener starts.
+var importCalibrationPath string
 
 // prepareController parses command-line options and validates the complete
 // configuration before any listener, database connection, or worker starts.
@@ -414,6 +775,7 @@ func prepareController(args []string, stdout, stderr io.Writer) (*api.Config, bo
 	cfgPath := flags.String("config", "configs/controller.yaml", "path to controller config YAML")
 	listenOverride := flags.String("listen", "", "optional listen address override (useful for local verification)")
 	checkConfig := flags.Bool("check-config", false, "validate configuration and exit without starting services")
+	flags.StringVar(&importCalibrationPath, "import-calibration", "", "import a llama placement calibration cache as capability observations and exit")
 	if err := flags.Parse(args); err != nil {
 		return nil, false, err
 	}

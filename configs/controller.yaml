@@ -1,9 +1,14 @@
 # VRAM Governor controller config. Development defaults are explicit.
 listen_addr: ":8080"
 log_level: "info"
+llm_scheduler: simple
 production: false
 tls_cert_file: ""
 tls_key_file: ""
+# Public HTTPS URL reachable from new nodes. Join commands never infer this
+# from the admin browser or request Host header.
+node_join:
+  public_base_url: "" # set to the public HTTPS URL reachable from nodes
 # Set after applying ordered migrations/0001..0021 (ending at 0021_llm_checkpoints.sql). Empty uses the in-memory dev store.
 database_url: ""
 
@@ -13,6 +18,9 @@ auth:
   # Development only: silently creates scoped browser sessions for clients in
   # admin_private_cidrs. Production mode rejects this setting when enabled.
   development_bypass: false
+  # Private-LAN default: client and admin APIs accept requests without a bearer
+  # token when the socket peer is in admin_private_cidrs. Node auth is unchanged.
+  open_lan_api: true
   command_signing_secret: ""
   command_signing_secret_env: "VRAM_NODE_COMMAND_SECRET"
   admin_private_cidrs:
@@ -81,6 +89,16 @@ notifications:
 smart_plugs: []
 
 workloads:
+  # Canary only: enable one llama target at a time. Keep disabled until the
+  # route target ID and its /slots endpoint have been confirmed.
+  dispatch_actor_v1:
+    enabled: false
+    routes: [] # e.g. ["gpu-node-01-llama"]
+    engine_queue_factor: 1.0
+    metrics_stale_ms: 1500
+  retention:
+    payload_days: 30
+    planner_decision_days: 14
   lease_ttl_seconds: 30
   # OpenAI-compatible requests that set no queue policy (body, X-VRAM-* header
   # or credential default) use these. fail_fast answers busy immediately.
@@ -117,6 +135,10 @@ workloads:
     enabled: true
     reconcile_seconds: 10
     idle_unload_seconds: 900
+    # Optional node-wide override (seconds); static target idle_unload_seconds
+    # takes precedence over this, which takes precedence over the node agent.
+    # node_idle_unload_seconds:
+    #   cmp170-node: 60
     min_residency_seconds: 300
     transition_timeout_seconds: 120
     # Empty disables quiet-hour unloading. Example overnight window:

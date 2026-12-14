@@ -6,3 +6,4 @@ After=llama-server.service
 Type=oneshot
 Environment=LD_LIBRARY_PATH=/root/llama.cpp-mixed/build/bin
 ExecStart=/usr/local/sbin/vram-llama-autocal
+ExecStopPost=/bin/rm -f /var/lib/vram-governor/calibration/fence /var/lib/vram-governor/calibration/fence.ack

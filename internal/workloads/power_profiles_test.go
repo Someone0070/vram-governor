@@ -455,7 +455,8 @@ func TestPowerProfileResendsWhenTargetsRefreshDuringCommand(t *testing.T) {
 		keys = append(keys, key)
 		if refreshes > 0 {
 			refreshes--
-			target.QueueRunning++
+			// a real fact change (busy counters are telemetry, not facts)
+			target.ResidentModels = append(target.ResidentModels, "model-"+key)
 			m.RegisterTarget(target)
 		}
 		return map[string]any{"managed": true, "accelerator_id": "node-gpu0"}, nil

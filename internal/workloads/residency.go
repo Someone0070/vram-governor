@@ -149,6 +149,23 @@ func (m *Manager) persistResidencyTransition(ctx context.Context, transition *do
 		m.log.Warn("residency transition CAS update lost or failed", "transition_id", transition.ID, "err", err)
 		return false
 	}
+	if transition.Status == domain.ResidencyTransitionSucceeded || transition.Status == domain.ResidencyTransitionFailed {
+		m.signal()
+		m.mu.RLock()
+		actorOwned := m.dispatchActorConfig.Enabled && m.dispatchActors[transition.TargetID] != nil
+		allowlisted := m.dispatchRouteIDAllowedLocked(transition.TargetID)
+		m.mu.RUnlock()
+		if actorOwned && allowlisted {
+			m.sendDispatchEvent(transition.TargetID, DispatchResidencySettled{
+				Model: transition.Model, Tier: string(transition.ObservedTier),
+				OK:  transition.Status == domain.ResidencyTransitionSucceeded,
+				Err: transition.Error,
+			})
+		}
+		if transition.Status == domain.ResidencyTransitionSucceeded && transition.ObservedFence > 0 && m.dispatchActorOwnsDemandLoad(transition) {
+			m.clearDispatchRouteQuarantine(transition.TargetID, transition.Model)
+		}
+	}
 	return true
 }
 
@@ -364,6 +381,7 @@ func (m *Manager) acceptSucceededResidencyTransition(ctx context.Context, transi
 	if !m.refreshStableLifecycleTarget(&target, &generation) {
 		return fmt.Errorf("transition target changed after acceptance")
 	}
+	m.clearDispatchRouteQuarantine(transition.TargetID, transition.Model)
 	return nil
 }
 
@@ -408,24 +426,44 @@ func (m *Manager) residencyAdmissionLock(targetID string) *sync.RWMutex {
 // continue to acquire their own locks, while another admission on this
 // accelerator fails/retries instead of racing aggregate capacity accounting.
 func (m *Manager) beginResidencyTransition(acceleratorID string) bool {
-	if acceleratorID == "" {
-		return true
-	}
+	return m.beginResidencyTransitions([]string{acceleratorID})
+}
+
+func (m *Manager) beginTargetResidencyTransition(target Target) bool {
+	return m.beginResidencyTransitions(targetAccelerators(target))
+}
+
+func (m *Manager) beginResidencyTransitions(acceleratorIDs []string) bool {
 	m.residencyTransitionsMu.Lock()
 	defer m.residencyTransitionsMu.Unlock()
-	if _, busy := m.residencyTransitions[acceleratorID]; busy {
-		return false
+	for _, acceleratorID := range acceleratorIDs {
+		if acceleratorID != "" {
+			if _, busy := m.residencyTransitions[acceleratorID]; busy {
+				return false
+			}
+		}
 	}
-	m.residencyTransitions[acceleratorID] = struct{}{}
+	for _, acceleratorID := range acceleratorIDs {
+		if acceleratorID != "" {
+			m.residencyTransitions[acceleratorID] = struct{}{}
+		}
+	}
 	return true
 }
 
 func (m *Manager) endResidencyTransition(acceleratorID string) {
-	if acceleratorID == "" {
-		return
-	}
+	m.endResidencyTransitions([]string{acceleratorID})
+}
+
+func (m *Manager) endTargetResidencyTransition(target Target) {
+	m.endResidencyTransitions(targetAccelerators(target))
+}
+
+func (m *Manager) endResidencyTransitions(acceleratorIDs []string) {
 	m.residencyTransitionsMu.Lock()
-	delete(m.residencyTransitions, acceleratorID)
+	for _, acceleratorID := range acceleratorIDs {
+		delete(m.residencyTransitions, acceleratorID)
+	}
 	m.residencyTransitionsMu.Unlock()
 }
 
@@ -437,6 +475,17 @@ func (m *Manager) residencyTransitionInFlight(acceleratorID string) bool {
 	_, busy := m.residencyTransitions[acceleratorID]
 	m.residencyTransitionsMu.Unlock()
 	return busy
+}
+
+func (m *Manager) targetResidencyTransitionInFlight(target Target) bool {
+	m.residencyTransitionsMu.Lock()
+	defer m.residencyTransitionsMu.Unlock()
+	for _, acceleratorID := range targetAccelerators(target) {
+		if _, busy := m.residencyTransitions[acceleratorID]; busy {
+			return true
+		}
+	}
+	return false
 }
 
 // beginResidencyOperation serializes operator residency/drain workflows with
@@ -484,7 +533,7 @@ func (m *Manager) observeTargetResidency(ctx context.Context, target Target) boo
 var fencedHotGrace = 90 * time.Second
 
 func (m *Manager) hasFencedHotTransition(ctx context.Context, target Target, model string) bool {
-	transitions, err := m.store.ListResidencyTransitions(ctx, -1)
+	transitions, err := m.store.ListTargetResidencyTransitions(ctx, target.ID, model)
 	if err != nil {
 		return false
 	}
@@ -507,6 +556,9 @@ func (m *Manager) hasFencedHotTransition(ctx context.Context, target Target, mod
 }
 
 func (m *Manager) observeTargetResidencyLocked(ctx context.Context, target Target) bool {
+	if target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+		return true
+	}
 	if !target.SupportsModelLifecycle {
 		return true
 	}
@@ -525,6 +577,9 @@ func (m *Manager) observeTargetResidencyLocked(ctx context.Context, target Targe
 			continue
 		}
 		resident := hasExact(target.ResidentModels, model)
+		if model == "runtime-cache" && managedRuntimeCache(target) {
+			resident = m.runtimeCacheHot(target)
+		}
 		createdNew := false
 		adoptedExisting := false
 		if residency == nil {
@@ -695,6 +750,13 @@ func (m *Manager) observeTargetResidencyLocked(ctx context.Context, target Targe
 			}
 		}
 	}
+	if ok {
+		for _, model := range target.Models {
+			if model != "" && model != "*" {
+				m.clearDispatchRouteQuarantine(target.ID, model)
+			}
+		}
+	}
 	return ok
 }
 
@@ -734,10 +796,10 @@ func (m *Manager) ensureModelResident(ctx context.Context, target Target, model 
 	// manager or refresh lock is held. The durable transition/idempotency fence
 	// below serializes the state changes; callers re-read target facts after the
 	// command returns.
-	if !m.beginResidencyTransition(target.AcceleratorID) {
+	if !m.beginTargetResidencyTransition(target) {
 		return nil, fmt.Errorf("accelerator residency transition in progress")
 	}
-	defer m.endResidencyTransition(target.AcceleratorID)
+	defer m.endTargetResidencyTransition(target)
 	return m.ensureModelResidentLocked(ctx, target, model, workload, lease)
 }
 
@@ -746,8 +808,10 @@ func (m *Manager) ensureModelResident(ctx context.Context, target Target, model 
 // production admission path re-read the target and retain the same fences
 // through reserve, model enforcement, final validation, and runnability.
 func (m *Manager) ensureModelResidentLocked(ctx context.Context, target Target, model string, workload *domain.Workload, lease *domain.AcceleratorLease) ([]string, error) {
-	if err := m.ensureMeasuredCapacity(ctx, target, model); err != nil {
-		return nil, err
+	if !m.progressSafe(target.Adapter, model) {
+		if err := m.ensureMeasuredCapacity(ctx, target, model); err != nil {
+			return nil, err
+		}
 	}
 	if hasExact(target.ResidentModels, model) {
 		return nil, nil
@@ -769,9 +833,18 @@ func (m *Manager) ensureModelResidentLocked(ctx context.Context, target Target, 
 	var transitionIDs []string
 	var evicted []string
 	capacityScheduling := multiResidentAdmissionConfigured(target)
+	if m.progressSafe(target.Adapter, model) {
+		if err := m.progressFreeMemory(ctx, target, model, workload.Request.ID); err != nil {
+			return nil, err
+		}
+		capacityScheduling = false
+	}
 	maxResident := target.MaxResidentModels
 	if !capacityScheduling && maxResident <= 0 {
 		maxResident = 1
+	}
+	if m.progressSafe(target.Adapter, model) {
+		maxResident = 0
 	}
 	priority := requestedPriority(workload)
 	if maxResident > 0 {
@@ -786,11 +859,13 @@ func (m *Manager) ensureModelResidentLocked(ctx context.Context, target Target, 
 			}
 			for i := 0; i < needed; i++ {
 				victim := candidates[i]
-				transition, err := m.transitionModel(ctx, lifecycle, target, victim.Model, domain.ResidencyColdDisk, "capacity_for_demand", workload.Request.OwnerID, workload.Request.ID, demandEvictKey(workload.Request.ID, target.ID, victim.Model, lease), lease)
+				transition, err := m.transitionModel(ctx, lifecycle, target, victim.Model, reclaimResidencyTier(target), "capacity_for_demand", workload.Request.OwnerID, workload.Request.ID, demandEvictKey(workload.Request.ID, target.ID, victim.Model, lease), lease)
 				if err != nil {
 					return transitionIDs, err
 				}
-				transitionIDs = append(transitionIDs, transition.ID)
+				if transition != nil {
+					transitionIDs = append(transitionIDs, transition.ID)
+				}
 				evicted = append(evicted, victim.Model)
 				target = m.targetByID(target.ID)
 			}
@@ -823,7 +898,7 @@ func (m *Manager) ensureModelResidentLocked(ctx context.Context, target Target, 
 			if victim == nil {
 				return transitionIDs, protection.blockError(capacityErr)
 			}
-			transition, transitionErr := m.transitionModel(ctx, lifecycle, target, victim.Model, domain.ResidencyColdDisk, "capacity_for_demand", workload.Request.OwnerID, workload.Request.ID, demandEvictKey(workload.Request.ID, target.ID, victim.Model, lease), lease)
+			transition, transitionErr := m.transitionModel(ctx, lifecycle, target, victim.Model, reclaimResidencyTier(target), "capacity_for_demand", workload.Request.OwnerID, workload.Request.ID, demandEvictKey(workload.Request.ID, target.ID, victim.Model, lease), lease)
 			if transition != nil {
 				transitionIDs = append(transitionIDs, transition.ID)
 				evicted = append(evicted, victim.Model)
@@ -840,6 +915,11 @@ func (m *Manager) ensureModelResidentLocked(ctx context.Context, target Target, 
 		}
 	}
 	loadKey := demandLoadKey(workload.Request.ID, target.ID, model, workload.Request.IdempotencyKey, lease)
+	if attempt, _ := ctx.Value(dispatchAttemptContextKey{}).(string); attempt != "" {
+		// Actor switches have one durable idempotency identity per switch attempt.
+		// A terminal failure can therefore never poison a later retry.
+		loadKey = demandTransitionKey(loadKey+":actor-"+attempt, workload.Request.ID, lease)
+	}
 	transition, err := m.transitionModel(ctx, lifecycle, target, model, domain.ResidencyHotVRAM, "workload_demand", workload.Request.OwnerID, workload.Request.ID, loadKey, lease)
 	if err != nil {
 		for i := len(evicted) - 1; i >= 0; i-- {
@@ -911,6 +991,7 @@ func requestedPriority(workload *domain.Workload) int {
 // min_residency window is protected from ordinary demand (that window exists
 // to stop load/unload thrash) and only an urgent request may override it.
 func (m *Manager) evictionCandidates(ctx context.Context, target Target, requested string, priority int) ([]*domain.ModelResidency, evictionProtection, error) {
+	ctx = m.withWorkloadSnapshot(ctx)
 	var protection evictionProtection
 	if (target.QueueRunning > 0 || target.QueuePending > 0) && !m.runtimeQueueCountersStale(target) {
 		return nil, protection, nil
@@ -1192,6 +1273,9 @@ func (m *Manager) checkExclusiveUnmeasuredPlacement(target Target, excludeWorklo
 }
 
 func (m *Manager) checkResidentCapacityExcluding(ctx context.Context, target Target, requested, excludeWorkloadID string) error {
+	if m.progressSafe(target.Adapter, requested) {
+		return m.progressFreeMemory(ctx, target, requested, excludeWorkloadID)
+	}
 	total, reserve, hardCap, capacityErr := targetCapacityBytes(target)
 	if capacityErr != nil {
 		return capacityErr
@@ -1603,13 +1687,28 @@ func residencyTime(row *domain.ModelResidency) time.Time {
 	return latest
 }
 
+// modelActiveOnTarget reports whether model is running work on targetID.
+func (m *Manager) modelActiveOnTarget(model, targetID string) bool {
+	m.placementMu.Lock()
+	defer m.placementMu.Unlock()
+	for _, placement := range m.activePlacements {
+		if placement.model == model && placement.targetID == targetID {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) modelHasQueuedDemand(ctx context.Context, model string) bool {
-	rows, err := m.store.ListWorkloads(ctx)
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		return m.snapshotModelHasQueuedDemand(ctx, snapshot, model)
+	}
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return true
 	}
 	for _, workload := range rows {
-		if workload.Status != domain.WorkloadQueued && workload.Status != domain.WorkloadWaiting {
+		if !queuedWorkload(workload) {
 			continue
 		}
 		m.mu.RLock()
@@ -1659,6 +1758,17 @@ func demandLoadKey(workloadID, targetID, model, requestKey string, lease *domain
 }
 
 func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleAdapter, target Target, model string, to domain.ResidencyTier, reason, actor, workloadID, idempotencyKey string, lease *domain.AcceleratorLease) (*domain.ResidencyTransition, error) {
+	if target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+		return nil, fmt.Errorf("llama.cpp residency transitions are disabled by llm_scheduler=simple")
+	}
+	if to == domain.ResidencyHotVRAM {
+		m.mu.RLock()
+		blocked := m.instanceTargetBlockerLocked(target)
+		m.mu.RUnlock()
+		if blocked != "" {
+			return nil, fmt.Errorf("%s", blocked)
+		}
+	}
 	// Callers may hold a pre-registration advertisement (notably admission
 	// tests and recovery replay). Bind the transition fence to the current
 	// normalized target before capturing its generation; otherwise benign
@@ -1671,6 +1781,17 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 	}
 	if to == domain.ResidencyWarmRAM && !targetWarmCapabilityAvailable(target) {
 		return nil, fmt.Errorf("target %s does not support warm RAM offload", target.ID)
+	}
+	// Model lifecycle callers can also unload the synthetic cache model. They
+	// must consult the same target/card evidence before allocating a transition.
+	cacheReclaim := model == "runtime-cache" && managedRuntimeCache(target) && to != domain.ResidencyHotVRAM
+	cacheIssueReason := ""
+	if cacheReclaim {
+		skip, reason := m.skipRuntimeCacheReclaim(target)
+		if skip {
+			return nil, nil
+		}
+		cacheIssueReason = reason
 	}
 	runtimeIdentity := strings.Join([]string{target.ID, target.Adapter, target.RuntimeProtocol, target.CapabilityVersion, target.ModelFingerprint}, "|")
 	canonicalReason := reason + " runtime=" + runtimeIdentity
@@ -1766,6 +1887,23 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 			return nil, lookupErr
 		}
 	}
+	if to == domain.ResidencyHotVRAM {
+		// Re-registration may change the target generation, but cannot retire
+		// an unresolved command. Reuse recovery of its durable owner before
+		// allocating another manager or adapter transition.
+		prior, err := m.store.ListRecoverableResidencyTransitions(ctx, target.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range prior {
+			if row.Status == domain.ResidencyTransitionPlanned || row.Status == domain.ResidencyTransitionRunning {
+				return row, markIndeterminate(adapterError(ResidencyBlockerTransitionBusy, "load_model", target, model, row.RuntimeIdentity, uint64(maxInt64(row.FencingToken)), "prior router transition awaits authoritative recovery", true, nil))
+			}
+		}
+		if err := m.checkLoadCards(ctx, target, model, workloadID); err != nil {
+			return nil, err
+		}
+	}
 	willBeResident := to == domain.ResidencyHotVRAM
 	if hasExact(target.ResidentModels, model) != willBeResident && targetGeneration == ^uint64(0) {
 		return nil, fmt.Errorf("target %s execution generation is exhausted; residency transition cannot publish its resident-model change", target.ID)
@@ -1813,11 +1951,16 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 		}
 		return transition, fmt.Errorf("residency transition %s is %s", transition.ID, transition.Status)
 	}
+	defer m.signal()
 	started := time.Now().UTC()
 	transition.StartedAt = &started
 	transition.Status = domain.ResidencyTransitionRunning
 	if casErr := m.casResidencyTransition(ctx, transition); casErr != nil {
 		return transition, fmt.Errorf("persist residency transition start: %w", casErr)
+	}
+	if cacheReclaim {
+		m.noteRuntimeCacheReclaimIssued(target, cacheIssueReason)
+		m.beginRuntimeCacheReclaim(target)
 	}
 	m.auditActor(ctx, actor, "", workloadID, "residency.transition.started", "info", transition)
 
@@ -1851,6 +1994,9 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 		if !m.targetFenceMatches(target, targetGeneration) {
 			err = fmt.Errorf("transition target changed before dispatch")
 		}
+	}
+	if err == nil && to == domain.ResidencyHotVRAM {
+		err = m.checkLoadCards(runCtx, target, model, workloadID)
 	}
 	if err == nil {
 		localNode := target.AcceleratorID != "" && !target.Cloud && m.nodes != nil
@@ -1995,6 +2141,11 @@ func (m *Manager) transitionModel(ctx context.Context, lifecycle ModelLifecycleA
 	if residentErr := m.setTargetResident(target.ID, model, to == domain.ResidencyHotVRAM, targetGeneration); residentErr != nil {
 		return transition, residentErr
 	}
+	if cacheReclaim {
+		m.progress.runtimeReclaimed.Store(target.ID, time.Now().UTC())
+		m.noteRuntimeCacheReclaimed(target)
+	}
+	m.noteTargetCapacityAvailable(target.ID)
 	m.auditActor(context.Background(), actor, "", workloadID, "residency.transition.succeeded", "info", transition)
 	return transition, nil
 }
@@ -2053,6 +2204,7 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 	}
 	m.mu.RUnlock()
 
+	ctx = m.withWorkloadSnapshot(ctx)
 	var transitionIDs []string
 	for _, foreign := range targets {
 		if foreign.ID == selected.ID || !targetsShareAccelerator(foreign, selected) || m.targetActiveCount(foreign.ID) > 0 {
@@ -2078,7 +2230,7 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 			}
 		}
 		adapter := adapters[foreign.Adapter]
-		if foreign.SupportsModelLifecycle {
+		if foreign.SupportsModelLifecycle && !managedRuntimeCache(foreign) {
 			lifecycle, ok := adapter.(ModelLifecycleAdapter)
 			if !ok {
 				return transitionIDs, fmt.Errorf("target %s advertises model lifecycle without an implementation", foreign.ID)
@@ -2091,6 +2243,12 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 				}
 				for _, row := range rows {
 					if row.TargetID == foreign.ID && row.ObservedTier == domain.ResidencyHotVRAM {
+						if !hasExact(foreign.Models, row.Model) {
+							if reconcileErr := m.reconcileUnservedResidency(ctx, foreign, row); reconcileErr != nil {
+								return transitionIDs, reconcileErr
+							}
+							continue
+						}
 						if _, exists := seen[row.Model]; !exists {
 							models = append(models, row.Model)
 							seen[row.Model] = struct{}{}
@@ -2106,18 +2264,42 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 				if err != nil || residency.ObservedTier != domain.ResidencyHotVRAM {
 					continue
 				}
+				if !hasExact(foreign.Models, model) {
+					if reconcileErr := m.reconcileUnservedResidency(ctx, foreign, residency); reconcileErr != nil {
+						return transitionIDs, reconcileErr
+					}
+					continue
+				}
 				if residency.Policy == domain.ResidencyPinned || residency.Policy == domain.ResidencyManual || residency.Policy == domain.ResidencyOff {
 					return transitionIDs, fmt.Errorf("foreign resident %s on %s is protected by %s policy", model, foreign.ID, residency.Policy)
 				}
-				if m.modelHasActiveDemand(model) || m.modelHasQueuedDemand(ctx, model) {
+				if workload != nil && model == workloadModel(workload) {
+					// The same model loaded on a target sharing these GPUs (a
+					// multi-GPU route beside a faster pair): queued demand for
+					// it, this request included, is served by the copy being
+					// loaded, so only work running on that copy protects it.
+					// Counting the queue deadlocked the request on itself.
+					if m.modelActiveOnTarget(model, foreign.ID) {
+						return transitionIDs, fmt.Errorf("foreign resident %s on %s is running work", model, foreign.ID)
+					}
+				} else if !m.plannerMoveReclaimable(ctx, foreign.ID, model) && (m.modelHasActiveDemand(model) || m.modelHasQueuedDemandAtLeast(ctx, model, reclaimPriority(workload))) {
 					return transitionIDs, fmt.Errorf("foreign resident %s on %s is protected by active or queued demand", model, foreign.ID)
 				}
 				fence := m.reclaimLease(selected, foreign, lease)
-				transition, err := m.transitionModel(ctx, lifecycle, foreign, model, domain.ResidencyColdDisk, "cross_adapter_reclaim", workload.Request.OwnerID, workload.Request.ID, demandTransitionKey("cross-adapter:"+workload.Request.ID+":"+foreign.ID+":"+model, workload.Request.ID, fence), fence)
+				transition, err := m.transitionModel(ctx, lifecycle, foreign, model, reclaimResidencyTier(foreign), "cross_adapter_reclaim", workload.Request.OwnerID, workload.Request.ID, demandTransitionKey("cross-adapter:"+workload.Request.ID+":"+foreign.ID+":"+model, workload.Request.ID, fence), fence)
 				if transition != nil {
 					transitionIDs = append(transitionIDs, transition.ID)
 				}
 				if err != nil {
+					if strings.Contains(err.Error(), "not an allowlisted runtime model") {
+						current := m.targetByID(foreign.ID)
+						if current.ID != "" && !hasExact(current.Models, model) {
+							if reconcileErr := m.reconcileUnservedResidency(ctx, current, residency); reconcileErr != nil {
+								return transitionIDs, reconcileErr
+							}
+							continue
+						}
+					}
 					return transitionIDs, err
 				}
 			}
@@ -2125,6 +2307,11 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 		}
 		if !strings.EqualFold(foreign.Adapter, "comfy") || !foreign.SupportsAcceleratorReclaim {
 			continue
+		}
+		if m.targetFenceMatches(foreign, m.targetGeneration(foreign.ID)) {
+			if skip, _ := m.skipRuntimeCacheReclaim(foreign); skip {
+				continue
+			}
 		}
 		if foreign.ResidencyPolicy == domain.ResidencyPinned || foreign.ResidencyPolicy == domain.ResidencyManual || foreign.ResidencyPolicy == domain.ResidencyOff {
 			return transitionIDs, fmt.Errorf("foreign managed Comfy target %s is protected by %s policy", foreign.ID, foreign.ResidencyPolicy)
@@ -2148,12 +2335,17 @@ func (m *Manager) reclaimForeignTargets(ctx context.Context, selected Target, wo
 }
 
 func (m *Manager) targetHasQueuedDemand(ctx context.Context, targetID string) bool {
-	rows, err := m.store.ListWorkloads(ctx)
+	if snapshot := snapshotFromContext(ctx); snapshot != nil {
+		snapshot.mu.Lock()
+		defer snapshot.mu.Unlock()
+		return snapshot.err != nil || snapshot.queuedTargets[targetID] > 0
+	}
+	rows, err := m.listWorkloads(ctx)
 	if err != nil {
 		return true
 	}
 	for _, workload := range rows {
-		if workload.Status != domain.WorkloadQueued && workload.Status != domain.WorkloadWaiting {
+		if !queuedWorkload(workload) {
 			continue
 		}
 		if workload.Decision.TargetID == targetID || workload.Plan != nil && workload.Plan.TargetID == targetID {
@@ -2174,12 +2366,23 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 	if !m.targetFenceMatches(target, targetGeneration) {
 		return nil, fmt.Errorf("transition target changed before dispatch")
 	}
+	skip, issueReason := m.skipRuntimeCacheReclaim(target)
+	if skip {
+		return nil, nil
+	}
+	// An initial conservative reclaim may have no prior tier evidence. Do not
+	// manufacture a hot observation merely because a command is being issued.
+	// The from-tier is part of the canonical idempotent arguments, and a retry
+	// under the same lease reuses the key: it must not depend on evidence that
+	// changes between attempts (that refused every retry with "canonical
+	// transition arguments differ"). Cold evidence skips the reclaim above.
+	from := domain.ResidencyHotVRAM
 	transition := &domain.ResidencyTransition{
 		// Keyed per lease: a retry under a new fence is a new reclaim (the old
 		// key with new arguments was refused and blocked the request).
 		ID: newID("rtr"), IdempotencyKey: reason + ":" + workload.Request.ID + ":" + target.ID + ":runtime-cache:" + leaseFenceKey(lease),
 		TargetID: target.ID, AcceleratorID: target.AcceleratorID, Model: "runtime-cache",
-		FromTier: domain.ResidencyHotVRAM, ToTier: domain.ResidencyColdDisk,
+		FromTier: from, ToTier: domain.ResidencyColdDisk,
 		Reason: reason, RequestedBy: workload.Request.OwnerID, WorkloadID: workload.Request.ID,
 		CapabilityVersion: target.CapabilityVersion, CapabilityRevision: target.CapabilityRevision,
 		Status: domain.ResidencyTransitionPlanned, CreatedAt: time.Now().UTC(),
@@ -2194,6 +2397,8 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 		}
 		return transition, err
 	}
+	m.noteRuntimeCacheReclaimIssued(target, issueReason)
+	m.beginRuntimeCacheReclaim(target)
 	started := time.Now().UTC()
 	transition.StartedAt, transition.Status = &started, domain.ResidencyTransitionRunning
 	m.persistResidencyTransition(ctx, transition)
@@ -2266,6 +2471,9 @@ func (m *Manager) transitionRuntimeCache(ctx context.Context, reclaimer Accelera
 	if err := m.acceptSucceededResidencyTransition(ctx, transition, target, nil, 0, targetGeneration); err != nil {
 		return transition, err
 	}
+	// Authoritative cache reclaim supersedes all earlier process/card samples.
+	m.progress.runtimeReclaimed.Store(target.ID, time.Now().UTC())
+	m.noteRuntimeCacheReclaimed(target)
 	m.auditActor(ctx, workload.Request.OwnerID, "", workload.Request.ID, "residency.transition.succeeded", "info", transition)
 	return transition, nil
 }
@@ -2327,6 +2535,7 @@ func (m *Manager) setTargetResident(targetID, model string, resident bool, expec
 		return err
 	}
 	m.refreshRuntimeProfileProjectedGenerationLocked(target)
+	m.signal()
 	return nil
 }
 
@@ -2365,11 +2574,13 @@ func (m *Manager) markModelUsed(ctx context.Context, workload *domain.Workload, 
 }
 
 func (m *Manager) reconcileResidency(ctx context.Context) {
+	m.ReconcileAcceleratorReservations(ctx)
 	releaseOperation, operationErr := m.beginResidencyOperation(ctx)
 	if operationErr != nil {
 		return
 	}
 	defer releaseOperation()
+	sweepInterval := m.residencySweepInterval()
 	m.reconcileMu.Lock()
 	options := m.residency
 	now := time.Now().UTC()
@@ -2377,7 +2588,7 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 		m.reconcileMu.Unlock()
 		return
 	}
-	if !m.lastResidencySweep.IsZero() && now.Sub(m.lastResidencySweep) < options.ReconcileInterval {
+	if !m.lastResidencySweep.IsZero() && now.Sub(m.lastResidencySweep) < sweepInterval {
 		m.reconcileMu.Unlock()
 		return
 	}
@@ -2388,12 +2599,43 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 		m.log.Warn("list model residencies", "err", err)
 		return
 	}
+	ctx = m.withWorkloadSnapshot(ctx)
+	for _, residency := range rows {
+		target := m.targetByID(residency.TargetID)
+		if target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+			continue
+		}
+		if target.ID != "" && !hasExact(target.Models, residency.Model) {
+			if err := m.reconcileUnservedResidency(ctx, target, residency); err != nil {
+				m.log.Warn("reconcile unserved model residency", "target", target.ID, "model", residency.Model, "err", err)
+			}
+		} else if target.ID == "" {
+			if retired, ok := m.retiredTargetForResidency(residency.TargetID); ok {
+				if _, connected := m.advertisedConnectedNodeForTarget(ctx, residency.TargetID); connected {
+					if err := m.reconcileRetiredResidency(ctx, retired, residency); err != nil {
+						m.log.Warn("reconcile retired target residency", "target", residency.TargetID, "model", residency.Model, "err", err)
+					}
+				}
+			} else if nodeID, advertised := m.advertisedConnectedNodeForTarget(ctx, residency.TargetID); advertised {
+				target := Target{ID: residency.TargetID, NodeID: nodeID}
+				if err := m.reconcileRetiredResidency(ctx, target, residency); err != nil {
+					m.log.Warn("reconcile unknown target residency", "target", residency.TargetID, "model", residency.Model, "err", err)
+				}
+			}
+		}
+	}
 	quiet := withinQuietHours(time.Now(), options.QuietHoursStart, options.QuietHoursEnd)
 	for _, residency := range rows {
 		if residency.ObservedTier != domain.ResidencyHotVRAM || residency.Policy != domain.ResidencyAuto {
 			continue
 		}
 		target := m.targetByID(residency.TargetID)
+		if target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+			continue
+		}
+		if target.ID != "" && !hasExact(target.Models, residency.Model) {
+			continue
+		}
 		if target.ID == "" || !target.Enabled || !target.SupportsModelLifecycle || m.targetActiveCount(target.ID) != 0 {
 			continue
 		}
@@ -2428,7 +2670,7 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 		if quiet {
 			reason = "quiet_hours"
 		}
-		_, err = m.transitionModel(ctx, lifecycle, target, residency.Model, domain.ResidencyColdDisk, reason, "residency-controller", "", "auto-unload:"+target.ID+":"+residency.Model+":"+now.Format("200601021504"), reservation.lease)
+		_, err = m.transitionModel(ctx, lifecycle, target, residency.Model, reclaimResidencyTier(target), reason, "residency-controller", "", "auto-unload:"+target.ID+":"+residency.Model+":"+now.Format("200601021504"), reservation.lease)
 		m.releaseTarget(context.Background(), reservation)
 		if err != nil {
 			m.log.Warn("automatic model unload", "target", target.ID, "model", residency.Model, "err", err)
@@ -2436,44 +2678,184 @@ func (m *Manager) reconcileResidency(ctx context.Context) {
 	}
 }
 
+func (m *Manager) residencySweepInterval() time.Duration {
+	m.reconcileMu.Lock()
+	interval := m.residency.ReconcileInterval
+	defaultIdle := m.residency.DefaultIdleUnloadAfter
+	m.reconcileMu.Unlock()
+	if defaultIdle > 0 && defaultIdle/2 < interval {
+		interval = defaultIdle / 2
+	}
+	m.mu.RLock()
+	for _, target := range m.targets {
+		if target.IdleUnloadAfter <= 0 {
+			continue
+		}
+		adaptive := target.IdleUnloadAfter / 2
+		if adaptive > 0 && adaptive < interval {
+			interval = adaptive
+		}
+	}
+	m.mu.RUnlock()
+	return interval
+}
+
+func (m *Manager) retireTargetResidencies(ctx context.Context, target Target) {
+	if target.ID == "" {
+		return
+	}
+	rows, err := m.store.ListModelResidencies(ctx)
+	if err != nil {
+		m.log.Warn("list residencies for retired target", "target", target.ID, "error", err)
+		return
+	}
+	for _, row := range rows {
+		if row == nil || row.TargetID != target.ID {
+			continue
+		}
+		if err := m.reconcileRetiredResidency(ctx, target, row); err != nil {
+			m.log.Warn("retire model residency with target", "target", target.ID, "model", row.Model, "error", err)
+		}
+	}
+}
+
+func (m *Manager) retiredTargetForResidency(targetID string) (Target, bool) {
+	m.mu.RLock()
+	target, ok := m.retiredTargets[targetID]
+	m.mu.RUnlock()
+	return target, ok && target.ID != ""
+}
+
+func (m *Manager) advertisedConnectedNodeForTarget(ctx context.Context, targetID string) (string, bool) {
+	m.mu.RLock()
+	nodeIDs := make([]string, 0, len(m.nodeTargetAdvertisements))
+	for nodeID := range m.nodeTargetAdvertisements {
+		if strings.HasPrefix(targetID, nodeID+"-") {
+			nodeIDs = append(nodeIDs, nodeID)
+		}
+	}
+	m.mu.RUnlock()
+	sort.Slice(nodeIDs, func(i, j int) bool { return len(nodeIDs[i]) > len(nodeIDs[j]) })
+	for _, nodeID := range nodeIDs {
+		if m.nodes == nil {
+			continue
+		}
+		node, err := m.nodes.GetNode(ctx, nodeID)
+		if err == nil && node != nil && node.Observed.Connectivity == domain.ConnectivityConnected {
+			return nodeID, true
+		}
+	}
+	return "", false
+}
+
+// reconcileUnservedResidency retires a residency claim once the current
+// advertisement no longer allows the target to serve that model. No runtime
+// mutation is needed: a model outside the advertised catalog cannot be loaded
+// through this route. Keep the durable transition as the audit record.
+func (m *Manager) reconcileUnservedResidency(ctx context.Context, target Target, residency *domain.ModelResidency) error {
+	if residency == nil || hasExact(target.Models, residency.Model) || (residency.ObservedTier != domain.ResidencyHotVRAM && residency.ObservedTier != domain.ResidencyWarmRAM) {
+		return nil
+	}
+	return m.reconcileResidencyToCold(ctx, target, residency, "model no longer served by target")
+}
+
+func (m *Manager) reconcileRetiredResidency(ctx context.Context, target Target, residency *domain.ModelResidency) error {
+	if residency == nil || (residency.ObservedTier != domain.ResidencyHotVRAM && residency.ObservedTier != domain.ResidencyWarmRAM) {
+		return nil
+	}
+	return m.reconcileResidencyToCold(ctx, target, residency, "target retired")
+}
+
+func (m *Manager) reconcileResidencyToCold(ctx context.Context, target Target, residency *domain.ModelResidency, reason string) error {
+	current, err := m.store.GetModelResidency(ctx, target.ID, residency.Model)
+	if err != nil {
+		return err
+	}
+	if current == nil || (current.ObservedTier != domain.ResidencyHotVRAM && current.ObservedTier != domain.ResidencyWarmRAM) {
+		return nil
+	}
+	now := time.Now().UTC()
+	unknownTarget := target.Adapter == "" && target.CapabilityVersion == "" && target.ModelFingerprint == ""
+	identity := strings.Join([]string{target.ID, target.Adapter, target.RuntimeProtocol, target.CapabilityVersion, target.ModelFingerprint}, "|")
+	targetGeneration := m.targetGeneration(target.ID)
+	executionFingerprint := targetExecutionFingerprint(target)
+	acceleratorID := target.AcceleratorID
+	if unknownTarget {
+		// No live route facts exist after restart. Preserve the durable identity
+		// already attached to the claim so the retirement projection does not
+		// invent a conflicting generation or execution fingerprint.
+		targetGeneration = current.TargetGeneration
+		executionFingerprint = current.ExecutionFingerprint
+		acceleratorID = current.AcceleratorID
+		identity = current.ExecutionFingerprint
+	}
+	key := fmt.Sprintf("retire-model:%s:g%d:r%d", stableResidencyKey(target.ID, residency.Model, "cold_disk"), targetGeneration, current.Revision)
+	if reason != "target retired" {
+		key = fmt.Sprintf("unserved-model:%s:g%d:r%d", stableResidencyKey(target.ID, residency.Model, "cold_disk"), targetGeneration, current.Revision)
+	}
+	transition := &domain.ResidencyTransition{
+		ID: newID("rtr-unserved"), IdempotencyKey: key, TargetID: target.ID, AcceleratorID: acceleratorID,
+		Model: residency.Model, FromTier: current.ObservedTier, ToTier: domain.ResidencyColdDisk,
+		ObservedTier: domain.ResidencyColdDisk, Reason: reason, RuntimeIdentity: identity,
+		CapabilityVersion: target.CapabilityVersion, CapabilityRevision: target.CapabilityRevision,
+		Status: domain.ResidencyTransitionPlanned, CreatedAt: now, StartedAt: &now, FinishedAt: &now,
+		TargetGeneration: targetGeneration, ExecutionFingerprint: executionFingerprint,
+	}
+	allocated, _, err := m.store.AllocateResidencyTransition(context.WithoutCancel(ctx), transition)
+	if err != nil {
+		return err
+	}
+	allocated.Status = domain.ResidencyTransitionSucceeded
+	allocated.ObservedTier = domain.ResidencyColdDisk
+	allocated.Reason = reason
+	allocated.FinishedAt = &now
+	if err := m.casResidencyTransition(context.WithoutCancel(ctx), allocated); err != nil {
+		return err
+	}
+	current, err = m.store.GetModelResidency(ctx, target.ID, residency.Model)
+	if err != nil {
+		return err
+	}
+	if current == nil || (current.ObservedTier != domain.ResidencyHotVRAM && current.ObservedTier != domain.ResidencyWarmRAM) {
+		return nil
+	}
+	current.ObservedTier = domain.ResidencyColdDisk
+	current.DesiredTier = domain.ResidencyColdDisk
+	current.LastError = ""
+	current.UpdatedAt = now
+	current.WarmModelBytes = 0
+	current.WarmModelBytesVerified = false
+	if !unknownTarget {
+		bindResidencyTargetFacts(current, target, m.targetGeneration(target.ID))
+	}
+	if err := m.persistResidencyProjection(context.WithoutCancel(ctx), current, current.Revision); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (m *Manager) initializeResidencyRecovery(ctx context.Context) {
 	// Scan the durable transition inventory directly. Reclaim transitions may
 	// legitimately have no ModelResidency projection, so recovery cannot be
 	// discovered only by walking projections.
-	transitions, transitionErr := m.store.ListResidencyTransitions(ctx, -1)
+	transitions, transitionErr := m.store.ListRecoverableResidencyTransitions(ctx, "")
 	if transitionErr != nil {
 		m.log.Warn("list residency transitions for recovery", "err", transitionErr)
 		return
 	}
 	recovered := make(map[string]struct{})
+	settled := make(map[string]struct{})
 	for _, transition := range transitions {
 		if transition != nil && recoverableResidencyTransition(transition) {
 			recovered[transition.ID] = struct{}{}
-		}
-	}
-	// Keep the projection walk as a compatibility fallback for stores that
-	// return transition rows without complete target metadata.
-	residencies, err := m.store.ListModelResidencies(ctx)
-	if err != nil {
-		m.log.Warn("list residency transitions for recovery", "err", err)
-		residencies = nil
-	}
-	for _, residency := range residencies {
-		if residency == nil {
-			continue
-		}
-		rows, listErr := m.store.ListActiveResidencyTransitions(ctx, residency.TargetID, residency.Model)
-		if listErr != nil {
-			m.log.Warn("list resource residency transitions for recovery", "target", residency.TargetID, "model", residency.Model, "err", listErr)
-			continue
-		}
-		for _, transition := range rows {
-			if transition != nil {
-				recovered[transition.ID] = struct{}{}
-			}
+		} else if transition != nil {
+			settled[transition.ID] = struct{}{}
 		}
 	}
 	m.mu.Lock()
+	for transitionID := range settled {
+		delete(m.recoveryTransitions, transitionID)
+	}
 	for transitionID := range recovered {
 		m.recoveryTransitions[transitionID] = struct{}{}
 	}
@@ -2489,28 +2871,23 @@ func recoverableResidencyTransition(transition *domain.ResidencyTransition) bool
 
 func (m *Manager) recoverRegisteredResidencyTransitions(ctx context.Context) {
 	m.recoverPendingResidencyObservations(ctx)
-	m.mu.RLock()
-	targetIDs := make([]string, 0, len(m.targets))
-	seen := make(map[string]struct{}, len(m.targets))
-	for targetID := range m.targets {
-		targetIDs = append(targetIDs, targetID)
-		seen[targetID] = struct{}{}
+	rows, err := m.store.ListRecoverableResidencyTransitions(ctx, "")
+	if err != nil {
+		m.log.Warn("list residency transitions for recovery", "err", err)
+		return
 	}
-	recoveryIDs := make([]string, 0, len(m.recoveryTransitions))
-	for transitionID := range m.recoveryTransitions {
-		recoveryIDs = append(recoveryIDs, transitionID)
-	}
-	m.mu.RUnlock()
-	for _, transitionID := range recoveryIDs {
-		if transition, err := m.store.GetResidencyTransition(ctx, transitionID); err == nil && transition != nil {
-			if _, exists := seen[transition.TargetID]; !exists {
-				targetIDs = append(targetIDs, transition.TargetID)
-				seen[transition.TargetID] = struct{}{}
-			}
+	m.expireUnresolvedResidencyTransitionRows(ctx, time.Now().UTC(), rows)
+	byTarget := make(map[string][]*domain.ResidencyTransition)
+	for _, row := range rows {
+		if row != nil {
+			byTarget[row.TargetID] = append(byTarget[row.TargetID], row)
 		}
 	}
-	for _, targetID := range targetIDs {
-		m.recoverResidencyTransitionsForTarget(ctx, targetID)
+	for targetID, transitions := range byTarget {
+		if target := m.targetByID(targetID); target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+			continue
+		}
+		m.recoverResidencyTransitionRows(ctx, targetID, transitions)
 	}
 }
 
@@ -2530,6 +2907,9 @@ func (m *Manager) recoverPendingResidencyObservations(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if observation.target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
+			continue
+		}
 		if !m.observeTargetResidency(ctx, observation.target) {
 			continue
 		}
@@ -2542,23 +2922,59 @@ func (m *Manager) recoverPendingResidencyObservations(ctx context.Context) {
 }
 
 func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targetID string) {
-	m.mu.RLock()
-	hasRecovery := len(m.recoveryTransitions) > 0
-	m.mu.RUnlock()
-	if !hasRecovery {
+	m.recoverResidencyTransitionsForTargetMode(ctx, targetID, false)
+}
+
+// Actor-owned demand loads are reconciled on the dispatcher route's cadence,
+// where their retries share the actor's backoff and quarantine bound. The
+// general recovery worker must not independently retry those same commands.
+func (m *Manager) recoverActorManagedResidencyTransitionsForTarget(ctx context.Context, targetID string) {
+	m.recoverResidencyTransitionsForTargetMode(ctx, targetID, true)
+}
+
+func (m *Manager) recoverResidencyTransitionsForTargetMode(ctx context.Context, targetID string, actorRecovery bool) {
+	if target := m.targetByID(targetID); target.Adapter == "llamacpp" && m.simpleLLMEnabled() {
 		return
 	}
-	allTransitions, err := m.store.ListResidencyTransitions(ctx, -1)
+	rows, err := m.store.ListRecoverableResidencyTransitions(ctx, targetID)
 	if err != nil {
 		return
 	}
-	rows := make([]*domain.ResidencyTransition, 0)
-	for _, candidate := range allTransitions {
-		if candidate != nil && candidate.TargetID == targetID && recoverableResidencyTransition(candidate) {
-			rows = append(rows, candidate)
+	m.recoverResidencyTransitionRowsMode(ctx, targetID, rows, actorRecovery)
+}
+
+// A recovery pass shares one filtered inventory across all registered targets.
+func (m *Manager) recoverResidencyTransitionRows(ctx context.Context, targetID string, rows []*domain.ResidencyTransition) {
+	m.recoverResidencyTransitionRowsMode(ctx, targetID, rows, false)
+}
+
+func (m *Manager) recoverResidencyTransitionRowsMode(ctx context.Context, targetID string, rows []*domain.ResidencyTransition, actorRecovery bool) {
+	if len(rows) == 0 {
+		return
+	}
+	target := m.targetByID(targetID)
+	if target.ID != "" {
+		readOnly := true
+		for _, row := range rows {
+			if strings.HasPrefix(row.Reason, "controller-adapter rollback") {
+				readOnly = false
+				break
+			}
 		}
+		release, ok := m.beginTargetResidencyRecovery(target, readOnly)
+		if !ok {
+			return
+		}
+		defer release()
 	}
 	for _, transition := range rows {
+		if !actorRecovery && m.dispatchActorOwnsDemandLoad(transition) {
+			// hand it to the dispatcher's recovery instead of retrying here:
+			// after a controller restart nothing else registers a pending
+			// actor load, and it would stay "running" until new demand
+			m.startDispatchTransitionReconcile(transition.TargetID, transition.Model)
+			continue
+		}
 		m.mu.RLock()
 		_, recovering := m.recoveryTransitions[transition.ID]
 		m.mu.RUnlock()
@@ -2588,8 +3004,8 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 				// capability; native ComfyUI never reaches this branch.
 				if transition.Model == "runtime-cache" && controllerAdapter != nil && target.ID != "" && target.SupportsAcceleratorReclaim && target.RuntimeProtocol == managedComfyProtocol {
 					nodeID := mustNodeID(target)
-					if nodeID != "" && m.nodeReady(ctx, nodeID) {
-						observation, reconcileErr := controllerAdapter.TransitionWithNodeIDFromTier(ctx, target, transition.Model, transition.FromTier, transition.ToTier, transition.IdempotencyKey, nodeID)
+					if nodeID != "" && m.nodeRecoveryConnected(ctx, nodeID) {
+						observation, reconcileErr := controllerAdapter.TransitionWithNodeIDFromTier(ctx, target, transition.Model, transition.FromTier, transition.ToTier, residencyRecoveryRequestKey(transition), nodeID)
 						if reconcileErr == nil {
 							transition.ObservedTier = observation.Tier
 							transition.RuntimeIdentity = observation.RuntimeIdentity
@@ -2636,6 +3052,10 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 			if err := m.acceptSucceededResidencyTransition(ctx, transition, target, residency, residencyRevision, targetGeneration); err != nil {
 				continue
 			}
+			if err := m.setTargetResident(target.ID, transition.Model, transition.ObservedTier == domain.ResidencyHotVRAM, targetGeneration); err != nil {
+				continue
+			}
+			m.noteTargetCapacityAvailable(target.ID)
 			m.mu.Lock()
 			delete(m.recoveryTransitions, transition.ID)
 			m.mu.Unlock()
@@ -2646,7 +3066,7 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 		m.mu.RUnlock()
 		if controllerAdapter != nil && strings.HasPrefix(transition.Reason, "controller-adapter rollback") && target.ID != "" && target.AcceleratorID != "" && !target.Cloud {
 			nodeID := mustNodeID(target)
-			if nodeID == "" || !m.nodeReady(ctx, nodeID) {
+			if nodeID == "" || !m.nodeRecoveryConnected(ctx, nodeID) {
 				continue
 			}
 			if reconcileErr := controllerAdapter.ReconcileRollbackTransition(ctx, target, transition, nodeID); reconcileErr != nil {
@@ -2699,10 +3119,10 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 		}
 		if controllerAdapter != nil && target.ID != "" && target.AcceleratorID != "" && !target.Cloud && !strings.HasPrefix(transition.Reason, "controller-adapter rollback") {
 			nodeID := mustNodeID(target)
-			if nodeID == "" || !m.nodeReady(ctx, nodeID) {
+			if nodeID == "" || !m.nodeRecoveryConnected(ctx, nodeID) {
 				continue
 			}
-			observation, reconcileErr := controllerAdapter.TransitionWithNodeIDFromTier(ctx, target, transition.Model, transition.FromTier, transition.ToTier, transition.IdempotencyKey, nodeID)
+			observation, reconcileErr := controllerAdapter.TransitionWithNodeIDFromTier(ctx, target, transition.Model, transition.FromTier, transition.ToTier, residencyRecoveryRequestKey(transition), nodeID)
 			if reconcileErr != nil {
 				var adapterErr *ResidencyAdapterError
 				if errors.As(reconcileErr, &adapterErr) && adapterErr.IsIndeterminate() {
@@ -2742,6 +3162,10 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 			if err := m.acceptSucceededResidencyTransition(ctx, transition, target, residency, residencyRevision, targetGeneration); err != nil {
 				continue
 			}
+			if err := m.setTargetResident(target.ID, transition.Model, transition.ObservedTier == domain.ResidencyHotVRAM, targetGeneration); err != nil {
+				continue
+			}
+			m.noteTargetCapacityAvailable(target.ID)
 			m.mu.Lock()
 			delete(m.recoveryTransitions, transition.ID)
 			m.mu.Unlock()
@@ -2772,11 +3196,46 @@ func (m *Manager) recoverResidencyTransitionsForTarget(ctx context.Context, targ
 }
 
 func (m *Manager) expireUnresolvedResidencyTransitions(ctx context.Context, now time.Time) {
-	// An age threshold cannot prove that a node-side command did not complete.
-	// Keep the durable row planned/running until the original command result,
-	// an authoritative runtime query, or an inverse rollback settles it.
-	_ = ctx
-	_ = now
+	rows, err := m.store.ListRecoverableResidencyTransitions(ctx, "")
+	if err != nil {
+		return
+	}
+	m.expireUnresolvedResidencyTransitionRows(ctx, now, rows)
+}
+
+func (m *Manager) expireUnresolvedResidencyTransitionRows(ctx context.Context, now time.Time, rows []*domain.ResidencyTransition) {
+	maxAge := max(2*m.residency.TransitionTimeout, 2*m.leaseTTL)
+	if maxAge < time.Minute {
+		maxAge = time.Minute
+	}
+	for _, transition := range rows {
+		if transition == nil || transition.WorkloadID == "" || transition.CreatedAt.IsZero() || now.Sub(transition.CreatedAt) < maxAge ||
+			(transition.Status != domain.ResidencyTransitionPlanned && transition.Status != domain.ResidencyTransitionRunning) {
+			continue
+		}
+		workload, workloadErr := m.store.GetWorkload(ctx, transition.WorkloadID)
+		orphaned := errors.Is(workloadErr, store.ErrNotFound)
+		terminal := workloadErr == nil && workload != nil && terminalFleetStatus(workload.Status)
+		if !orphaned && !terminal {
+			continue
+		}
+		finished := now.UTC()
+		transition.Status = domain.ResidencyTransitionFailed
+		transition.FinishedAt = &finished
+		transition.Error = "expired stale residency transition: owning workload is terminal or absent"
+		if residency, residencyErr := m.store.GetModelResidency(ctx, transition.TargetID, transition.Model); residencyErr == nil && residency != nil {
+			transition.ObservedTier = residency.ObservedTier
+		}
+		if !m.persistResidencyTransition(context.WithoutCancel(ctx), transition) {
+			continue
+		}
+		m.mu.Lock()
+		delete(m.recoveryTransitions, transition.ID)
+		m.mu.Unlock()
+		m.clearControllerResidencyPending(transition.TargetID)
+		m.clearDispatchRouteQuarantine(transition.TargetID, transition.Model)
+		m.log.Warn("expired stale residency transition", "transition_id", transition.ID, "target", transition.TargetID, "model", transition.Model, "workload_id", transition.WorkloadID, "age", now.Sub(transition.CreatedAt))
+	}
 }
 
 func withinQuietHours(now time.Time, start, end string) bool {
@@ -2821,7 +3280,7 @@ func (m *Manager) ConfigureResidency(ctx context.Context, targetID, model string
 	if target.ID == "" {
 		return nil, nil, fmt.Errorf("unknown target %q", targetID)
 	}
-	if !hasExact(target.Models, model) {
+	if !hasExact(target.Models, model) && desired != domain.ResidencyColdDisk {
 		return nil, nil, fmt.Errorf("model %q is not allowlisted on target %s", model, targetID)
 	}
 	if err := ctx.Err(); err != nil {
@@ -2968,7 +3427,9 @@ func (m *Manager) ConfigureResidency(ctx context.Context, targetID, model string
 		if err != nil {
 			return residency, []*domain.ResidencyTransition{transition}, err
 		}
-		transitions = append(transitions, transition)
+		if transition != nil {
+			transitions = append(transitions, transition)
+		}
 	}
 	updated, err := m.store.GetModelResidency(ctx, targetID, model)
 	return updated, transitions, err
@@ -3101,4 +3562,13 @@ func leaseFenceKey(lease *domain.AcceleratorLease) string {
 		return "no-lease"
 	}
 	return strconv.FormatInt(lease.FencingToken, 10)
+}
+
+// reclaimPriority is the rank a reclaim is made for; without a requesting
+// workload any queued demand protects a resident (math.MinInt).
+func reclaimPriority(workload *domain.Workload) int {
+	if workload == nil {
+		return math.MinInt
+	}
+	return effectiveWorkloadPriority(workload)
 }

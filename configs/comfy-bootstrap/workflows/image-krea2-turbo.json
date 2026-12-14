@@ -20,7 +20,7 @@
         {
           "node": "13",
           "input": "text",
-          "format": "{tokens:style}{value}"
+          "format": "{tokens:style}{value}{tokens:style_lora}"
         }
       ]
     },
@@ -130,6 +130,119 @@
           "input": "strength_model"
         }
       ]
+    },
+    {
+      "name": "style_lora",
+      "type": "enum",
+      "default": "none",
+      "values": [
+        "none",
+        "azure-sunlit-storybook",
+        "bold-clay-toy-render",
+        "bold-flatcolor-cartoon",
+        "clay-folk-miniature",
+        "crimson-porcelain-diorama",
+        "embroidered-textile-diorama",
+        "ethereal-porcelain-mist",
+        "felt-craft-diorama",
+        "felt-craft-miniature",
+        "felted-wool-whimsy",
+        "fluffy-toybox-d",
+        "folded-white-paper-sculpture",
+        "frosted-glass-sculpture",
+        "glowing-papercut-diorama",
+        "grainy-warm-storybook",
+        "handmade-clay-diorama",
+        "iridescent-pastel-glass",
+        "layered-paper-craft-render",
+        "layered-papercraft-diorama",
+        "luminous-stained-glass-mosaic",
+        "miniature-diorama-figurine",
+        "papercraft-storybook-diorama",
+        "pastel-clay-storybook"
+      ],
+      "description": "Material/look LoRA from the Krea 2 style collection (ilkerzgi, Krea 2 Community License). Its trigger phrase is appended to the end of the prompt automatically; keep the prompt short. Swapping styles between jobs re-applies the LoRA (seconds), the base model stays loaded.",
+      "tokens": {
+        "azure-sunlit-storybook": ", azure sunlit storybook style",
+        "bold-clay-toy-render": ", bold clay toy render style",
+        "bold-flatcolor-cartoon": ", bold flatcolor cartoon style",
+        "clay-folk-miniature": ", clay folk miniature style",
+        "crimson-porcelain-diorama": ", crimson porcelain diorama style",
+        "embroidered-textile-diorama": ", embroidered textile diorama style",
+        "ethereal-porcelain-mist": ", ethereal porcelain mist style",
+        "felt-craft-diorama": ", felt craft diorama style",
+        "felt-craft-miniature": ", felt craft miniature style",
+        "felted-wool-whimsy": ", felted wool whimsy style",
+        "fluffy-toybox-d": ", fluffy toybox d style",
+        "folded-white-paper-sculpture": ", folded white paper sculpture style",
+        "frosted-glass-sculpture": ", frosted glass sculpture style",
+        "glowing-papercut-diorama": ", glowing papercut diorama style",
+        "grainy-warm-storybook": ", grainy warm storybook style",
+        "handmade-clay-diorama": ", handmade clay diorama style",
+        "iridescent-pastel-glass": ", iridescent pastel glass style",
+        "layered-paper-craft-render": ", layered paper craft render style",
+        "layered-papercraft-diorama": ", layered papercraft diorama style",
+        "luminous-stained-glass-mosaic": ", luminous stained glass mosaic style",
+        "miniature-diorama-figurine": ", miniature diorama figurine style",
+        "papercraft-storybook-diorama": ", papercraft storybook diorama style",
+        "pastel-clay-storybook": ", pastel clay storybook style"
+      },
+      "bypass": [
+        {
+          "node": "21",
+          "when": [
+            "none"
+          ],
+          "outputs": {
+            "0": "model"
+          }
+        }
+      ],
+      "bind": [
+        {
+          "node": "21",
+          "input": "lora_name",
+          "map": {
+            "azure-sunlit-storybook": "style/krea2-azure-sunlit-storybook.safetensors",
+            "bold-clay-toy-render": "style/krea2-bold-clay-toy-render.safetensors",
+            "bold-flatcolor-cartoon": "style/krea2-bold-flatcolor-cartoon.safetensors",
+            "clay-folk-miniature": "style/krea2-clay-folk-miniature.safetensors",
+            "crimson-porcelain-diorama": "style/krea2-crimson-porcelain-diorama.safetensors",
+            "embroidered-textile-diorama": "style/krea2-embroidered-textile-diorama.safetensors",
+            "ethereal-porcelain-mist": "style/krea2-ethereal-porcelain-mist.safetensors",
+            "felt-craft-diorama": "style/krea2-felt-craft-diorama.safetensors",
+            "felt-craft-miniature": "style/krea2-felt-craft-miniature.safetensors",
+            "felted-wool-whimsy": "style/krea2-felted-wool-whimsy.safetensors",
+            "fluffy-toybox-d": "style/krea2-fluffy-toybox-d.safetensors",
+            "folded-white-paper-sculpture": "style/krea2-folded-white-paper-sculpture.safetensors",
+            "frosted-glass-sculpture": "style/krea2-frosted-glass-sculpture.safetensors",
+            "glowing-papercut-diorama": "style/krea2-glowing-papercut-diorama.safetensors",
+            "grainy-warm-storybook": "style/krea2-grainy-warm-storybook.safetensors",
+            "handmade-clay-diorama": "style/krea2-handmade-clay-diorama.safetensors",
+            "iridescent-pastel-glass": "style/krea2-iridescent-pastel-glass.safetensors",
+            "layered-paper-craft-render": "style/krea2-layered-paper-craft-render.safetensors",
+            "layered-papercraft-diorama": "style/krea2-layered-papercraft-diorama.safetensors",
+            "luminous-stained-glass-mosaic": "style/krea2-luminous-stained-glass-mosaic.safetensors",
+            "miniature-diorama-figurine": "style/krea2-miniature-diorama-figurine.safetensors",
+            "papercraft-storybook-diorama": "style/krea2-papercraft-storybook-diorama.safetensors",
+            "pastel-clay-storybook": "style/krea2-pastel-clay-storybook.safetensors"
+          }
+        }
+      ]
+    },
+    {
+      "name": "style_lora_scale",
+      "type": "number",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 1.5,
+      "description": "Strength of style_lora (collection recommends 1.0-1.25).",
+      "bind": [
+        {
+          "node": "21",
+          "input": "strength_model"
+        }
+      ]
     }
   ],
   "graph": {
@@ -203,7 +316,7 @@
       "class_type": "KSampler",
       "inputs": {
         "model": [
-          "20",
+          "21",
           0
         ],
         "positive": [
@@ -267,6 +380,20 @@
         ],
         "lora_name": "Krea2-realism-V2.safetensors",
         "strength_model": 0.8
+      }
+    },
+    "21": {
+      "class_type": "LoraLoaderModelOnly",
+      "_meta": {
+        "title": "material style LoRA (ilkerzgi Krea 2 styles)"
+      },
+      "inputs": {
+        "model": [
+          "20",
+          0
+        ],
+        "lora_name": "style/krea2-azure-sunlit-storybook.safetensors",
+        "strength_model": 1.0
       }
     }
   }

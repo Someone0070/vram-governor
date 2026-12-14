@@ -1244,7 +1244,7 @@ func TestRefreshCapabilitiesManagedProofReentryIsBounded(t *testing.T) {
 	proofPhaseOnce := sync.Once{}
 	readyViolation := make(chan string, 1)
 	p.onExternalWork = func(command wsproto.CommandPayload) {
-		if p.Ready() {
+		if !p.Ready() {
 			select {
 			case readyViolation <- command.Command:
 			default:
@@ -1263,8 +1263,8 @@ func TestRefreshCapabilitiesManagedProofReentryIsBounded(t *testing.T) {
 	go func() { done <- p.Handle(context.Background(), command) }()
 	select {
 	case <-proofPhaseEntered:
-		if p.Ready() {
-			t.Fatal("managed proof re-entry exposed Ready=true during a live phase")
+		if !p.Ready() {
+			t.Fatal("managed proof re-entry exposed Ready=false during a live phase")
 		}
 		concurrent := command
 		concurrent.ID, concurrent.IdempotencyKey = "refresh-concurrent", "refresh-concurrent"
@@ -1275,8 +1275,8 @@ func TestRefreshCapabilitiesManagedProofReentryIsBounded(t *testing.T) {
 		case result := <-concurrentDone:
 			t.Fatalf("concurrent external refresh crossed the serialized proof boundary: %+v", result)
 		case <-time.After(100 * time.Millisecond):
-			if p.Ready() {
-				t.Fatal("concurrent proof refresh exposed a stale Ready=true heartbeat")
+			if !p.Ready() {
+				t.Fatal("concurrent proof refresh exposed a Ready=false heartbeat")
 			}
 		}
 		close(releaseProofPhase)
@@ -1308,7 +1308,7 @@ func TestRefreshCapabilitiesManagedProofReentryIsBounded(t *testing.T) {
 	}
 	select {
 	case commandName := <-readyViolation:
-		t.Fatalf("external callback %q observed Ready=true", commandName)
+		t.Fatalf("external callback %q observed Ready=false", commandName)
 	default:
 	}
 }

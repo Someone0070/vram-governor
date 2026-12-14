@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Install new SRBMiner-Multi releases and restart the miners on them.
+
+Every miner runs /opt/srbminer/current/SRBMiner-MULTI; `current` is a symlink
+to one versioned directory. Run from srbminer-update.timer:
+  1. latest GitHub release newer than `current`? download the Linux tarball,
+     check GitHub's SHA-256 for it, extract next to the old versions;
+  2. canary: stop one reserved-card miner (gpu-miner@<name>, not LB capacity),
+     run the new binary with that miner's own command and require hashrate
+     on its API within CANARY_S seconds;
+  3. switch `current`, restart every active gpu-miner@ unit and
+     vram-gpu-filler; a miner that does not hash again within CANARY_S puts
+     `current` back and restarts them on the old version.
+The 5090's filler may be yielding to LB work while this runs; its miner is
+only checked when it is running. Keeps the newest KEEP versions.
+
+  srbminer-update            check and update
+  srbminer-update --check    print installed/latest, change nothing
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+
+ROOT = os.environ.get("SRBMINER_ROOT", "/opt/srbminer")
+CURRENT = os.path.join(ROOT, "current")
+RELEASES = os.environ.get("SRBMINER_RELEASES", "https://api.github.com/repos/doktor83/SRBMiner-Multi/releases/latest")
+ENV_DIR = "/etc/vram-governor"
+FILLER_ENV = os.path.join(ENV_DIR, "gpu-filler.env")
+CANARY_S = int(os.environ.get("SRBMINER_CANARY_SECONDS", "120"))
+KEEP = 3
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def version_of(name):
+    """(3, 8, 2) from 'SRBMiner-Multi-3-8-2', '3.8.2' or a tag 'v3.8.2'."""
+    match = re.search(r"(\d+)[.-](\d+)[.-](\d+)", name or "")
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def installed():
+    try:
+        return os.path.realpath(CURRENT), version_of(os.path.basename(os.path.realpath(CURRENT)))
+    except OSError:
+        return None, None
+
+
+def linux_asset(release):
+    """The official Linux tarball (not srbminer_custom, not the .md5)."""
+    for asset in release.get("assets", []):
+        if re.fullmatch(r"SRBMiner-Multi-\d+-\d+-\d+-Linux\.tar\.(gz|xz)", asset.get("name", "")):
+            return asset
+    return None
+
+
+def env_file(path):
+    values = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip()
+    return values
+
+
+def miners():
+    """[(unit, env)] of enabled reserved-card miners, from their env files."""
+    found = []
+    for path in sorted(glob.glob(os.path.join(ENV_DIR, "gpu-miner-*.env"))):
+        name = os.path.basename(path)[len("gpu-miner-"):-len(".env")]
+        unit = f"gpu-miner@{name}.service"
+        if subprocess.run(["systemctl", "is-enabled", "--quiet", unit]).returncode == 0:
+            found.append((unit, env_file(path)))
+    return found
+
+
+def api_port(command):
+    match = re.search(r"--api-port\s+(\d+)", command)
+    return int(match.group(1)) if match else None
+
+
+def hashrate(port):
+    try:
+        data = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3))
+        return sum(float(a.get("hashrate", {}).get("gpu", {}).get("total") or 0) for a in data.get("algorithms", []))
+    except Exception:
+        return 0.0
+
+
+def wait_hashing(port, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if hashrate(port) > 0:
+            return True
+        time.sleep(5)
+    return False
+
+
+def active(unit):
+    return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+
+
+def download(asset, target):
+    expected = (asset.get("digest") or "")
+    expected = expected[len("sha256:"):] if expected.startswith("sha256:") else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise RuntimeError(f"release has no SHA-256 for {asset['name']}; not installing unverified files")
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(asset["browser_download_url"], timeout=120) as source, open(target, "wb") as out:
+        while chunk := source.read(1 << 20):
+            digest.update(chunk)
+            out.write(chunk)
+    if digest.hexdigest() != expected:
+        raise RuntimeError(f"SHA-256 mismatch for {asset['name']}")
+
+
+def extract(archive, version):
+    """Extract into ROOT; return the versioned directory with the binary."""
+    staging = os.path.join(ROOT, ".staging")
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging)
+    with tarfile.open(archive) as tar:
+        tar.extractall(staging, filter="data")  # no absolute paths, links out or device files
+    binaries = glob.glob(os.path.join(staging, "*", "SRBMiner-MULTI"))
+    if len(binaries) != 1:
+        raise RuntimeError("archive does not hold exactly one SRBMiner-MULTI")
+    name = os.path.basename(os.path.dirname(binaries[0]))
+    if version_of(name) != version:
+        raise RuntimeError(f"archive directory {name} does not match release {version}")
+    final = os.path.join(ROOT, name)
+    if os.path.exists(final):
+        shutil.rmtree(final)
+    os.rename(os.path.dirname(binaries[0]), final)
+    shutil.rmtree(staging, ignore_errors=True)
+    os.chmod(os.path.join(final, "SRBMiner-MULTI"), 0o755)
+    return final
+
+
+def canary(directory, unit, env):
+    """Run the new binary in place of one reserved-card miner."""
+    command = env["MINER_CMD"].replace(CURRENT + "/", directory + "/")
+    port = api_port(command)
+    if port is None:
+        raise RuntimeError(f"{unit} has no --api-port; cannot verify")
+    subprocess.run(["systemctl", "stop", unit], check=True)
+    child = None
+    try:
+        environment = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=env["MINER_GPU"])
+        child = subprocess.Popen(shlex.split(command), env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=directory)
+        ok = wait_hashing(port, CANARY_S)
+        log(f"canary on {unit}: {'hashing' if ok else 'NO hashrate'} after up to {CANARY_S}s")
+        return ok
+    finally:
+        if child:
+            child.terminate()
+            try:
+                child.wait(15)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        subprocess.run(["systemctl", "start", unit])
+
+
+def switch(directory):
+    tmp = CURRENT + ".tmp"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(os.path.basename(directory), tmp)
+    os.replace(tmp, CURRENT)
+
+
+def restart_all(units):
+    """Restart miners; True when every restarted miner hashes again."""
+    for unit, _ in units:
+        subprocess.run(["systemctl", "restart", unit])
+    filler = active("vram-gpu-filler.service")
+    if filler:
+        subprocess.run(["systemctl", "restart", "vram-gpu-filler.service"])
+    ok = True
+    for unit, env in units:
+        port = api_port(env["MINER_CMD"])
+        if port and not wait_hashing(port, CANARY_S):
+            log(f"{unit} is not hashing on the new version")
+            ok = False
+    if filler:
+        # the filler starts its miner only while the LB leaves the card idle
+        command = env_file(FILLER_ENV).get("FILLER_CMD", "")
+        time.sleep(40)
+        miner_up = subprocess.run(["pgrep", "-f", CURRENT + "/SRBMiner-MULTI.*" + str(api_port(command))], capture_output=True).returncode == 0
+        if miner_up and api_port(command) and not wait_hashing(api_port(command), CANARY_S):
+            log("filler miner is not hashing on the new version")
+            ok = False
+    return ok
+
+
+def prune(keep_dir, previous):
+    dirs = sorted((d for d in glob.glob(os.path.join(ROOT, "SRBMiner-Multi-*")) if os.path.isdir(d) and version_of(d)), key=version_of)
+    for old in dirs[:-KEEP]:
+        if os.path.realpath(old) not in (keep_dir, previous):
+            shutil.rmtree(old, ignore_errors=True)
+            log(f"removed old version {os.path.basename(old)}")
+
+
+def main():
+    import fcntl  # Linux only; imported here so the helpers load in tests anywhere
+    os.makedirs(ROOT, exist_ok=True)
+    lock = open(os.path.join(ROOT, ".update.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another update is running")
+        return 0
+    current_dir, current_version = installed()
+    if current_version is None:
+        log(f"{CURRENT} is not a versioned SRBMiner directory; refusing to guess")
+        return 1
+    request = urllib.request.Request(RELEASES, headers={"Accept": "application/vnd.github+json", "User-Agent": "srbminer-update"})
+    release = json.load(urllib.request.urlopen(request, timeout=30))
+    latest = version_of(release.get("tag_name"))
+    asset = linux_asset(release)
+    log(f"installed {'.'.join(map(str, current_version))}, latest {release.get('tag_name')}")
+    if "--check" in sys.argv or not latest or latest <= current_version:
+        return 0
+    if not asset or version_of(asset["name"]) != latest:
+        log("latest release has no matching Linux tarball; skipping")
+        return 0
+    archive = os.path.join(ROOT, asset["name"] + ".part")
+    try:
+        download(asset, archive)
+        directory = extract(archive, latest)
+    finally:
+        if os.path.exists(archive):
+            os.remove(archive)
+    # only miners hashing now: a miner whose card is gone (the 2080 Ti left
+    # the bus on 2026-10-29) restarts forever and would fail every canary
+    units = [(unit, env) for unit, env in miners() if active(unit) and api_port(env["MINER_CMD"]) and hashrate(api_port(env["MINER_CMD"])) > 0]
+    if units:
+        if not canary(directory, *units[0]):
+            log(f"keeping {os.path.basename(current_dir)}; {os.path.basename(directory)} failed the canary")
+            return 1
+    else:
+        listed = subprocess.run([os.path.join(directory, "SRBMiner-MULTI"), "--list-algorithms"], capture_output=True, text=True, timeout=60)
+        if listed.returncode != 0:
+            log("new binary does not run; keeping the old version")
+            return 1
+    switch(directory)
+    log(f"switched to {os.path.basename(directory)}")
+    if not restart_all(units):
+        switch(current_dir)
+        restart_all(units)
+        log(f"rolled back to {os.path.basename(current_dir)}")
+        return 1
+    prune(directory, current_dir)
+    log(f"updated {'.'.join(map(str, current_version))} -> {'.'.join(map(str, latest))}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

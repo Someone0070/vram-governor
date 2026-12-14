@@ -164,7 +164,10 @@ func TestComfyFleetDiscoveryConflictsAndStats(t *testing.T) {
 	manager.RegisterTarget(workloads.Target{ID: "b", Adapter: "comfy", Endpoint: second.URL, Enabled: true})
 	req := httptest.NewRequest(http.MethodGet, "/object_info", nil); req.Header.Set("Authorization", "Bearer comfy-reader-token")
 	recorder := httptest.NewRecorder(); srv.mux.ServeHTTP(recorder, req)
-	if recorder.Code != http.StatusConflict || !containsDiscoveryText(recorder.Body.String(), "schema_conflict") { t.Fatalf("expected conflict, got %d %s", recorder.Code, recorder.Body.String()) }
+	if recorder.Code != http.StatusOK || containsDiscoveryText(recorder.Body.String(), "Conflict") || recorder.Header().Get("X-VG-Schema-Conflicts") != "Conflict" { t.Fatalf("conflicting class must be left out and named in a header, got %d %s %v", recorder.Code, recorder.Body.String(), recorder.Header()) }
+	req = httptest.NewRequest(http.MethodGet, "/api/object_info", nil); req.Header.Set("Authorization", "Bearer comfy-reader-token")
+	recorder = httptest.NewRecorder(); srv.mux.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK { t.Fatalf("/api/object_info: %d %s", recorder.Code, recorder.Body.String()) }
 	req = httptest.NewRequest(http.MethodGet, "/system_stats", nil); req.Header.Set("Authorization", "Bearer comfy-reader-token")
 	recorder = httptest.NewRecorder(); srv.mux.ServeHTTP(recorder, req)
 	if recorder.Code != http.StatusOK || !containsDiscoveryText(recorder.Body.String(), `"target_id":"a"`) || !containsDiscoveryText(recorder.Body.String(), `"target_id":"b"`) { t.Fatalf("stats lost per-device provenance: %d %s", recorder.Code, recorder.Body.String()) }
