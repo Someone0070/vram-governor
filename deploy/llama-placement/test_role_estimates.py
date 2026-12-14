@@ -49,6 +49,8 @@ class RoleEstimateTests(unittest.TestCase):
         fit_calls = []
         def fit_pool(*args, **kwargs):
             fit_calls.append((args[4], kwargs.get("fit_cache_cards")))
+            if callable(pool):
+                return pool(*args, **kwargs)
             return pool
         role_dir = self.root / "links"
         patches = {
@@ -137,6 +139,23 @@ class RoleEstimateTests(unittest.TestCase):
         self.assertEqual(pools, {})
         self.assertEqual(links, [])
 
+    def test_calibrated_multi_card_device_order_is_preserved_and_compared_as_a_set(self):
+        record = {"pool": 16384, "slots": 2, "device": "CUDA1,CUDA0",
+                  "tensor-split": "40,60", "tg1": 20, "pp": 100}
+        out, pools, links, _ = self.run_role(role="gpus0-1", records={"role|gpus0-1|model": record})
+        self.assertIn("device = CUDA1,CUDA0", out)
+        self.assertIn("tensor-split = 40,60", out)
+        self.assertEqual(set(pools), {"model"})
+        self.assertEqual([name for name, _ in links], ["model"])
+
+        for device in ("CUDA0,CUDA2", "CUDA0,CUDA0"):
+            with self.subTest(device=device):
+                rejected = dict(record, device=device)
+                out, pools, links, _ = self.run_role(role="gpus0-1", records={"role|gpus0-1|model": rejected})
+                self.assertNotIn("[model]", out)
+                self.assertEqual(pools, {})
+                self.assertEqual(links, [])
+
     def test_unreadable_metadata_skips_instead_of_estimate(self):
         out, pools, links, _ = self.run_role(metadata=False)
         self.assertNotIn("[model]", out)
@@ -199,6 +218,14 @@ class RoleEstimateTests(unittest.TestCase):
         self.assertEqual(pools, {})
         self.assertEqual(links, [])
 
+    def test_failed_non_role_pool_is_omitted_from_pools_output(self):
+        def failed_pool(*_args, **_kwargs):
+            raise RuntimeError("fit failed")
+
+        out, pools, _, _ = self.run_role(role="", pool=failed_pool)
+        self.assertIn("[model]", out)
+        self.assertNotIn("model", pools)
+
     def test_whole_node_mtp_pool_is_clamped_to_smaller_role_card_fit(self):
         for capacity, fit_pool in ((521, 8192), (8000, 16384), (24000, 32768)):
             with self.subTest(capacity=capacity, fit_pool=fit_pool):
@@ -248,7 +275,7 @@ class RoleEstimateTests(unittest.TestCase):
         model_paths = {"model": str(self.model), "second": str(second), "third": str(third)}
         calibrated = {"pool": 8192, "slots": 1, "device": "CUDA1", "tg1": 20, "pp": 100}
         records = {"role|gpu1|second": calibrated}
-        ticks = iter((0, 1, 2, 421, 510))
+        ticks = iter((0, 1, 2, 3, 421, 510))
         with patch.object(P.time, "monotonic", side_effect=lambda: next(ticks)):
             out, pools, links, _ = self.run_role(records=records, model_paths=model_paths)
         self.assertIn("[model]", out)
@@ -256,6 +283,16 @@ class RoleEstimateTests(unittest.TestCase):
         self.assertNotIn("[third]", out)
         self.assertEqual(pools.keys(), {"model", "second"})
         self.assertEqual([name for name, _ in links], ["model", "second"])
+
+    def test_budget_expiring_during_fit_skips_mtp_preflight(self):
+        with patch.object(P, "estimated_role_pool", return_value=(16384, 2, 8192, {})), \
+             patch.object(P, "with_mtp") as mtp, \
+             patch.object(P.time, "monotonic", side_effect=(0, 1, 2, 421)):
+            out, pools, links, _ = self.run_role()
+        mtp.assert_not_called()
+        self.assertNotIn("[model]", out)
+        self.assertEqual(pools, {})
+        self.assertEqual(links, [])
 
     def test_prefix_probe_is_skipped_for_rejected_estimate(self):
         calls = []

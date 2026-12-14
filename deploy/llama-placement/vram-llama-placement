@@ -1752,6 +1752,14 @@ def main():
                         continue
                     pool, slots, max_request, extra = fitted
                     fitted_pool, fitted_slots, fitted_max_request = pool, slots, max_request
+                    # The fit step can consume the remaining startup budget.
+                    # Do not start the more expensive MTP preflight afterward.
+                    elapsed = time.monotonic() - estimate_started
+                    if elapsed >= ESTIMATE_STARTUP_BUDGET_SECONDS:
+                        if not estimate_budget_logged:
+                            print(f"{role}: skipping remaining uncalibrated estimates; startup budget exhausted after {elapsed:.0f}s", file=sys.stderr)
+                            estimate_budget_logged = True
+                        continue
                     # MTP records are keyed by the full node card set. They do
                     # not identify which card the measurement used, so clamp
                     # every role's result to that card's own fitted capacity.
@@ -1793,9 +1801,14 @@ def main():
             if final_context < MIN_CONTEXT or final_context > model_pool["pool_tokens"]:
                 print(f"{role}: {model} skipped; final context exceeds the validated pool", file=sys.stderr)
                 continue
-        if role and ("ctx-size" not in merged or merged.get("device") != ",".join(resolved)):
-            print(f"{role}: {model} skipped; final device does not match resolved role cards", file=sys.stderr)
-            continue
+        if role:
+            device = merged.get("device", "")
+            device_cards = device.split(",") if device else []
+            if ("ctx-size" not in merged or not device_cards or
+                    len(device_cards) != len(set(device_cards)) or
+                    sorted(device_cards) != sorted(resolved)):
+                print(f"{role}: {model} skipped; final device does not match resolved role cards", file=sys.stderr)
+                continue
         if role and merged.get("mmproj-device") and merged["mmproj-device"] not in resolved:
             print(f"{role}: {model} skipped; final projector device does not match resolved role cards", file=sys.stderr)
             continue
@@ -1818,7 +1831,8 @@ def main():
                 if prefix_calibrate:
                     changed |= prefix_changed(running[model] if running.has_section(model) else {}, {}, options)
                     print(f"{model}: prefix calibration error {error}; keeping plain preset", flush=True)
-        pools[model] = model_pool
+        if model_pool is not None:
+            pools[model] = model_pool
         if role:
             included.append((model, path))
         # Paused (parked) LB jobs keep their KV here: slot save/restore needs a
