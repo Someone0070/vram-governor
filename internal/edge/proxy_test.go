@@ -83,6 +83,131 @@ func TestCoreDownFiveSecondsHoldsNewRequest(t *testing.T) {
 	}
 }
 
+func TestHTTPAndTLSListenersShareProxyAndScheme(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "core.sock")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/chat/completions" {
+			close(entered)
+			<-release
+		}
+		w.Header().Set("X-Core-Edge-Scheme", r.Header.Get(SchemeHeader))
+		io.WriteString(w, "served")
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, MaxHeldRequests: 1, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer p.Close()
+	plain := httptest.NewServer(p.HTTPHandler())
+	defer plain.Close()
+	tls := httptest.NewTLSServer(p.TLSHandler())
+	defer tls.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := tls.Client().Post(tls.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":false}`))
+		if err != nil {
+			done <- err
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 || string(body) != "served" || resp.Header.Get("X-Core-Edge-Scheme") != "https" {
+			done <- fmt.Errorf("TLS response status=%d body=%q scheme=%q", resp.StatusCode, body, resp.Header.Get("X-Core-Edge-Scheme"))
+			return
+		}
+		done <- nil
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("TLS request did not reach shared core")
+	}
+	resp, err := plain.Client().Post(plain.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("HTTP listener did not share held-request limit: status=%d", resp.StatusCode)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	resp, err = plain.Client().Get(plain.URL + "/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "served" || resp.Header.Get("X-Core-Edge-Scheme") != "http" {
+		t.Fatalf("HTTP response status=%d body=%q scheme=%q", resp.StatusCode, body, resp.Header.Get("X-Core-Edge-Scheme"))
+	}
+}
+
+func TestHTTPListenerRejectsOutsideCIDRAndCrossOrigin(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "core.sock")
+	called := false
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		io.WriteString(w, "ok")
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"192.168.1.0/24"}})
+	defer p.Close()
+
+	request := func(remote, origin, host string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8083/api", strings.NewReader("body"))
+		r.RemoteAddr = remote
+		r.Host = host
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		w := httptest.NewRecorder()
+		p.HTTPHandler().ServeHTTP(w, r)
+		return w
+	}
+	if got := request("203.0.113.8:4000", "", "127.0.0.1:8083").Code; got != http.StatusForbidden {
+		t.Fatalf("outside CIDR status=%d", got)
+	}
+	if got := request("192.168.1.20:4000", "http://attacker.example", "127.0.0.1:8083").Code; got != http.StatusForbidden {
+		t.Fatalf("cross-origin status=%d", got)
+	}
+	if got := request("192.168.1.20:4000", "", "attacker.example").Code; got != http.StatusForbidden {
+		t.Fatalf("rebinding Host status=%d", got)
+	}
+	w := request("192.168.1.20:4000", "", "127.0.0.1:8083")
+	if w.Code != http.StatusOK {
+		t.Fatalf("request without Origin status=%d", w.Code)
+	}
+	if !called {
+		t.Fatal("request without Origin was rejected before proxy")
+	}
+}
+
+func TestHTTPListenerStreamsSSE(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "core.sock")
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"lan\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer p.Close()
+	plain := httptest.NewServer(p.HTTPHandler())
+	defer plain.Close()
+	resp, err := plain.Client().Post(plain.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "lan") || !strings.Contains(string(body), "[DONE]") {
+		t.Fatalf("stream status=%d body=%q", resp.StatusCode, body)
+	}
+}
+
 func TestDrainingCoreReplaysIdenticalBody(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "core.sock")
 	calls := 0
@@ -204,6 +329,7 @@ func TestNonInferencePostIsNotReplayedAfterCoreAcceptedIt(t *testing.T) {
 
 func TestTokenlessForwarding(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "core.sock")
+	wantScheme := ""
 	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
 			t.Errorf("edge invented Authorization: %q", r.Header.Get("Authorization"))
@@ -216,27 +342,46 @@ func TestTokenlessForwarding(t *testing.T) {
 		if err != nil || !net.ParseIP(host).IsLoopback() {
 			t.Errorf("edge remote=%q err=%v", remote, err)
 		}
+		if got := r.Header.Get(SchemeHeader); got != wantScheme {
+			t.Errorf("edge scheme=%q want %q", got, wantScheme)
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer core.Close()
-	p := New(Config{CoreSocketPath: socket})
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
 	defer p.Close()
-	public := httptest.NewServer(p)
-	defer public.Close()
-
-	request, err := http.NewRequest(http.MethodGet, public.URL+"/auth/whoami", nil)
-	if err != nil {
-		t.Fatal(err)
+	listeners := []struct {
+		name    string
+		handler http.Handler
+		server  *httptest.Server
+		scheme  string
+	}{
+		{name: "http", handler: p.HTTPHandler(), scheme: "http"},
+		{name: "https", handler: p.TLSHandler(), scheme: "https"},
 	}
-	request.Header.Set("X-VRAM-Edge-Remote", "198.51.100.9:4444")
-	request.Header.Set("X-Forwarded-For", "198.51.100.9")
-	response, err := public.Client().Do(request)
-	if err != nil {
-		t.Fatal(err)
+	for i := range listeners {
+		listeners[i].server = httptest.NewServer(listeners[i].handler)
+		defer listeners[i].server.Close()
 	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusNoContent {
-		t.Fatalf("status=%d", response.StatusCode)
+	for _, listener := range listeners {
+		t.Run(listener.name, func(t *testing.T) {
+			wantScheme = listener.scheme
+			request, err := http.NewRequest(http.MethodGet, listener.server.URL+"/auth/whoami", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("X-VRAM-Edge-Remote", "198.51.100.9:4444")
+			request.Header.Set(SchemeHeader, "https-spoofed")
+			request.Header.Set("X-Forwarded-For", "198.51.100.9")
+			response, err := listener.server.Client().Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusNoContent {
+				t.Fatalf("status=%d", response.StatusCode)
+			}
+		})
 	}
 }
 

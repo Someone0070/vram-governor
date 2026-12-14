@@ -2,17 +2,22 @@ package edge
 
 import (
 	"fmt"
-	"gopkg.in/yaml.v3"
+	"net"
 	"os"
+
+	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
-	ListenAddr      string `yaml:"listen_addr"`
-	TLSCertFile     string `yaml:"tls_cert_file"`
-	TLSKeyFile      string `yaml:"tls_key_file"`
-	CoreSocketPath  string `yaml:"core_socket_path"`
-	MaxHeldRequests int    `yaml:"max_held_requests"`
-	MaxBodyBytes    int64  `yaml:"max_body_bytes"`
+	ListenAddr       string   `yaml:"listen_addr"`
+	HTTPListenAddr   string   `yaml:"http_listen_addr"`
+	HTTPAllowedCIDRs []string `yaml:"http_allowed_cidrs"`
+	HTTPAllowedHosts []string `yaml:"http_allowed_hosts"`
+	TLSCertFile      string   `yaml:"tls_cert_file"`
+	TLSKeyFile       string   `yaml:"tls_key_file"`
+	CoreSocketPath   string   `yaml:"core_socket_path"`
+	MaxHeldRequests  int      `yaml:"max_held_requests"`
+	MaxBodyBytes     int64    `yaml:"max_body_bytes"`
 }
 
 func (c *Config) Defaults() {
@@ -43,5 +48,51 @@ func LoadConfig(path string) (Config, error) {
 	if c.MaxHeldRequests < 1 || c.MaxBodyBytes < 1 || c.TLSCertFile == "" || c.TLSKeyFile == "" {
 		return c, fmt.Errorf("TLS paths and positive hold limits are required")
 	}
+	if c.HTTPListenAddr != "" {
+		host, _, err := net.SplitHostPort(c.HTTPListenAddr)
+		if err != nil || host == "" || net.ParseIP(host) == nil || net.ParseIP(host).IsUnspecified() {
+			return c, fmt.Errorf("http_listen_addr must use an explicit, specific IP address (not a wildcard)")
+		}
+		if len(c.HTTPAllowedCIDRs) == 0 {
+			return c, fmt.Errorf("http_allowed_cidrs is required when http_listen_addr is enabled")
+		}
+		for _, raw := range c.HTTPAllowedCIDRs {
+			_, block, err := net.ParseCIDR(raw)
+			if err != nil {
+				return c, fmt.Errorf("invalid http_allowed_cidrs entry %q: %w", raw, err)
+			}
+			if !privateCIDR(block) {
+				return c, fmt.Errorf("http_allowed_cidrs entry %q must be a private or loopback network", raw)
+			}
+		}
+		for _, host := range c.HTTPAllowedHosts {
+			if host == "" || net.ParseIP(host) != nil || host == "*" {
+				return c, fmt.Errorf("http_allowed_hosts entries must be explicit DNS names")
+			}
+		}
+	}
 	return c, nil
+}
+
+func privateCIDR(block *net.IPNet) bool {
+	privateBlocks := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128"}
+	for _, raw := range privateBlocks {
+		_, allowed, _ := net.ParseCIDR(raw)
+		if len(block.Mask) != len(allowed.Mask) {
+			continue
+		}
+		blockOnes, blockBits := block.Mask.Size()
+		allowedOnes, _ := allowed.Mask.Size()
+		if blockBits == 0 || blockOnes < allowedOnes || !allowed.Contains(block.IP) {
+			continue
+		}
+		last := append(net.IP(nil), block.IP...)
+		for i := range last {
+			last[i] |= ^block.Mask[i]
+		}
+		if allowed.Contains(last) {
+			return true
+		}
+	}
+	return false
 }

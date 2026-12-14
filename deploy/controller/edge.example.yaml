@@ -5,6 +5,18 @@ core_socket_path: /var/lib/vram-governor/core.sock
 max_held_requests: 4096
 max_body_bytes: 8388608
 
+# Optional plaintext listener for tokenless LAN API clients only. Port 8083 is
+# unused by the sample controller (:8080) and local model backends (:8081/82).
+# Bind to this host's specific LAN IP; never use 0.0.0.0. Requests are also
+# filtered by source CIDR, regardless of the bind address.
+# Bearer tokens (node enrollment and scoped credentials) must use HTTPS :8443
+# because this listener sends them in cleartext. Secure-cookie browser sessions
+# remain on HTTPS as well.
+# http_listen_addr: "192.168.1.10:8083"
+# http_allowed_cidrs:
+#   - "192.168.1.0/24"
+# http_allowed_hosts: [] # optional DNS names allowed by the Host guard
+
 # Controller configuration:
 # listen_addr: "127.0.0.1:8444"
 # core_socket_path: /var/lib/vram-governor/core.sock

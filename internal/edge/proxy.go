@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -23,6 +24,9 @@ import (
 const RequestHeader = "X-VRAM-Edge-Request"
 const DeliveredHeader = "X-VRAM-Edge-Delivered"
 const DrainingHeader = "X-VRAM-Core-Draining"
+const SchemeHeader = "X-VRAM-Edge-Scheme"
+
+type listenerSchemeKey struct{}
 
 // Proxy keeps public connections independent of the core's lifetime.
 type Proxy struct {
@@ -79,6 +83,9 @@ func stripEdge(h http.Header) {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Public callers cannot choose trusted replay identity.
 	stripEdge(r.Header)
+	if scheme, _ := r.Context().Value(listenerSchemeKey{}).(string); scheme != "" {
+		r.Header.Set(SchemeHeader, scheme)
+	}
 	r.Header.Set("X-VRAM-Edge-Remote", r.RemoteAddr)
 	if synchronousJob(r) {
 		p.serveJob(w, r)
@@ -259,6 +266,79 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// HTTPHandler exposes the proxy on the explicitly LAN-scoped plaintext
+// listener. Its network and browser-origin checks run before any core request.
+func (p *Proxy) HTTPHandler() http.Handler {
+	addr, _, _ := net.SplitHostPort(p.cfg.HTTPListenAddr)
+	listenerIP := net.ParseIP(addr)
+	allowed := make([]*net.IPNet, 0, len(p.cfg.HTTPAllowedCIDRs))
+	for _, raw := range p.cfg.HTTPAllowedCIDRs {
+		_, block, err := net.ParseCIDR(raw)
+		if err == nil {
+			allowed = append(allowed, block)
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerHost, _, err := net.SplitHostPort(r.RemoteAddr)
+		peer := net.ParseIP(peerHost)
+		if err != nil || peer == nil || !inCIDRs(peer, allowed) {
+			http.Error(w, "LAN HTTP listener: source is outside the allowed CIDRs", http.StatusForbidden)
+			return
+		}
+		if !replayable(r.Method) {
+			if !allowedHTTPHost(r.Host, listenerIP, p.cfg.HTTPAllowedHosts) {
+				http.Error(w, "LAN HTTP listener: Host is not allowed", http.StatusForbidden)
+				return
+			}
+			if origin := r.Header.Get("Origin"); origin != "" && !originMatchesHost(origin, r.Host) {
+				http.Error(w, "LAN HTTP listener: cross-origin request is not allowed", http.StatusForbidden)
+				return
+			}
+		}
+		ctx := context.WithValue(r.Context(), listenerSchemeKey{}, "http")
+		p.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// TLSHandler marks requests with the client-facing scheme before they reach
+// the controller over the trusted Unix socket.
+func (p *Proxy) TLSHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), listenerSchemeKey{}, "https")
+		p.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func inCIDRs(ip net.IP, blocks []*net.IPNet) bool {
+	for _, block := range blocks {
+		if block.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func allowedHTTPHost(requestHost string, listenerIP net.IP, names []string) bool {
+	host, _, err := net.SplitHostPort(requestHost)
+	if err != nil {
+		host = requestHost
+	}
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil && ip.Equal(listenerIP) {
+		return true
+	}
+	for _, name := range names {
+		if strings.EqualFold(strings.TrimSuffix(host, "."), strings.TrimSuffix(name, ".")) {
+			return true
+		}
+	}
+	return false
+}
+
+func originMatchesHost(origin, requestHost string) bool {
+	parsed, err := url.Parse(origin)
+	return err == nil && parsed.Scheme != "" && parsed.Host != "" && strings.EqualFold(parsed.Host, requestHost)
 }
 
 // serveJob holds synchronous job calls over controller restarts. Large bodies

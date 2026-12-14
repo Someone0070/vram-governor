@@ -189,7 +189,9 @@ func (s *Server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 			}
 			if body.ResponseFormat == "url" {
 				scheme := "https"
-				if r.TLS == nil {
+				if trustedCoreSocket(r) && r.Header.Get("X-VRAM-Edge-Scheme") == "http" {
+					scheme = "http"
+				} else if r.TLS == nil && !trustedCoreSocket(r) {
 					scheme = "http"
 				}
 				item.URL = scheme + "://" + r.Host + "/api/v1/artifacts/" + artifactID + "/content"
