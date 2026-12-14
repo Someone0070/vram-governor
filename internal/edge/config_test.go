@@ -22,6 +22,17 @@ func TestHTTPListenAddressValidation(t *testing.T) {
 	}
 }
 
+func TestHTTPListenerRejectsTLSPortCollision(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "edge.yaml")
+	contents := "listen_addr: ':8443'\ntls_cert_file: cert.pem\ntls_key_file: key.pem\nhttp_listen_addr: '192.168.1.10:8443'\nhttp_allowed_cidrs: ['192.168.1.0/24']\n"
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "different ports") {
+		t.Fatalf("LoadConfig error = %v", err)
+	}
+}
+
 func TestHTTPListenerRequiresSourceCIDRs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "edge.yaml")
 	if err := os.WriteFile(path, []byte("tls_cert_file: cert.pem\ntls_key_file: key.pem\nhttp_listen_addr: '192.168.1.10:8083'\n"), 0600); err != nil {

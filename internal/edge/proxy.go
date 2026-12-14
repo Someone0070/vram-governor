@@ -78,6 +78,23 @@ func stripEdge(h http.Header) {
 			delete(h, k)
 		}
 	}
+	// net/http removes headers named by Connection before forwarding. Do not
+	// let an untrusted Connection token nominate the edge's trusted metadata.
+	for _, key := range []string{"Connection", "Proxy-Connection"} {
+		var keep []string
+		for _, value := range h.Values(key) {
+			for _, token := range strings.Split(value, ",") {
+				token = strings.TrimSpace(token)
+				if token != "" && !strings.HasPrefix(strings.ToLower(token), "x-vram-edge-") {
+					keep = append(keep, token)
+				}
+			}
+		}
+		h.Del(key)
+		if len(keep) > 0 {
+			h.Set(key, strings.Join(keep, ", "))
+		}
+	}
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -93,8 +110,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !inference(r) {
 		proxy := &httputil.ReverseProxy{
-			ErrorLog:      log.New(io.Discard, "", 0),
-			Director:      func(req *http.Request) { req.URL.Scheme = "http"; req.URL.Host = "core" },
+			ErrorLog: log.New(io.Discard, "", 0),
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(&url.URL{Scheme: "http", Host: "core"})
+				pr.Out.Header.Set(SchemeHeader, r.Header.Get(SchemeHeader))
+				pr.Out.Header.Set("X-VRAM-Edge-Remote", r.Header.Get("X-VRAM-Edge-Remote"))
+			},
 			Transport:     roundTripperFunc(p.forward),
 			FlushInterval: -1,
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -287,15 +308,20 @@ func (p *Proxy) HTTPHandler() http.Handler {
 			http.Error(w, "LAN HTTP listener: source is outside the allowed CIDRs", http.StatusForbidden)
 			return
 		}
+		if !allowedHTTPHost(r.Host, listenerIP, p.cfg.HTTPAllowedHosts) {
+			http.Error(w, "LAN HTTP listener: Host is not allowed", http.StatusForbidden)
+			return
+		}
 		if !replayable(r.Method) {
-			if !allowedHTTPHost(r.Host, listenerIP, p.cfg.HTTPAllowedHosts) {
-				http.Error(w, "LAN HTTP listener: Host is not allowed", http.StatusForbidden)
-				return
-			}
 			if origin := r.Header.Get("Origin"); origin != "" && !originMatchesHost(origin, r.Host) {
 				http.Error(w, "LAN HTTP listener: cross-origin request is not allowed", http.StatusForbidden)
 				return
 			}
+		}
+		_, hasAuthorization := r.Header[http.CanonicalHeaderKey("Authorization")]
+		if hasAuthorization || r.URL.Path == "/auth/session" {
+			http.Error(w, "LAN HTTP listener accepts tokenless requests only; use HTTPS for authentication", http.StatusUpgradeRequired)
+			return
 		}
 		ctx := context.WithValue(r.Context(), listenerSchemeKey{}, "http")
 		p.ServeHTTP(w, r.WithContext(ctx))
@@ -418,7 +444,8 @@ func (p *Proxy) serveJob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request identity unavailable", 500)
 		return
 	}
-	stripEdge(r.Header)
+	// ServeHTTP already removed caller-supplied edge metadata. Preserve the
+	// listener scheme and remote identity while assigning this path's request ID.
 	r.Header.Set(RequestHeader, hex.EncodeToString(rid[:]))
 	r.Header.Set("X-VRAM-Edge-Remote", r.RemoteAddr)
 	delay := 100 * time.Millisecond

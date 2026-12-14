@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -177,12 +178,116 @@ func TestHTTPListenerRejectsOutsideCIDRAndCrossOrigin(t *testing.T) {
 	if got := request("192.168.1.20:4000", "", "attacker.example").Code; got != http.StatusForbidden {
 		t.Fatalf("rebinding Host status=%d", got)
 	}
+	rebindingGet := httptest.NewRequest(http.MethodGet, "http://attacker.example/admin/api/node-join-codes", nil)
+	rebindingGet.RemoteAddr = "192.168.1.20:4000"
+	rebindingGet.Host = "attacker.example"
+	rebindingGetResponse := httptest.NewRecorder()
+	p.HTTPHandler().ServeHTTP(rebindingGetResponse, rebindingGet)
+	if rebindingGetResponse.Code != http.StatusForbidden {
+		t.Fatalf("rebinding Host GET status=%d", rebindingGetResponse.Code)
+	}
+	upgrade := httptest.NewRequest(http.MethodGet, "http://attacker.example/ws", nil)
+	upgrade.RemoteAddr = "192.168.1.20:4000"
+	upgrade.Host = "attacker.example"
+	upgrade.Header.Set("Connection", "Upgrade")
+	upgrade.Header.Set("Upgrade", "websocket")
+	upgrade.Header.Set("Sec-WebSocket-Version", "13")
+	upgrade.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	upgradeResponse := httptest.NewRecorder()
+	p.HTTPHandler().ServeHTTP(upgradeResponse, upgrade)
+	if upgradeResponse.Code != http.StatusForbidden {
+		t.Fatalf("rebinding Host websocket upgrade status=%d", upgradeResponse.Code)
+	}
+	get := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8083/api", nil)
+	get.RemoteAddr = "192.168.1.20:4000"
+	get.Host = "127.0.0.1:8083"
+	getResponse := httptest.NewRecorder()
+	p.HTTPHandler().ServeHTTP(getResponse, get)
+	if getResponse.Code != http.StatusOK {
+		t.Fatalf("same-IP Host GET status=%d", getResponse.Code)
+	}
 	w := request("192.168.1.20:4000", "", "127.0.0.1:8083")
 	if w.Code != http.StatusOK {
 		t.Fatalf("request without Origin status=%d", w.Code)
 	}
 	if !called {
 		t.Fatal("request without Origin was rejected before proxy")
+	}
+}
+
+func TestHTTPListenerRejectsCredentials(t *testing.T) {
+	p := New(Config{HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	for _, tc := range []struct {
+		name            string
+		method          string
+		path            string
+		auth            string
+		emptyAuthHeader bool
+	}{
+		{name: "authorization", method: http.MethodGet, path: "/api/v1/health", auth: "Bearer secret"},
+		{name: "empty authorization header", method: http.MethodGet, path: "/api/v1/health", emptyAuthHeader: true},
+		{name: "session exchange", method: http.MethodPost, path: "/auth/session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, "http://127.0.0.1:8083"+tc.path, nil)
+			r.RemoteAddr = "127.0.0.1:4000"
+			r.Host = "127.0.0.1:8083"
+			if tc.auth != "" {
+				r.Header.Set("Authorization", tc.auth)
+			}
+			if tc.emptyAuthHeader {
+				r.Header[http.CanonicalHeaderKey("Authorization")] = []string{""}
+			}
+			w := httptest.NewRecorder()
+			p.HTTPHandler().ServeHTTP(w, r)
+			if w.Code != http.StatusUpgradeRequired || !strings.Contains(w.Body.String(), "use HTTPS") {
+				t.Fatalf("status=%d body=%q", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestHTTPTrustedHeadersSurviveConnectionTokensOnAllForwardingPaths(t *testing.T) {
+	dir, err := os.MkdirTemp("", "edge-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "core.sock")
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get(SchemeHeader); got != "http" {
+			t.Errorf("%s scheme=%q", r.URL.Path, got)
+		}
+		if got := r.Header.Get("X-VRAM-Edge-Remote"); got == "" || got == "198.51.100.9:4444" {
+			t.Errorf("%s remote=%q", r.URL.Path, got)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer p.Close()
+	server := httptest.NewServer(p.HTTPHandler())
+	defer server.Close()
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/plain", ""},
+		{http.MethodPost, "/v1/chat/completions", `{"stream":false}`},
+		{http.MethodPost, "/v1/audio/speech", `{"input":"hello"}`},
+	} {
+		req, err := http.NewRequest(tc.method, server.URL+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Connection", "X-VRAM-Edge-Scheme, X-VRAM-Edge-Remote")
+		req.Header.Set(SchemeHeader, "spoofed")
+		req.Header.Set("X-VRAM-Edge-Remote", "198.51.100.9:4444")
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("%s status=%d", tc.path, resp.StatusCode)
+		}
 	}
 }
 
@@ -444,5 +549,28 @@ func TestSynchronousJobRejectsOversizedBody(t *testing.T) {
 	p.ServeHTTP(w, r)
 	if w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestSynchronousJobPreservesListenerScheme(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "core.sock")
+	core := unixCore(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get(SchemeHeader); got != "http" {
+			t.Errorf("scheme=%q want http", got)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer core.Close()
+	p := New(Config{CoreSocketPath: socket, HTTPListenAddr: "127.0.0.1:8083", HTTPAllowedCIDRs: []string{"127.0.0.0/8"}})
+	defer p.Close()
+	server := httptest.NewServer(p.HTTPHandler())
+	defer server.Close()
+	resp, err := server.Client().Post(server.URL+"/v1/audio/speech", "application/json", strings.NewReader(`{"input":"hello"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status=%d", resp.StatusCode)
 	}
 }

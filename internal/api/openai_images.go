@@ -188,13 +188,7 @@ func (s *Server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 				item.Seed = response.Workflow.Params["seed"]
 			}
 			if body.ResponseFormat == "url" {
-				scheme := "https"
-				if trustedCoreSocket(r) && r.Header.Get("X-VRAM-Edge-Scheme") == "http" {
-					scheme = "http"
-				} else if r.TLS == nil && !trustedCoreSocket(r) {
-					scheme = "http"
-				}
-				item.URL = scheme + "://" + r.Host + "/api/v1/artifacts/" + artifactID + "/content"
+				item.URL = imageURLScheme(r) + "://" + r.Host + "/api/v1/artifacts/" + artifactID + "/content"
 			} else {
 				_, reader, err := s.artifacts.Open(r.Context(), artifactID)
 				if err != nil {
@@ -214,6 +208,19 @@ func (s *Server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"created": time.Now().Unix(), "data": data})
+}
+
+func imageURLScheme(r *http.Request) string {
+	if trustedCoreSocket(r) {
+		if r.Header.Get("X-VRAM-Edge-Scheme") == "http" {
+			return "http"
+		}
+		return "https"
+	}
+	if r.TLS == nil {
+		return "http"
+	}
+	return "https"
 }
 
 func (s *Server) cancelImageWorkloads(ids []string, owner string) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 )
@@ -49,9 +50,18 @@ func LoadConfig(path string) (Config, error) {
 		return c, fmt.Errorf("TLS paths and positive hold limits are required")
 	}
 	if c.HTTPListenAddr != "" {
-		host, _, err := net.SplitHostPort(c.HTTPListenAddr)
+		host, httpPort, err := net.SplitHostPort(c.HTTPListenAddr)
 		if err != nil || host == "" || net.ParseIP(host) == nil || net.ParseIP(host).IsUnspecified() {
 			return c, fmt.Errorf("http_listen_addr must use an explicit, specific IP address (not a wildcard)")
+		}
+		_, tlsPort, err := net.SplitHostPort(c.ListenAddr)
+		if err != nil {
+			return c, fmt.Errorf("listen_addr must be a valid host:port address: %w", err)
+		}
+		httpPortNumber, httpPortErr := strconv.Atoi(httpPort)
+		tlsPortNumber, tlsPortErr := strconv.Atoi(tlsPort)
+		if httpPortErr == nil && tlsPortErr == nil && httpPortNumber == tlsPortNumber {
+			return c, fmt.Errorf("http_listen_addr and listen_addr must use different ports")
 		}
 		if len(c.HTTPAllowedCIDRs) == 0 {
 			return c, fmt.Errorf("http_allowed_cidrs is required when http_listen_addr is enabled")
