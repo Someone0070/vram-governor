@@ -82,6 +82,7 @@ POOLS = os.environ.get("VG_LLAMA_POOLS", "/etc/vram-governor/llama-model-pools.j
 # Placement only needs room for this much context; the pool then takes all
 # VRAM left on the chosen GPUs.
 MIN_CONTEXT = int(os.environ.get("VG_LLAMA_MIN_CONTEXT", "8192"))
+ESTIMATE_STARTUP_BUDGET_SECONDS = 420
 CALIBRATION = os.environ.get("VG_LLAMA_CALIBRATION", "/var/lib/vram-governor/llama-placement-calibration.json")
 # Which stable card identities each router role uses, e.g. {"gpu0": ["gpu0"],
 # "gpu1": ["gpu1"], "split": ["gpu0", "gpu1"]}; resolved by PCI at runtime.
@@ -1615,6 +1616,7 @@ def prefix_changed(running, flags, options):
 
 
 def main():
+    estimate_started = time.monotonic()
     dry_run = "--dry-run" in sys.argv
     prefix_check = "--prefix-check" in sys.argv
     prefix_calibrate = "--calibrate-prefix" in sys.argv
@@ -1639,6 +1641,7 @@ def main():
              "; GPUs: " + (", ".join(f"{n} {t} MiB" for n, t in cards) or "none found"), ""]
     sections = {s: {k: v for k, v in base[s].items() if k not in OWN_KEYS} for s in base.sections()}
     pools = {}
+    estimate_budget_logged = False
     # Role mode: one router per GPU plus a split router. Each gets only the
     # models calibrated for its role (the primary GPU's router also takes
     # uncalibrated models that fit it, and embedding models).
@@ -1724,12 +1727,25 @@ def main():
                 mtp_note = "; MTP" if mtp else ""
             else:
                 if estimate:
+                    elapsed = time.monotonic() - estimate_started
+                    if elapsed >= ESTIMATE_STARTUP_BUDGET_SECONDS:
+                        if not estimate_budget_logged:
+                            print(f"{role}: skipping remaining uncalibrated estimates; startup budget exhausted after {elapsed:.0f}s", file=sys.stderr)
+                            estimate_budget_logged = True
+                        continue
                     fitted = estimated_role_pool(model, path, placed, base, role, own_cards, cards)
                     if fitted is None:
                         print(f"{role}: {model} skipped; estimated pool does not fit card reserve", file=sys.stderr)
                         continue
                     pool, slots, max_request, extra = fitted
-                    pool, slots, max_request, extra, mtp_note = with_mtp(model, path, placed, base, own_cards, pool, slots, max_request, extra)
+                    fitted_pool, fitted_slots, fitted_max_request = pool, slots, max_request
+                    # MTP records are keyed by the full node card set. They do
+                    # not identify which card the measurement used, so clamp
+                    # every role's result to that card's own fitted capacity.
+                    pool, slots, max_request, extra, mtp_note = with_mtp(model, path, placed, base, cards, pool, slots, max_request, extra)
+                    pool = min(pool, fitted_pool)
+                    slots = max(1, min(slots, fitted_slots, pool // 2048))
+                    max_request = min(max_request, fitted_max_request, pool)
                     clamped = clamp_estimated_pool(path, placed, options, own_cards, pool, slots, max_request)
                     if clamped is None:
                         print(f"{role}: {model} skipped; estimated pool exceeds card reserve", file=sys.stderr)
@@ -1754,21 +1770,6 @@ def main():
                 continue
             note += f"; no context pool ({error})"
             model_pool = None
-        if "ctx-size" in placed:
-            options = base[model] if base.has_section(model) else {}
-            try:
-                if prefix_check:
-                    pending |= bool(measured_prefix_settings(model, path, placed, options, cards, check=True))
-                else:
-                    flags = measured_prefix_settings(model, path, placed, options, cards, allow_probe=prefix_calibrate)
-                    if prefix_calibrate:
-                        changed |= prefix_changed(running[model] if running.has_section(model) else {}, flags, options)
-                    placed.update(flags)
-            except Exception as error:
-                note += f"; prefix reuse unmeasured ({error})"
-                if prefix_calibrate:
-                    changed |= prefix_changed(running[model] if running.has_section(model) else {}, {}, options)
-                    print(f"{model}: prefix calibration error {error}; keeping plain preset", flush=True)
         merged = dict(placed)
         merged.update(sections.pop(model, {}))
         if estimate:
@@ -1785,6 +1786,24 @@ def main():
         if role and merged.get("mmproj-device") and merged["mmproj-device"] not in resolved:
             print(f"{role}: {model} skipped; final projector device does not match resolved role cards", file=sys.stderr)
             continue
+        # Prefix probes can load models and trigger the autocal fencing path.
+        # Keep them behind all final role, device, projector, and pool checks.
+        if "ctx-size" in placed:
+            options = base[model] if base.has_section(model) else {}
+            try:
+                if prefix_check:
+                    pending |= bool(measured_prefix_settings(model, path, placed, options, cards, check=True))
+                else:
+                    flags = measured_prefix_settings(model, path, placed, options, cards, allow_probe=prefix_calibrate)
+                    if prefix_calibrate:
+                        changed |= prefix_changed(running[model] if running.has_section(model) else {}, flags, options)
+                    placed.update(flags)
+                    merged.update(flags)
+            except Exception as error:
+                note += f"; prefix reuse unmeasured ({error})"
+                if prefix_calibrate:
+                    changed |= prefix_changed(running[model] if running.has_section(model) else {}, {}, options)
+                    print(f"{model}: prefix calibration error {error}; keeping plain preset", flush=True)
         if role:
             pools[model] = model_pool
             included.append((model, path))

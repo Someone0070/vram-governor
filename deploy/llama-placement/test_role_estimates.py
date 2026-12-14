@@ -8,7 +8,6 @@ from pathlib import Path
 import tempfile
 import unittest
 from contextlib import ExitStack
-from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -30,7 +29,8 @@ class RoleEstimateTests(unittest.TestCase):
 
     def run_role(self, role="gpu1", *, records=None, override=None, metadata=True,
                  pool=(16384, 2, 8192, {}), resolved=None, cards=None, vision=False,
-                 embedded=False, unresolved=None, kv=None):
+                 embedded=False, unresolved=None, kv=None, real_mtp=False,
+                 argv_extra=None):
         cards = cards or self.cards
         resolved = resolved or self.resolved
         out = self.root / "preset.ini"
@@ -57,33 +57,32 @@ class RoleEstimateTests(unittest.TestCase):
             "SLOT_SAVE_PATH": "", "role_model_allowlist": lambda _: None,
             "devices": lambda: cards, "models": lambda: {"model": str(self.model)},
             "load_roles": lambda _cards: resolved,
-            "device_identities": lambda _cards: SimpleNamespace(unresolved=unresolved or set()),
+            "device_identities": lambda _cards: P.DeviceIdentityMap({}, unresolved=unresolved or set()),
             "load_calibration": lambda: records or {},
             "role_key": lambda _role, _model, _path, _cards, _resolved: f"role|{role}|model",
             "placement": lambda _model, _path, _base, available, _context: ({"device": available[0][0]}, "estimate"),
             "context_pool": fit_pool,
-            "with_mtp": lambda _m, _p, placed, _b, _c, p, s, mr, extra: (p, s, mr, extra, ""),
+            "with_mtp": P.with_mtp if real_mtp else lambda _m, _p, placed, _b, _c, p, s, mr, extra: (p, s, mr, extra, ""),
             "reserved_pool": lambda _p, _o, record, _cards: record["pool"],
             "read_gguf_metadata": (lambda _p: {"general.architecture": "test", "test.context_length": 32768}) if metadata else (lambda _p: (_ for _ in ()).throw(ValueError("bad metadata"))),
             "kv_cache_bytes": kv or (lambda _meta, tokens, *_args: tokens * 1024),
-            "mtp_settings": lambda *_args: {},
+            "mtp_settings": P.mtp_settings if real_mtp else lambda *_args: {},
             "mmproj_path": lambda _p: str(self.root / "mmproj.gguf") if vision else None,
             "mmproj_bytes": lambda _p: 1024 if vision else 0,
             "reserve_mib": lambda _name, _cards: 0,
-            "measured_prefix_settings": lambda *_args, **_kwargs: {},
             "link_role_models": lambda _dir, included: role_links.extend(included),
         }
         with ExitStack() as stack:
             for name, value in patches.items():
                 stack.enter_context(patch.object(P, name, value))
             stack.enter_context(patch.dict(os.environ, {"VG_LLAMA_ROLE": role, "VG_LLAMA_ROLE_MODELS_DIR": str(role_dir)}))
-            stack.enter_context(patch.object(P.sys, "argv", ["placement"]))
+            stack.enter_context(patch.object(P.sys, "argv", ["placement"] + (argv_extra or [])))
             stack.enter_context(patch.object(P, "MIN_CONTEXT", 8192))
             if base.sections():
                 with open(self.root / "base.ini", "w") as f:
                     base.write(f)
             P.main()
-        return out.read_text(), json.loads(pools.read_text()) if pools.exists() else {}, role_links, fit_calls
+        return out.read_text() if out.exists() else "", json.loads(pools.read_text()) if pools.exists() else {}, role_links, fit_calls
 
     def test_nonprimary_estimate_uses_its_resolved_card_and_node_fit_cache_key(self):
         out, pools, links, calls = self.run_role()
@@ -199,6 +198,33 @@ class RoleEstimateTests(unittest.TestCase):
         self.assertNotIn("[model]", out)
         self.assertEqual(pools, {})
         self.assertEqual(links, [])
+
+    def test_whole_node_mtp_pool_is_clamped_to_smaller_role_card_fit(self):
+        cards = [("CUDA0", 24000), ("CUDA1", 521)]
+        stat = self.model.stat()
+        key = (f"mtp|model|{stat.st_size}|{int(stat.st_mtime)}|"
+               "CUDA0:24000;CUDA1:521|")
+        records = {key: {"pool": 46336, "slots": 2, "device": "CUDA0"}}
+
+        out, pools, _, _ = self.run_role(role="gpu1", cards=cards, records=records,
+                                         real_mtp=True, pool=(8192, 1, 8192, {}))
+
+        # The role's fresh fit is 8192 tokens; the shared MTP record measured
+        # on the 24 GiB CUDA0 card must not raise CUDA1 above that fit.
+        self.assertIn("measured pool", out)
+        self.assertLessEqual(pools["model"]["pool_tokens"], 8192)
+        self.assertLess(pools["model"]["pool_tokens"], records[key]["pool"])
+
+    def test_prefix_probe_is_skipped_for_rejected_estimate(self):
+        calls = []
+        with patch.object(P, "measured_prefix_settings",
+                          side_effect=lambda *a, **k: calls.append((a, k)) or {}):
+            out, pools, links, _ = self.run_role(override={"device": "CUDA0"},
+                                                  argv_extra=["--calibrate-prefix"])
+        self.assertNotIn("[model]", out)
+        self.assertEqual(pools, {})
+        self.assertEqual(links, [])
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
